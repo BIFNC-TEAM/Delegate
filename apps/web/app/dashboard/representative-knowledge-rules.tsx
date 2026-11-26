@@ -375,18 +375,25 @@ export function RepresentativeKnowledgeRules(p: Props) {
                 : assets.find((a) => a.id === id)?.title || "所选资料",
             )
             .join("、"),
-          selected: true,
+          selected: Boolean(item.answer?.trim()),
         });
       }
       if (!mounted.current) return;
+      const failed = (body.results ?? []).filter((result: { status: string }) => !["success", "insufficient_material", "no_usable_sources"].includes(result.status));
+      const empty = (body.results ?? []).filter((result: { status: string }) => ["insufficient_material", "no_usable_sources"].includes(result.status));
+      // A failed retry must not erase previously reviewed, unsaved candidates.
+      if (!rows.length && failed.length) {
+        setError(`生成未完成：${failed.map((r: { title: string }) => r.title).join("、")}。原候选已保留，请稍后重试。`);
+        return;
+      }
       setCandidates(rows);
-      setNote(
-        body.status === "partial_success" || body.status === "failed"
-          ? "部分资料未能生成建议，可检查已生成内容或稍后重试。"
-          : !rows.length
-            ? "没有新的可用建议。可以调整来源或补充资料后重试。"
-            : "请核对答案与来源，确认后再采用。每次最多参考5份资料，每份前2000字。",
-      );
+      setNote([
+        rows.length ? "请核对答案与来源，确认后再采用。" : "没有新的可用建议，可以调整来源或补充资料后重试。",
+        rows.some(q => !q.summary.trim()) ? "缺少可靠答案的条目未默认勾选，请补充答案后采用。" : "",
+        failed.length ? `未完成生成：${failed.map((r: { title: string }) => r.title).join("、")}。可在调整来源中仅选择这些资料重试。` : "",
+        empty.length ? `暂无可用问答：${empty.map((r: { title: string }) => r.title).join("、")}。` : "",
+        ids.length ? "每次最多参考5份资料，每份前2000字，不代表覆盖全文。" : "本次仅依据基本信息生成。",
+      ].filter(Boolean).join(" "));
       if (review) setModal("review");
     } catch (e) {
       if (mounted.current)
@@ -720,7 +727,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                       <span>{String(i + 1).padStart(2, "0")}</span>
                       <div>
                         <h4>{q.title}</h4>
-                        <p>{q.summary}</p>
+                        <p>{q.summary || "待补充可靠答案，检查后再采用。"}</p>
                         <small>{q.source}</small>
                       </div>
                     </article>
@@ -1299,7 +1306,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                     />
                   </label>
                   <label className="d-field">
-                    <span className="d-label">答案</span>
+                    <span className="d-label">答案{!q.summary.trim() ? " · 待补充可靠答案" : ""}</span>
                     <textarea
                       rows={3}
                       maxLength={2000}

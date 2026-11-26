@@ -37,15 +37,23 @@ export async function POST(request: Request) {
       const base = { id: asset.id, title: asset.title, updatedAt: asset.updatedAt.toISOString(), processingVersion: asset.processingVersion };
       if (!text) return { ...base, status: "no_usable_sources", usage: "skipped", suggestions: [] };
       try {
-      const result = await generateFaqSuggestions({ sources: [{ id: asset.id, title: asset.title, text }], count, ...(context ? { representative: context } : {}) }, { perSourceLimit: SOURCE_CHARS, requireSourceCitation: true });
+      const result = await generateFaqSuggestions({ sources: [{ id: asset.id, title: asset.title, text }], count, ...(context ? { representative: context } : {}) }, { perSourceLimit: SOURCE_CHARS, requireSourceCitation: true, reviewMode: true });
       return { ...base, status: result.status, usage: result.sources[0]?.status, suggestions: result.suggestions, ...(result.reason ? { reason: result.reason } : {}) };
       } catch (error) { return { ...base, status: error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name) ? "timeout" : "model_failure", suggestions: [], reason: "模型请求失败。" }; }
     });
+    if (!usable.length && shortDescription && context) {
+      try {
+        const result = await generateFaqSuggestions({ sources: [], count, representative: context }, { reviewMode: true });
+        results.push({ id: "representative", title: "基本信息", updatedAt: new Date().toISOString(), processingVersion: 0, status: result.status, usage: "complete", suggestions: result.suggestions, ...(result.reason ? { reason: result.reason } : {}) });
+      } catch {
+        results.push({ id: "representative", title: "基本信息", updatedAt: new Date().toISOString(), processingVersion: 0, status: "model_failure", usage: "unused", suggestions: [], reason: "基本信息生成失败，请重试。" });
+      }
+    }
     const good = results.filter(r => r.status === "success" || r.status === "insufficient_material").length;
     const attempted = results.filter(r => r.status !== "no_usable_sources").length;
     const status = attempted === 0 ? "no_usable_sources" : good === attempted ? "success" : good ? "partial_success" : "failed";
     const suggestions = results.flatMap(r => r.suggestions);
-    if (shortDescription) suggestions.unshift({ question: "当前代表有什么功能或作用？", answer: shortDescription, sourceIds: ["representative"] });
+    if (shortDescription && usable.length) suggestions.unshift({ question: "当前代表有什么功能或作用？", answer: shortDescription, sourceIds: ["representative"] });
     return reply({ status, suggestions, results, ignoredAssetIds: assetIds.slice(MAX_SOURCES), descriptionTruncated: Array.from(description).length > 500 });
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);

@@ -1586,7 +1586,7 @@ export function applyRepresentativeVersionSnapshot(
   value: unknown,
 ): RepresentativeSetupSnapshot {
   const snapshot = asJsonRecord(value);
-  const { agentBehavior: _draftBehavior, ...currentWithoutBehavior } = current;
+  const { agentBehavior: _draftBehavior, knowledgeSettings: _draftKnowledgeSettings, ...currentWithoutBehavior } = current;
   if (!snapshot) return { ...currentWithoutBehavior, skillPacks: [] };
 
   const identity = asJsonRecord(snapshot.identity);
@@ -1632,6 +1632,7 @@ export function applyRepresentativeVersionSnapshot(
 
   return {
     ...currentWithoutBehavior,
+    ...(knowledgeSettingsSchema.safeParse(snapshot.knowledgeSettings).success ? {knowledgeSettings:knowledgeSettingsSchema.parse(snapshot.knowledgeSettings)} : {}),
     ...(publishedBehavior ? { agentBehavior: publishedBehavior } : {}),
     name: readSnapshotString(identity?.displayName) ?? current.name,
     tagline: readSnapshotString(identity?.roleSummary) ?? current.tagline,

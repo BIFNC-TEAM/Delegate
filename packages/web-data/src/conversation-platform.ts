@@ -1,5 +1,6 @@
 import { readPublicAgentProgress, readPublicAnswerSources, readPublicExecution, type PublicExecutionCall, type PublicAnswerSource, type PublicAgentStage } from "./public-agent-presentation";
 import { createHash, randomUUID } from "node:crypto";
+import { prepareWorkbenchPublication, syncWorkbenchPublishedLinks } from "./workbench-publication";
 
 import {
   isAgentBehaviorSupportedByV2,
@@ -11729,10 +11730,12 @@ export async function publishRepresentativeVersion(input: {
       },
     });
     if (!representative) throw new Error("Representative not found.");
+    const workbench = representative.knowledgePack?.workbenchSettings
+      ? await prepareWorkbenchPublication(tx, {ownerId:representative.ownerId, settings:representative.knowledgePack.workbenchSettings, faq:representative.knowledgePack.faq}) : null;
     // The workbench draft is intentionally isolated from live links. Never
     // publish a version that silently ignores its configured access/boundaries.
     if (representative.knowledgePack?.workbenchSettings) {
-      throw new Error("新版知识与规则已保存为草稿；发布同步、访客下载和服务边界执行尚未接通，暂不能发布此草稿。");
+      throw new Error("新版知识与规则已保存为草稿；服务边界执行尚未接通，暂不能发布此草稿。");
     }
 
     const readiness = buildRepresentativeReadiness({
@@ -11742,7 +11745,7 @@ export async function publishRepresentativeVersion(input: {
       publicMode: representative.publicMode,
       humanInLoop: representative.humanInLoop,
       handoffPrompt: normalizeRepresentativeHandoffPrompt(representative.handoffPrompt),
-      knowledgeCount: representative.knowledgeAssetLinks.length,
+      knowledgeCount: workbench?.links.length ?? representative.knowledgeAssetLinks.length,
       knowledgePackItemCount: countKnowledgePackItems(representative.knowledgePack),
       channelCount: representative.channelBindings.length,
       enabledSkillCount: representative.skillPackLinks.filter((link) => link.enabled).length,
@@ -11761,7 +11764,10 @@ export async function publishRepresentativeVersion(input: {
       orderBy: { versionNumber: "desc" },
       select: { versionNumber: true },
     });
-    const snapshot = buildRepresentativeSnapshot(representative);
+    const snapshot = {...buildRepresentativeSnapshot(workbench ? {...representative, knowledgeAssetLinks:workbench.links} : representative), ...(workbench ? {knowledgeSettings:workbench.settings} : {})};
+    if(workbench) {
+      await syncWorkbenchPublishedLinks(tx, representative.id, workbench.settings.files.map(f=>f.id));
+    }
     const version = await tx.representativeVersion.create({
       data: {
         representativeId: representative.id,
@@ -11904,6 +11910,9 @@ export async function activateRepresentativeVersion(input: {
       },
     });
     if (!version) throw new Error("Representative version not found.");
+    if (version.snapshot && typeof version.snapshot === "object" && !Array.isArray(version.snapshot) && version.snapshot.knowledgeSettings) {
+      throw new Error("新版服务边界执行尚未接通，暂不能启用此版本。");
+    }
     const runtimeFilteredSkillIds = [
       ...new Set(
         readSnapshotSkillReleasePins(version.snapshot)

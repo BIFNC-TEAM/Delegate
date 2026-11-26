@@ -20,6 +20,14 @@ import {
   type RepresentativeSetupSnapshot,
 } from "../src/representative-setup";
 import { createHash } from "node:crypto";
+import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
+
+it("never leaks draft workbench permissions into a published version",()=>{
+ const draft={...currentDraft(),knowledgeSettings:defaultKnowledgeSettings(["draft-file"])};
+ expect(applyRepresentativeVersionSnapshot(draft,{}).knowledgeSettings).toBeUndefined();
+ const published=defaultKnowledgeSettings(["published-file"]);
+ expect(applyRepresentativeVersionSnapshot(draft,{knowledgeSettings:published}).knowledgeSettings).toEqual(published);
+});
 
 function currentDraft(): RepresentativeSetupSnapshot {
   return {

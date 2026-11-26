@@ -111,6 +111,7 @@ export function RepresentativeChatPanel(props: {
   humanInLoop: boolean;
   accessMode: RepresentativeAccessMode;
   faqQuestions: string[];
+  featuredFaqPersistent?: boolean;
   hasPublicCommerce: boolean;
   hasServicePackages: boolean;
   locale: "zh" | "en";
@@ -1295,7 +1296,7 @@ export function RepresentativeChatPanel(props: {
             ) : null}
           </div>
 
-          {messages.length === 1 && messages[0]?.id === "welcome" && faqQuestions.length > 0 ? (
+          {(props.featuredFaqPersistent || (messages.length === 1 && messages[0]?.id === "welcome")) && faqQuestions.length > 0 ? (
             <div className="representative-chat-starters" aria-label={t.faqSuggestionsLabel}>
               <span>{t.faqSuggestionsLabel}</span>
               <div>{faqQuestions.map((question) => (

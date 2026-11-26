@@ -6,6 +6,7 @@ import {
   AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE,
   AGENT_WALLET_TIP_PRODUCT_CODE,
   getRepresentativePublicDeliverables,
+  listWorkbenchDownloads,
   getPublicRepresentativeRuntime,
   listPublicCommerceProducts,
   prisma,
@@ -87,6 +88,7 @@ export default async function RepresentativePage({
   }
 
   const representative = runtime.setup;
+  const workbenchDownloads = await listWorkbenchDownloads(slug);
   const [deliverableSnapshot, commercePresentation] = await Promise.all([
     getRepresentativePublicDeliverables(slug),
     readPublicCommercePresentation(representative.id),
@@ -162,6 +164,7 @@ export default async function RepresentativePage({
   const hasPublicCommerce =
     visibleCommerceProducts.length > 0 || hasRestorableCommerceActivity;
   const profileResources = [
+    ...workbenchDownloads.map(item=>({id:item.id,title:item.title,kind:"material" as const,href:item.url})),
     ...representative.knowledgePack.materials.map((item) => ({
       id: item.id,
       title: item.title,
@@ -249,7 +252,13 @@ export default async function RepresentativePage({
         <RepresentativeChatPanel
           computeEnabled={representative.compute.enabled}
           accessMode={runtime.accessMode}
-          faqQuestions={representative.knowledgePack.faq.map((item) => item.title)}
+          faqQuestions={representative.knowledgeSettings
+            ? representative.knowledgeSettings.featuredFaqIds.flatMap(id => {
+                const item = representative.knowledgePack.faq.find(faq => faq.id === id);
+                return item ? [item.title] : [];
+              })
+            : representative.knowledgePack.faq.map((item) => item.title)}
+          featuredFaqPersistent={Boolean(representative.knowledgeSettings)}
           freeReplyLimit={representative.contract.freeReplyLimit}
           governedMemoryDisclosure={runtime.governedMemoryDisclosure}
           hasPublicCommerce={hasPublicCommerce}

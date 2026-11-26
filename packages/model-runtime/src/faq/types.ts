@@ -26,6 +26,12 @@ export const faqSuggestionSchema = z.object({
   sourceIds: z.array(z.string()).min(1),
 });
 
+// Review candidates are not saved FAQ entries: missing answers require owner input.
+export const faqReviewSuggestionSchema = faqSuggestionSchema.extend({
+  question: z.string().trim().min(1).refine(s => Array.from(s).length <= 100),
+  answer: z.string().trim().refine(s => Array.from(s).length <= 2000),
+});
+
 /** Input accepted by the internal FAQ generator; callers authorize sending all material. */
 export type FaqSuggestionsInput = z.input<typeof faqSuggestionsInputSchema>;
 export type FaqSuggestion = z.infer<typeof faqSuggestionSchema>;

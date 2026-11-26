@@ -11,6 +11,23 @@ const reply = (suggestions: unknown[]) => ({ replyText: JSON.stringify({ suggest
 function setup() { vi.stubEnv("DELEGATE_MODEL_PROVIDER", "agicto"); vi.stubEnv("DELEGATE_AGICTO_API_KEY", "test"); vi.stubEnv("DELEGATE_MODEL_FALLBACK_PROVIDER", "bailian"); vi.stubEnv("DELEGATE_BAILIAN_API_KEY", "test"); }
 afterEach(() => { vi.unstubAllEnvs(); vi.resetAllMocks(); });
 describe("FAQ suggestions", () => {
+  it("generates review candidates from representative information without files", async () => {
+    setup(); mocks.agicto.mockResolvedValue(reply([{...qa, sourceIds:["representative"]}]));
+    const result = await generateFaqSuggestions({...input, sources:[]}, {reviewMode:true});
+    expect(result.status).toBe("success"); expect(result.suggestions[0]?.sourceIds).toEqual(["representative"]);
+  });
+  it("keeps unanswered review candidates but rejects overlong questions and unknown citations", async () => {
+    setup(); mocks.agicto.mockResolvedValue(reply([{...qa,answer:""}, {...qa,question:"字".repeat(101)}, {...qa,sourceIds:["unknown"]}]));
+    const result = await generateFaqSuggestions(input,{reviewMode:true,requireSourceCitation:true});
+    expect(result.suggestions).toEqual([{...qa,answer:""}]); expect(result.filteredCount).toBe(2);
+    expect(decideFaqSuggestion(result.suggestions[0]!,true)).toMatchObject({accepted:false});
+  });
+  it("never generates from an empty description or bypasses required knowledge citations", async () => {
+    setup();
+    expect((await generateFaqSuggestions({sources:[],representative:{name:"名字",description:""}},{reviewMode:true})).status).toBe("no_usable_sources");
+    expect((await generateFaqSuggestions({...input,sources:[]},{reviewMode:true,requireSourceCitation:true})).status).toBe("no_usable_sources");
+    expect(mocks.agicto).not.toHaveBeenCalled();
+  });
   it("defaults to three and filters invalid citations, then caps valid results", async () => { setup(); mocks.agicto.mockResolvedValue(reply([qa, { ...qa, sourceIds: ["missing"] }, qa, qa, qa])); const r = await generateFaqSuggestions(input); expect(r).toMatchObject({ status: "success", returnedCount: 3, filteredCount: 1, truncatedCount: 1 }); expect(JSON.parse(mocks.agicto.mock.calls[0]![0].prompt.input).count).toBe(3); });
   it("parses JSON fenced by the provider without enabling JSON mode", async () => { setup(); mocks.agicto.mockResolvedValue({ replyText: "```json\n" + JSON.stringify({ suggestions: [qa] }) + "\n```", completion: { status: "complete" } }); expect((await generateFaqSuggestions(input)).suggestions).toEqual([qa]); expect(mocks.agicto.mock.calls[0]![0].prompt.responseFormat).toBeUndefined(); });
   it("rejects text outside a fenced response", async () => { setup(); mocks.agicto.mockResolvedValue({ replyText: "explanation\n```json\n" + JSON.stringify({ suggestions: [qa] }) + "\n```", completion: { status: "complete" } }); expect((await generateFaqSuggestions(input)).status).toBe("invalid_output"); expect(mocks.bailian).not.toHaveBeenCalled(); });

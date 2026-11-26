@@ -88,6 +88,7 @@ export * from "./memory-reconciliation-execution";
 export * from "./openviking";
 export * from "./public-memory-display";
 export * from "./public-material-delivery";
+export * from "./workbench-download";
 export * from "./private-channel-answer-source";
 export * from "./owner-access";
 export * from "./owner-billing-products";

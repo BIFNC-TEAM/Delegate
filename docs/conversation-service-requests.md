@@ -6,7 +6,8 @@
 
 - 访客：`GET/POST /reps/{slug}/request-workflow`，使用当前访客注册账号及代表会话，不接受客户端身份或版本字段。
 - Owner：`GET/POST /api/dashboard/representatives/{slug}/request-workflow`，使用 Dashboard owner session，按申请的固定归属授权。
-- GET 返回 `catalog`（访客）、`preparations`、`requests.items/nextCursor`；支持 `id` 查询直接父子邻项及 `cursor/status/box/limit` 分页。GET 不创建会话或刷新消息活动时间。
+- GET 返回 `catalog`（访客）、`preparations`、`requests.items/nextCursor`；支持 `id` 查询直接父子邻项及 `cursor/status/box/limit` 分页。访客 GET 不创建会话或刷新访客身份的活动时间。
+- POST 使用 `Content-Type: application/json` 或 `application/*+json`，允许参数。请求体最多 128 KiB，按实际字节计数。公开 POST 先检查来源网络额度，合法的 `intake/form/clarify/retry_clarification/preview/confirm` 还检查访客账户和代表的额度。
 
 | operation | 输入 | 用途 |
 | --- | --- | --- |
@@ -44,7 +45,20 @@ Owner 补问与访客回答统一向各自的 `/request-workflow` 提交 `previe
 
 ## 错误与验收
 
-401需登录，403 `request_not_permitted` 表示类别当前不可申请且内容保留；404目标不存在或不属于当前参与方。409包含修订/状态/幂等冲突、`clarification_in_progress`、`human_control_active` 或确定回滚重试耗尽。429沿用现有准入并返回Retry-After；未知故障先查询状态，不能换key掩盖重放。
+401 需要登录。403 `request_not_permitted` 表示类别当前不可申请，保留用户输入。404 表示目标不可用或当前参与方无法读取。
+
+| HTTP | 错误码 | 处理方式 |
+| --- | --- | --- |
+| 400 | `invalid_json`、`invalid_operation` | 检查 JSON、操作名及字段。 |
+| 400 | `duplicate_options`、`invalid_options` | 去除重复编号或标签，检查选项格式及数量。 |
+| 409 | `idempotency_conflict` | 同一 `key` 对应不同提交内容。先查询已保存状态，相同提交继续使用原 `key`。 |
+| 409 | 修订或状态冲突、`clarification_in_progress`、`human_control_active`、`transaction_retry_exhausted` | 先刷新草稿或申请，按当前状态处理。 |
+| 413 | `payload_too_large` | 缩小请求体至 128 KiB 以内。 |
+| 415 | `unsupported_media_type` | 使用支持的 JSON 媒体类型。 |
+| 422 | `too_many_requests` | 本次申请条目超过服务端批次上限，默认 5 条。 |
+| 422 | `chain_too_long` | 预览时申请链超过本次读取上限，保留输入和既有申请。 |
+| 429 | `public_chat_rate_limited` | 按 `Retry-After` 等待再重试。 |
+| 503 | `request_workflow_unavailable` | 服务暂不可用。包括访客后继预览时摘要服务不可用的内部 `request_summary_unavailable`。先查询状态，未确认提交继续使用原 `key`。 |
 
 单元与数据库回归位于 `packages/web-data/tests/*service-request*`、`postgres-c008-*.integration.test.ts`，模型/worker和Reps目录有对应机制及组件测试。数据库用例需要显式测试门禁及本机专用 `_test` 库，未配置时跳过不代表通过。此功能沿用现有计费，不包含token计费迁移或真实支付承诺。
 

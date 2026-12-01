@@ -15,6 +15,27 @@ afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 const options = async () => [{ id: "a", label: "商品a" }];
 const summarize = async () => ({ content: "Q: 商品a八折\n\nA: 哪个商品？\n\nQ: 商品a八折", summary: "商品a八折", ruleIds: ["discount"] });
 describe.skipIf(!enabled)("c008 reviewed boundaries", () => {
+  it("previews and sends an answer for only the follow-up explicitly selected by the visitor", async () => {
+    const f = await c008Fixture();
+    const ownerQuestion = async (text: string) => {
+      const parent = (await submitServiceRequestForm(f.context, { key: randomUUID(), payload: { items: [{ ...f.item, options: [] }] } })).results[0]!.request;
+      const draft = await previewRequestSuccessor(f.ownerActor, { parentId: parent.id, text, key: randomUUID() }, summarize, options);
+      return await confirmRequestSuccessor(f.ownerActor, { id: draft.id, revision: draft.revision }) as { id: string };
+    };
+    const chosen = await ownerQuestion("商品a需要多少件？");
+    const other = await ownerQuestion("商品b需要多少件？");
+    const visible = await queryWorkflowRequests(f.context.actor, new URLSearchParams({ status: "pending" }));
+    expect(new Set(visible.items.map(item => item.id))).toEqual(new Set([chosen.id, other.id]));
+    const reply = { parentId: chosen.id, text: "10件", key: randomUUID() };
+    const outsider = await c008Fixture();
+    await expect(previewRequestSuccessor(outsider.context.actor, reply, summarize, options)).rejects.toThrow("not_found");
+    const draft = await previewRequestSuccessor(f.context.actor, reply, summarize, options);
+    expect(await prisma.serviceRequest.count({ where: { parentId: { in: [chosen.id, other.id] } } })).toBe(0);
+    expect(await confirmRequestSuccessor(f.context.actor, { id: draft.id, revision: draft.revision })).toMatchObject({ parentId: chosen.id });
+    expect(await prisma.serviceRequest.findUniqueOrThrow({ where: { id: other.id } })).toMatchObject({ status: "pending" });
+    expect(await prisma.serviceRequest.count({ where: { parentId: other.id } })).toBe(0);
+  });
+
   it("checks parent scope in the database on draft insertion and rebinding", async () => {
     const local = await c008Fixture();
     const foreign = await c008Fixture();

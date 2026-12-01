@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-const mocks = vi.hoisted(() => ({ run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn(), pendingFollowUps: vi.fn(), resolveFollowUpQuote: vi.fn() }));
+const mocks = vi.hoisted(() => ({ run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
 vi.mock("@delegate/model-runtime/v2", async original => ({ ...await original<typeof import("@delegate/model-runtime/v2")>(),
@@ -9,7 +9,7 @@ vi.mock("@delegate/web-data", async () => ({
   serviceRequestMessageBinding: mocks.serviceBinding, prepareInitialRequestTool: mocks.servicePrepare, publishConfirmedInitial: mocks.servicePublish, requestServiceHandoffs: mocks.serviceHandoff,
   suggestedActionsForError: (await import("../../../packages/web-data/src/public-agent-presentation")).suggestedActionsForError,
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
-  resolvePendingServiceRequestFollowUpQuote: mocks.resolveFollowUpQuote, readPendingServiceRequestFollowUps: mocks.pendingFollowUps, readPublishedServiceBoundaries: mocks.serviceRules, executeServiceRequestOperation: mocks.serviceExecute, queryServiceRequestOperation: mocks.serviceQuery, readServiceRequestLimit: () => 5,
+  readPublishedServiceBoundaries: mocks.serviceRules, executeServiceRequestOperation: mocks.serviceExecute, queryServiceRequestOperation: mocks.serviceQuery, readServiceRequestLimit: () => 5,
   buildRepresentativeRuntimeProfile: () => ({ contract: { freeReplyLimit: 2 } }), buildSandboxAttachmentPath: () => "/attachments/a",
   createAgentContextAuthorization: mocks.contextAuthorization,
   loadSafeCitationHistory: mocks.safeHistory, allocateEpisodeCitationSource: mocks.allocate,
@@ -28,7 +28,6 @@ beforeEach(() => {
   mocks.servicePublish.mockResolvedValue({ results: [] });
   mocks.serviceRules.mockResolvedValue(null);
   mocks.serviceQuery.mockResolvedValue(undefined);
-  mocks.pendingFollowUps.mockResolvedValue({items:[],hasMore:false});
   vi.clearAllMocks(); mocks.adapters.mockReturnValue({}); mocks.prior.mockResolvedValue(null); mocks.authorizeUsage.mockResolvedValue(false);
   mocks.authority.mockResolvedValue({ compute: { enabled: true, capabilityModes: { exec: "ask", write: "ask", browser: "allow", mcp: "allow" } }, knowledgeResources: [] });
   mocks.history.mockResolvedValue([]);
@@ -311,16 +310,13 @@ it("attaches host login suggestions without adding them to the model history", a
 
 it.each(["web", "telegram", "matrix"])("does not let the model choose an existing request on %s", async channel => {
   mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
-  // Candidate contents/count must not reopen a model write path.
-  mocks.pendingFollowUps.mockResolvedValue({ items: [{ id: "a", question: "商品a要10件还是20件？" }, { id: "b", question: "商品b需要多少件？" }], hasMore: false });
   const host = makeHost(); host.item.channel = channel; host.item.userText = "10件";
   await processV2ConversationTurn(host as any);
   const args = mocks.run.mock.calls[0]![0];
   expect(args.tools.map((tool: { name: string }) => tool.name)).not.toContain("change_service_request");
   expect(args.instructions).toContain("Existing formal requests are READ ONLY");
+  expect(args.instructions).toContain("explicit-target reply panel");
   expect(args.instructions).not.toContain("PENDING_SERVICE_FOLLOW_UPS");
-  expect(mocks.pendingFollowUps).not.toHaveBeenCalled();
-  expect(mocks.resolveFollowUpQuote).not.toHaveBeenCalled();
   expect(mocks.serviceExecute).not.toHaveBeenCalled();
 });
 

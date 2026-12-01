@@ -9,6 +9,7 @@ vi.mock("@delegate/web-data", async () => ({
   publishedRequestCatalog: m.catalog, prisma: { representative: { findUniqueOrThrow: m.representative } },
   enforcePublicChatNetworkAdmission: m.network, enforcePublicChatPrincipalAdmission: m.admission,
   serviceRequestPublicResult: (v: unknown) => v,
+  readRequestWorkflowBody: (await import("../../../packages/web-data/src/request-workflow-body")).readRequestWorkflowBody,
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
   PublicChatRateLimitError: (await import("../../../packages/web-data/src/public-chat-rate-limit")).PublicChatRateLimitError,
 }));
@@ -38,7 +39,7 @@ it("returns an empty workflow for a visitor with no persisted context instead of
 });
 it.each(["intake", "clarify", "retry_clarification", "preview", "confirm"])("enforces existing admission before %s can prepare context or dispatch work", async operation => {
   m.admission.mockRejectedValueOnce(new PublicChatRateLimitError("audience_minute", 17));
-  const result = await POST(new Request("http://local/reps/test/request-workflow", { method: "POST", body: JSON.stringify({ operation }) }), { params: Promise.resolve({ slug: "test" }) });
+  const result = await POST(new Request("http://local/reps/test/request-workflow", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ operation }) }), { params: Promise.resolve({ slug: "test" }) });
   expect(result.status).toBe(429); expect(result.headers.get("Retry-After")).toBe("17"); expect(m.network).toHaveBeenCalledOnce();
   expect(m.prepare).not.toHaveBeenCalled(); expect(m.execute).not.toHaveBeenCalled();
 });
@@ -71,4 +72,21 @@ it("continues to offer login when the GET has no verified auth session", async (
   expect(result.status).toBe(401);
   expect(await result.json()).toMatchObject({ error: "authentication_required", suggestedActions: [{ type: "login" }] });
   expect(m.read).not.toHaveBeenCalled();
+});
+it("rejects a chunked Chinese JSON body above 128 KiB before preparing context", async () => {
+  const chunk = new TextEncoder().encode("申".repeat(30_000));
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"content":"'));
+      controller.enqueue(chunk);
+      controller.enqueue(chunk);
+      controller.enqueue(new TextEncoder().encode('"}'));
+      controller.close();
+    },
+  });
+  const init = { method: "POST", headers: { "Content-Type": "application/json", "Content-Length": "100" }, body, duplex: "half" };
+  const result = await POST(new Request("http://local/reps/test/request-workflow", init), { params: Promise.resolve({ slug: "test" }) });
+  expect(result.status).toBe(413);
+  expect(await result.json()).toEqual({ error: "payload_too_large" });
+  expect(m.prepare).not.toHaveBeenCalled();
 });

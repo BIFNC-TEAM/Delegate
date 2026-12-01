@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { generateServiceRequestOptions, summarizeServiceRequest } from "@delegate/model-runtime";
-import { getServiceRequestOwnerActor, queryWorkflowRequests, executeConversationRequestOperation, serviceRequestPublicResult, ServiceRequestError, prisma, withServiceRequestPartyNames } from "@delegate/web-data";
+import { getServiceRequestOwnerActor, queryWorkflowRequests, executeConversationRequestOperation, readRequestWorkflowBody, serviceRequestPublicResult, ServiceRequestError, prisma, withServiceRequestPartyNames } from "@delegate/web-data";
 import { requireDashboardApiOwnerSession, dashboardAuthErrorResponse } from "../../../auth";
 async function handle(request: Request, params: Promise<{ slug: string }>) {
   try {
@@ -14,8 +14,7 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
         prisma.$transaction(async tx => withServiceRequestPartyNames(tx, await tx.serviceRequestPreparation.findMany({ where: { ownerId, representativeId: actor.representativeId, actorRole: "owner", status: { in: ["draft", "clarifying"] } }, orderBy: { createdAt: "desc" } }))) ]);
       return response({ requests, preparations });
     }
-    const body = await request.text();
-    if (body.length > 128 * 1024) return response({ error: "payload_too_large" }, 413);
+    const body = await readRequestWorkflowBody(request);
     return response(await executeConversationRequestOperation({ actor, summarize: summarizeServiceRequest, generateOptions: generateServiceRequestOptions }, JSON.parse(body)));
   } catch (error) {
     const auth = dashboardAuthErrorResponse(error);

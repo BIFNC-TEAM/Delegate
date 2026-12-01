@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { generateServiceRequestOptions, summarizeServiceRequest } from "@delegate/model-runtime";
 import { getPublicRepresentativeRuntime, prepareWebServiceRequestContext, readWebServiceRequestContext, publishedRequestCatalog, listPreparations, queryWorkflowRequests, prisma,
   enforcePublicChatNetworkAdmission, enforcePublicChatPrincipalAdmission, PublicChatRateLimitError,
-  executeConversationRequestOperation, serviceRequestPublicResult, ServiceRequestError } from "@delegate/web-data";
+  executeConversationRequestOperation, readRequestWorkflowBody, serviceRequestPublicResult, ServiceRequestError } from "@delegate/web-data";
 import { resolvePublicAudienceRequestPrincipal, publicAudiencePrincipalErrorStatus, setPublicAudienceSessionCookie } from "../public-principal";
 import { resolvePublicChatClientAddress } from "../public-client-address";
 
@@ -32,9 +32,7 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
       result = { conversationId: context?.conversationId ?? null, catalog, preparations, requests };
     } else {
       if (process.env.DATABASE_URL?.trim()) await enforcePublicChatNetworkAdmission({ clientAddress: resolvePublicChatClientAddress(request) });
-      const body = await request.text();
-      if (body.length > 128 * 1024) return response({ error: "payload_too_large" }, 413);
-      const value: unknown = JSON.parse(body);
+      const value: unknown = JSON.parse(await readRequestWorkflowBody(request));
       const operation = value && typeof value === "object" && "operation" in value ? value.operation : null;
       if (process.env.DATABASE_URL?.trim() && ["intake", "form", "clarify", "retry_clarification", "preview", "confirm"].includes(String(operation))) {
         await enforcePublicChatPrincipalAdmission({ representativeId: runtime.setup.id, audienceIdentityId: principal.principal.audienceIdentityId });

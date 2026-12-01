@@ -11,13 +11,12 @@ vi.mock("../app/api/dashboard/auth", () => ({
 vi.mock("@delegate/model-runtime", () => ({
   summarizeServiceRequest: mocks.summarize, generateServiceRequestOptions: mocks.options,
 }));
-vi.mock("@delegate/web-data", () => ({
+vi.mock("@delegate/web-data", async () => ({
   getServiceRequestOwnerActor: mocks.actor, queryWorkflowRequests: mocks.query,
   executeConversationRequestOperation: mocks.execute, withServiceRequestPartyNames: mocks.names,
   serviceRequestPublicResult: (value: unknown) => value, prisma: { $transaction: mocks.transaction },
-  ServiceRequestError: class extends Error {
-    constructor(public code: string, public status = 409) { super(code); }
-  },
+  readRequestWorkflowBody: (await import("../../../packages/web-data/src/request-workflow-body")).readRequestWorkflowBody,
+  ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
 }));
 import { ServiceRequestError } from "@delegate/web-data";
 import { GET, POST } from "../app/api/dashboard/representatives/[slug]/request-workflow/route";
@@ -28,7 +27,7 @@ const tx = { serviceRequestPreparation: { findMany: mocks.preparations } };
 const handlers = { GET, POST };
 function request(method: "GET" | "POST", body: unknown = {}) {
   return new Request("http://localhost/api?box=received", {
-    method, ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
+    method, ...(method === "POST" ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
   });
 }
 function expectNoBusinessCalls() {
@@ -83,8 +82,34 @@ describe("owner request workflow route authorization", () => {
     expect(mocks.query).not.toHaveBeenCalled(); expect(mocks.transaction).not.toHaveBeenCalled();
   });
   it("rejects malformed POST JSON without invoking the operation service", async () => {
-    const response = await POST(new Request("http://localhost/api", { method: "POST", body: "{" }), context());
+    const response = await POST(new Request("http://localhost/api", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{" }), context());
     expect(response.status).toBe(400); expect(await response.json()).toEqual({ error: "invalid_json" });
     expectNoBusinessCalls();
+  });
+  it("rejects a non-JSON media type and an oversized declared length before dispatch", async () => {
+    const wrongType = await POST(new Request("http://localhost/api", { method: "POST", body: "{}" }), context());
+    expect(wrongType.status).toBe(415);
+    expect(await wrongType.json()).toEqual({ error: "unsupported_media_type" });
+    const tooLarge = await POST(new Request("http://localhost/api", {
+      method: "POST", headers: { "Content-Type": "application/json", "Content-Length": "131073" }, body: "{}",
+    }), context());
+    expect(tooLarge.status).toBe(413);
+    expectNoBusinessCalls();
+  });
+  it("accepts exactly 128 KiB of JSON with a UTF-8 character split across chunks", async () => {
+    const json = '{"content":"申请"}';
+    const bytes = new TextEncoder().encode(json);
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes.subarray(0, 13));
+        controller.enqueue(bytes.subarray(13));
+        controller.enqueue(new TextEncoder().encode(" ".repeat(128 * 1024 - bytes.byteLength)));
+        controller.close();
+      },
+    });
+    const init = { method: "POST", headers: { "Content-Type": "application/vnd.delegate+json; charset=utf-8" }, body, duplex: "half" };
+    const response = await POST(new Request("http://localhost/api", init), context());
+    expect(response.status).toBe(200);
+    expect(mocks.execute).toHaveBeenCalledWith(expect.anything(), { content: "申请" });
   });
 });

@@ -1,30 +1,20 @@
-import { z } from "zod";
 import { ServiceRequestError } from "./service-request-contract";
-import { normalizeRequestOptions, preparationPayloadSchema, readRequestOptions } from "./conversation-service-request-contract";
+import { normalizeRequestOptions, parseConversationRequestOperation, preparationPayloadSchema, readRequestOptions, type ConversationRequestOperation } from "./conversation-service-request-contract";
 import { getServiceRequest, listServiceRequests, resolveServiceRequest, type ServiceRequestActor } from "./service-requests";
 import { beginRequestIntake, answerClarification, confirmInitialPreparation, confirmRequestSuccessor, editPreparation, getPreparation, previewRequestSuccessor,
   retryClarification, submitServiceRequestForm, type PreparationContext, type SummarizeRequest } from "./service-request-preparations";
-const id = z.string().min(1).max(200);
-const key = z.string().min(1).max(100);
-const text = z.string().trim().max(8000);
-const revision = z.number().int().positive();
-const option = z.object({ id: z.string().min(1).max(100), label: z.string().trim().min(1).max(500) }).strict();
-const schema = z.discriminatedUnion("operation", [
-  z.object({ operation: z.literal("intake"), key, text: text.min(1) }).strict(),
-  z.object({ operation: z.literal("form"), key, items: z.array(z.object({ content: text.min(1), ruleIds: z.array(id).min(1).max(50), options: z.array(option).max(10) }).strict()).min(1).max(100) }).strict(),
-  z.object({ operation: z.literal("edit"), id, revision, items: z.array(z.object({ content: text.min(1), options: z.array(option).max(12) }).strict()).min(1).max(100) }).strict(),
-  z.object({ operation: z.literal("cancel"), id, revision }).strict(),
-  z.object({ operation: z.literal("clarify"), id, revision, key, selectedOptionId: id.optional(), text: text.optional() }).strict(),
-  z.object({ operation: z.literal("retry_clarification"), id, revision }).strict(),
-  z.object({ operation: z.literal("confirm"), id, revision, text: text.min(1).max(500).optional() }).strict(),
-  z.object({ operation: z.literal("preview"), parentId: id, key, selectedOptionId: id.optional(), text: text.optional() }).strict(),
-  z.object({ operation: z.literal("select"), id, selectedOptionId: id, text: text.default("") }).strict(),
-]);
-export async function executeConversationRequestOperation(input: { actor: ServiceRequestActor; context?: PreparationContext;
-  summarize: SummarizeRequest; generateOptions: (q: string) => Promise<Array<{ id: string; label: string }>> }, value: unknown) {
-  const parsed = schema.safeParse(value);
-  if (!parsed.success) throw new ServiceRequestError("invalid_operation", 400);
-  const op = parsed.data;
+type OperationInput = {
+  actor: ServiceRequestActor;
+  context?: PreparationContext;
+  summarize: SummarizeRequest;
+  generateOptions: (q: string) => Promise<Array<{ id: string; label: string }>>;
+};
+
+export async function executeConversationRequestOperation(input: OperationInput, value: unknown) {
+  return executeParsedConversationRequestOperation(input, parseConversationRequestOperation(value));
+}
+
+export async function executeParsedConversationRequestOperation(input: OperationInput, op: ConversationRequestOperation) {
   if (op.operation === "preview") return previewRequestSuccessor(input.actor, op, input.summarize, input.generateOptions);
   if (op.operation === "edit" || op.operation === "cancel") return editPreparation(input.actor, { ...op, ...(op.operation === "cancel" ? { cancel: true } : {}) });
   if (op.operation === "select") {

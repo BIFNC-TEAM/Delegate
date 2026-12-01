@@ -31,6 +31,30 @@ export function readRequestOptions(value: unknown, direction: string): RequestOp
   if (direction === "owner_to_visitor") return normalizeRequestOptions(value ?? [], "continue", "legacy");
   return [{ id: "accept", label: "同意", action: "complete" }, { id: "reject", label: "拒绝", action: "reject" }, { id: "other", label: "其他", action: "other" }];
 }
+const id = z.string().min(1).max(200);
+const key = z.string().min(1).max(100);
+const text = z.string().trim().max(8000);
+const revision = z.number().int().positive();
+const option = z.object({ id: z.string().min(1).max(100), label: z.string().trim().min(1).max(500) }).strict();
+const operationSchema = z.discriminatedUnion("operation", [
+  z.object({ operation: z.literal("intake"), key, text: text.min(1) }).strict(),
+  z.object({ operation: z.literal("form"), key, items: z.array(z.object({ content: text.min(1), ruleIds: z.array(id).min(1).max(50), options: z.array(option).max(10) }).strict()).min(1).max(100) }).strict(),
+  z.object({ operation: z.literal("edit"), id, revision, items: z.array(z.object({ content: text.min(1), options: z.array(option).max(12) }).strict()).min(1).max(100) }).strict(),
+  z.object({ operation: z.literal("cancel"), id, revision }).strict(),
+  z.object({ operation: z.literal("clarify"), id, revision, key, selectedOptionId: id.optional(), text: text.optional() }).strict(),
+  z.object({ operation: z.literal("retry_clarification"), id, revision }).strict(),
+  z.object({ operation: z.literal("confirm"), id, revision, text: text.min(1).max(500).optional() }).strict(),
+  z.object({ operation: z.literal("preview"), parentId: id, key, selectedOptionId: id.optional(), text: text.optional() }).strict(),
+  z.object({ operation: z.literal("select"), id, selectedOptionId: id, text: text.default("") }).strict(),
+]);
+export type ConversationRequestOperation = z.infer<typeof operationSchema>;
+
+export function parseConversationRequestOperation(value: unknown): ConversationRequestOperation {
+  const parsed = operationSchema.safeParse(value);
+  if (!parsed.success) throw new ServiceRequestError("invalid_operation", 400);
+  return parsed.data;
+}
+
 export const preparedItemSchema = serviceRequestItemSchema.extend({ options: z.array(requestOptionSchema).max(12) });
 export const clarificationChoiceSchema = z.object({ id: z.string().min(1).max(100), label: z.string().trim().min(1).max(500), requiresText: z.boolean().optional(), inputPlaceholder: z.string().trim().max(500).optional() }).strict();
 export const preparationPayloadSchema = z.object({

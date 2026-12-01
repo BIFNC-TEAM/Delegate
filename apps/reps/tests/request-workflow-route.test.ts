@@ -5,7 +5,8 @@ vi.mock("../app/reps/[slug]/public-principal", () => ({ resolvePublicAudienceReq
 vi.mock("@delegate/model-runtime", () => ({ generateServiceRequestOptions: vi.fn(), summarizeServiceRequest: vi.fn() }));
 vi.mock("@delegate/web-data", async () => ({
   getPublicRepresentativeRuntime: m.runtime, readWebServiceRequestContext: m.read, prepareWebServiceRequestContext: m.prepare,
-  listPreparations: m.list, queryWorkflowRequests: m.query, executeConversationRequestOperation: m.execute,
+  listPreparations: m.list, queryWorkflowRequests: m.query, executeParsedConversationRequestOperation: m.execute,
+  parseConversationRequestOperation: (await import("../../../packages/web-data/src/conversation-service-request-contract")).parseConversationRequestOperation,
   publishedRequestCatalog: m.catalog, prisma: { representative: { findUniqueOrThrow: m.representative } },
   enforcePublicChatNetworkAdmission: m.network, enforcePublicChatPrincipalAdmission: m.admission,
   serviceRequestPublicResult: (v: unknown) => v,
@@ -37,9 +38,15 @@ it("returns an empty workflow for a visitor with no persisted context instead of
   expect(await result.json()).toMatchObject({ conversationId: null, preparations: [], requests: { items: [] } });
   expect(m.prepare).not.toHaveBeenCalled();
 });
-it.each(["intake", "clarify", "retry_clarification", "preview", "confirm"])("enforces existing admission before %s can prepare context or dispatch work", async operation => {
+it.each([
+  { operation: "intake", key: "key", text: "申请优惠" },
+  { operation: "clarify", id: "draft", revision: 1, key: "key", text: "1 件" },
+  { operation: "retry_clarification", id: "draft", revision: 1 },
+  { operation: "preview", parentId: "request", key: "key", text: "明天到店" },
+  { operation: "confirm", id: "draft", revision: 1 },
+])("enforces existing admission before $operation can prepare context or dispatch work", async body => {
   m.admission.mockRejectedValueOnce(new PublicChatRateLimitError("audience_minute", 17));
-  const result = await POST(new Request("http://local/reps/test/request-workflow", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ operation }) }), { params: Promise.resolve({ slug: "test" }) });
+  const result = await POST(new Request("http://local/reps/test/request-workflow", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), { params: Promise.resolve({ slug: "test" }) });
   expect(result.status).toBe(429); expect(result.headers.get("Retry-After")).toBe("17"); expect(m.network).toHaveBeenCalledOnce();
   expect(m.prepare).not.toHaveBeenCalled(); expect(m.execute).not.toHaveBeenCalled();
 });
@@ -100,7 +107,29 @@ it("distinguishes malformed request JSON from a server-side syntax error", async
   expect(m.prepare).not.toHaveBeenCalled();
 
   m.execute.mockRejectedValueOnce(new SyntaxError("invalid stored data"));
-  const unavailable = await submit('{"operation":"cancel","id":"draft"}');
+  const unavailable = await submit('{"operation":"cancel","id":"draft","revision":1}');
   expect(unavailable.status).toBe(503);
   expect(await unavailable.json()).toEqual({ error: "request_workflow_unavailable" });
+});
+it.each([
+  { operation: "unknown" },
+  { operation: "confirm", id: "draft", revision: "1" },
+  { operation: "cancel", id: "draft", revision: 1, audienceIdentityId: "forged" },
+])("rejects an invalid operation without preparing a visitor conversation (%j)", async body => {
+  const result = await POST(new Request("http://local/reps/test/request-workflow", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }), { params: Promise.resolve({ slug: "test" }) });
+  expect(m.prepare).not.toHaveBeenCalled();
+  expect(m.execute).not.toHaveBeenCalled();
+  expect(result.status).toBe(400);
+  expect(await result.json()).toEqual({ error: "invalid_operation" });
+});
+it("passes validated and normalized input to execution for a legitimate operation", async () => {
+  const result = await POST(new Request("http://local/reps/test/request-workflow", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ operation: "intake", key: "new", text: "  想与店主约时间  " }),
+  }), { params: Promise.resolve({ slug: "test" }) });
+  expect(result.status).toBe(200);
+  expect(m.prepare).toHaveBeenCalledOnce();
+  expect(m.execute).toHaveBeenCalledWith(expect.anything(), { operation: "intake", key: "new", text: "想与店主约时间" });
 });

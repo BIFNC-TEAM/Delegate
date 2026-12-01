@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { generateServiceRequestOptions, summarizeServiceRequest } from "@delegate/model-runtime";
 import { getPublicRepresentativeRuntime, prepareWebServiceRequestContext, readWebServiceRequestContext, publishedRequestCatalog, listPreparations, queryWorkflowRequests, prisma,
   enforcePublicChatNetworkAdmission, enforcePublicChatPrincipalAdmission, PublicChatRateLimitError,
-  executeConversationRequestOperation, parseRequestWorkflowJson, serviceRequestPublicResult, ServiceRequestError } from "@delegate/web-data";
+  executeParsedConversationRequestOperation, parseConversationRequestOperation, parseRequestWorkflowJson, serviceRequestPublicResult, ServiceRequestError } from "@delegate/web-data";
 import { resolvePublicAudienceRequestPrincipal, publicAudiencePrincipalErrorStatus, setPublicAudienceSessionCookie } from "../public-principal";
 import { resolvePublicChatClientAddress } from "../public-client-address";
 
@@ -32,15 +32,14 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
       result = { conversationId: context?.conversationId ?? null, catalog, preparations, requests };
     } else {
       if (process.env.DATABASE_URL?.trim()) await enforcePublicChatNetworkAdmission({ clientAddress: resolvePublicChatClientAddress(request) });
-      const value: unknown = await parseRequestWorkflowJson(request);
-      const operation = value && typeof value === "object" && "operation" in value ? value.operation : null;
-      if (process.env.DATABASE_URL?.trim() && ["intake", "form", "clarify", "retry_clarification", "preview", "confirm"].includes(String(operation))) {
+      const operation = parseConversationRequestOperation(await parseRequestWorkflowJson(request));
+      if (process.env.DATABASE_URL?.trim() && ["intake", "form", "clarify", "retry_clarification", "preview", "confirm"].includes(operation.operation)) {
         await enforcePublicChatPrincipalAdmission({ representativeId: runtime.setup.id, audienceIdentityId: principal.principal.audienceIdentityId });
       }
       const context = { ...await prepareWebServiceRequestContext(identity),
         ...(principal.principal.sourceIdentityLinkId ? { sourceIdentityLinkId: principal.principal.sourceIdentityLinkId } : {}) };
-      result = await executeConversationRequestOperation({ actor: context.actor, context, generateOptions: generateServiceRequestOptions,
-        summarize: async input => { const summary = await summarizeServiceRequest(input); await principal.revalidate(); return summary; } }, value);
+      result = await executeParsedConversationRequestOperation({ actor: context.actor, context, generateOptions: generateServiceRequestOptions,
+        summarize: async input => { const summary = await summarizeServiceRequest(input); await principal.revalidate(); return summary; } }, operation);
     }
     await principal.revalidate();
     const output = response(result);

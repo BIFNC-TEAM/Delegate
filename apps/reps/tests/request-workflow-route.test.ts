@@ -41,6 +41,18 @@ it.each(["intake", "clarify", "retry_clarification", "preview", "confirm"])("enf
   expect(result.status).toBe(429); expect(result.headers.get("Retry-After")).toBe("17"); expect(m.network).toHaveBeenCalledOnce();
   expect(m.prepare).not.toHaveBeenCalled(); expect(m.execute).not.toHaveBeenCalled();
 });
+it("rejects a valid hand-filled form over the account limit before preparing context", async () => {
+  m.admission.mockRejectedValueOnce(new PublicChatRateLimitError("audience_minute", 17));
+  const body = { operation: "form", key: "form-1", items: [{ content: "申请八折", ruleIds: ["discount"], options: [] }] };
+  const result = await POST(new Request("http://local/reps/test/request-workflow", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }), { params: Promise.resolve({ slug: "test" }) });
+  expect(result.status).toBe(429);
+  expect(result.headers.get("Retry-After")).toBe("17");
+  expect(m.admission).toHaveBeenCalledWith({ representativeId: "rep", audienceIdentityId: "visitor" });
+  expect(m.prepare).not.toHaveBeenCalled();
+  expect(m.execute).not.toHaveBeenCalled();
+});
 it("reads current published catalog while keeping the old conversation context", async () => {
   m.representative.mockResolvedValue({ id: "rep", activeVersionId: "v2" });
   const result = await GET(new Request("http://local/reps/test/request-workflow"), { params: Promise.resolve({ slug: "test" }) });

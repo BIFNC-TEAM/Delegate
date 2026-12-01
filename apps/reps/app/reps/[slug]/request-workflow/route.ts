@@ -33,7 +33,7 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
       if (body.length > 128 * 1024) return response({ error: "payload_too_large" }, 413);
       const value: unknown = JSON.parse(body);
       const operation = value && typeof value === "object" && "operation" in value ? value.operation : null;
-      if (process.env.DATABASE_URL?.trim() && ["intake", "clarify", "retry_clarification", "preview", "confirm"].includes(String(operation))) {
+      if (process.env.DATABASE_URL?.trim() && ["intake", "form", "clarify", "retry_clarification", "preview", "confirm"].includes(String(operation))) {
         await enforcePublicChatPrincipalAdmission({ representativeId: runtime.setup.id, audienceIdentityId: principal.principal.audienceIdentityId });
       }
       const context = { ...await prepareWebServiceRequestContext(identity),

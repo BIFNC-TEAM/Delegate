@@ -28,7 +28,7 @@ Owner 不能调用访客 intake/form/clarify/retry_clarification 或确认访客
 
 Owner 补问与访客回答统一向各自的 `/request-workflow` 提交 `preview`（`parentId/key/selectedOptionId?/text?`），检查返回的未发送草稿，再用返回的准确 `id/revision` 调用 `confirm`。后继继续使用父申请的历史版本。旧 `replace` 没有等价的新自动替代操作，已发送原文保留。
 
-这次仅移除旧后继操作；旧首次创建、处理及查询仍存在，其他旧操作另行退役，不表示旧路由已全部删除。
+旧 `operation: "create"` 也已移除：即使提供本人普通消息ID，仍返回400 `invalid_operation`。首次手填使用新 `form` 明确提交，对话草稿使用当前修订 `confirm`；内部批次创建保留供这两条合法路径使用。旧处理、配置及查询操作仍存在，不表示旧路由已全部删除。
 
 ## 规则与状态
 

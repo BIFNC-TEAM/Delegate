@@ -40,6 +40,17 @@ describe("service request visitor route", () => {
     expect(await response.json()).toEqual({ error: "invalid_operation" });
     expect(response.headers.get("cache-control")).toBe("private, no-store");
   });
+  it("rejects legacy create through the real dispatcher even with a complete trusted context", async () => {
+    mocks.execute.mockImplementation(executeServiceRequestOperation);
+    mocks.context.mockResolvedValue({ actor: { role: "visitor", representativeId: "rep", contactId: "contact", audienceIdentityId: "verified" },
+      conversationId: "conv", representativeVersionId: "version" });
+    const body = { operation: "create", batch: { messageId: "ordinary-message", overflow: false,
+      items: [{ itemId: "1", content: "商品A八折", summary: "商品A八折", ruleIds: ["discount"] }] } };
+    const response = await POST(new Request("http://localhost/api?conversationId=conv", { method: "POST", body: JSON.stringify(body) }), params());
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "invalid_operation" });
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+  });
 });
 
 it("rejects anonymous writes before resolving a conversation or dispatching business work", async () => {

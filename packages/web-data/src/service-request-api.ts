@@ -2,27 +2,22 @@ import { readRequestOptions } from "./conversation-service-request-contract";
 import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
 import { z } from "zod";
 import { ServiceRequestError } from "./service-request-contract";
-import { createServiceRequestBatch, getServiceRequest, getServiceRequestChain,
+import { getServiceRequest, getServiceRequestChain,
   getServiceBoundaryDraft, listServiceRequests, resolveServiceRequest, setServiceBoundaryDraft, type ServiceRequestActor } from "./service-requests";
 const id = z.string().min(1).max(200);
 const text = z.string().max(8000);
 const operationSchema = z.discriminatedUnion("operation", [
-  z.object({ operation: z.literal("create"), batch: z.unknown() }).strict(),
   z.object({ operation: z.literal("resolve"), id, action: z.enum(["accepted", "rejected", "withdraw"]), text: text.default("") }).strict(),
   z.object({ operation: z.literal("configure"), rules: z.unknown() }).strict(),
 ]);
 export async function executeServiceRequestOperation(context: {
-  actor: ServiceRequestActor; conversationId?: string; representativeVersionId?: string;
+  actor: ServiceRequestActor;
 }, value: unknown) {
   const parsed = operationSchema.safeParse(value);
   if (!parsed.success) throw new ServiceRequestError("invalid_operation", 400);
   const op = parsed.data;
   if (op.operation === "configure") return setServiceBoundaryDraft(context.actor, op.rules);
-  if (op.operation === "resolve") return resolveServiceRequest(context.actor, op.id, op.action, op.text);
-  if (op.operation === "create") {
-    if (!context.conversationId || !context.representativeVersionId) throw new ServiceRequestError("visitor_context_required", 400);
-    return createServiceRequestBatch({ actor: context.actor, conversationId: context.conversationId, representativeVersionId: context.representativeVersionId }, op.batch);
-  }
+  return resolveServiceRequest(context.actor, op.id, op.action, op.text);
 }
 export async function queryServiceRequestOperation(actor: ServiceRequestActor, params: URLSearchParams) {
   if (params.get("configuration") === "true") return getServiceBoundaryDraft(actor);

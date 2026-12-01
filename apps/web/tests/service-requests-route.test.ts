@@ -39,4 +39,13 @@ describe("service request owner HTTP route", () => {
     expect((await POST(new Request("http://localhost/api", { method: "POST", body: "{" }), context())).status).toBe(400);
     expect(mocks.execute).not.toHaveBeenCalled();
   });
+  it("rejects legacy create through the real dispatcher", async () => {
+    mocks.execute.mockImplementation(executeServiceRequestOperation);
+    const body = { operation: "create", batch: { messageId: "ordinary-message", overflow: false,
+      items: [{ itemId: "1", content: "商品A八折", summary: "商品A八折", ruleIds: ["discount"] }] } };
+    const response = await POST(new Request("http://localhost/api", { method: "POST", body: JSON.stringify(body) }), context());
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "invalid_operation" });
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+  });
 });

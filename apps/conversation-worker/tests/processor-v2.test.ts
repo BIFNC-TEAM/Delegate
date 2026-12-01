@@ -436,6 +436,32 @@ describe("trusted confirmations independent of the task's service catalog", () =
     expect(mocks.gate.mock.calls.map(call => call[0])).toEqual(["tool", "release"]);
     expect(mocks.complete.mock.calls[0]![0].replyText).toContain("申请编号：formal-request");
   });
+  it("shows a compact publication receipt without the original content", async () => {
+    mocks.serviceBinding.mockResolvedValue(binding);
+    mocks.servicePublish.mockResolvedValue({ results: [{ request: { id: "formal-request", direction: "visitor_to_owner", status: "pending" } }] });
+    await processV2ConversationTurn(makeHost() as never);
+    expect(mocks.complete.mock.calls[0]![0]).toMatchObject({ countUsage: true, replyText: expect.stringContaining("申请编号：formal-request") });
+  });
+  it.each([{ results: [] }, { results: [{ request: { id: "bound-draft", direction: "visitor_to_owner", status: "pending", content: "原始确认正文" } }] }])
+  ("completes an unrenderable saved publication receipt after checking release", async malformed => {
+    mocks.serviceBinding.mockResolvedValue(binding);
+    mocks.servicePublish.mockResolvedValue(malformed);
+    await processV2ConversationTurn(makeHost() as never);
+    expect(mocks.gate.mock.calls.map(call => call[0])).toEqual(["tool", "release"]);
+    expect(mocks.servicePublish).toHaveBeenCalledTimes(1);
+    expect(mocks.run).not.toHaveBeenCalled();
+    expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({ countUsage: false, replyText: "暂时无法显示发布回执。请在申请列表查看当前状态。" }));
+  });
+  it("withholds the fallback when release authorization fails", async () => {
+    mocks.serviceBinding.mockResolvedValue(binding);
+    mocks.servicePublish.mockResolvedValue({ results: [] });
+    mocks.contextAuthorization.mockResolvedValueOnce({ check: async (stage: string) => {
+      if (stage === "release") throw new Error("release revoked");
+    } });
+    await expect(processV2ConversationTurn(makeHost() as never)).rejects.toThrow("release revoked");
+    expect(mocks.servicePublish).toHaveBeenCalledTimes(1);
+    expect(mocks.complete).not.toHaveBeenCalled();
+  });
   it.each(["request_not_permitted", "preparation_state_conflict", "confirmation_required"])("keeps publisher rejection %s without model fallback", async code => {
     const { ServiceRequestError } = await import("../../../packages/web-data/src/service-request-contract");
     mocks.serviceBinding.mockResolvedValue(binding); mocks.servicePublish.mockRejectedValueOnce(new ServiceRequestError(code, code === "request_not_permitted" ? 403 : 409));

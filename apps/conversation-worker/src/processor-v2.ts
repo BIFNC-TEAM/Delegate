@@ -144,6 +144,10 @@ export async function processV2ConversationTurn(input: HostInput) {
       }
       const text = publishedServiceRequestText(receipt, messageBinding.id);
       await contextAuthorization.check("release");
+      if (text === null) {
+        localTraceEvent("service_request.publication_receipt_invalid", { runId: item.runId });
+        return complete("暂时无法显示发布回执。请在申请列表查看当前状态。", false);
+      }
       return complete(text, true);
     }
   }

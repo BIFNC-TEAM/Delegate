@@ -37,9 +37,10 @@ it("does not accept published-success wording with only a draft as evidence", ()
   expect(guard.permits("Application has been published")).toBe(false);
 });
 it("requires a formal receipt whose id is different from the preparation id", () => {
-  expect(() => publishedServiceRequestText({ id: "prep", status: "draft" }, "prep")).toThrow();
-  expect(() => publishedServiceRequestText({ results: [{ request: { id: "prep", direction: "visitor_to_owner", status: "pending", content: "会议" } }] }, "prep")).toThrow("invalid_publication_receipt");
-  expect(publishedServiceRequestText({ results: [{ request: { id: "formal", direction: "visitor_to_owner", status: "pending", content: "会议" } }] }, "prep")).toContain("申请编号：formal");
+  expect(publishedServiceRequestText({ id: "prep", status: "draft" }, "prep")).toBeNull();
+  expect(publishedServiceRequestText({ results: [{ request: { id: "prep", direction: "visitor_to_owner", status: "pending", content: "会议" } }] }, "prep")).toBeNull();
+  expect(publishedServiceRequestText({ results: [{ request: { id: " ", direction: "visitor_to_owner", status: "pending" } }] }, "prep")).toBeNull();
+  expect(publishedServiceRequestText({ results: [{ request: { id: "formal", direction: "visitor_to_owner", status: "pending" } }] }, "prep")).toContain("申请编号：formal");
 });
 it("does not grant status from model text or nested visitor content", () => {
   const guard = createServiceRequestReceiptGuard();

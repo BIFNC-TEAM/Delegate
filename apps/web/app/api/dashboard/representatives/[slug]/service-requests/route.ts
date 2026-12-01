@@ -1,4 +1,3 @@
-import { generateServiceRequestOptions } from "@delegate/model-runtime";
 import { NextResponse } from "next/server";
 import { serviceRequestPublicResult, executeServiceRequestOperation, queryServiceRequestOperation, getServiceRequestOwnerActor, ServiceRequestError } from "@delegate/web-data";
 import { requireDashboardApiOwnerSession, dashboardAuthErrorResponse } from "../../../auth";
@@ -12,7 +11,7 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
     if (request.method === "GET") return response(await queryServiceRequestOperation(actor, new URL(request.url).searchParams));
     const body: unknown = await request.json();
 
-    return response(await executeServiceRequestOperation({ actor, generateOptions: generateServiceRequestOptions }, body));
+    return response(await executeServiceRequestOperation({ actor }, body));
   } catch (error) {
     const auth = dashboardAuthErrorResponse(error);
     if (auth) return auth;

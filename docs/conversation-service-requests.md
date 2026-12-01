@@ -22,6 +22,14 @@
 
 Owner 不能调用访客 intake/form/clarify/retry_clarification 或确认访客首次草稿。网络未确认重试保留原key；用户取消后重新生成使用新key。只有真实正式记录及其ID才表示提交成功。
 
+### 旧后继入口迁移
+
+旧 `/service-requests` 接口的 `operation: "successor"` 已移除，包含 `follow_up`、`answer`、`replace`；访客与 Owner 旧入口均返回400 `invalid_operation`，不会自动迁移或提交。
+
+Owner 补问与访客回答统一向各自的 `/request-workflow` 提交 `preview`（`parentId/key/selectedOptionId?/text?`），检查返回的未发送草稿，再用返回的准确 `id/revision` 调用 `confirm`。后继继续使用父申请的历史版本。旧 `replace` 没有等价的新自动替代操作，已发送原文保留。
+
+这次仅移除旧后继操作；旧首次创建、处理及查询仍存在，其他旧操作另行退役，不表示旧路由已全部删除。
+
 ## 规则与状态
 
 首次申请目录、草稿编辑、确认及最终创建检查最新发布的需审批类别，独立表单及人工接待期间同样适用。已发申请链后继保留父项历史版本。普通业务回复为 `completed`，保存真实选项，不自动表示批准或兑现；系统拒绝结束，其他须补充文字并经预览确认形成后继。访客可拒绝Owner补问以结束本次链。

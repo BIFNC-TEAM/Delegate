@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { executeServiceRequestOperation } from "../../../packages/web-data/src/service-request-api";
 const mocks = vi.hoisted(() => ({ principal: vi.fn(), revalidate: vi.fn(), context: vi.fn(), execute: vi.fn(), query: vi.fn() }));
 vi.mock("next/headers", () => ({ cookies: async () => ({}) }));
 vi.mock("../app/reps/[slug]/public-principal", () => ({ resolvePublicAudienceRequestPrincipal: mocks.principal, publicAudiencePrincipalErrorStatus: () => null, setPublicAudienceSessionCookie: vi.fn() }));
-vi.mock("@delegate/web-data", () => ({
+vi.mock("@delegate/web-data", async () => ({
   getPublicRepresentativeRuntime: async () => ({ status: "available" }), getServiceRequestVisitorContext: mocks.context,
   executeServiceRequestOperation: mocks.execute, queryServiceRequestOperation: mocks.query,
-  serviceRequestPublicResult: (value: unknown) => value, ServiceRequestError: class extends Error {},
+  serviceRequestPublicResult: (value: unknown) => value,
+  ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
 }));
 import { GET, POST } from "../app/reps/[slug]/service-requests/route";
 const params = () => ({ params: Promise.resolve({ slug: "test" }) });
@@ -27,6 +29,16 @@ describe("service request visitor route", () => {
     mocks.revalidate.mockRejectedValue(new Error("revoked"));
     await POST(new Request("http://localhost/api?conversationId=conv", { method: "POST", body: "{}" }), params());
     expect(mocks.execute).not.toHaveBeenCalled();
+  });
+  it.each(["follow_up", "answer", "replace"])("returns the real dispatcher rejection for retired %s", async mode => {
+    mocks.execute.mockImplementation(executeServiceRequestOperation);
+    const body = { operation: "successor", id: "parent", mode, idempotencyKey: "retry-key",
+      item: { itemId: "item", content: "商品A八折", summary: "商品A八折", ruleIds: ["discount"] },
+      options: [{ id: "a", label: "商品A" }], reply: { selectedOptionId: "a", text: "商品A" } };
+    const response = await POST(new Request("http://localhost/api?conversationId=conv", { method: "POST", body: JSON.stringify(body) }), params());
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "invalid_operation" });
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
   });
 });
 

@@ -140,7 +140,9 @@ async function validateRemote(tx: Tx, scope: State["scope"], reference: z.infer<
   graph.visiting.add(key);
   await validate(tx, receipt.input, delivery, graph, historical, modelTime);
   if (receipt.access.kind === "public_mcp" && fingerprint(await mcpAccess(tx, scope, receipt.access.bindingId, receipt.access.toolName)) !== fingerprint(receipt.access)) return fail();
-  // Age alone does not revoke access; permissions, integrity and retention still apply.
+  // External observations are snapshots, not live data. Bound model reuse;
+  // historical reads retain their existing permissions and retention checks.
+  if (!delivery && receipt.access.kind !== "derived_python" && modelTime - Date.parse(receipt.observedAt) > 60 * 60 * 1000) return fail();
   const current = await executionParts(tx, scope, reference.executionId);
   if (current.executionHash !== receipt.executionHash || fingerprint(current.artifacts) !== fingerprint(receipt.artifacts)) return fail();
   graph.visiting.delete(key); graph.checked.add(key);
@@ -328,7 +330,7 @@ export async function citationHistoryScopeInTransaction(tx: Tx, runId: string, c
 }
 
 /** Historical source checks may read a completed origin run, but remain model
- * input checks: current permissions, integrity and retention still apply.
+ * input checks: the one-hour window is not bypassed by reading an origin run.
  */
 export async function revalidateCitationHistoryAcquisitionInTransaction(tx: Tx, scope: CitationHistoryScope, originRunId: string,
   acquisition: { kind: "memory"; useRunId: string; itemId: string } | { kind: "remote"; executionId: string; revision: string; toolName: string }, options: { modelTime?: number; delivery?: boolean } = {}) {

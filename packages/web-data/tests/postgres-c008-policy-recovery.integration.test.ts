@@ -6,6 +6,8 @@ import { c008Fixture } from "./c008-postgres-fixture";
 import { submitServiceRequestForm, prepareInitialRequestTool, editPreparation, confirmInitialPreparation, publishConfirmedInitial,
   answerClarification, retryClarification, listPreparations, serviceRequestMessageBinding } from "../src/service-request-preparations";
 import { serviceRequestPublicResult } from "../src/service-request-api";
+import { acceptInboundConversationMessage } from "../src/conversation-platform";
+import { readPublishedServiceBoundaries } from "../src/service-requests";
 const target = new URL(process.env.DATABASE_URL ?? "postgresql://invalid/none");
 const enabled = process.env.DELEGATE_SERVICE_REQUEST_E2E === "1" && ["localhost", "127.0.0.1"].includes(target.hostname) && target.pathname.endsWith("_test");
 type Fixture = Awaited<ReturnType<typeof c008Fixture>>;
@@ -59,6 +61,46 @@ describe.skipIf(!enabled)("c008 current policy and clarification recovery", () =
     await publish(f, "decline");
     await expect(publishConfirmedInitial(f.context, p.id, c.confirmationMessageId!)).rejects.toThrow("request_not_permitted");
     expect(await prisma.serviceRequest.count({ where: { conversationId: f.context.conversationId } })).toBe(0);
+  });
+  it("keeps a trusted confirmation on a catalog-free active episode while publishing under latest policy", async () => {
+    const f = await c008Fixture();
+    const p = await prepareInitialRequestTool(f.context, f.source.id, { overflow: false, items: [f.item] });
+    // Synthetic historical/compatibility snapshot, not a claim that the public UI can clear rules.
+    const noCatalog = await prisma.representativeVersion.create({ data: { representativeId: f.rep.id, versionNumber: 2, status: "PUBLISHED", snapshot: { knowledge: {} } } });
+    await prisma.representative.update({ where: { id: f.rep.id }, data: { activeVersionId: noCatalog.id } });
+    const conversation = await prisma.conversation.findUniqueOrThrow({ where: { id: f.context.conversationId } });
+    await prisma.conversationEpisode.update({ where: { id: conversation.activeEpisodeId! }, data: { status: "WAITING_USER" } });
+    await prisma.conversation.update({ where: { id: conversation.id }, data: { state: "WAITING_USER" } });
+    await acceptInboundConversationMessage({ representativeSlug: f.rep.slug, conversationId: conversation.id, text: "普通咨询", clientMessageId: randomUUID(), channel: "web", sourceIdentityLinkId: f.context.sourceIdentityLinkId });
+    const latest = await prisma.representativeVersion.create({ data: { representativeId: f.rep.id, versionNumber: 3, status: "PUBLISHED", snapshot: f.version.snapshot as Prisma.InputJsonValue } });
+    await prisma.representative.update({ where: { id: f.rep.id }, data: { activeVersionId: latest.id } });
+    const confirmed = await confirmInitialPreparation(f.context, { id: p.id, revision: p.revision });
+    const run = await prisma.generationRun.findFirstOrThrow({ where: { inputMessageId: confirmed.confirmationMessageId! } });
+    expect(run.representativeVersionId).toBe(noCatalog.id);
+    expect(await readPublishedServiceBoundaries(f.rep.id, run.representativeVersionId!)).toBeNull();
+    const runContext = { ...f.context, representativeVersionId: run.representativeVersionId! };
+    expect(await serviceRequestMessageBinding(runContext, run.inputMessageId!)).toMatchObject({ type: "confirmation", id: p.id, revision: p.revision });
+    const result = await publishConfirmedInitial(runContext, p.id, run.inputMessageId!) as { results: Array<{ request: { id: string; representativeVersionId: string } }> };
+    expect(result.results[0]!.request.representativeVersionId).toBe(latest.id);
+    expect((await prisma.serviceRequestPreparation.findUniqueOrThrow({ where: { id: p.id } })).status).toBe("published");
+    const denied = await prisma.representativeVersion.create({ data: { representativeId: f.rep.id, versionNumber: 4, status: "PUBLISHED", snapshot: { knowledge: {} } } });
+    await prisma.representative.update({ where: { id: f.rep.id }, data: { activeVersionId: denied.id } });
+    expect(await publishConfirmedInitial(runContext, p.id, run.inputMessageId!)).toEqual(JSON.parse(JSON.stringify(result)));
+    expect(await prisma.serviceRequest.count({ where: { conversationId: conversation.id } })).toBe(1);
+  });
+  it.each(["missing", "decline", "handoff"] as const)("rejects a latest %s policy after confirmation without losing the draft", async action => {
+    const f = await c008Fixture();
+    const p = await prepareInitialRequestTool(f.context, f.source.id, { overflow: false, items: [f.item] });
+    const confirmed = await confirmInitialPreparation(f.context, { id: p.id, revision: p.revision });
+    const config = (f.version.snapshot as { knowledge: { serviceBoundaries: { version: number; boundaries: Array<{ id: string; request: string; action: string }> } } }).knowledge.serviceBoundaries;
+    const next = await prisma.representativeVersion.create({ data: { representativeId: f.rep.id, versionNumber: 2, status: "PUBLISHED", snapshot: { knowledge: action === "missing" ? {} : { serviceBoundaries: { ...config, boundaries: config.boundaries.map(rule => ({ ...rule, action: rule.id === "discount" ? action : rule.action })) } } } } });
+    await prisma.representative.update({ where: { id: f.rep.id }, data: { activeVersionId: next.id } });
+    await expect(publishConfirmedInitial(f.context, p.id, confirmed.confirmationMessageId!)).rejects.toThrow("request_not_permitted");
+    const saved = await prisma.serviceRequestPreparation.findUniqueOrThrow({ where: { id: p.id } });
+    expect(saved).toMatchObject({ status: "draft", revision: p.revision, confirmedRevision: p.revision, confirmationMessageId: confirmed.confirmationMessageId });
+    expect(saved.payload).toEqual(p.payload);
+    expect(await prisma.serviceRequest.count({ where: { conversationId: f.context.conversationId } })).toBe(0);
+    expect(await prisma.serviceRequestBatch.count({ where: { conversationId: f.context.conversationId } })).toBe(0);
   });
   it("allows an existing first draft under a new permitting policy even when source ingress advances the episode", async () => {
     const f = await c008Fixture();

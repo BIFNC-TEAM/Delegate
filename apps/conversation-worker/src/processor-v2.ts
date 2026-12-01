@@ -115,35 +115,42 @@ export async function processV2ConversationTurn(input: HostInput) {
       }
       throw error;
     } };
-  const serviceRules = item.representativeVersionId ? await readPublishedServiceBoundaries(setup.id, item.representativeVersionId) : null;
-  let serviceBinding: Awaited<ReturnType<typeof serviceRequestMessageBinding>> = null;
-  if (serviceRules && item.representativeVersionId) {
-    const serviceContext = { actor: { role: "visitor" as const, representativeId: setup.id, contactId: item.contactId, audienceIdentityId: item.audienceIdentityId ?? null }, conversationId: item.conversationId, representativeVersionId: item.representativeVersionId };
-    try { serviceBinding = await serviceRequestMessageBinding(serviceContext, item.inputMessageId); }
+  const serviceContext = item.representativeVersionId
+    ? { actor: { role: "visitor" as const, representativeId: setup.id, contactId: item.contactId, audienceIdentityId: item.audienceIdentityId ?? null }, conversationId: item.conversationId, representativeVersionId: item.representativeVersionId }
+    : null;
+  let messageBinding: Awaited<ReturnType<typeof serviceRequestMessageBinding>> = null;
+  if (serviceContext) {
+    try { messageBinding = await serviceRequestMessageBinding(serviceContext, item.inputMessageId); }
     catch (error) {
       if (!(error instanceof ServiceRequestError) || error.status >= 500) throw error;
       suggestionCodes.add(error.code);
       await contextAuthorization.check("release");
       return complete(`当前申请草稿已变化或不可操作，原因：${error.code}。请检查最新草稿后重新确认。`, false);
     }
-    if (serviceBinding?.type === "confirmation") {
+    if (messageBinding?.type === "confirmation") {
       // A trusted confirmation is a command, not a fresh model interpretation.
       // Execute the same idempotent host tool; its transaction publishes the
       // exact confirmed payload and ends this preparation together.
       await leaseGuard.confirmOwned();
       await contextAuthorization.check("tool");
       let receipt: unknown;
-      try { receipt = await publishConfirmedInitial(serviceContext, serviceBinding.id, item.inputMessageId); }
+      try { receipt = await publishConfirmedInitial(serviceContext, messageBinding.id, item.inputMessageId); }
       catch (error) {
         if (!(error instanceof ServiceRequestError) || error.status >= 500) throw error;
         suggestionCodes.add(error.code);
         await contextAuthorization.check("release");
         return complete(`申请尚未发布成功，原因：${error.code}。请检查当前草稿状态后再尝试。`, false);
       }
-      const text = publishedServiceRequestText(receipt, serviceBinding.id);
+      const text = publishedServiceRequestText(receipt, messageBinding.id);
       await contextAuthorization.check("release");
       return complete(text, true);
     }
+  }
+  // The catalog controls model tools, never whether a trusted command is seen.
+  // Publication itself checks current policy and can replay its saved receipt.
+  const serviceRules = item.representativeVersionId ? await readPublishedServiceBoundaries(setup.id, item.representativeVersionId) : null;
+  const serviceBinding = serviceRules ? messageBinding : null;
+  if (serviceRules && serviceContext) {
     tools.push(...createServiceRequestTools({
       query: args => observeServiceReceipt(queryServiceRequestOperation(serviceContext.actor, new URLSearchParams(Object.entries(args).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])))),
       prepare: async args => {

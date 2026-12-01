@@ -27,6 +27,24 @@ async function clarification() {
 }
 afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 describe.skipIf(!enabled)("c008 current policy and clarification recovery", () => {
+  it("checks form conversation ownership before inspecting an existing submission key", async () => {
+    const visitor = await c008Fixture();
+    const outsider = await c008Fixture();
+    const conversationId = visitor.context.conversationId;
+    const key = randomUUID();
+    await submitServiceRequestForm(visitor.context, { key, payload: payload(visitor) });
+    const messageCount = await prisma.message.count({ where: { conversationId } });
+
+    await expect(submitServiceRequestForm({ ...outsider.context, conversationId }, {
+      key,
+      payload: payload(outsider),
+    })).rejects.toMatchObject({ code: "not_found", status: 404 });
+
+    expect(await prisma.message.count({ where: { conversationId } })).toBe(messageCount);
+    expect(await prisma.serviceRequestBatch.count({ where: { conversationId } })).toBe(1);
+    expect(await prisma.serviceRequest.count({ where: { conversationId } })).toBe(1);
+  });
+
   it.each(["WAITING_USER", "NEEDS_HUMAN", "HUMAN_ACTIVE"] as const)("uses current policy for a direct form during %s without needing prior chat", async state => {
     const f = await c008Fixture();
     const conv = await prisma.conversation.findUniqueOrThrow({ where: { id: f.context.conversationId } });

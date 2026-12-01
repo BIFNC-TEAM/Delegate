@@ -238,9 +238,10 @@ export async function submitServiceRequestForm(context: PreparationContext, inpu
   const payload = preparationPayloadSchema.parse(input.payload);
   if (context.actor.role !== "visitor" || !input.key || input.key.length > 100) throw new ServiceRequestError("invalid_request", 400);
   return runServiceRequestTransaction(async tx => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${context.conversationId}))`;
+    await authorize(tx, context, true);
     // This is real form content, not a placeholder chat or a model-generation request.
     const accepted = await ensureSource(tx, context, payload.items.map(i => i.content).join("\n"), `request-form:${input.key}`);
-    await authorize(tx, context, true);
     const items = payload.items.map(({ options: _options, ...item }) => item);
     const options = Object.fromEntries(payload.items.map(item => [item.itemId, normalizeRequestOptions(item.options, "complete")]));
     return createServiceRequestBatch(context, { messageId: accepted.message.id, overflow: false, items }, tx, options);

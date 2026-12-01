@@ -33,7 +33,8 @@ async function authorize(tx: Tx, context: PreparationContext, historicalChain = 
   if (historicalChain) {
     if (!await tx.representativeVersion.findFirst({ where: { id: context.representativeVersionId, representativeId: context.actor.representativeId } })) throw new ServiceRequestError("version_conflict", 409);
   } else if (!episode || episode.representativeVersionId !== context.representativeVersionId) throw new ServiceRequestError("version_conflict", 409);
-  return conversation;
+  const humanControlled = [conversation.state, episode?.status].some(status => status === "NEEDS_HUMAN" || status === "HUMAN_ACTIVE");
+  return { ...conversation, humanControlled };
 }
 async function owned(tx: Tx, actor: ServiceRequestActor, id: string) {
   if (actor.role === "visitor") await authorizeServiceRequestActor(tx, actor);
@@ -77,7 +78,14 @@ async function clarificationProgress(tx: Tx, row: ServiceRequestPreparation, hum
     idempotencyKey: sourceRevision === row.revision && message.clientMessageId
       ? `reply:${row.conversationId}:${message.clientMessageId}`
       : clarificationRetryRunKey(row.conversationId, row.id, row.revision - 1),
-  }, select: { id: true, status: true } }) : null;
+  }, select: { id: true, status: true, startedAt: true, queuedAt: true } }) : null;
+  if (run?.status === "WAITING_HUMAN") {
+    const resumed = await tx.conversationStateTransition.findFirst({ where: { conversationId: row.conversationId,
+      toState: "ACTIVE", reason: { in: ["operator_returned_to_ai", "audience_ended_human_service"] },
+      createdAt: { gte: run.startedAt ?? run.queuedAt },
+    }, select: { id: true } });
+    if (!resumed) return { state: "held" as const, message };
+  }
   const retrying = run?.status === "FAILED" && await tx.outboxEvent.findFirst({
     where: { conversationId: row.conversationId, aggregateType: "generation_run", aggregateId: run.id, eventType: "generation.requested",
       OR: [{ status: "PROCESSING" }, { status: { in: ["PENDING", "FAILED"] }, attemptCount: { lt: GENERATION_WORK_MAX_ATTEMPTS } }] },
@@ -99,7 +107,7 @@ export async function listPreparations(context: PreparationContext) {
     const runs = messageIds.length ? await tx.generationRun.findMany({ where: { conversationId: context.conversationId, inputMessageId: { in: messageIds } }, select: { inputMessageId: true, status: true } }) : [];
     const byMessage = new Map(runs.map(run => [run.inputMessageId, run.status]));
     return Promise.all(rows.map(async row => {
-      const progress = await clarificationProgress(tx, row, ["NEEDS_HUMAN", "HUMAN_ACTIVE"].includes(conversation.state));
+      const progress = await clarificationProgress(tx, row, conversation.humanControlled);
       if (progress) {
         const fresh = await tx.serviceRequestPreparation.findUniqueOrThrow({ where: { id: row.id } });
         if (fresh.revision !== row.revision || fresh.status !== row.status) return fresh;
@@ -346,7 +354,7 @@ export async function retryClarification(context: PreparationContext, input: { i
           && previousAnswer.preparationId === row.id && previousAnswer.revision === input.revision + 1)) return row;
     }
     active(row, input.revision);
-    const progress = await clarificationProgress(tx, row, ["NEEDS_HUMAN", "HUMAN_ACTIVE"].includes(conversation.state));
+    const progress = await clarificationProgress(tx, row, conversation.humanControlled);
     if (!progress || !progress.message) throw new ServiceRequestError("invalid_target", 400);
     if (progress.state === "held") throw new ServiceRequestError("human_control_active", 409);
     if (progress.state !== "failed") throw new ServiceRequestError("clarification_in_progress", 409);

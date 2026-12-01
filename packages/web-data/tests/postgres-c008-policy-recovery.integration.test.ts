@@ -6,7 +6,8 @@ import { c008Fixture } from "./c008-postgres-fixture";
 import { submitServiceRequestForm, prepareInitialRequestTool, editPreparation, confirmInitialPreparation, publishConfirmedInitial,
   answerClarification, retryClarification, listPreparations, serviceRequestMessageBinding } from "../src/service-request-preparations";
 import { serviceRequestPublicResult } from "../src/service-request-api";
-import { acceptInboundConversationMessage, claimNextGenerationWorkItem, completeInlineGenerationRun, failGenerationRun, redactConversationMessage } from "../src/conversation-platform";
+import { acceptInboundConversationMessage, assignConversationOperator, claimNextGenerationWorkItem, completeInlineGenerationRun,
+  controlPublicAudienceHandoff, failGenerationRun, redactConversationMessage, returnConversationToAi } from "../src/conversation-platform";
 import { createAgentContextAuthorization } from "../src/agent-context-authorization";
 import { loadSafeCitationHistory } from "../src/citation-history";
 import { readPublishedServiceBoundaries } from "../src/service-requests";
@@ -228,6 +229,55 @@ describe.skipIf(!enabled)("c008 current policy and clarification recovery", () =
     expect((await listPreparations(f.context))[0]).toMatchObject({ clarificationState: "pending" });
     await expect(retryClarification(f.context, { id: row.id, revision: row.revision })).rejects.toThrow("clarification_in_progress");
     expect(await prisma.generationRun.count({ where: { conversationId: f.context.conversationId } })).toBe(1);
+  });
+
+  it("keeps the answer held when the current run is waiting for a human and the conversation row still says active", async () => {
+    const { f, row, runId } = await clarification();
+    const conversationId = f.context.conversationId;
+    await prisma.generationRun.update({ where: { id: runId }, data: { status: "WAITING_HUMAN" } });
+    await prisma.outboxEvent.updateMany({ where: { aggregateId: runId }, data: { status: "PROCESSED" } });
+    await prisma.conversation.update({ where: { id: conversationId }, data: { state: "ACTIVE" } });
+    await prisma.conversationStateTransition.create({ data: {
+      conversationId, fromState: "HUMAN_ACTIVE", toState: "ACTIVE",
+      reason: "operator_returned_to_ai", actorType: "operator", actorId: f.owner.id, createdAt: new Date(0),
+    } });
+
+    const retry = { id: row.id, revision: row.revision };
+    expect((await listPreparations(f.context))[0]).toMatchObject({ clarificationState: "held" });
+    await expect(retryClarification(f.context, retry)).rejects.toThrow("human_control_active");
+    expect(await prisma.serviceRequestPreparation.findUniqueOrThrow({ where: { id: row.id } })).toEqual(row);
+    expect(await prisma.generationRun.count({ where: { conversationId } })).toBe(1);
+  });
+
+  it("keeps clarification held when the active episode is still under human control", async () => {
+    const { f, row, runId } = await clarification();
+    const conversationId = f.context.conversationId;
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: runId } });
+    await prisma.conversationEpisode.update({ where: { id: run.episodeId! }, data: { status: "NEEDS_HUMAN" } });
+    expect((await listPreparations(f.context))[0]).toMatchObject({ clarificationState: "held" });
+    await expect(retryClarification(f.context, { id: row.id, revision: row.revision })).rejects.toThrow("human_control_active");
+    expect(await prisma.generationRun.count({ where: { conversationId } })).toBe(1);
+  });
+
+  it.each(["operator", "visitor"] as const)("permits manual retry when the %s returned an actual human-controlled conversation to AI", async actor => {
+    const { f, row, runId, answer } = await clarification();
+    const conversationId = f.context.conversationId;
+    await prisma.representative.update({ where: { id: f.rep.id }, data: { humanInLoop: true, handoffAccessMode: "FREE" } });
+    const handoff = { representativeSlug: f.rep.slug, conversationId, operatorId: f.owner.id };
+    await assignConversationOperator({ ...handoff, operatorName: f.owner.displayName });
+    expect((await listPreparations(f.context))[0]).toMatchObject({ clarificationState: "held" });
+    await expect(retryClarification(f.context, { id: row.id, revision: row.revision })).rejects.toThrow("human_control_active");
+    if (actor === "operator") {
+      await returnConversationToAi(handoff);
+    } else {
+      await controlPublicAudienceHandoff({ representativeSlug: f.rep.slug, audienceIdentityId: f.audience.id, audienceId: f.audienceId, action: "end_human_service" });
+    }
+
+    expect(await prisma.generationRun.findUniqueOrThrow({ where: { id: runId } })).toMatchObject({ status: "WAITING_HUMAN" });
+    expect(await prisma.generationRun.count({ where: { conversationId } })).toBe(1);
+    expect((await listPreparations(f.context))[0]).toMatchObject({ clarificationState: "failed" });
+    expect(await retryClarification(f.context, { id: row.id, revision: row.revision })).toMatchObject({ payload: { answerMessageId: answer.messageId } });
+    expect(await prisma.generationRun.count({ where: { conversationId } })).toBe(2);
   });
 
   it.each([false, true])("resolves an old retry copy back to its real answer (redacted: %s)", async hidden => {

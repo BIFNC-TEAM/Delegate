@@ -21,9 +21,11 @@ async function publish(f: Fixture, action: "approve" | "decline") {
   return version;
 }
 const payload = (f: Fixture) => ({ items: [{ ...f.item, options: [{ id: "yes", label: "同意", action: "complete" as const }] }] });
-async function clarification() {
-  const f = await c008Fixture();
-  const p = await prepareInitialRequestTool(f.context, f.source.id, { overflow: false, items: [f.item], question: "商品a还是b？", choices: [{ id: "a", label: "商品a" }] });
+async function clarification(existing?: Fixture) {
+  const f = existing ?? await c008Fixture();
+  const source = existing ? await prisma.message.create({ data: { conversationId: f.context.conversationId,
+    senderType: "AUDIENCE", text: "申请商品a八折" } }) : f.source;
+  const p = await prepareInitialRequestTool(f.context, source.id, { overflow: false, items: [f.item], question: "商品a还是b？", choices: [{ id: "a", label: "商品a" }] });
   const input = { id: p.id, revision: p.revision, selectedOptionId: "a", key: randomUUID() };
   const answer = await answerClarification(f.context, input);
   if (!answer.runId) throw new Error("Expected generation for the saved answer.");
@@ -32,6 +34,33 @@ async function clarification() {
 }
 afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 describe.skipIf(!enabled)("c008 current policy and clarification recovery", () => {
+  it("keeps mixed clarification states separate in one poll", async () => {
+    const queued = await clarification();
+    const { f } = queued;
+    const legacyRetrying = await clarification(f);
+    const waitingForHuman = await clarification(f);
+    const alreadyResumed = await clarification(f);
+    const completed = await clarification(f);
+    const { answerMessageId: _, ...legacyPayload } = legacyRetrying.row.payload as Prisma.InputJsonObject;
+    const resumeTime = new Date("2026-12-01T00:01:00Z");
+    await prisma.$transaction([
+      prisma.serviceRequestPreparation.update({ where: { id: legacyRetrying.row.id }, data: { payload: legacyPayload } }),
+      prisma.generationRun.update({ where: { id: legacyRetrying.runId }, data: { status: "FAILED" } }),
+      prisma.generationRun.update({ where: { id: waitingForHuman.runId }, data: { status: "WAITING_HUMAN", startedAt: new Date(resumeTime.getTime() + 1_000) } }),
+      prisma.generationRun.update({ where: { id: alreadyResumed.runId }, data: { status: "WAITING_HUMAN", startedAt: new Date(resumeTime.getTime() - 1_000) } }),
+      prisma.generationRun.update({ where: { id: completed.runId }, data: { status: "COMPLETED" } }),
+      prisma.conversationStateTransition.create({ data: { conversationId: f.context.conversationId, fromState: "HUMAN_ACTIVE", toState: "ACTIVE",
+        reason: "operator_returned_to_ai", actorType: "operator", actorId: f.owner.id, createdAt: resumeTime } }),
+    ]);
+    const rows = await listPreparations(f.context);
+    expect(Object.fromEntries(rows.map(row => [row.id, row.clarificationState]))).toEqual({
+      [queued.row.id]: "pending",
+      [legacyRetrying.row.id]: "pending",
+      [waitingForHuman.row.id]: "held",
+      [alreadyResumed.row.id]: "failed",
+      [completed.row.id]: "failed",
+    });
+  });
   it("checks form conversation ownership before inspecting an existing submission key", async () => {
     const visitor = await c008Fixture();
     const outsider = await c008Fixture();

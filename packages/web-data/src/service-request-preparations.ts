@@ -2,7 +2,7 @@ import { runServiceRequestTransaction } from "./service-request-transaction";
 import { createHash } from "node:crypto";
 import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
 import { z } from "zod";
-import { Prisma, type ServiceRequestPreparation } from "@prisma/client";
+import { Prisma, type Message, type ServiceRequestPreparation } from "@prisma/client";
 import { prisma } from "./prisma";
 import { withServiceRequestPartyNames } from "./service-request-visitor-names";
 import { requireRegisteredServiceVisitor } from "./service-visitor-auth";
@@ -54,44 +54,92 @@ export async function getPreparation(actor: ServiceRequestActor, id: string) {
 const endedGeneration = new Set(["COMPLETED", "FAILED", "CANCELED", "WAITING_HUMAN"]);
 const legacyClarificationRetryKey = (id: string, revision: number) => `clarification-retry:${id}:${revision}`;
 
-function findClarificationAnswer(tx: Tx, row: ServiceRequestPreparation, revision: number) {
-  return tx.message.findFirst({ where: {
-    conversationId: row.conversationId, senderType: "AUDIENCE",
+function clarificationAnswerWhere(preparationId: string, revision: number): Prisma.MessageWhereInput {
+  return {
     AND: [
-      { content: { path: ["serviceRequest", "preparationId"], equals: row.id } },
+      { content: { path: ["serviceRequest", "preparationId"], equals: preparationId } },
       { content: { path: ["serviceRequest", "revision"], equals: revision } },
       { content: { path: ["serviceRequest", "type"], equals: "clarification_answer" } },
     ],
-  }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
+  };
 }
 
-async function clarificationProgress(tx: Tx, row: ServiceRequestPreparation, humanControlled: boolean) {
-  const payload = preparationPayloadSchema.parse(row.payload);
-  if (row.status !== "clarifying" || !payload.awaitingAgent) return null;
-  const message = payload.answerMessageId
-    ? await tx.message.findFirst({ where: { conversationId: row.conversationId, senderType: "AUDIENCE", id: payload.answerMessageId } })
-    : await findClarificationAnswer(tx, row, row.revision);
-  if (humanControlled) return { state: "held" as const, message };
-  const sourceRevision = readRequestInteraction(message?.content)?.revision;
-  const run = message ? await tx.generationRun.findFirst({ where: {
-    conversationId: row.conversationId, inputMessageId: message.id,
-    idempotencyKey: sourceRevision === row.revision && message.clientMessageId
-      ? `reply:${row.conversationId}:${message.clientMessageId}`
-      : clarificationRetryRunKey(row.conversationId, row.id, row.revision - 1),
-  }, select: { id: true, status: true, startedAt: true, queuedAt: true } }) : null;
-  if (run?.status === "WAITING_HUMAN") {
-    const resumed = await tx.conversationStateTransition.findFirst({ where: { conversationId: row.conversationId,
-      toState: "ACTIVE", reason: { in: ["operator_returned_to_ai", "audience_ended_human_service"] },
-      createdAt: { gte: run.startedAt ?? run.queuedAt },
-    }, select: { id: true } });
-    if (!resumed) return { state: "held" as const, message };
-  }
-  const retrying = run?.status === "FAILED" && await tx.outboxEvent.findFirst({
-    where: { conversationId: row.conversationId, aggregateType: "generation_run", aggregateId: run.id, eventType: "generation.requested",
-      OR: [{ status: "PROCESSING" }, { status: { in: ["PENDING", "FAILED"] }, attemptCount: { lt: GENERATION_WORK_MAX_ATTEMPTS } }] },
-    select: { id: true },
+function findClarificationAnswer(tx: Tx, row: ServiceRequestPreparation, revision: number) {
+  return tx.message.findFirst({
+    where: { conversationId: row.conversationId, senderType: "AUDIENCE", ...clarificationAnswerWhere(row.id, revision) },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
   });
-  return { state: run && (!endedGeneration.has(run.status) || retrying) ? "pending" as const : "failed" as const, message };
+}
+
+type ClarificationProgress = { state: "held" | "pending" | "failed"; message: Message | null };
+type ListedPreparation = ServiceRequestPreparation & {
+  visitorName?: string;
+  ownerName?: string;
+  clarificationState?: ClarificationProgress["state"];
+  publicationState?: "pending" | "failed";
+};
+
+async function readClarificationProgress(
+  tx: Tx, conversationId: string, rows: ServiceRequestPreparation[], humanControlled: boolean,
+): Promise<Map<string, ClarificationProgress>> {
+  const waiting = rows.filter(row => row.status === "clarifying").flatMap(row => {
+    const payload = preparationPayloadSchema.parse(row.payload);
+    return payload.awaitingAgent ? [{ id: row.id, revision: row.revision, answerId: payload.answerMessageId }] : [];
+  });
+  if (!waiting.length) return new Map();
+  const answerIds = waiting.flatMap(row => row.answerId ? [row.answerId] : []);
+  const legacyRows = waiting.filter(row => !row.answerId);
+  const messages = await tx.message.findMany({
+    where: { conversationId, senderType: "AUDIENCE", OR: [
+      ...(answerIds.length ? [{ id: { in: answerIds } }] : []),
+      ...legacyRows.map(row => clarificationAnswerWhere(row.id, row.revision)),
+    ] },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+  });
+  const messagesById = new Map(messages.map(message => [message.id, message]));
+  const legacyMessages = new Map<string, Message>();
+  for (const message of messages) {
+    const interaction = readRequestInteraction(message.content);
+    if (interaction?.type !== "clarification_answer" || !interaction.preparationId || !interaction.revision) continue;
+    const key = `${interaction.preparationId}:${interaction.revision}`;
+    if (!legacyMessages.has(key)) legacyMessages.set(key, message);
+  }
+  const sources = waiting.map(({ id, revision, answerId }) => {
+    const message = (answerId ? messagesById.get(answerId) : legacyMessages.get(`${id}:${revision}`)) ?? null;
+    const runKey = message
+      ? readRequestInteraction(message.content)?.revision === revision && message.clientMessageId
+        ? `reply:${conversationId}:${message.clientMessageId}`
+        : clarificationRetryRunKey(conversationId, id, revision - 1)
+      : null;
+    return { id, message, runKey };
+  });
+  if (humanControlled) return new Map(sources.map(source => [source.id, { state: "held", message: source.message }]));
+
+  const runKeys = sources.flatMap(({ runKey }) => runKey ? [runKey] : []);
+  const runs = runKeys.length ? await tx.generationRun.findMany({
+    where: { conversationId, idempotencyKey: { in: runKeys } },
+    select: { id: true, status: true, startedAt: true, queuedAt: true, idempotencyKey: true, inputMessageId: true },
+  }) : [];
+  const runsByKey = new Map(runs.map(run => [run.idempotencyKey, run]));
+  const failedRunIds = runs.filter(run => run.status === "FAILED").map(run => run.id);
+  const retryEvents = failedRunIds.length ? await tx.outboxEvent.findMany({
+    where: { conversationId, aggregateType: "generation_run", aggregateId: { in: failedRunIds }, eventType: "generation.requested",
+      OR: [{ status: "PROCESSING" }, { status: { in: ["PENDING", "FAILED"] }, attemptCount: { lt: GENERATION_WORK_MAX_ATTEMPTS } }] },
+    select: { aggregateId: true },
+  }) : [];
+  const retryingIds = new Set(retryEvents.map(event => event.aggregateId));
+  const resumed = runs.some(run => run.status === "WAITING_HUMAN") ? await tx.conversationStateTransition.findFirst({
+    where: { conversationId, toState: "ACTIVE", reason: { in: ["operator_returned_to_ai", "audience_ended_human_service"] } },
+    orderBy: { createdAt: "desc" }, select: { createdAt: true },
+  }) : null;
+  return new Map<string, ClarificationProgress>(sources.map(({ id, message, runKey }) => {
+    const run = runKey ? runsByKey.get(runKey) : undefined;
+    if (!run || run.inputMessageId !== message?.id) return [id, { state: "failed", message }];
+    if (run.status === "WAITING_HUMAN" && (!resumed || resumed.createdAt < (run.startedAt ?? run.queuedAt))) {
+      return [id, { state: "held", message }];
+    }
+    return [id, { state: !endedGeneration.has(run.status) || retryingIds.has(run.id) ? "pending" : "failed", message }];
+  }));
 }
 export async function listPreparations(context: PreparationContext) {
   return prisma.$transaction(async tx => {
@@ -103,25 +151,36 @@ export async function listPreparations(context: PreparationContext) {
       tx.serviceRequestPreparation.findMany({ where: { ...scoped, status: { notIn: ["draft", "clarifying"] } }, orderBy: { createdAt: "desc" }, take: 50 }),
     ]);
     const rows = await withServiceRequestPartyNames(tx, [...actionable, ...recent].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()));
-    const messageIds = rows.flatMap(row => row.status === "draft" && row.confirmedRevision === row.revision && row.confirmationMessageId ? [row.confirmationMessageId] : []);
+    const confirming = rows.filter(row => row.status === "draft" && row.confirmedRevision === row.revision && row.confirmationMessageId);
+    const messageIds = confirming.map(row => row.confirmationMessageId!);
     const runs = messageIds.length ? await tx.generationRun.findMany({ where: { conversationId: context.conversationId, inputMessageId: { in: messageIds } }, select: { inputMessageId: true, status: true } }) : [];
     const byMessage = new Map(runs.map(run => [run.inputMessageId, run.status]));
-    return Promise.all(rows.map(async row => {
-      const progress = await clarificationProgress(tx, row, conversation.humanControlled);
+    const progressById = await readClarificationProgress(tx, context.conversationId, actionable, conversation.humanControlled);
+    const failedConfirmations = new Set(confirming.filter(row => {
+      const status = byMessage.get(row.confirmationMessageId!);
+      return ["NEEDS_HUMAN", "HUMAN_ACTIVE"].includes(conversation.state) || !status || endedGeneration.has(status);
+    }).map(row => row.id));
+    // Business writes may commit before the observed generation status changes.
+    // Re-read affected drafts together to avoid returning a stale progress label.
+    const refreshIds = [...progressById.keys(), ...failedConfirmations];
+    const updated = refreshIds.length ? await tx.serviceRequestPreparation.findMany({ where: { ...scoped, id: { in: refreshIds } } }) : [];
+    const freshById = new Map(updated.map(row => [row.id, row]));
+    const confirmingIds = new Set(confirming.map(row => row.id));
+    return rows.map((row): ListedPreparation | null => {
+      const progress = progressById.get(row.id);
       if (progress) {
-        const fresh = await tx.serviceRequestPreparation.findUniqueOrThrow({ where: { id: row.id } });
+        const fresh = freshById.get(row.id);
+        if (!fresh) return null;
         if (fresh.revision !== row.revision || fresh.status !== row.status) return fresh;
         return { ...row, clarificationState: progress.state };
       }
-      if (row.status !== "draft" || row.confirmedRevision !== row.revision || !row.confirmationMessageId) return row;
-      const status = byMessage.get(row.confirmationMessageId);
-      if (!["NEEDS_HUMAN", "HUMAN_ACTIVE"].includes(conversation.state) && status && !["COMPLETED", "FAILED", "CANCELED", "WAITING_HUMAN"].includes(status)) return { ...row, publicationState: "pending" as const };
-      // Publishing may have committed after the initial read but before the run
-      // completed. Re-read before reporting a missing publication.
-      const fresh = await tx.serviceRequestPreparation.findUniqueOrThrow({ where: { id: row.id } });
+      if (!confirmingIds.has(row.id)) return row;
+      if (!failedConfirmations.has(row.id)) return { ...row, publicationState: "pending" as const };
+      const fresh = freshById.get(row.id);
+      if (!fresh) return null;
       if (fresh.status !== "draft" || fresh.revision !== row.revision || fresh.confirmedRevision !== row.revision) return fresh;
       return { ...fresh, publicationState: "failed" as const };
-    }));
+    }).filter(row => row !== null);
   });
 }
 /** Polling reads must not create conversations/episodes or refresh activity timestamps. */
@@ -363,7 +422,7 @@ export async function retryClarification(context: PreparationContext, input: { i
           && previousAnswer.preparationId === row.id && previousAnswer.revision === input.revision + 1)) return row;
     }
     active(row, input.revision);
-    const progress = await clarificationProgress(tx, row, conversation.humanControlled);
+    const progress = (await readClarificationProgress(tx, row.conversationId, [row], conversation.humanControlled)).get(row.id);
     if (!progress || !progress.message) throw new ServiceRequestError("invalid_target", 400);
     if (progress.state === "held") throw new ServiceRequestError("human_control_active", 409);
     if (progress.state !== "failed") throw new ServiceRequestError("clarification_in_progress", 409);

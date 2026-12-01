@@ -34,7 +34,7 @@ export function requestPromptTargets(snapshot: Snapshot): RequestPromptTarget[] 
       const waiting = preparation.confirmationPending || preparation.payload.awaitingAgent && preparation.clarificationState !== "failed";
       const failed = preparation.publicationState === "failed";
       return { key: `preparation:${preparation.id}`, versionKey: `preparation:${preparation.id}:${preparation.revision}:${preparation.status}:${Boolean(waiting)}:${failed}:${preparation.clarificationState ?? ""}`,
-        label: preparation.clarificationState === "failed" ? "答案已保存，整理未完成" : preparation.clarificationState === "held" ? "答案已保存，当前人工接待" : failed ? "上次发布未完成" : preparation.confirmationPending ? "申请已确认，正在发布" : preparation.payload.awaitingAgent ? "补充信息已提交，等待代表整理" : preparation.status === "clarifying" ? "代表需要你补充信息" : "申请草稿待确认",
+        label: preparation.clarificationState === "failed" ? "答案已保存，整理未完成" : preparation.clarificationState === "held" ? "答案已保存，当前人工接待" : failed ? "上次提交未完成" : preparation.confirmationPending ? "已确认，正在提交申请" : preparation.payload.awaitingAgent ? "补充信息已提交，等待代表整理" : preparation.status === "clarifying" ? "代表需要你补充信息" : "申请草稿待确认",
         compact: Boolean(waiting || failed), preparation };
     }),
     ...snapshot.requests.items.filter(r => r.direction === "owner_to_visitor" && r.status === "pending" && !preparingParents.has(r.id))
@@ -245,12 +245,12 @@ export function RequestPromptCard({ target, busy, perform, onEditingChange }: { 
   if (target.request) return <RequestDetail row={target.request} canAct={target.request.status === "pending"} role="visitor" busy={busy} perform={perform} rows={[]} select={() => undefined} embedded />;
   const p = target.preparation;
   if (!["draft", "clarifying"].includes(p.status)) return <p>此项已处理，请查看对话中的最新结果。</p>;
-  if (p.publicationState === "failed") return <div><p role="alert">这份草稿此前已确认，但尚未发布成功。已提交的其他申请不受影响。</p><p>{p.payload.items.map(i => requestConversationDisplay(i.content, "visitor", p)).join("\n")}</p><div className="sr-actions"><button type="button" disabled={busy} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: p.payload.items.map(item => ({ content: item.content, options: item.options.map(({ id, label }) => ({ id, label })) })) })}>重新检查草稿</button><button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>取消此草稿</button></div></div>;
-  if (p.confirmationPending) return <p role="status">当前草稿已确认，代表正在发布。实际提交结果会显示在对话中。</p>;
+  if (p.publicationState === "failed") return <div><p role="alert">这份草稿此前已确认，但尚未提交成功。已提交的其他申请不受影响。</p><p>{p.payload.items.map(i => requestConversationDisplay(i.content, "visitor", p)).join("\n")}</p><div className="sr-actions"><button type="button" disabled={busy} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: p.payload.items.map(item => ({ content: item.content, options: item.options.map(({ id, label }) => ({ id, label })) })) })}>重新检查草稿</button><button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>取消此草稿</button></div></div>;
+  if (p.confirmationPending) return <p role="status">已确认，正在提交申请。提交结果会显示在对话中。</p>;
   if (p.status === "clarifying" || editing) return <PreparationEditor key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={async body => { const result = await perform(body); if (result && body.operation === "edit") { setEditing(false); onEditingChange?.(false); } return result; }} embedded />;
   return <div className="representative-request-preview">
     <p className="representative-request-hint">请检查下面的草稿，确认后才会正式发送给 owner。</p>
     {p.payload.items.map(item => <div key={item.itemId}><p className="representative-request-body">{requestConversationDisplay(item.content, "visitor", p)}</p><span className="representative-request-hint">对方可选的回复</span><ul>{item.options.map(o => <li key={o.id}>{o.label}</li>)}</ul></div>)}
-    <div className="sr-actions"><button type="button" disabled={busy || p.confirmationPending} onClick={() => { setEditing(true); onEditingChange?.(true); }}>修改草稿</button><button type="button" className="sr-primary" disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "confirm", id: p.id, revision: p.revision })}>{p.confirmationPending ? "已确认，等待代表发布…" : busy ? "正在处理…" : "确认并发送申请"}</button></div>
+    <div className="sr-actions"><button type="button" disabled={busy || p.confirmationPending} onClick={() => { setEditing(true); onEditingChange?.(true); }}>修改草稿</button><button type="button" className="sr-primary" disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "confirm", id: p.id, revision: p.revision })}>{p.confirmationPending ? "已确认，正在提交申请…" : busy ? "正在处理…" : "确认并发送申请"}</button></div>
   </div>;
 }

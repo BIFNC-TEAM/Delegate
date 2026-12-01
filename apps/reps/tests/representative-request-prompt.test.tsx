@@ -62,7 +62,7 @@ describe("original chat composer request prompt", () => {
     const target = requestPromptTargets({ preparations: [{ ...draft, confirmationPending: true }], requests: { items: [] } })[0]!;
     const html = renderToStaticMarkup(<RequestPromptCard target={target} busy={false} perform={perform} />);
     expect(target.compact).toBe(true); expect(target.label).not.toContain("待确认");
-    expect(html).toContain("代表正在发布"); expect(html).not.toContain("<button");
+    expect(html).toContain("正在提交申请"); expect(html).not.toContain("<button");
   });
   it("removes completed controls immediately after a successful acknowledgement, without waiting for polling", () => {
     const snapshot: Snapshot = { preparations: [draft], requests: { items: [question] } };
@@ -92,7 +92,7 @@ describe("original chat composer request prompt", () => {
   });
   it("keeps an unpublished failed confirmation compact and offers explicit recovery without claiming submission", () => {
     const target = requestPromptTargets({ preparations: [{ ...draft, publicationState: "failed" }], requests: { items: [] } })[0]!;
-    expect(target.compact).toBe(true); expect(target.label).toBe("上次发布未完成");
+    expect(target.compact).toBe(true); expect(target.label).toBe("上次提交未完成");
     expect(requestPromptIsOpen(target, new Set(), null)).toBe(false);
     const html = renderToStaticMarkup(<RequestPromptCard target={target} busy={false} perform={perform} />);
     expect(html).toContain("重新检查草稿"); expect(html).toContain("取消此草稿"); expect(html).not.toContain("确认并发送申请");

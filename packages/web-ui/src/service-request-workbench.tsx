@@ -80,7 +80,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     try {
       const result = await read(endpoint, ["form", "preview", "clarify"].includes(String(body.operation)) ? { ...body, key: operationKey } : body);
       acknowledgeOperationKeys(operationKeys.current, body);
-      if (body.operation === "confirm" && result.status === "draft") setNotice("已确认，代表正在调用工具发布。请等待服务端结果。");
+      if (body.operation === "confirm" && result.status === "draft") setNotice("已确认，正在提交申请。请等待提交结果。");
       else if (body.operation === "preview") setNotice("草稿已准备，请检查后确认发送。");
       else if (body.operation === "clarify") setNotice(result.heldForOperator ? "补充信息已保存，当前仍由人工接待。" : "补充信息已保存，代表正在整理。");
       else setNotice("操作已由服务端保存。");

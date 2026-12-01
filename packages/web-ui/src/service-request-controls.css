@@ -1,0 +1,16 @@
+/* Shared request controls own their base styles; page containers retain layout. */
+.sr-panel {background:white;border:1px solid var(--sr-border, #e5e7eb);border-radius:14px;padding:24px}
+.sr-draft {border-top:3px solid var(--sr-indigo, #6366f1);background:#fdfdff}
+.sr-clarification {border-top:3px solid var(--sr-teal, #0d9488)}
+.sr-draft-item+ .sr-draft-item {border-top:1px solid var(--sr-border, #e5e7eb);padding-top:20px}
+.sr-detail {border-top:1px solid var(--sr-border, #e5e7eb);margin-top:24px;padding-top:16px}
+.sr-detail code {font-size:11px;overflow-wrap:anywhere;color:var(--sr-muted, #6b7280)}
+.sr-request-content {font-size:16px}
+.sr-reply {padding:12px 16px;border-left:3px solid var(--sr-indigo, #6366f1);background:#f9fafb}
+.sr-inline-card {margin-top:12px;padding:16px 0 0;border-radius:0;background:transparent}
+.sr-inline-card h2 {font-size:18px;margin:8px 0 12px}
+.sr-inline-card .sr-eyebrow {display:block;margin:8px 0}
+.sr-inline-detail h3 {margin-top:12px}
+.sr-inline-detail>.sr-section-heading h3 {margin-top:8px}
+.sr-inline-card .sr-actions {margin-bottom:8px}
+@media (max-width: 600px) { .sr-panel {padding:18px} }

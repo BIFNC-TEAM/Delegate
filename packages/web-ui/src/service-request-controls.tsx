@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import "./service-request-controls.css";
 import { requestConversationDisplay, requestConversationCanonical, type RequestViewer } from "./service-request-speakers";
 export { requestConversationDisplay, requestConversationCanonical } from "./service-request-speakers";
 

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { afterAll, describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
-import { getServiceRequest, listServiceRequests } from "../src/service-requests";
+import { createServiceRequestBatch, getServiceRequest, listServiceRequests } from "../src/service-requests";
 import { serviceRequestPublicResult } from "../src/service-request-api";
 import { c008Fixture } from "./c008-postgres-fixture";
 import { readWebServiceRequestContext, prepareWebServiceRequestContext, prepareInitialRequestTool, editPreparation, confirmInitialPreparation, publishConfirmedInitial, requestServiceHandoffs, beginRequestIntake, submitServiceRequestForm, previewRequestSuccessor, confirmRequestSuccessor, listPreparations } from "../src/service-request-preparations";
@@ -15,6 +15,50 @@ afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 const options = async () => [{ id: "a", label: "商品a" }];
 const summarize = async () => ({ content: "Q: 商品a八折\n\nA: 哪个商品？\n\nQ: 商品a八折", summary: "商品a八折", ruleIds: ["discount"] });
 describe.skipIf(!enabled)("c008 reviewed boundaries", () => {
+  it("normalizes new form options while preserving old submission replay and actions", async () => {
+    const f = await c008Fixture();
+    const key = randomUUID();
+    const choices = [{ id: "plain", label: "无法接受" }, { id: "condition", label: "无法接受周一，周二可以" }];
+    const form = { operation: "form", key, items: [{ content: f.item.content, ruleIds: f.item.ruleIds, options: choices }] };
+    const execute = (actor: typeof f.context.actor | typeof f.ownerActor, value: unknown) =>
+      executeConversationRequestOperation({ actor, context: f.context, summarize, generateOptions: options }, value);
+    const originalMessage = await acceptInboundConversationMessage({
+      representativeSlug: f.rep.slug, conversationId: f.context.conversationId, text: f.item.content,
+      channel: "web", clientMessageId: `request-form:${key}`, queueGeneration: false, sourceIdentityLinkId: f.context.sourceIdentityLinkId,
+    });
+    const oldOptions = [
+      ...choices.map(choice => ({ ...choice, action: "complete" as const })),
+      { id: "reject", label: "拒绝", action: "reject" as const },
+      { id: "other", label: "其他", action: "other" as const },
+    ];
+    const prior = await createServiceRequestBatch(f.context, {
+      messageId: originalMessage.message.id, overflow: false, items: [{ ...f.item, itemId: "1", summary: f.item.content }],
+    }, undefined, { "1": oldOptions });
+    const oldRequest = prior.results[0]!.request;
+    expect(await execute(f.context.actor, form)).toMatchObject({ results: [{ request: { id: oldRequest.id, options: oldOptions } }] });
+    await expect(execute(f.context.actor, { ...form, items: [{ ...form.items[0], options: choices.slice(1) }] })).rejects.toThrow("batch_manifest_conflict");
+
+    const newRequest = (await execute(f.context.actor, { ...form, key: randomUUID() }) as typeof prior).results[0]!.request;
+    expect(newRequest.options).toEqual(oldOptions.slice(1));
+    expect(await execute(f.ownerActor, { operation: "select", id: oldRequest.id, selectedOptionId: "plain" })).toMatchObject({ status: "completed" });
+    expect(await execute(f.ownerActor, { operation: "select", id: newRequest.id, selectedOptionId: "reject" })).toMatchObject({ status: "rejected" });
+  });
+
+  it("shows and publishes a single rejection for a reply draft saved before the repair", async () => {
+    const f = await c008Fixture();
+    const first = (await submitServiceRequestForm(f.context, { key: randomUUID(), payload: { items: [{ ...f.item, options: normalizeRequestOptions([]) }] } })).results[0]!.request;
+    const preview = await previewRequestSuccessor(f.ownerActor, { parentId: first.id, key: randomUUID(), text: "哪个商品？" }, summarize, options);
+    const item = (preview.payload as { items: Prisma.InputJsonObject[] }).items[0]!;
+    const legacyOption = { id: "plain", label: "无法接受", action: "continue" };
+    const draft = await prisma.serviceRequestPreparation.update({ where: { id: preview.id }, data: {
+      payload: { items: [{ ...item, options: [legacyOption, ...item.options as Prisma.InputJsonArray] }] },
+    } });
+    const expected = { items: [{ options: item.options }] };
+    expect(serviceRequestPublicResult(draft)).toMatchObject({ payload: expected });
+    const published = await confirmRequestSuccessor(f.ownerActor, { id: draft.id, revision: draft.revision });
+    expect(published).toMatchObject({ options: item.options });
+  });
+
   it.each(["new", "saved before the repair"] as const)("inherits the parent category for a draft %s", async mode => {
     const f = await c008Fixture();
     const first = (await submitServiceRequestForm(f.context, { key: randomUUID(), payload: { items: [{ ...f.item, options: normalizeRequestOptions([]) }] } })).results[0]!.request;

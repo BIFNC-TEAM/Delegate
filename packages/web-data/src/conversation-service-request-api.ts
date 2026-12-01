@@ -43,7 +43,8 @@ export async function executeConversationRequestOperation(input: { actor: Servic
   if (op.operation === "intake") return beginRequestIntake(input.context, op);
   if (op.operation === "clarify") return answerClarification(input.context, op);
   if (op.operation === "retry_clarification") return retryClarification(input.context, op);
-  return submitServiceRequestForm(input.context, { key: op.key, payload: preparationPayloadSchema.parse({ items: op.items.map((item, index) => ({ ...item, itemId: String(index + 1), summary: item.content.slice(0, 2000), options: normalizeRequestOptions(item.options, "complete") })) }) });
+  // Keep the original option IDs available for exact replay of older submissions.
+  return submitServiceRequestForm(input.context, { key: op.key, payload: preparationPayloadSchema.parse({ items: op.items.map((item, index) => ({ ...item, itemId: String(index + 1), summary: item.content.slice(0, 2000), options: normalizeRequestOptions(item.options, "complete", "legacy") })) }) });
 }
 
 /** Both workflow adapters share the same bounded page contract. Target reads

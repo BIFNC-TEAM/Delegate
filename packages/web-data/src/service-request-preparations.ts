@@ -273,8 +273,17 @@ export async function submitServiceRequestForm(context: PreparationContext, inpu
     // This is real form content, not a placeholder chat or a model-generation request.
     const accepted = await ensureSource(tx, context, payload.items.map(i => i.content).join("\n"), `request-form:${input.key}`);
     const items = payload.items.map(({ options: _options, ...item }) => item);
-    const options = Object.fromEntries(payload.items.map(item => [item.itemId, normalizeRequestOptions(item.options, "complete")]));
-    return createServiceRequestBatch(context, { messageId: accepted.message.id, overflow: false, items }, tx, options);
+    const normalizeOptions = (version: "current" | "legacy") => Object.fromEntries(
+      payload.items.map(item => [item.itemId, normalizeRequestOptions(item.options, "complete", version)]),
+    );
+    return createServiceRequestBatch(context, { messageId: accepted.message.id, overflow: false, items }, tx, normalizeOptions("current"), () => {
+      try {
+        return normalizeOptions("legacy");
+      } catch (error) {
+        if (!(error instanceof ServiceRequestError)) throw error;
+        return undefined;
+      }
+    });
   });
 }
 export async function editPreparation(actor: ServiceRequestActor, input: { id: string; revision: number; items?: Array<{ content: string; options: Array<{ id: string; label: string }> }>; cancel?: boolean }) {
@@ -434,10 +443,11 @@ export async function publishConfirmedInitial(context: PreparationContext, prepa
     if (row.status === "published") return row.result;
     active(row);
     const payload = preparationPayloadSchema.parse(row.payload);
-    const items = payload.items.map(({ options: _options, ...item }) => item);
-    const options = Object.fromEntries(payload.items.map(item => [item.itemId, normalizeRequestOptions(item.options, "complete")]));
+    const normalizedItems = payload.items.map(item => ({ ...item, options: normalizeRequestOptions(item.options, "complete") }));
+    const items = normalizedItems.map(({ options: _options, ...item }) => item);
+    const options = Object.fromEntries(normalizedItems.map(item => [item.itemId, item.options]));
     const result = await createServiceRequestBatch(context, { messageId: row.confirmationMessageId, overflow: false, items }, tx, options);
-    await tx.serviceRequestPreparation.update({ where: { id: row.id }, data: { status: "published", result: json(result) } });
+    await tx.serviceRequestPreparation.update({ where: { id: row.id }, data: { status: "published", payload: json({ ...payload, items: normalizedItems }), result: json(result) } });
     return result;
   };
   return transaction ? write(transaction) : runServiceRequestTransaction(write);
@@ -494,10 +504,11 @@ export async function confirmRequestSuccessor(actor: ServiceRequestActor, input:
     const payload = preparationPayloadSchema.parse(row.payload);
     if (payload.items.length !== 1) throw new ServiceRequestError("invalid_target", 400);
     const item = payload.items[0]!;
+    const options = normalizeRequestOptions(item.options, row.mode === "follow_up" ? "continue" : "complete");
     const result = await createServiceRequestSuccessor({ actor, parentId: row.parentId, mode: row.mode as "follow_up" | "answer", content: item.content, summary: item.summary, ruleIds: item.ruleIds,
-      kind: item.ruleIds[0]!, representativeVersionId: row.representativeVersionId, options: item.options, reply: row.reply, idempotencyKey: `preparation:${row.id}`, preserveChainVersion: true }, tx);
+      kind: item.ruleIds[0]!, representativeVersionId: row.representativeVersionId, options, reply: row.reply, idempotencyKey: `preparation:${row.id}`, preserveChainVersion: true }, tx);
     await tx.serviceRequestPreparation.update({ where: { id: row.id }, data: { status: "published", confirmedRevision: row.revision,
-      payload: json({ ...payload, items: [{ ...item, ruleIds: result.ruleIds }] }), result: json(result) } });
+      payload: json({ ...payload, items: [{ ...item, ruleIds: result.ruleIds, options }] }), result: json(result) } });
     return result;
   });
 }

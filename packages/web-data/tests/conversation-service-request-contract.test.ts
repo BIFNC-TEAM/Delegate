@@ -12,6 +12,24 @@ describe("conversation request boundary", () => {
     expect(options).toEqual([{ id: "day", label: "周一", action: "complete" }, { id: "z", label: "不同意改变原合同", action: "complete" },
       { id: "reject", label: "拒绝", action: "reject" }, { id: "other", label: "其他", action: "other" }]);
   });
+  it.each(["complete", "continue"] as const)("keeps only the system rejection and preserves the %s business choice", action => {
+    expect(normalizeRequestOptions([
+      { id: "plain", label: "无法接受" },
+      { id: "english", label: "  Cannot accept！  " },
+      { id: "condition", label: "无法接受周一，周二可以" },
+    ], action)).toEqual([
+      { id: "condition", label: "无法接受周一，周二可以", action },
+      { id: "reject", label: "拒绝", action: "reject" },
+      { id: "other", label: "其他", action: "other" },
+    ]);
+  });
+  it("preserves the saved action and id in published request reads", () => {
+    const options = [{ id: "plain", label: "无法接受", action: "complete" }];
+    expect(readRequestOptions(options, "visitor_to_owner")).toEqual(options);
+    expect(readRequestOptions([{ id: "plain", label: "无法接受" }], "owner_to_visitor")[0]).toEqual({
+      id: "plain", label: "无法接受", action: "continue",
+    });
+  });
   it("overrides a client-supplied business action and rejects duplicate choices", () => {
     expect(normalizeRequestOptions([{ id: "a", label: "周一", action: "accept" }])[0]!.action).toBe("complete");
     expect(() => normalizeRequestOptions([{ id: "a", label: "周一" }, { id: "a", label: "周二" }])).toThrow("duplicate_options");

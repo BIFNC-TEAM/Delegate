@@ -1,4 +1,4 @@
-import { readRequestOptions } from "./conversation-service-request-contract";
+import { normalizeRequestOptions, preparationPayloadSchema, readRequestOptions } from "./conversation-service-request-contract";
 import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
 import { z } from "zod";
 import { ServiceRequestError } from "./service-request-contract";
@@ -45,7 +45,15 @@ export async function queryServiceRequestOperation(actor: ServiceRequestActor, p
 export function serviceRequestPublicResult(value: unknown): unknown {
   if (value instanceof Date) return value.toISOString();
   if (Array.isArray(value)) return value.map(serviceRequestPublicResult);
-  if (value && typeof value === "object" && "confirmedRevision" in value) value = { ...value, expiresAt: null, confirmationPending: (value as { confirmedRevision: unknown }).confirmedRevision !== null && (value as Record<string, unknown>).status === "draft" && (value as Record<string, unknown>).publicationState !== "failed" };
+  if (value && typeof value === "object" && "confirmedRevision" in value) {
+    const preparation = value as Record<string, unknown>;
+    const draft = preparation.status === "draft" ? preparationPayloadSchema.safeParse(preparation.payload) : null;
+    value = { ...preparation, expiresAt: null, confirmationPending: preparation.confirmedRevision !== null && preparation.status === "draft" && preparation.publicationState !== "failed",
+      ...(draft?.success ? { payload: { ...draft.data, items: draft.data.items.map(item => ({
+        ...item, options: normalizeRequestOptions(item.options, preparation.mode === "follow_up" ? "continue" : "complete"),
+      })) } } : {}),
+    };
+  }
   if (value && typeof value === "object" && "direction" in value && "options" in value) {
     const request = value as Record<string, unknown>;
     value = { ...value, options: readRequestOptions((value as { options: unknown }).options, String((value as { direction: unknown }).direction)),

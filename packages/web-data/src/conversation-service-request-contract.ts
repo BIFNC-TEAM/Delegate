@@ -7,15 +7,18 @@ export const requestOptionSchema = z.object({
 }).strict();
 export type RequestOption = z.infer<typeof requestOptionSchema>;
 const otherPattern = /^(其他|其它|other)$/i;
-const rejectPattern = /^(拒绝|不接受|不同意|不批准|reject|decline)$/i;
+const legacyRejectPattern = /^(拒绝|不接受|不同意|不批准|reject|decline)$/i;
+const additionalRejectPattern = /^(无法接受|不能接受|无法同意|不能同意|不予批准|无法批准|不能批准|cannot accept|can't accept|can’t accept|do not accept|cannot agree|do not agree|cannot approve|do not approve)$/i;
 /** Reserved semantics are host-owned; matching is exact after normalization, never model inference. */
-export function normalizeRequestOptions(value: unknown, ordinary: "accept" | "complete" | "continue" = "complete"): RequestOption[] {
+export function normalizeRequestOptions(value: unknown, ordinary: "accept" | "complete" | "continue" = "complete", version: "current" | "legacy" = "current"): RequestOption[] {
   const labels = z.array(z.object({ id: z.string().trim().min(1).max(100), label: z.string().trim().min(1).max(500), action: z.string().optional() }).strict()).max(12).safeParse(value);
   if (!labels.success) throw new ServiceRequestError("invalid_options", 400);
   const result: RequestOption[] = [];
   for (const entry of labels.data) {
     const label = entry.label.normalize("NFKC").trim();
-    if (otherPattern.test(label) || rejectPattern.test(label) || ["other", "reject"].includes(entry.id)) continue;
+    const rejectLabel = version === "legacy" ? label : label.replace(/[。.!]+$/u, "").trimEnd();
+    if (otherPattern.test(label) || legacyRejectPattern.test(rejectLabel)
+      || (version === "current" && additionalRejectPattern.test(rejectLabel)) || ["other", "reject"].includes(entry.id)) continue;
     result.push({ id: entry.id, label: entry.label, action: ordinary });
   }
   if (result.length > 10) throw new ServiceRequestError("invalid_options", 400);
@@ -25,7 +28,7 @@ export function normalizeRequestOptions(value: unknown, ordinary: "accept" | "co
 export function readRequestOptions(value: unknown, direction: string): RequestOption[] {
   const parsed = z.array(requestOptionSchema).safeParse(value);
   if (parsed.success && parsed.data.length) return parsed.data;
-  if (direction === "owner_to_visitor") return normalizeRequestOptions(value ?? [], "continue");
+  if (direction === "owner_to_visitor") return normalizeRequestOptions(value ?? [], "continue", "legacy");
   return [{ id: "accept", label: "同意", action: "complete" }, { id: "reject", label: "拒绝", action: "reject" }, { id: "other", label: "其他", action: "other" }];
 }
 export const preparedItemSchema = serviceRequestItemSchema.extend({ options: z.array(requestOptionSchema).max(12) });

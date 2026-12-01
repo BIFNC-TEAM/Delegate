@@ -294,7 +294,8 @@ export async function setServiceBoundaryDraft(actor: ServiceRequestActor, value:
 
 export async function createServiceRequestBatch(context: {
   actor: ServiceRequestActor; conversationId: string; representativeVersionId: string;
-}, value: unknown, transaction?: Tx, itemOptions?: Record<string, RequestOption[]>) {
+}, value: unknown, transaction?: Tx, itemOptions?: Record<string, RequestOption[]>,
+  legacyReplayOptions?: () => Record<string, RequestOption[]> | undefined) {
   const { validateServiceRequestBatch } = await import("./service-request-contract");
   const batch = validateServiceRequestBatch(value);
   const write = async (tx: Tx) => {
@@ -304,8 +305,15 @@ export async function createServiceRequestBatch(context: {
     const message = await tx.message.findFirst({ where: { id: batch.messageId, conversationId: context.conversationId, senderType: "AUDIENCE",
       conversation: { representativeId: context.actor.representativeId, contactId: context.actor.contactId, audienceIdentityId: context.actor.audienceIdentityId } } });
     if (!message) throw new ServiceRequestError("invalid_source_message", 403);
-    const payloadHash = hash([batch, itemOptions ?? null]);
+    let options = itemOptions;
+    let payloadHash = hash([batch, options ?? null]);
     const prior = await tx.serviceRequestBatch.findUnique({ where: { messageId: batch.messageId } });
+    if (prior && prior.payloadHash !== payloadHash) {
+      const legacyOptions = legacyReplayOptions?.();
+      if (!legacyOptions || hash([batch, legacyOptions]) !== prior.payloadHash) throw new ServiceRequestError("batch_manifest_conflict", 409);
+      options = legacyOptions;
+      payloadHash = prior.payloadHash;
+    }
     if (!prior) {
       const version = await currentServiceRequestVersion(tx, context.actor.representativeId);
       const rules = publishedServiceBoundariesSchema.safeParse((version.snapshot as { knowledge?: { serviceBoundaries?: unknown } }).knowledge?.serviceBoundaries);
@@ -316,7 +324,7 @@ export async function createServiceRequestBatch(context: {
     if (reservation.payloadHash !== payloadHash) throw new ServiceRequestError("batch_manifest_conflict", 409);
     const results = [];
     for (const item of batch.items) {
-      const request = await createServiceRequest({ ...context, ...item, options: itemOptions?.[item.itemId], kind: item.ruleIds[0]!, idempotencyKey: `${batch.messageId}:${item.itemId}` }, tx);
+      const request = await createServiceRequest({ ...context, ...item, options: options?.[item.itemId], kind: item.ruleIds[0]!, idempotencyKey: `${batch.messageId}:${item.itemId}` }, tx);
       results.push({ itemId: item.itemId, status: "created", request });
     }
     return { results };

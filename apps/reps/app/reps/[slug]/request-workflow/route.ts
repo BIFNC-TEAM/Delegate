@@ -9,6 +9,9 @@ import { resolvePublicChatClientAddress } from "../public-client-address";
 
 async function handle(request: Request, params: Promise<{ slug: string }>) {
   try {
+    if (request.method === "POST" && process.env.DATABASE_URL?.trim()) {
+      await enforcePublicChatNetworkAdmission({ clientAddress: resolvePublicChatClientAddress(request) });
+    }
     const { slug } = await params;
     const runtime = await getPublicRepresentativeRuntime(slug);
     if (runtime.status !== "available") return response({ error: "representative_unavailable" }, 404);
@@ -31,7 +34,6 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
       ]);
       result = { conversationId: context?.conversationId ?? null, catalog, preparations, requests };
     } else {
-      if (process.env.DATABASE_URL?.trim()) await enforcePublicChatNetworkAdmission({ clientAddress: resolvePublicChatClientAddress(request) });
       const operation = parseConversationRequestOperation(await parseRequestWorkflowJson(request));
       if (process.env.DATABASE_URL?.trim() && ["intake", "form", "clarify", "retry_clarification", "preview", "confirm"].includes(operation.operation)) {
         await enforcePublicChatPrincipalAdmission({ representativeId: runtime.setup.id, audienceIdentityId: principal.principal.audienceIdentityId });

@@ -133,3 +133,16 @@ it("passes validated and normalized input to execution for a legitimate operatio
   expect(m.prepare).toHaveBeenCalledOnce();
   expect(m.execute).toHaveBeenCalledWith(expect.anything(), { operation: "intake", key: "new", text: "想与店主约时间" });
 });
+it("short-circuits network-limited POSTs before looking up the representative or identity", async () => {
+  m.network.mockRejectedValueOnce(new PublicChatRateLimitError("network_minute", 30));
+  const result = await POST(new Request("http://local/reps/test/request-workflow", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  }), { params: Promise.resolve({ slug: "test" }) });
+  expect(result.status).toBe(429);
+  expect(result.headers.get("Retry-After")).toBe("30");
+  expect(await result.json()).toEqual({ error: "public_chat_rate_limited", scope: "network_minute" });
+  expect(m.runtime).not.toHaveBeenCalled();
+  expect(m.principal).not.toHaveBeenCalled();
+  expect(m.admission).not.toHaveBeenCalled();
+  expect(m.prepare).not.toHaveBeenCalled();
+});

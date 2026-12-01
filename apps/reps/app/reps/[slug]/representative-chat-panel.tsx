@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 
 import { PublicAnswerSources, PublicRunProgress, PublicExecution, type PublicSourceCitation } from "./public-agent-feedback";
 import type { PublicAgentProgress, PublicAnswerSource, PublicWebAnswerSourceDisclosure } from "@delegate/web-data";
+import { buildLocalizedHref } from "@delegate/web-ui";
 
 import {
   removeRejectedPublicChatOptimisticMessage,
@@ -660,7 +661,10 @@ export function RepresentativeChatPanel(props: {
     const text = value.trim();
     if (!text || busy || hydrating) return;
     if (props.audienceAuthenticated && isRequestConfirmationText(text)) {
-      if (!requestPromptRef.current) { setError("正在读取当前申请草稿，请稍后再确认。"); return; }
+      if (!requestPromptRef.current) {
+        setError(props.locale === "zh" ? "正在读取当前申请草稿，请稍后再确认。" : "Loading the current request draft. Try confirming again in a moment.");
+        return;
+      }
       const outcome = await requestPromptRef.current.confirmText(text, pendingAttachments.length > 0);
       if (outcome === "submitted") { setInput(""); return; }
       if (outcome !== "not_applicable") return;
@@ -1340,6 +1344,7 @@ export function RepresentativeChatPanel(props: {
           <div className="representative-chat-input-dock">
           <RepresentativeRequestPrompt
             apiRef={requestPromptRef}
+            locale={props.locale}
             key={`${props.representativeSlug}:${Boolean(props.audienceAuthenticated)}`}
             slug={props.representativeSlug}
             authenticated={Boolean(props.audienceAuthenticated)}
@@ -1352,7 +1357,7 @@ export function RepresentativeChatPanel(props: {
                 : responder.kind === "waiting"
                   ? t.waitingComposerContext
                   : t.aiComposerContext}</span>
-              <a href={`/reps/${encodeURIComponent(props.representativeSlug)}/requests`} className="representative-request-history">
+              <a href={buildLocalizedHref(`/reps/${encodeURIComponent(props.representativeSlug)}/requests`, props.locale)} className="representative-request-history">
                 {props.locale === "zh" ? "申请记录 / 手填申请" : "Requests / application form"}
               </a>
               {responder.kind === "waiting" || responder.kind === "human" ? (

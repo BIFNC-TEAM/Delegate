@@ -2,13 +2,186 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import "./service-request-workbench.css";
-import { PreparationEditor, RequestDetail, type Preparation, type RequestRow, type Perform, statusLabels, requestOperationKey, acknowledgeOperationKeys } from "./service-request-controls";
+import { buildLocalizedHref, formatHtmlLang, type Locale } from "./locale";
+import { PreparationEditor, RequestDetail, type Preparation, type RequestRow, type Perform, requestStatusLabel, requestOperationKey, acknowledgeOperationKeys } from "./service-request-controls";
+
+const copy = {
+  zh: {
+    pending: (count: number) => `${count} 条待你回复`,
+    backDashboard: "← 返回工作台",
+    backRepresentative: "← 返回代表主页",
+    workspace: "申请工作区",
+    messages: "对话消息",
+    example: "例如：我想申请商品 a 的八折优惠",
+    records: "申请记录",
+    option: "普通选项",
+    unavailable: "服务暂时不可用，请刷新后重试。",
+    submitting: "已确认，正在提交申请。请等待提交结果。",
+    prepared: "草稿已准备，请检查后确认发送。",
+    savedForHuman: "补充信息已保存，当前仍由人工接待。",
+    savedForPreparation: "补充信息已保存，代表正在整理。",
+    saved: "操作已由服务端保存。",
+    intakeHeld: "内容已保存，当前由人工接待；也可使用右侧独立表单。",
+    intakeReceived: "申请诉求已接收，等待代表澄清或准备草稿。",
+    approvals: "申请审批",
+    prepare: "与代表沟通，准备你的申请",
+    ownerIntro: "查看诉求、提出补问，并对最新申请作出决定。",
+    visitorIntro: "信息不完整时先补充；草稿确认后才会正式发送给 owner。",
+    ownerRole: "Owner 工作区",
+    visitorRole: "访客申请",
+    disclosure: "记忆与隐私说明",
+    chatWithRep: "与代表对话",
+    refresh: "刷新状态",
+    signIn: " 前往登录 →",
+    loading: "正在读取服务端状态…",
+    conversation: "对话",
+    conversationHint: "在消息中补充信息、修改草稿并确认发送；草稿尚未提交审批。",
+    start: "从一句话开始，例如“我想申请八折”。",
+    describe: "向代表说明你的申请",
+    draftRequest: "让代表准备申请",
+    noRequests: "还没有正式提交的申请。",
+    visitorToOwner: "访客 → owner",
+    ownerToVisitor: "owner → 访客",
+    loadMore: "加载更多申请",
+    returnToDraft: "返回对话，继续补充或确认草稿 →",
+    stages: "申请如何推进",
+    detailsStep: "补齐关键信息",
+    reviewStep: "检查并确认草稿",
+    ownerStep: "owner 审核或提出补问",
+    followUpStep: "补充后生成新的关联申请",
+    resultStep: "查看最新申请的处理结果",
+    chainHint: "正式发送后，正文与选项固定。后续补充保留在申请链中。",
+    you: "你",
+    ownerFollowUp: "Owner · 补充问题",
+    operator: "人工接待者",
+    system: "系统",
+    representative: "代表",
+    laterMessage: " · 请在后续消息继续",
+    viewChain: "查看申请链",
+    openDraft: "代表 · 待继续的申请",
+    agree: "同意",
+    manualForm: "直接填写申请",
+    needsApproval: "需 owner 审批",
+    needsHuman: "需要人工接管",
+    unavailableCategory: "不提供服务",
+    noCategory: "当前没有此类已发布服务。",
+    categoryHint: "此类不提供业务申请入口。需要人工时，可通过代表的人工入口联系。",
+    scope: "申请范围",
+    requestContent: "申请内容",
+    replyOptions: "owner 可选择的回复",
+    remove: "移除",
+    systemOptions: "系统保留：拒绝 · 其他（可补充信息）",
+    addOption: "＋ 添加普通选项",
+    submit: "提交申请",
+  },
+  en: {
+    pending: (count: number) => `${count} awaiting your reply`,
+    backDashboard: "← Back to dashboard",
+    backRepresentative: "← Back to representative",
+    workspace: "Request workspace",
+    messages: "Conversation messages",
+    example: "For example: I’d like to request a 20% discount on item A",
+    records: "Requests",
+    option: "Option",
+    unavailable: "The request service is temporarily unavailable. Refresh and try again.",
+    submitting: "Confirmed. Your request is being submitted.",
+    prepared: "The draft is ready. Review it before sending.",
+    savedForHuman: "Additional information saved. A human is still assisting you.",
+    savedForPreparation: "Additional information saved. The representative is preparing your request.",
+    saved: "Your changes were saved.",
+    intakeHeld: "Your message was saved. A human is assisting you. You can also use the manual form.",
+    intakeReceived: "Your message was received. The representative will ask for details or prepare a draft.",
+    approvals: "Request approvals",
+    prepare: "Prepare a request with the representative",
+    ownerIntro: "Review requests, ask for more information, and make a decision.",
+    visitorIntro: "Add any missing information. The owner receives the request after you confirm the draft.",
+    ownerRole: "Owner workspace",
+    visitorRole: "Visitor requests",
+    disclosure: "Memory and privacy",
+    chatWithRep: "Chat with the representative",
+    refresh: "Refresh status",
+    signIn: " Sign in →",
+    loading: "Loading requests…",
+    conversation: "Conversation",
+    conversationHint: "Add details, edit the draft, and confirm when ready. Drafts are not submitted for review.",
+    start: "Start with a message such as “I’d like to request 20% off.”",
+    describe: "Describe your request to the representative",
+    draftRequest: "Have the representative prepare a draft",
+    noRequests: "No requests have been submitted yet.",
+    visitorToOwner: "Visitor → Owner",
+    ownerToVisitor: "Owner → Visitor",
+    loadMore: "Load more requests",
+    returnToDraft: "Return to the conversation to add details or confirm a draft →",
+    stages: "How requests work",
+    detailsStep: "Provide the details",
+    reviewStep: "Review and confirm the draft",
+    ownerStep: "The owner reviews the request or asks a follow-up question",
+    followUpStep: "Add information and prepare a follow-up request",
+    resultStep: "Check the outcome of the latest request",
+    chainHint: "Details and options are fixed once submitted. Follow-ups stay linked to the request.",
+    you: "You",
+    ownerFollowUp: "Owner · Follow-up question",
+    operator: "Human representative",
+    system: "System",
+    representative: "Representative",
+    laterMessage: " · Continue in a later message",
+    viewChain: "View request history",
+    openDraft: "Representative · Draft to continue",
+    agree: "Agree",
+    manualForm: "Fill out a request",
+    needsApproval: "Requires owner review",
+    needsHuman: "Requires a human",
+    unavailableCategory: "Unavailable services",
+    noCategory: "No published services in this category.",
+    categoryHint: "You cannot send requests in this category. Use the representative’s contact option if you need a human.",
+    scope: "Service category",
+    requestContent: "Request details",
+    replyOptions: "Reply options for the owner",
+    remove: "Remove",
+    systemOptions: "Built-in options: Decline and Other (add details)",
+    addOption: "+ Add an option",
+    submit: "Submit request",
+  },
+};
 
 type Message = { id: string; text: string; senderType?: string; role?: string; serviceRequest?: { type: string; preparationId?: string; requestId?: string } | null };
 type Snapshot = { conversationId?: string; preparations: Preparation[]; requests: { items: RequestRow[]; nextCursor?: string | null }; catalog?: { items: { id: string; label: string; action: string; canApply: boolean }[] } };
 const empty: Snapshot = { preparations: [], requests: { items: [] } };
 
-const errors: Record<string, string> = { transaction_retry_exhausted: "服务冲突重试后仍未成功，内容已保留，请稍后重试。", additional_information_required: "该选项还需补充具体信息，请填写后再提交。", authentication_required: "请先登录后再申请或回复。", confirmation_required: "请先检查并确认当前草稿。", revision_conflict: "草稿已更新，请检查最新内容。", state_conflict: "这条申请已被处理，请查看最新状态。", preparation_state_conflict: "草稿已处理，请查看最新状态。", request_workflow_unavailable: "服务暂时不可用，尚未确认本次操作成功，请刷新状态后重试。", request_not_permitted: "当前服务类别不允许创建业务申请。", invalid_operation: "请检查必填内容和选项。", invalid_answer: "请填写补充信息。", clarification_already_answered: "答案已保存，请等待代表整理。", human_control_active: "当前由人工接待，请通过右侧独立表单提交申请。", version_conflict: "服务版本已更新，请刷新后重新准备。" };
+const errorCopy: Record<Locale, Record<string, string>> = {
+  zh: {
+    transaction_retry_exhausted: "服务冲突重试后仍未成功，内容已保留，请稍后重试。",
+    additional_information_required: "该选项还需补充具体信息，请填写后再提交。",
+    authentication_required: "请先登录后再申请或回复。",
+    confirmation_required: "请先检查并确认当前草稿。",
+    revision_conflict: "草稿已更新，请检查最新内容。",
+    state_conflict: "这条申请已被处理，请查看最新状态。",
+    preparation_state_conflict: "草稿已处理，请查看最新状态。",
+    request_workflow_unavailable: "服务暂时不可用，尚未确认本次操作成功，请刷新状态后重试。",
+    request_not_permitted: "当前服务类别不允许创建业务申请。",
+    invalid_operation: "请检查必填内容和选项。",
+    invalid_answer: "请填写补充信息。",
+    clarification_already_answered: "答案已保存，请等待代表整理。",
+    human_control_active: "当前由人工接待，请通过右侧独立表单提交申请。",
+    version_conflict: "服务版本已更新，请刷新后重新准备。",
+  },
+  en: {
+    transaction_retry_exhausted: "The operation could not be saved after a conflict. Your content was kept. Try again later.",
+    additional_information_required: "This option requires more information. Add it before submitting.",
+    authentication_required: "Sign in to send or answer a request.",
+    confirmation_required: "Review and confirm the current draft first.",
+    revision_conflict: "The draft changed. Review the latest version.",
+    state_conflict: "This request was already handled. Check its latest status.",
+    preparation_state_conflict: "This draft was already handled. Check its latest status.",
+    request_workflow_unavailable: "The service is temporarily unavailable. Refresh before trying again.",
+    request_not_permitted: "This service category does not accept requests right now.",
+    invalid_operation: "Check the required information and options.",
+    invalid_answer: "Enter the additional information.",
+    clarification_already_answered: "Your answer was saved. Wait for the representative to continue.",
+    human_control_active: "A human is assisting you. Use the manual form to submit a request.",
+    version_conflict: "The service changed. Refresh and prepare the request again.",
+  },
+};
 function key() { return crypto.randomUUID(); }
 async function read(url: string, body?: unknown, signal?: AbortSignal) {
   const response = await fetch(url, { method: body ? "POST" : "GET", credentials: "same-origin", cache: "no-store", ...(signal ? { signal } : {}), headers: body ? { "Content-Type": "application/json" } : {}, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -16,7 +189,9 @@ async function read(url: string, body?: unknown, signal?: AbortSignal) {
   if (!response.ok) throw Object.assign(new Error(value.error ?? "request_failed"), { status: response.status });
   return value;
 }
-export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memoryDisclosure }: { slug: string; role: "visitor" | "owner"; endpoint: string; backHref: string; memoryDisclosure?: string }) {
+export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memoryDisclosure, locale = "zh" }: { slug: string; role: "visitor" | "owner"; endpoint: string; backHref: string; memoryDisclosure?: string; locale?: Locale }) {
+  const t = copy[locale];
+  const errors = errorCopy[locale];
   const [snapshot, setSnapshot] = useState<Snapshot>(empty);
   const [messages, setMessages] = useState<Message[]>([]);
   const [error, setError] = useState("");
@@ -65,9 +240,9 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
       if (signal?.aborted || generation !== epoch.current) return;
       const e = cause as Error & { status?: number };
       if (e.status === 401 || e.status === 403) { setSnapshot(empty); setMessages([]); setLogin(e.status === 401); }
-      setError(errors[e.message] ?? e.message); setLoaded(true);
+      setError(errors[e.message] ?? t.unavailable); setLoaded(true);
     }
-  }, [endpoint, role, slug]);
+  }, [endpoint, role, slug, errors, t.unavailable]);
   useEffect(() => {
     const controller = new AbortController(); void reload(controller.signal);
     const timer = setInterval(() => { if (document.visibilityState === "visible" && !busyRef.current) void reload(controller.signal); }, 2500);
@@ -80,13 +255,13 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     try {
       const result = await read(endpoint, ["form", "preview", "clarify"].includes(String(body.operation)) ? { ...body, key: operationKey } : body);
       acknowledgeOperationKeys(operationKeys.current, body);
-      if (body.operation === "confirm" && result.status === "draft") setNotice("已确认，正在提交申请。请等待提交结果。");
-      else if (body.operation === "preview") setNotice("草稿已准备，请检查后确认发送。");
-      else if (body.operation === "clarify") setNotice(result.heldForOperator ? "补充信息已保存，当前仍由人工接待。" : "补充信息已保存，代表正在整理。");
-      else setNotice("操作已由服务端保存。");
+      if (body.operation === "confirm" && result.status === "draft") setNotice(t.submitting);
+      else if (body.operation === "preview") setNotice(t.prepared);
+      else if (body.operation === "clarify") setNotice(result.heldForOperator ? t.savedForHuman : t.savedForPreparation);
+      else setNotice(t.saved);
       await reload();
       return result;
-    } catch (cause) { const e = cause as Error & { status?: number }; setError(errors[e.message] ?? e.message); if (e.status === 401) { setLogin(true); setSnapshot(empty); setMessages([]); } await reload(); return null; }
+    } catch (cause) { const e = cause as Error & { status?: number }; setError(errors[e.message] ?? t.unavailable); if (e.status === 401) { setLogin(true); setSnapshot(empty); setMessages([]); } await reload(); return null; }
     finally { busyRef.current = false; setBusy(false); }
   }
   async function sendChat(event: FormEvent) {
@@ -97,8 +272,8 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     try {
       const response = await read(endpoint, { operation: "intake", text, key: chatSubmission.current.id });
       if (response.error) throw new Error(response.error);
-      setChatText(""); chatSubmission.current = null; setNotice(response.heldForOperator ? "内容已保存，当前由人工接待；也可使用右侧独立表单。" : "申请诉求已接收，等待代表澄清或准备草稿。"); await reload();
-    } catch (cause) { setError(errors[(cause as Error).message] ?? (cause as Error).message); }
+      setChatText(""); chatSubmission.current = null; setNotice(response.heldForOperator ? t.intakeHeld : t.intakeReceived); await reload();
+    } catch (cause) { setError(errors[(cause as Error).message] ?? t.unavailable); }
     finally { busyRef.current = false; setBusy(false); }
   }
   const canReceive = (r: RequestRow) => r.status === "pending" && r.direction === (role === "owner" ? "visitor_to_owner" : "owner_to_visitor");
@@ -117,35 +292,36 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     try { await reload(); } finally { busyRef.current = false; setBusy(false); }
   }
   const pending = rows.filter(canReceive).length;
-  const loginHref = role === "visitor" ? `/reps/${encodeURIComponent(slug)}/auth/login?returnTo=${encodeURIComponent(`/reps/${slug}/requests`)}` : `/auth/login?returnTo=${encodeURIComponent(`/dashboard/representatives/${slug}/requests`)}`;
-  return <main className="sr-workbench">
-    <header className="sr-header"><div><a className="sr-back" href={backHref}>← 返回{role === "owner" ? "工作台" : "代表主页"}</a><p className="sr-eyebrow">DELEGATE / SERVICE REQUESTS</p><h1>{role === "owner" ? "申请审批" : "与代表沟通，准备你的申请"}</h1><p className="sr-muted">{role === "owner" ? "查看诉求、提出补问，并对最新申请作出决定。" : "信息不完整时先补充；草稿确认后才会正式发送给 owner。"}</p></div><span className="sr-role">{role === "owner" ? "Owner 工作区" : "访客申请"}</span></header>
+  const loginHref = role === "visitor" ? buildLocalizedHref(`/reps/${encodeURIComponent(slug)}/auth/login?returnTo=${encodeURIComponent(buildLocalizedHref(`/reps/${encodeURIComponent(slug)}/requests`, locale))}`, locale) : `/auth/login?returnTo=${encodeURIComponent(`/dashboard/representatives/${slug}/requests`)}`;
+  return <main className="sr-workbench localized-shell" data-locale={locale} lang={formatHtmlLang(locale)}>
+    <header className="sr-header"><div><a className="sr-back" href={backHref}>{role === "owner" ? t.backDashboard : t.backRepresentative}</a><p className="sr-eyebrow">DELEGATE / SERVICE REQUESTS</p><h1>{role === "owner" ? t.approvals : t.prepare}</h1><p className="sr-muted">{role === "owner" ? t.ownerIntro : t.visitorIntro}</p></div><span className="sr-role">{role === "owner" ? t.ownerRole : t.visitorRole}</span></header>
     {role === "visitor" && memoryDisclosure && <details className="sr-memory-disclosure">
-      <summary>记忆与隐私说明</summary>
+      <summary>{t.disclosure}</summary>
       <p>{memoryDisclosure}</p>
     </details>}
-    <div className="sr-toolbar"><nav aria-label="申请工作区"><button aria-current={tab === "conversation" ? "page" : undefined} onClick={() => setTab("conversation")} disabled={role === "owner"}>与代表对话</button><button aria-current={tab === "applications" ? "page" : undefined} onClick={() => setTab("applications")}>申请记录 <span>{rows.length}</span></button></nav><span className="sr-muted">{pending} 条待你回复</span><button onClick={() => void reload()} disabled={busy}>刷新状态</button></div>
-    {error && <div role="alert" className="sr-feedback sr-error">{error}{login && <a href={loginHref}> 前往登录 →</a>}</div>}
+    <div className="sr-toolbar"><nav aria-label={t.workspace}><button aria-current={tab === "conversation" ? "page" : undefined} onClick={() => setTab("conversation")} disabled={role === "owner"}>{t.chatWithRep}</button><button aria-current={tab === "applications" ? "page" : undefined} onClick={() => setTab("applications")}>{t.records} <span>{rows.length}</span></button></nav><span className="sr-muted">{t.pending(pending)}</span><button onClick={() => void reload()} disabled={busy}>{t.refresh}</button></div>
+    {error && <div role="alert" className="sr-feedback sr-error">{error}{login && <a href={loginHref}>{t.signIn}</a>}</div>}
     {notice && <div role="status" className="sr-feedback">{notice}</div>}
-    {!loaded && <p role="status">正在读取服务端状态…</p>}
+    {!loaded && <p role="status">{t.loading}</p>}
     {!login && loaded && <div className="sr-grid"><section className="sr-main">
       {tab === "conversation" && role === "visitor" ? <>
-        <section className="sr-panel sr-conversation"><h2>对话</h2><p className="sr-muted">在消息中补充信息、修改草稿并确认发送；草稿尚未提交审批。</p><div ref={timeline} className="sr-timeline" aria-label="对话消息" onScroll={e => { const el = e.currentTarget; followTimeline.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
-          {!messages.length && <p className="sr-empty">从一句话开始，例如“我想申请八折”。</p>}
-          <ServiceRequestConversation messages={messages} preparations={snapshot.preparations} rows={rows} busy={busy} perform={perform} select={viewRequest} />
-        </div><form onSubmit={sendChat} className="sr-composer"><label htmlFor="sr-chat">向代表说明你的申请</label><textarea id="sr-chat" value={chatText} onChange={e => setChatText(e.target.value)} maxLength={8000} placeholder="例如：我想申请商品 a 的八折优惠" required /><button className="sr-primary" disabled={busy || !chatText.trim()}>让代表准备申请</button></form></section>
-      </> : <section className="sr-panel"><h2>申请记录</h2>{!rows.length && <p className="sr-empty">还没有正式提交的申请。</p>}<div className="sr-request-list">{rows.map(row => <button key={row.id} onClick={() => selectRequest(row.id)} aria-pressed={current?.id === row.id}><span><strong>{row.displaySummary ?? row.summary}</strong><small>{row.direction === "visitor_to_owner" ? "访客 → owner" : "owner → 访客"}</small></span><span className={`sr-status sr-${row.status}`}>{statusLabels[row.status] ?? row.status}</span></button>)}</div>
-        {snapshot.requests.nextCursor && <button disabled={busy} onClick={() => void loadMore()}>加载更多申请</button>}
-        {role === "visitor" && preparations.length > 0 && <button onClick={() => setTab("conversation")}>返回对话，继续补充或确认草稿 →</button>}
-        {current && <RequestDetail key={current.id} row={current} canAct={canReceive(current)} role={role} busy={busy} perform={perform} rows={rows} select={selectRequest} preparations={role === "owner" ? preparations.filter(p => p.parentId === current.id) : []} />}
+        <section className="sr-panel sr-conversation"><h2>{t.conversation}</h2><p className="sr-muted">{t.conversationHint}</p><div ref={timeline} className="sr-timeline" aria-label={t.messages} onScroll={e => { const el = e.currentTarget; followTimeline.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
+          {!messages.length && <p className="sr-empty">{t.start}</p>}
+          <ServiceRequestConversation messages={messages} preparations={snapshot.preparations} rows={rows} busy={busy} perform={perform} select={viewRequest} locale={locale} />
+        </div><form onSubmit={sendChat} className="sr-composer"><label htmlFor="sr-chat">{t.describe}</label><textarea id="sr-chat" value={chatText} onChange={e => setChatText(e.target.value)} maxLength={8000} placeholder={t.example} required /><button className="sr-primary" disabled={busy || !chatText.trim()}>{t.draftRequest}</button></form></section>
+      </> : <section className="sr-panel"><h2>{t.records}</h2>{!rows.length && <p className="sr-empty">{t.noRequests}</p>}<div className="sr-request-list">{rows.map(row => <button key={row.id} onClick={() => selectRequest(row.id)} aria-pressed={current?.id === row.id}><span><strong>{row.displaySummary ?? row.summary}</strong><small>{row.direction === "visitor_to_owner" ? t.visitorToOwner : t.ownerToVisitor}</small></span><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></button>)}</div>
+        {snapshot.requests.nextCursor && <button disabled={busy} onClick={() => void loadMore()}>{t.loadMore}</button>}
+        {role === "visitor" && preparations.length > 0 && <button onClick={() => setTab("conversation")}>{t.returnToDraft}</button>}
+        {current && <RequestDetail key={current.id} row={current} canAct={canReceive(current)} role={role} busy={busy} perform={perform} rows={rows} select={selectRequest} locale={locale} preparations={role === "owner" ? preparations.filter(p => p.parentId === current.id) : []} />}
       </section>}
-    </section><aside className="sr-aside"><section className="sr-panel"><h2>申请如何推进</h2><ol className="sr-steps"><li>补齐关键信息</li><li>检查并确认草稿</li><li>owner 审核或提出补问</li><li>补充后生成新的关联申请</li><li>查看最新申请的处理结果</li></ol><p className="sr-muted">正式发送后，正文与选项固定。后续补充保留在申请链中。</p></section>
-      {role === "visitor" && snapshot.catalog && <ApplicationForm catalog={snapshot.catalog.items} busy={busy} perform={perform} />}
+    </section><aside className="sr-aside"><section className="sr-panel"><h2>{t.stages}</h2><ol className="sr-steps"><li>{t.detailsStep}</li><li>{t.reviewStep}</li><li>{t.ownerStep}</li><li>{t.followUpStep}</li><li>{t.resultStep}</li></ol><p className="sr-muted">{t.chainHint}</p></section>
+      {role === "visitor" && snapshot.catalog && <ApplicationForm locale={locale} catalog={snapshot.catalog.items} busy={busy} perform={perform} />}
     </aside></div>}
   </main>;
 }
 
-export function ServiceRequestConversation({ messages, preparations, rows, busy, perform, select }: { messages: Message[]; preparations: Preparation[]; rows: RequestRow[]; busy: boolean; perform: Perform; select: (id: string) => void }) {
+export function ServiceRequestConversation({ messages, preparations, rows, busy, perform, select, locale = "zh" }: { messages: Message[]; preparations: Preparation[]; rows: RequestRow[]; busy: boolean; perform: Perform; select: (id: string) => void; locale?: Locale }) {
+  const t = copy[locale];
   const active = preparations.filter(p => ["draft", "clarifying"].includes(p.status));
   // Replies and confirmations reference the preparation but never own its editor.
   const preparationAnchors = new Map<string, string>();
@@ -161,22 +337,23 @@ export function ServiceRequestConversation({ messages, preparations, rows, busy,
             const request = rows.find(r => r.id === interaction?.requestId);
             const visitor = message.senderType === "audience" || message.role === "user";
             return <article key={message.id} data-message-id={message.id} className={`sr-message ${visitor ? "sr-visitor-message" : ""} ${editable || request ? "sr-interaction-message" : ""}`}>
-              <strong className="sr-message-author">{visitor ? "你" : request?.direction === "owner_to_visitor" && interaction?.type === "request" ? "Owner · 补充问题" : message.senderType === "operator" ? "人工接待者" : message.senderType === "system" ? "系统" : "代表"}</strong>
-              {editable ? <PreparationEditor key={`${preparation.id}:${preparation.revision}:${preparation.visitorName}:${preparation.ownerName}`} preparation={preparation} busy={busy} perform={perform} embedded />
-                : request && interaction?.type === "request" ? <RequestDetail row={request} canAct={request.status === "pending" && request.direction === "owner_to_visitor" && !active.some(p => p.parentId === request.id)} role="visitor" busy={busy} perform={perform} rows={rows} select={select} embedded />
-                : <><p>{message.text}</p>{preparation && ["draft", "clarification"].includes(interaction?.type ?? "") && <span className="sr-status">{statusLabels[preparation.status] ?? "已更新"}{["draft", "clarifying"].includes(preparation.status) ? " · 请在后续消息继续" : ""}</span>}{request && <><span className={`sr-status sr-${request.status}`}>{statusLabels[request.status] ?? request.status}</span><button onClick={() => select(request.id)}>查看申请链</button></>}</>}
+              <strong className="sr-message-author">{visitor ? t.you : request?.direction === "owner_to_visitor" && interaction?.type === "request" ? t.ownerFollowUp : message.senderType === "operator" ? t.operator : message.senderType === "system" ? t.system : t.representative}</strong>
+              {editable ? <PreparationEditor key={`${preparation.id}:${preparation.revision}:${preparation.visitorName}:${preparation.ownerName}`} preparation={preparation} busy={busy} perform={perform} locale={locale} embedded />
+                : request && interaction?.type === "request" ? <RequestDetail row={request} canAct={request.status === "pending" && request.direction === "owner_to_visitor" && !active.some(p => p.parentId === request.id)} role="visitor" busy={busy} perform={perform} rows={rows} select={select} locale={locale} embedded />
+                : <><p>{message.text}</p>{preparation && ["draft", "clarification"].includes(interaction?.type ?? "") && <span className="sr-status">{requestStatusLabel(preparation.status, locale)}{["draft", "clarifying"].includes(preparation.status) ? t.laterMessage : ""}</span>}{request && <><span className={`sr-status sr-${request.status}`}>{requestStatusLabel(request.status, locale)}</span><button onClick={() => select(request.id)}>{t.viewChain}</button></>}</>}
             </article>;
           })}
-          {active.filter(p => !preparationAnchors.has(p.id)).map(p => <article className="sr-message sr-interaction-message" key={p.id}><strong className="sr-message-author">代表 · 待继续的申请</strong><PreparationEditor key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={perform} embedded /></article>)}
+          {active.filter(p => !preparationAnchors.has(p.id)).map(p => <article className="sr-message sr-interaction-message" key={p.id}><strong className="sr-message-author">{t.openDraft}</strong><PreparationEditor key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={perform} locale={locale} embedded /></article>)}
   </>;
 }
 
-function ApplicationForm({ catalog, busy, perform }: { catalog: NonNullable<Snapshot["catalog"]>["items"]; busy: boolean; perform: Perform }) {
-  const [category, setCategory] = useState("approve"); const [rule, setRule] = useState(""); const [text, setText] = useState(""); const [labels, setLabels] = useState(["同意"]);
+function ApplicationForm({ catalog, busy, perform, locale }: { catalog: NonNullable<Snapshot["catalog"]>["items"]; busy: boolean; perform: Perform; locale: Locale }) {
+  const t = copy[locale];
+  const [category, setCategory] = useState("approve"); const [rule, setRule] = useState(""); const [text, setText] = useState(""); const [labels, setLabels] = useState([t.agree]);
   const available = catalog.filter(c => c.action === category);
   const currentRule = available.find(c => c.id === rule) ?? available[0];
-  return <section className="sr-panel"><h2>直接填写申请</h2><div className="sr-categories">{[["approve", "需 owner 审批"], ["handoff", "需要人工接管"], ["decline", "不提供服务"]].map(([value, label]) => <button key={value} aria-pressed={category === value} onClick={() => setCategory(value!)}>{label}</button>)}</div>
-    {!available.length && <p className="sr-muted">当前没有此类已发布服务。</p>}
-    {category !== "approve" ? <><ul>{available.map(c => <li key={c.id}>{c.label}</li>)}</ul><p className="sr-muted">此类不提供业务申请入口。需要人工时，可通过代表的人工入口联系。</p></> : <form onSubmit={async e => { e.preventDefault(); if (!currentRule) return; const result = await perform({ operation: "form", items: [{ content: text, ruleIds: [currentRule.id], options: labels.map((label, i) => ({ id: `manual-${i}`, label })) }] }); if (result) setText(""); }}><label htmlFor="sr-scope">申请范围</label><select id="sr-scope" value={currentRule?.id ?? ""} onChange={e => setRule(e.target.value)}>{available.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}</select><label htmlFor="sr-form-content">申请内容</label><textarea id="sr-form-content" value={text} onChange={e => setText(e.target.value)} maxLength={8000} required /><fieldset><legend>owner 可选择的回复</legend>{labels.map((label, i) => <div className="sr-option-edit" key={i}><input aria-label={`普通选项 ${i + 1}`} value={label} onChange={e => setLabels(labels.map((v, j) => i === j ? e.target.value : v))} maxLength={500} required /><button type="button" onClick={() => setLabels(labels.filter((_, j) => j !== i))}>移除</button></div>)}<p className="sr-muted">系统保留：拒绝 · 其他（可补充信息）</p><button type="button" disabled={labels.length >= 10} onClick={() => setLabels([...labels, ""])}>＋ 添加普通选项</button></fieldset><button className="sr-primary" disabled={busy || !currentRule || !text.trim() || labels.some(l => !l.trim())}>提交申请</button></form>}
+  return <section className="sr-panel"><h2>{t.manualForm}</h2><div className="sr-categories">{[["approve", t.needsApproval], ["handoff", t.needsHuman], ["decline", t.unavailableCategory]].map(([value, label]) => <button key={value} aria-pressed={category === value} onClick={() => setCategory(value!)}>{label}</button>)}</div>
+    {!available.length && <p className="sr-muted">{t.noCategory}</p>}
+    {category !== "approve" ? <><ul>{available.map(c => <li key={c.id}>{c.label}</li>)}</ul><p className="sr-muted">{t.categoryHint}</p></> : <form onSubmit={async e => { e.preventDefault(); if (!currentRule) return; const result = await perform({ operation: "form", items: [{ content: text, ruleIds: [currentRule.id], options: labels.map((label, i) => ({ id: `manual-${i}`, label })) }] }); if (result) setText(""); }}><label htmlFor="sr-scope">{t.scope}</label><select id="sr-scope" value={currentRule?.id ?? ""} onChange={e => setRule(e.target.value)}>{available.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}</select><label htmlFor="sr-form-content">{t.requestContent}</label><textarea id="sr-form-content" value={text} onChange={e => setText(e.target.value)} maxLength={8000} required /><fieldset><legend>{t.replyOptions}</legend>{labels.map((label, i) => <div className="sr-option-edit" key={i}><input aria-label={`${t.option} ${i + 1}`} value={label} onChange={e => setLabels(labels.map((v, j) => i === j ? e.target.value : v))} maxLength={500} required /><button type="button" onClick={() => setLabels(labels.filter((_, j) => j !== i))}>{t.remove}</button></div>)}<p className="sr-muted">{t.systemOptions}</p><button type="button" disabled={labels.length >= 10} onClick={() => setLabels([...labels, ""])}>{t.addOption}</button></fieldset><button className="sr-primary" disabled={busy || !currentRule || !text.trim() || labels.some(l => !l.trim())}>{t.submit}</button></form>}
   </section>;
 }

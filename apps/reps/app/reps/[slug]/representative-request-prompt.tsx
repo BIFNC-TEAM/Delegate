@@ -1,9 +1,75 @@
 "use client";
 
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
-import { PreparationEditor, RequestDetail, requestConversationDisplay, requestOperationKey, acknowledgeOperationKeys, type Preparation, type RequestRow, type Perform } from "@delegate/web-ui/service-request-controls";
+import { PreparationEditor, RequestDetail, requestOptionLabel, requestConversationDisplay, requestOperationKey, acknowledgeOperationKeys, type Preparation, type RequestRow, type Perform } from "@delegate/web-ui/service-request-controls";
 import "./representative-request-prompt.css";
+import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
 import { routeRequestTextConfirmation } from "./request-text-confirmation";
+
+const copy = {
+  zh: {
+    itemCount: (count: number) => ` · ${count} 项`,
+    answerFailed: "答案已保存，整理未完成",
+    answerHeld: "答案已保存，当前人工接待",
+    submitFailed: "上次提交未完成",
+    submitting: "已确认，正在提交申请",
+    answerReceived: "补充信息已提交，等待代表整理",
+    moreDetails: "代表需要你补充信息",
+    reviewDraft: "申请草稿待确认",
+    ownerQuestion: "owner需要你补充信息",
+    forbidden: "当前账号无权继续这条申请。",
+    loadError: "申请交互暂时无法加载，正在重试。",
+    savedRefreshFailed: "操作已保存，暂时无法刷新最新状态，请稍后重试刷新。",
+    unknownError: "操作尚未确认成功，请检查当前状态后重试。",
+    panelTitle: "申请交互",
+    collapse: "收起",
+    pendingItems: "待处理事项",
+    chooseItem: "请选择要处理的事项",
+    signIn: "重新登录后继续 →",
+    handled: "此项已处理，请查看对话中的最新结果。",
+    failedNotice: "这份草稿此前已确认，但尚未提交成功。已提交的其他申请不受影响。",
+    reviewAgain: "重新检查草稿",
+    cancelDraft: "取消此草稿",
+    pendingNotice: "已确认，正在提交申请。提交结果会显示在对话中。",
+    previewHint: "请检查下面的草稿，确认后才会正式发送给 owner。",
+    replyOptions: "对方可选的回复",
+    editDraft: "修改草稿",
+    submittingButton: "已确认，正在提交申请…",
+    working: "正在处理…",
+    confirm: "确认并发送申请",
+  },
+  en: {
+    itemCount: (count: number) => ` · ${count} items`,
+    answerFailed: "Answer saved. Preparation incomplete.",
+    answerHeld: "Answer saved. A human is assisting you.",
+    submitFailed: "The last submission did not finish",
+    submitting: "Confirmed. Submitting request.",
+    answerReceived: "Additional information sent. Waiting for the representative.",
+    moreDetails: "The representative needs more information",
+    reviewDraft: "Draft awaiting confirmation",
+    ownerQuestion: "The owner needs more information",
+    forbidden: "This account cannot continue the request.",
+    loadError: "Requests are temporarily unavailable. Retrying…",
+    savedRefreshFailed: "Your changes were saved. Refresh the status again in a moment.",
+    unknownError: "The operation could not be confirmed. Check the latest status before trying again.",
+    panelTitle: "Service requests",
+    collapse: "Collapse",
+    pendingItems: "Pending items",
+    chooseItem: "Choose an item to continue",
+    signIn: "Sign in again to continue →",
+    handled: "This item was already handled. Check the latest result in the conversation.",
+    failedNotice: "This draft was confirmed but could not be submitted. Other submitted requests are unaffected.",
+    reviewAgain: "Review draft again",
+    cancelDraft: "Cancel this draft",
+    pendingNotice: "Confirmed. Your request is being submitted. The result will appear in the conversation.",
+    previewHint: "Review the draft below. The owner receives it once you confirm.",
+    replyOptions: "Reply options for the recipient",
+    editDraft: "Edit draft",
+    submittingButton: "Confirmed. Submitting request…",
+    working: "Working…",
+    confirm: "Confirm and send request",
+  },
+};
 
 export type RequestPromptApi = { confirmText(text: string, hasAttachments?: boolean): Promise<"submitted" | "blocked" | "not_applicable"> };
 
@@ -12,21 +78,37 @@ export type RequestPromptTarget = { key: string; versionKey: string; label: stri
   { preparation: Preparation; request?: never } | { request: RequestRow; preparation?: never }
 );
 const empty: Snapshot = { preparations: [], requests: { items: [] } };
-const errors: Record<string, string> = {
-  authentication_required: "登录已失效，请重新登录后继续。",
-  revision_conflict: "草稿已更新，请检查最新版本。",
-  state_conflict: "申请已处理，正在读取最新结果。",
-  preparation_state_conflict: "草稿已处理，正在读取最新结果。",
-  invalid_options: "请检查回复选项。",
-  duplicate_options: "回复选项不能重复。",
-  additional_information_required: "该选项还需要补充具体信息，请填写后再提交。",
-  request_not_permitted: "服务规则已更新，此类别当前不能申请。已填写内容保留，可取消后选择其他类别。",
-  clarification_in_progress: "代表仍在整理，请等待当前任务完成。",
-  transaction_retry_exhausted: "服务冲突重试后仍未成功，内容已保留，请稍后重试。",
-  human_control_active: "当前由人工接待，可通过独立申请表单提交。",
+const errorCopy: Record<Locale, Record<string, string>> = {
+  zh: {
+    authentication_required: "登录已失效，请重新登录后继续。",
+    revision_conflict: "草稿已更新，请检查最新版本。",
+    state_conflict: "申请已处理，正在读取最新结果。",
+    preparation_state_conflict: "草稿已处理，正在读取最新结果。",
+    invalid_options: "请检查回复选项。",
+    duplicate_options: "回复选项不能重复。",
+    additional_information_required: "该选项还需要补充具体信息，请填写后再提交。",
+    request_not_permitted: "服务规则已更新，此类别当前不能申请。已填写内容保留，可取消后选择其他类别。",
+    clarification_in_progress: "代表仍在整理，请等待当前任务完成。",
+    transaction_retry_exhausted: "服务冲突重试后仍未成功，内容已保留，请稍后重试。",
+    human_control_active: "当前由人工接待，可通过独立申请表单提交。",
+  },
+  en: {
+    authentication_required: "Your session expired. Sign in again to continue.",
+    revision_conflict: "The draft changed. Review the latest version.",
+    state_conflict: "This request was already handled. Loading the latest status.",
+    preparation_state_conflict: "This draft was already handled. Loading the latest status.",
+    invalid_options: "Check the reply options.",
+    duplicate_options: "Reply options must be unique.",
+    additional_information_required: "This option requires more information. Add it before submitting.",
+    request_not_permitted: "The service rules changed. This category is unavailable. Your details were kept. Cancel to choose another category.",
+    clarification_in_progress: "The representative is preparing your request. Wait for the current step to finish.",
+    transaction_retry_exhausted: "The operation could not be saved after a conflict. Your content was kept. Try again later.",
+    human_control_active: "A human is assisting you. Use the manual form to submit a request.",
+  },
 };
 
-export function requestPromptTargets(snapshot: Snapshot): RequestPromptTarget[] {
+export function requestPromptTargets(snapshot: Snapshot, locale: Locale = "zh"): RequestPromptTarget[] {
+  const t = copy[locale];
   const preparations = snapshot.preparations.filter(p => ["draft", "clarifying"].includes(p.status));
   const preparingParents = new Set(preparations.map(p => p.parentId));
   return [
@@ -34,11 +116,11 @@ export function requestPromptTargets(snapshot: Snapshot): RequestPromptTarget[] 
       const waiting = preparation.confirmationPending || preparation.payload.awaitingAgent && preparation.clarificationState !== "failed";
       const failed = preparation.publicationState === "failed";
       return { key: `preparation:${preparation.id}`, versionKey: `preparation:${preparation.id}:${preparation.revision}:${preparation.status}:${Boolean(waiting)}:${failed}:${preparation.clarificationState ?? ""}`,
-        label: preparation.clarificationState === "failed" ? "答案已保存，整理未完成" : preparation.clarificationState === "held" ? "答案已保存，当前人工接待" : failed ? "上次提交未完成" : preparation.confirmationPending ? "已确认，正在提交申请" : preparation.payload.awaitingAgent ? "补充信息已提交，等待代表整理" : preparation.status === "clarifying" ? "代表需要你补充信息" : "申请草稿待确认",
+        label: preparation.clarificationState === "failed" ? t.answerFailed : preparation.clarificationState === "held" ? t.answerHeld : failed ? t.submitFailed : preparation.confirmationPending ? t.submitting : preparation.payload.awaitingAgent ? t.answerReceived : preparation.status === "clarifying" ? t.moreDetails : t.reviewDraft,
         compact: Boolean(waiting || failed), preparation };
     }),
     ...snapshot.requests.items.filter(r => r.direction === "owner_to_visitor" && r.status === "pending" && !preparingParents.has(r.id))
-      .reverse().map(request => ({ key: `request:${request.id}`, versionKey: `request:${request.id}`, label: "owner需要你补充信息", compact: false, request })),
+      .reverse().map(request => ({ key: `request:${request.id}`, versionKey: `request:${request.id}`, label: t.ownerQuestion, compact: false, request })),
   ].sort((a, b) => Number(a.compact) - Number(b.compact));
 }
 
@@ -68,7 +150,9 @@ export function acknowledgeRequestPrompt(snapshot: Snapshot, body: Record<string
 
 /** The existing chat owns the conversation; this component only supplies its
  * pending, explicitly bound interactions above that chat's input composer. */
-export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, apiRef }: { slug: string; authenticated: boolean; refreshKey: string; apiRef?: Ref<RequestPromptApi> }) {
+export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, apiRef, locale = "zh" }: { slug: string; authenticated: boolean; refreshKey: string; apiRef?: Ref<RequestPromptApi>; locale?: Locale }) {
+  const t = copy[locale];
+  const errors = errorCopy[locale];
   const [snapshot, setSnapshot] = useState<Snapshot>(empty);
   const [selected, setSelected] = useState<string | null>(null);
   const [collapsedVersions, setCollapsedVersions] = useState(new Set<string>());
@@ -123,7 +207,7 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
         if (response.status === 401 || response.status === 403) {
           readyScope.current = null;
           setSnapshot(empty); setLoginRequired(response.status === 401);
-          if (response.status === 403) setError("当前账号无权继续这条申请。");
+          if (response.status === 403) setError(t.forbidden);
           return;
         }
         if (!response.ok) throw new Error(data.error ?? "request_workflow_unavailable");
@@ -137,28 +221,28 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
       if (!current()) return;
       readyScope.current = scopeKey;
       setLoginRequired(false); setSnapshot({ ...first, requests: { items } });
-      setError(current => ["申请交互暂时无法加载，正在重试。", "操作已保存，暂时无法刷新最新状态，请稍后重试刷新。"].includes(current) ? "" : current);
+      setError(current => [t.loadError, t.savedRefreshFailed].includes(current) ? "" : current);
     } catch (cause) {
       if (!current()) return;
       readyScope.current = null;
       throw cause;
     }
-  }, [endpoint, scopeKey]);
+  }, [endpoint, scopeKey, t]);
   useEffect(() => {
     if (!authenticated) { readyScope.current = null; setSnapshot(empty); return; }
     const controller = new AbortController();
     const refresh = () => {
       if (busyRef.current || document.visibilityState !== "visible") return;
       void load(controller.signal).catch(() => {
-        if (!controller.signal.aborted) setError("申请交互暂时无法加载，正在重试。");
+        if (!controller.signal.aborted) setError(t.loadError);
       });
     };
     refresh();
     const timer = window.setInterval(refresh, 2500);
     return () => { controller.abort(); clearInterval(timer); ++loadEpoch.current; };
-  }, [authenticated, load, refreshKey]);
+  }, [authenticated, load, refreshKey, t]);
 
-  const targets = requestPromptTargets(snapshot);
+  const targets = requestPromptTargets(snapshot, locale);
   const target = targets.find(t => t.key === selected) ?? targets[0];
   const open = requestPromptIsOpen(target, collapsedVersions, expandedVersion);
   const focusKey = open && target ? `${target.key}:${target.preparation?.status ?? "question"}` : "";
@@ -193,17 +277,17 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
       if (["clarify", "retry_clarification", "preview", "confirm", "select", "cancel"].includes(String(body.operation))) {
         setExpandedVersion(null);
         // Also keep an older unrelated draft from popping up as this one ends.
-        setCollapsedVersions(current => new Set([...current, ...targets.map(t => t.versionKey), ...requestPromptTargets(acknowledged).map(t => t.versionKey)]));
+        setCollapsedVersions(current => new Set([...current, ...targets.map(t => t.versionKey), ...requestPromptTargets(acknowledged, locale).map(t => t.versionKey)]));
       }
       if (result.id && ["draft", "clarifying"].includes(result.status)) setSelected(`preparation:${result.id}`);
       else if (["confirm", "select", "cancel"].includes(String(body.operation))) setSelected(null);
       try { await load(); }
-      catch { if (current()) setError("操作已保存，暂时无法刷新最新状态，请稍后重试刷新。"); }
+      catch { if (current()) setError(t.savedRefreshFailed); }
       return current() ? result : null;
     } catch (cause) {
       if (!current()) return null;
       const code = cause instanceof Error ? cause.message : "request_workflow_unavailable";
-      setError(errors[code] ?? "操作尚未确认成功，请检查当前状态后重试。");
+      setError(errors[code] ?? t.unknownError);
       if (target) setExpandedVersion(target.versionKey);
       await load().catch(() => undefined);
       return null;
@@ -213,7 +297,7 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
   useImperativeHandle(apiRef, () => ({ confirmText: async (text, hasAttachments = false) => {
     const decision = routeRequestTextConfirmation({ preparations: snapshot.preparations, selectedKey: selected, displayedKey: target?.key ?? null,
       text, editing: editingDraft.current, busy: busyRef.current,
-      ready: authenticated && readyScope.current === scopeKey && activeScope.current === scopeKey, hasAttachments });
+      ready: authenticated && readyScope.current === scopeKey && activeScope.current === scopeKey, hasAttachments, locale });
     if (decision.type === "chat") return "not_applicable";
     if (decision.type === "blocked") {
       setError(decision.error);
@@ -225,32 +309,34 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
 
   if (!authenticated) return null;
   if (!target && !error && !loginRequired) return null;
-  const loginHref = `/reps/${encodeURIComponent(slug)}/auth/login?returnTo=${encodeURIComponent(`/reps/${slug}`)}`;
+  const returnTo = buildLocalizedHref(`/reps/${encodeURIComponent(slug)}`, locale);
+  const loginHref = buildLocalizedHref(`/reps/${encodeURIComponent(slug)}/auth/login?returnTo=${encodeURIComponent(returnTo)}`, locale);
   return <>
-    {!open && target && <div className="representative-request-compact"><button className="representative-request-resume" type="button" onClick={() => setExpandedVersion(target.versionKey)}>{target.label}{targets.length > 1 ? ` · ${targets.length} 项` : ""}</button>{error && <p role="alert" className="representative-request-error">{error}</p>}</div>}
+    {!open && target && <div className="representative-request-compact"><button className="representative-request-resume" type="button" onClick={() => setExpandedVersion(target.versionKey)}>{target.label}{targets.length > 1 ? t.itemCount(targets.length) : ""}</button>{error && <p role="alert" className="representative-request-error">{error}</p>}</div>}
     <section hidden={!open && Boolean(target)} ref={panel} tabIndex={-1} className="representative-request-prompt" role="region" aria-labelledby="representative-request-prompt-title">
     <header className="representative-request-prompt-header">
-      <strong id="representative-request-prompt-title">{target?.label ?? "申请交互"}</strong>
-      {target && <button type="button" disabled={busy} onClick={() => { setExpandedVersion(null); setCollapsedVersions(current => new Set([...current, target.versionKey])); }}>收起</button>}
+      <strong id="representative-request-prompt-title">{target?.label ?? t.panelTitle}</strong>
+      {target && <button type="button" disabled={busy} onClick={() => { setExpandedVersion(null); setCollapsedVersions(current => new Set([...current, target.versionKey])); }}>{t.collapse}</button>}
     </header>
-    {(targets.length > 1 || Boolean(selected && selected !== target?.key)) && <label className="representative-request-target">待处理事项<select value={targets.some(t => t.key === selected) ? selected! : ""} disabled={busy} onChange={e => { setSelected(e.target.value); setExpandedVersion(targets.find(t => t.key === e.target.value)?.versionKey ?? null); }}><option value="" disabled>请选择要处理的事项</option>{targets.map((t, i) => <option key={t.key} value={t.key}>{i + 1}. {t.label} · {(t.preparation?.payload.question ?? t.preparation?.payload.items[0]?.content ?? t.request?.content ?? "").slice(0, 50)}</option>)}</select></label>}
+    {(targets.length > 1 || Boolean(selected && selected !== target?.key)) && <label className="representative-request-target">{t.pendingItems}<select value={targets.some(t => t.key === selected) ? selected! : ""} disabled={busy} onChange={e => { setSelected(e.target.value); setExpandedVersion(targets.find(t => t.key === e.target.value)?.versionKey ?? null); }}><option value="" disabled>{t.chooseItem}</option>{targets.map((t, i) => <option key={t.key} value={t.key}>{i + 1}. {t.label} · {(t.preparation?.payload.question ?? t.preparation?.payload.items[0]?.content ?? t.request?.content ?? "").slice(0, 50)}</option>)}</select></label>}
     {error && <p role="alert" className="representative-request-error">{error}</p>}
-    {loginRequired ? <a href={loginHref}>重新登录后继续 →</a> : target && <RequestPromptCard key={`${target.key}:${target.preparation?.status ?? "question"}`} target={target} busy={busy} perform={perform} onEditingChange={onEditingChange} />}
+    {loginRequired ? <a href={loginHref}>{t.signIn}</a> : target && <RequestPromptCard key={`${target.key}:${target.preparation?.status ?? "question"}`} target={target} busy={busy} perform={perform} onEditingChange={onEditingChange} locale={locale} />}
   </section></>;
 }
 
-export function RequestPromptCard({ target, busy, perform, onEditingChange }: { target: RequestPromptTarget; busy: boolean; perform: Perform; onEditingChange?: (editing: boolean) => void }) {
+export function RequestPromptCard({ target, busy, perform, onEditingChange, locale = "zh" }: { target: RequestPromptTarget; busy: boolean; perform: Perform; onEditingChange?: (editing: boolean) => void; locale?: Locale }) {
+  const t = copy[locale];
   const [editing, setEditing] = useState(false);
   useEffect(() => () => onEditingChange?.(false), [onEditingChange]);
-  if (target.request) return <RequestDetail row={target.request} canAct={target.request.status === "pending"} role="visitor" busy={busy} perform={perform} rows={[]} select={() => undefined} embedded />;
+  if (target.request) return <RequestDetail row={target.request} canAct={target.request.status === "pending"} role="visitor" busy={busy} perform={perform} rows={[]} select={() => undefined} locale={locale} embedded />;
   const p = target.preparation;
-  if (!["draft", "clarifying"].includes(p.status)) return <p>此项已处理，请查看对话中的最新结果。</p>;
-  if (p.publicationState === "failed") return <div><p role="alert">这份草稿此前已确认，但尚未提交成功。已提交的其他申请不受影响。</p><p>{p.payload.items.map(i => requestConversationDisplay(i.content, "visitor", p)).join("\n")}</p><div className="sr-actions"><button type="button" disabled={busy} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: p.payload.items.map(item => ({ content: item.content, options: item.options.map(({ id, label }) => ({ id, label })) })) })}>重新检查草稿</button><button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>取消此草稿</button></div></div>;
-  if (p.confirmationPending) return <p role="status">已确认，正在提交申请。提交结果会显示在对话中。</p>;
-  if (p.status === "clarifying" || editing) return <PreparationEditor key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={async body => { const result = await perform(body); if (result && body.operation === "edit") { setEditing(false); onEditingChange?.(false); } return result; }} embedded />;
+  if (!["draft", "clarifying"].includes(p.status)) return <p>{t.handled}</p>;
+  if (p.publicationState === "failed") return <div><p role="alert">{t.failedNotice}</p><p>{p.payload.items.map(i => requestConversationDisplay(i.content, "visitor", p)).join("\n")}</p><div className="sr-actions"><button type="button" disabled={busy} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: p.payload.items.map(item => ({ content: item.content, options: item.options.map(({ id, label }) => ({ id, label })) })) })}>{t.reviewAgain}</button><button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelDraft}</button></div></div>;
+  if (p.confirmationPending) return <p role="status">{t.pendingNotice}</p>;
+  if (p.status === "clarifying" || editing) return <PreparationEditor key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={async body => { const result = await perform(body); if (result && body.operation === "edit") { setEditing(false); onEditingChange?.(false); } return result; }} locale={locale} embedded />;
   return <div className="representative-request-preview">
-    <p className="representative-request-hint">请检查下面的草稿，确认后才会正式发送给 owner。</p>
-    {p.payload.items.map(item => <div key={item.itemId}><p className="representative-request-body">{requestConversationDisplay(item.content, "visitor", p)}</p><span className="representative-request-hint">对方可选的回复</span><ul>{item.options.map(o => <li key={o.id}>{o.label}</li>)}</ul></div>)}
-    <div className="sr-actions"><button type="button" disabled={busy || p.confirmationPending} onClick={() => { setEditing(true); onEditingChange?.(true); }}>修改草稿</button><button type="button" className="sr-primary" disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "confirm", id: p.id, revision: p.revision })}>{p.confirmationPending ? "已确认，正在提交申请…" : busy ? "正在处理…" : "确认并发送申请"}</button></div>
+    <p className="representative-request-hint">{t.previewHint}</p>
+    {p.payload.items.map(item => <div key={item.itemId}><p className="representative-request-body">{requestConversationDisplay(item.content, "visitor", p)}</p><span className="representative-request-hint">{t.replyOptions}</span><ul>{item.options.map(o => <li key={o.id}>{requestOptionLabel(o, locale)}</li>)}</ul></div>)}
+    <div className="sr-actions"><button type="button" disabled={busy || p.confirmationPending} onClick={() => { setEditing(true); onEditingChange?.(true); }}>{t.editDraft}</button><button type="button" className="sr-primary" disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "confirm", id: p.id, revision: p.revision })}>{p.confirmationPending ? t.submittingButton : busy ? t.working : t.confirm}</button></div>
   </div>;
 }

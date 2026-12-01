@@ -15,7 +15,7 @@ vi.mock("@delegate/web-data", async () => ({
   getServiceRequestOwnerActor: mocks.actor, queryWorkflowRequests: mocks.query,
   executeConversationRequestOperation: mocks.execute, withServiceRequestPartyNames: mocks.names,
   serviceRequestPublicResult: (value: unknown) => value, prisma: { $transaction: mocks.transaction },
-  readRequestWorkflowBody: (await import("../../../packages/web-data/src/request-workflow-body")).readRequestWorkflowBody,
+  parseRequestWorkflowJson: (await import("../../../packages/web-data/src/request-workflow-body")).parseRequestWorkflowJson,
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
 }));
 import { ServiceRequestError } from "@delegate/web-data";
@@ -85,6 +85,12 @@ describe("owner request workflow route authorization", () => {
     const response = await POST(new Request("http://localhost/api", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{" }), context());
     expect(response.status).toBe(400); expect(await response.json()).toEqual({ error: "invalid_json" });
     expectNoBusinessCalls();
+  });
+  it("returns service unavailable when the operation service throws a syntax error", async () => {
+    mocks.execute.mockRejectedValueOnce(new SyntaxError("invalid stored data"));
+    const response = await POST(request("POST", { operation: "cancel", id: "draft" }), context());
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "request_workflow_unavailable" });
   });
   it("rejects a non-JSON media type and an oversized declared length before dispatch", async () => {
     const wrongType = await POST(new Request("http://localhost/api", { method: "POST", body: "{}" }), context());

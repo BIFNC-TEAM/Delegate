@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { generateServiceRequestOptions, summarizeServiceRequest } from "@delegate/model-runtime";
 import { getPublicRepresentativeRuntime, prepareWebServiceRequestContext, readWebServiceRequestContext, publishedRequestCatalog, listPreparations, queryWorkflowRequests, prisma,
   enforcePublicChatNetworkAdmission, enforcePublicChatPrincipalAdmission, PublicChatRateLimitError,
-  executeConversationRequestOperation, readRequestWorkflowBody, serviceRequestPublicResult, ServiceRequestError } from "@delegate/web-data";
+  executeConversationRequestOperation, parseRequestWorkflowJson, serviceRequestPublicResult, ServiceRequestError } from "@delegate/web-data";
 import { resolvePublicAudienceRequestPrincipal, publicAudiencePrincipalErrorStatus, setPublicAudienceSessionCookie } from "../public-principal";
 import { resolvePublicChatClientAddress } from "../public-client-address";
 
@@ -32,7 +32,7 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
       result = { conversationId: context?.conversationId ?? null, catalog, preparations, requests };
     } else {
       if (process.env.DATABASE_URL?.trim()) await enforcePublicChatNetworkAdmission({ clientAddress: resolvePublicChatClientAddress(request) });
-      const value: unknown = JSON.parse(await readRequestWorkflowBody(request));
+      const value: unknown = await parseRequestWorkflowJson(request);
       const operation = value && typeof value === "object" && "operation" in value ? value.operation : null;
       if (process.env.DATABASE_URL?.trim() && ["intake", "form", "clarify", "retry_clarification", "preview", "confirm"].includes(String(operation))) {
         await enforcePublicChatPrincipalAdmission({ representativeId: runtime.setup.id, audienceIdentityId: principal.principal.audienceIdentityId });
@@ -53,8 +53,8 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
       return output;
     }
     if (!(error instanceof ServiceRequestError) && error instanceof Error) console.warn("request_workflow_failed", error.name, error.stack?.split("\n").slice(1, 3).join("\n"));
-    return response({ error: error instanceof ServiceRequestError ? error.code : error instanceof SyntaxError ? "invalid_json" : "request_workflow_unavailable" },
-      publicAudiencePrincipalErrorStatus(error) ?? (error instanceof ServiceRequestError ? error.status : error instanceof SyntaxError ? 400 : 503));
+    return response({ error: error instanceof ServiceRequestError ? error.code : "request_workflow_unavailable" },
+      publicAudiencePrincipalErrorStatus(error) ?? (error instanceof ServiceRequestError ? error.status : 503));
   }
 }
 function response(value: unknown, status = 200) { return NextResponse.json(serviceRequestPublicResult(value), { status, headers: { "Cache-Control": "private, no-store" } }); }

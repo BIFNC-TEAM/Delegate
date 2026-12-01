@@ -9,7 +9,7 @@ vi.mock("@delegate/web-data", async () => ({
   publishedRequestCatalog: m.catalog, prisma: { representative: { findUniqueOrThrow: m.representative } },
   enforcePublicChatNetworkAdmission: m.network, enforcePublicChatPrincipalAdmission: m.admission,
   serviceRequestPublicResult: (v: unknown) => v,
-  readRequestWorkflowBody: (await import("../../../packages/web-data/src/request-workflow-body")).readRequestWorkflowBody,
+  parseRequestWorkflowJson: (await import("../../../packages/web-data/src/request-workflow-body")).parseRequestWorkflowJson,
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
   PublicChatRateLimitError: (await import("../../../packages/web-data/src/public-chat-rate-limit")).PublicChatRateLimitError,
 }));
@@ -89,4 +89,18 @@ it("rejects a chunked Chinese JSON body above 128 KiB before preparing context",
   expect(result.status).toBe(413);
   expect(await result.json()).toEqual({ error: "payload_too_large" });
   expect(m.prepare).not.toHaveBeenCalled();
+});
+it("distinguishes malformed request JSON from a server-side syntax error", async () => {
+  const submit = (body: string) => POST(new Request("http://local/reps/test/request-workflow", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body,
+  }), { params: Promise.resolve({ slug: "test" }) });
+  const invalid = await submit("{");
+  expect(invalid.status).toBe(400);
+  expect(await invalid.json()).toEqual({ error: "invalid_json" });
+  expect(m.prepare).not.toHaveBeenCalled();
+
+  m.execute.mockRejectedValueOnce(new SyntaxError("invalid stored data"));
+  const unavailable = await submit('{"operation":"cancel","id":"draft"}');
+  expect(unavailable.status).toBe(503);
+  expect(await unavailable.json()).toEqual({ error: "request_workflow_unavailable" });
 });

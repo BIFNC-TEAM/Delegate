@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { generateServiceRequestOptions, summarizeServiceRequest } from "@delegate/model-runtime";
-import { getServiceRequestOwnerActor, queryWorkflowRequests, executeConversationRequestOperation, readRequestWorkflowBody, serviceRequestPublicResult, ServiceRequestError, prisma, withServiceRequestPartyNames } from "@delegate/web-data";
+import { getServiceRequestOwnerActor, queryWorkflowRequests, executeConversationRequestOperation, parseRequestWorkflowJson, serviceRequestPublicResult, ServiceRequestError, prisma, withServiceRequestPartyNames } from "@delegate/web-data";
 import { requireDashboardApiOwnerSession, dashboardAuthErrorResponse } from "../../../auth";
 async function handle(request: Request, params: Promise<{ slug: string }>) {
   try {
@@ -14,12 +14,12 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
         prisma.$transaction(async tx => withServiceRequestPartyNames(tx, await tx.serviceRequestPreparation.findMany({ where: { ownerId, representativeId: actor.representativeId, actorRole: "owner", status: { in: ["draft", "clarifying"] } }, orderBy: { createdAt: "desc" } }))) ]);
       return response({ requests, preparations });
     }
-    const body = await readRequestWorkflowBody(request);
-    return response(await executeConversationRequestOperation({ actor, summarize: summarizeServiceRequest, generateOptions: generateServiceRequestOptions }, JSON.parse(body)));
+    const value = await parseRequestWorkflowJson(request);
+    return response(await executeConversationRequestOperation({ actor, summarize: summarizeServiceRequest, generateOptions: generateServiceRequestOptions }, value));
   } catch (error) {
     const auth = dashboardAuthErrorResponse(error);
     if (auth) return auth;
-    return response({ error: error instanceof ServiceRequestError ? error.code : error instanceof SyntaxError ? "invalid_json" : "request_workflow_unavailable" }, error instanceof ServiceRequestError ? error.status : error instanceof SyntaxError ? 400 : 503);
+    return response({ error: error instanceof ServiceRequestError ? error.code : "request_workflow_unavailable" }, error instanceof ServiceRequestError ? error.status : 503);
   }
 }
 function response(value: unknown, status = 200) { return NextResponse.json(serviceRequestPublicResult(value), { status, headers: { "Cache-Control": "private, no-store" } }); }

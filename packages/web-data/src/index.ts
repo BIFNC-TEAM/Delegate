@@ -168,6 +168,6 @@ export * from "./service-request-notifications";
 export * from "./conversation-service-request-contract";
 export * from "./service-request-preparations";
 export * from "./conversation-service-request-api";
-export { readRequestWorkflowBody } from "./request-workflow-body";
+export { parseRequestWorkflowJson } from "./request-workflow-body";
 
 export { withServiceRequestPartyNames } from "./service-request-visitor-names";

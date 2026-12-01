@@ -2,7 +2,7 @@ import { ServiceRequestError } from "./service-request-contract";
 
 const MAX_REQUEST_BODY_BYTES = 128 * 1024;
 
-export async function readRequestWorkflowBody(request: Request): Promise<string> {
+async function readRequestWorkflowBody(request: Request): Promise<string> {
   const mediaType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
   if (mediaType !== "application/json" && !/^application\/[\w!#$%&'*+.^`|~-]+\+json$/.test(mediaType ?? "")) {
     throw new ServiceRequestError("unsupported_media_type", 415);
@@ -31,5 +31,15 @@ export async function readRequestWorkflowBody(request: Request): Promise<string>
     }
   } finally {
     reader.releaseLock();
+  }
+}
+
+export async function parseRequestWorkflowJson(request: Request): Promise<unknown> {
+  const body = await readRequestWorkflowBody(request);
+  try {
+    return JSON.parse(body);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new ServiceRequestError("invalid_json", 400);
+    throw error;
   }
 }

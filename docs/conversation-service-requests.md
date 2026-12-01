@@ -45,3 +45,5 @@ Owner 补问与访客回答统一向各自的 `/request-workflow` 提交 `previe
 401需登录，403 `request_not_permitted` 表示类别当前不可申请且内容保留；404目标不存在或不属于当前参与方。409包含修订/状态/幂等冲突、`clarification_in_progress`、`human_control_active` 或确定回滚重试耗尽。429沿用现有准入并返回Retry-After；未知故障先查询状态，不能换key掩盖重放。
 
 单元与数据库回归位于 `packages/web-data/tests/*service-request*`、`postgres-c008-*.integration.test.ts`，模型/worker和Reps目录有对应机制及组件测试。数据库用例需要显式测试门禁及本机专用 `_test` 库，未配置时跳过不代表通过。此功能沿用现有计费，不包含token计费迁移或真实支付承诺。
+
+申请数据库专用门禁：在根目录运行 `pnpm test:postgres:service-requests`。脚本创建一次性PostgreSQL16 tmpfs夹具并执行唯一清单中的六份文件，逐文件检查用例实际通过；跳过、空跑、缺报告或执行/清理失败均非零退出。CI的独立 `Service Requests PostgreSQL 16` job复用同一命令。检查器回归为 `pnpm test:service-request-postgres-gate`；细节及历史手工证据的范围见[门禁说明](../reports/service-request-postgres-gate.md)。

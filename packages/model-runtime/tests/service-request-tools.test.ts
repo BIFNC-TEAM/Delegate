@@ -21,7 +21,9 @@ describe("service request tools", () => {
   });
 });
 
-it("leaves publication to the host when structured preparation is available", () => {
-  const tools = createServiceRequestTools({ query: vi.fn(), submit: vi.fn(), prepare: vi.fn(), handoff: vi.fn() });
-  expect(tools.map(t => t.name)).toEqual(["query_service_requests", "prepare_service_requests", "request_service_handoff"]);
+it.each([false, true])("leaves publication to the host when structured preparation is available (handoff: %s)", supportsHandoff => {
+  const tools = createServiceRequestTools({ query: vi.fn(), submit: vi.fn(), prepare: vi.fn(), ...(supportsHandoff ? { handoff: vi.fn() } : {}) });
+  expect(tools.map(t => t.name)).toEqual([
+    "query_service_requests", "prepare_service_requests", ...(supportsHandoff ? ["request_service_handoff"] : []),
+  ]);
 });

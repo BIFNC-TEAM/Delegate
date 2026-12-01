@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import "./service-request-workbench.css";
 import { buildLocalizedHref, formatHtmlLang, type Locale } from "./locale";
 import { PreparationEditor, RequestDetail, type Preparation, type RequestRow, type Perform, requestStatusLabel, requestOperationKey, acknowledgeOperationKeys } from "./service-request-controls";
@@ -145,6 +145,7 @@ const copy = {
 };
 
 type Message = { id: string; text: string; senderType?: string; role?: string; serviceRequest?: { type: string; preparationId?: string; requestId?: string } | null };
+type RequestView = "conversation" | "applications";
 type Snapshot = { conversationId?: string; preparations: Preparation[]; requests: { items: RequestRow[]; nextCursor?: string | null }; catalog?: { items: { id: string; label: string; action: string; canApply: boolean }[] } };
 const empty: Snapshot = { preparations: [], requests: { items: [] } };
 
@@ -201,7 +202,10 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   const [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [chatText, setChatText] = useState("");
-  const [tab, setTab] = useState<"conversation" | "applications">(role === "visitor" ? "conversation" : "applications");
+  const [tab, setTab] = useState<RequestView>(role === "visitor" ? "conversation" : "applications");
+  const viewId = useId();
+  const conversationTab = useRef<HTMLButtonElement>(null);
+  const applicationsTab = useRef<HTMLButtonElement>(null);
   const epoch = useRef(0);
   const loadedPages = useRef(1);
   const selectedId = useRef<string | null>(null);
@@ -285,7 +289,19 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     if (tab === "conversation" && followTimeline.current && timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight;
   }, [timelineVersion, tab]);
   function selectRequest(id: string) { selectedId.current = id; setSelected(id); void reload(); }
-  function viewRequest(id: string) { selectRequest(id); setTab("applications"); }
+  function switchView(view: RequestView) {
+    setTab(view);
+    (view === "conversation" ? conversationTab : applicationsTab).current?.focus();
+  }
+  function handleTabKey(event: KeyboardEvent<HTMLButtonElement>, view: RequestView) {
+    const { key } = event;
+    if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
+    event.preventDefault();
+    if (key === "Home") switchView("conversation");
+    else if (key === "End") switchView("applications");
+    else switchView(view === "conversation" ? "applications" : "conversation");
+  }
+  function viewRequest(id: string) { selectRequest(id); switchView("applications"); }
   async function loadMore() {
     if (busyRef.current) return;
     busyRef.current = true; setBusy(true); loadedPages.current++;
@@ -299,24 +315,45 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
       <summary>{t.disclosure}</summary>
       <p>{memoryDisclosure}</p>
     </details>}
-    <div className="sr-toolbar"><nav aria-label={t.workspace}><button aria-current={tab === "conversation" ? "page" : undefined} onClick={() => setTab("conversation")} disabled={role === "owner"}>{t.chatWithRep}</button><button aria-current={tab === "applications" ? "page" : undefined} onClick={() => setTab("applications")}>{t.records} <span>{rows.length}</span></button></nav><span className="sr-muted">{t.pending(pending)}</span><button onClick={() => void reload()} disabled={busy}>{t.refresh}</button></div>
+    <div className="sr-toolbar">
+      {role === "visitor" ? <div className="sr-view-tabs" role="tablist" aria-label={t.workspace}>
+        <button type="button" role="tab" id={`${viewId}-conversation-tab`} aria-controls={`${viewId}-conversation-panel`}
+          aria-selected={tab === "conversation"} tabIndex={tab === "conversation" ? 0 : -1}
+          ref={conversationTab} onKeyDown={event => handleTabKey(event, "conversation")} onClick={() => switchView("conversation")}>
+          {t.chatWithRep}
+        </button>
+        <button type="button" role="tab" id={`${viewId}-applications-tab`} aria-controls={`${viewId}-applications-panel`}
+          aria-selected={tab === "applications"} tabIndex={tab === "applications" ? 0 : -1}
+          ref={applicationsTab} onKeyDown={event => handleTabKey(event, "applications")} onClick={() => switchView("applications")}>
+          {t.records} <span>{rows.length}</span>
+        </button>
+      </div> : <strong className="sr-view-title">{t.records} <span>{rows.length}</span></strong>}
+      <span className="sr-muted">{t.pending(pending)}</span><button onClick={() => void reload()} disabled={busy}>{t.refresh}</button>
+    </div>
     {error && <div role="alert" className="sr-feedback sr-error">{error}{login && <a href={loginHref}>{t.signIn}</a>}</div>}
     {notice && <div role="status" className="sr-feedback">{notice}</div>}
     {!loaded && <p role="status">{t.loading}</p>}
-    {!login && loaded && <div className="sr-grid"><section className="sr-main">
-      {tab === "conversation" && role === "visitor" ? <>
+    <div className="sr-grid" hidden={login || !loaded}>
+      {role === "visitor" && <section className="sr-main" role="tabpanel" id={`${viewId}-conversation-panel`}
+        aria-labelledby={`${viewId}-conversation-tab`} hidden={tab !== "conversation"} tabIndex={0}>
+      {!login && loaded && tab === "conversation" && (
         <section className="sr-panel sr-conversation"><h2>{t.conversation}</h2><p className="sr-muted">{t.conversationHint}</p><div ref={timeline} className="sr-timeline" aria-label={t.messages} onScroll={e => { const el = e.currentTarget; followTimeline.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
           {!messages.length && <p className="sr-empty">{t.start}</p>}
           <ServiceRequestConversation messages={messages} preparations={snapshot.preparations} rows={rows} busy={busy} perform={perform} select={viewRequest} locale={locale} />
         </div><form onSubmit={sendChat} className="sr-composer"><label htmlFor="sr-chat">{t.describe}</label><textarea id="sr-chat" value={chatText} onChange={e => setChatText(e.target.value)} maxLength={8000} placeholder={t.example} required /><button className="sr-primary" disabled={busy || !chatText.trim()}>{t.draftRequest}</button></form></section>
-      </> : <section className="sr-panel"><h2>{t.records}</h2>{!rows.length && <p className="sr-empty">{t.noRequests}</p>}<div className="sr-request-list">{rows.map(row => <button key={row.id} onClick={() => selectRequest(row.id)} aria-pressed={current?.id === row.id}><span><strong>{row.displaySummary ?? row.summary}</strong><small>{row.direction === "visitor_to_owner" ? t.visitorToOwner : t.ownerToVisitor}</small></span><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></button>)}</div>
+      )}</section>}
+      <section className="sr-main" role={role === "visitor" ? "tabpanel" : undefined}
+        id={role === "visitor" ? `${viewId}-applications-panel` : undefined}
+        aria-labelledby={role === "visitor" ? `${viewId}-applications-tab` : undefined}
+        hidden={tab !== "applications"} tabIndex={role === "visitor" ? 0 : undefined}>
+      {!login && loaded && tab === "applications" && <section className="sr-panel"><h2>{t.records}</h2>{!rows.length && <p className="sr-empty">{t.noRequests}</p>}<div className="sr-request-list">{rows.map(row => <button key={row.id} onClick={() => selectRequest(row.id)} aria-pressed={current?.id === row.id}><span><strong>{row.displaySummary ?? row.summary}</strong><small>{row.direction === "visitor_to_owner" ? t.visitorToOwner : t.ownerToVisitor}</small></span><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></button>)}</div>
         {snapshot.requests.nextCursor && <button disabled={busy} onClick={() => void loadMore()}>{t.loadMore}</button>}
-        {role === "visitor" && preparations.length > 0 && <button onClick={() => setTab("conversation")}>{t.returnToDraft}</button>}
+        {role === "visitor" && preparations.length > 0 && <button onClick={() => switchView("conversation")}>{t.returnToDraft}</button>}
         {current && <RequestDetail key={current.id} row={current} canAct={canReceive(current)} role={role} busy={busy} perform={perform} rows={rows} select={selectRequest} locale={locale} preparations={role === "owner" ? preparations.filter(p => p.parentId === current.id) : []} />}
       </section>}
     </section><aside className="sr-aside"><section className="sr-panel"><h2>{t.stages}</h2><ol className="sr-steps"><li>{t.detailsStep}</li><li>{t.reviewStep}</li><li>{t.ownerStep}</li><li>{t.followUpStep}</li><li>{t.resultStep}</li></ol><p className="sr-muted">{t.chainHint}</p></section>
-      {role === "visitor" && snapshot.catalog && <ApplicationForm locale={locale} catalog={snapshot.catalog.items} busy={busy} perform={perform} />}
-    </aside></div>}
+      {!login && loaded && role === "visitor" && snapshot.catalog && <ApplicationForm locale={locale} catalog={snapshot.catalog.items} busy={busy} perform={perform} />}
+    </aside></div>
   </main>;
 }
 

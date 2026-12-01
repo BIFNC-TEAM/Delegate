@@ -44,6 +44,25 @@ describe.skipIf(!enabled)("c008 current policy and clarification recovery", () =
     expect(await prisma.serviceRequestBatch.count({ where: { conversationId } })).toBe(1);
     expect(await prisma.serviceRequest.count({ where: { conversationId } })).toBe(1);
   });
+  it("does not overwrite a clarified draft when the bound answer is processed twice", async () => {
+    const { f, row, answer } = await clarification();
+    const binding = { id: row.id, revision: row.revision };
+    const results = await Promise.allSettled(["商品a八折", "商品a九折"].map(content =>
+      prepareInitialRequestTool(f.context, answer.messageId, {
+        overflow: false, items: [{ ...f.item, content }],
+      }, binding)));
+    const [applied] = results.filter(result => result.status === "fulfilled");
+    const [rejected] = results.filter(result => result.status === "rejected");
+
+    expect(applied?.value.revision).toBe(row.revision + 1);
+    expect(rejected?.reason).toMatchObject({ code: "revision_conflict" });
+    const saved = await prisma.serviceRequestPreparation.findUniqueOrThrow({ where: { id: row.id } });
+    expect(saved).toMatchObject({ status: "draft", revision: row.revision + 1, payload: applied?.value.payload });
+    expect(await prisma.message.count({ where: {
+      conversationId: row.conversationId,
+      content: { path: ["serviceRequest", "type"], equals: "draft" },
+    } })).toBe(1);
+  });
 
   it.each(["WAITING_USER", "NEEDS_HUMAN", "HUMAN_ACTIVE"] as const)("uses current policy for a direct form during %s without needing prior chat", async state => {
     const f = await c008Fixture();

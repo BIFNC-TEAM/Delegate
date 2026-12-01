@@ -15,6 +15,50 @@ afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 const options = async () => [{ id: "a", label: "商品a" }];
 const summarize = async () => ({ content: "Q: 商品a八折\n\nA: 哪个商品？\n\nQ: 商品a八折", summary: "商品a八折", ruleIds: ["discount"] });
 describe.skipIf(!enabled)("c008 reviewed boundaries", () => {
+  it("checks parent scope in the database on draft insertion and rebinding", async () => {
+    const local = await c008Fixture();
+    const foreign = await c008Fixture();
+    const submit = async (f: Awaited<ReturnType<typeof c008Fixture>>) => (await submitServiceRequestForm(f.context, {
+      key: randomUUID(), payload: { items: [{ ...f.item, options: [] }] },
+    })).results[0]!.request;
+    const localParent = await submit(local);
+    const foreignParent = await submit(foreign);
+    const draft = await previewRequestSuccessor(local.ownerActor, {
+      parentId: localParent.id, text: "哪个商品？", key: randomUUID(),
+    }, summarize, options);
+    const { id, reply: _reply, result: _result, ...fields } = draft;
+    const error = "Preparation parent must belong to the same conversation";
+    await expect(prisma.serviceRequestPreparation.create({ data: {
+      ...fields, payload: draft.payload as Prisma.InputJsonObject, parentId: foreignParent.id, idempotencyKey: randomUUID(),
+    } })).rejects.toThrow(error);
+    await expect(prisma.serviceRequestPreparation.update({ where: { id }, data: { parentId: foreignParent.id } })).rejects.toThrow(error);
+    await expect(prisma.serviceRequestPreparation.update({ where: { id }, data: { conversationId: foreignParent.conversationId } })).rejects.toThrow(error);
+    expect(await prisma.serviceRequestPreparation.findUniqueOrThrow({ where: { id } })).toEqual(draft);
+    expect(await confirmRequestSuccessor(local.ownerActor, { id, revision: draft.revision })).toMatchObject({ parentId: localParent.id });
+  });
+
+  it("rejects returning published and canceled preparations to active states", async () => {
+    const f = await c008Fixture();
+    const parent = (await submitServiceRequestForm(f.context, {
+      key: randomUUID(), payload: { items: [{ ...f.item, options: [] }] },
+    })).results[0]!.request;
+    const draft = await previewRequestSuccessor(f.ownerActor, {
+      parentId: parent.id, text: "哪个商品？", key: randomUUID(),
+    }, summarize, options);
+    const confirmation = { id: draft.id, revision: draft.revision };
+    const published = await confirmRequestSuccessor(f.ownerActor, confirmation);
+    const initial = await prepareInitialRequestTool(f.context, f.source.id, { overflow: false, items: [f.item] });
+    const canceled = await editPreparation(f.context.actor, { id: initial.id, revision: initial.revision, cancel: true });
+    for (const [id, status] of [[draft.id, "published"], [canceled.id, "canceled"]] as const) {
+      for (const active of ["draft", "clarifying"]) {
+        await expect(prisma.serviceRequestPreparation.update({ where: { id }, data: { status: active } }))
+          .rejects.toThrow("Terminal preparation cannot return to an active state");
+      }
+      expect(await prisma.serviceRequestPreparation.findUniqueOrThrow({ where: { id } })).toMatchObject({ status });
+    }
+    expect(await confirmRequestSuccessor(f.ownerActor, confirmation)).toEqual(JSON.parse(JSON.stringify(published)));
+  });
+
   it("normalizes new form options while preserving old submission replay and actions", async () => {
     const f = await c008Fixture();
     const key = randomUUID();

@@ -1,0 +1,304 @@
+{
+  "date": "2026-12-01",
+  "scope": "r006 and r007 additions on c008; local code content identified by SHA-256",
+  "baseline": "2f3e0faecc43d20446e0ab9aef30ad89d4f01e8c",
+  "source_hashes": {
+    "docs/agent-v2.md": "a62585812431b56ffacc89d571b636d233a10c8948f913192680035139866c8c",
+    "packages/web-data/src/agent-context-authorization.ts": "4969d0555b4f7cff346b9b369791cf3cec82ce0eab75b7d41b3ad0e4493d1c1e",
+    "packages/web-data/tests/postgres-agent-context-authorization.integration.test.ts": "766c43e20e3dd9d9eeca1e64411b17c211e46375de51ae3f570dd201045774f6",
+    "packages/web-data/tests/postgres-citation-history.integration.test.ts": "3249d2d9f813a915e4161e71d003725c4fee9dd7194cc56fc4a95cfe9db28fd3",
+    "packages/web-data/tests/postgres-citation-persistence.integration.test.ts": "7e52ef3af8b6d9fdf515f5855adfcd0f96b54e90e21a63e84b2c00ec8304f033",
+    "packages/web-ui/src/service-request-workbench.tsx": "15e69c3bb8f0ca005bb0d8171c1d9539df5bde15ac086928e36148a870c74387",
+    "apps/web/tests/dashboard-auth-routes.test.ts": "961ad904909464e711947cc1c481b87109e0ac3938ee3fbf291437b8d0adee26",
+    "apps/web/tests/request-workflow-route.test.ts": "297ca674c2058c8314c757e06c37b6ca30abc885ca8024d83094ec8588544932",
+    "packages/web-data/tests/postgres-service-requests.integration.test.ts": "3004179683b818973a36f82f83881ae9f7d3c659cae20daff5a79e62a051920d",
+    "packages/web-data/tests/postgres-openviking-operations.integration.test.ts": "307598a4b8e66a645db2af11dfb39184ed7609f40d4ebe14a73d38ca99fd1f5d",
+    "packages/web-data/tests/postgres-runtime-release-pin.integration.test.ts": "5b5fc51d3b08b127e16d6bf4edcd2bf79c28c9a66a52248f6d633d25a3392554"
+  },
+  "environment": {
+    "node": "26.13.0",
+    "pnpm": "10.23.0",
+    "platform": "macOS arm64",
+    "postgres": "16-alpine",
+    "logto": "1.41.0",
+    "ci_node": "22",
+    "dependency_install": "Reused existing dependencies; no fresh frozen-lockfile install or new build script approval."
+  },
+  "focused": {
+    "terminology_passed": true,
+    "render": {
+      "passed": 10,
+      "failed": 0,
+      "skipped": 0
+    },
+    "dashboard": {
+      "passed": 19,
+      "failed": 0,
+      "skipped": 0
+    },
+    "database_files": [
+      {
+        "file": "packages/web-data/tests/postgres-openviking-operations.integration.test.ts",
+        "id": "postgres-openviking-operations",
+        "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-openviking-operations.integration.test.ts",
+        "database": "delegate_test",
+        "start": "2026-12-01T04:58:15.864Z",
+        "end": "2026-12-01T04:58:17.097Z",
+        "exitCode": 0,
+        "counts": {
+          "passed": 3,
+          "failed": 0,
+          "skipped": 0
+        }
+      },
+      {
+        "file": "packages/web-data/tests/postgres-runtime-release-pin.integration.test.ts",
+        "id": "postgres-runtime-release-pin",
+        "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-runtime-release-pin.integration.test.ts",
+        "database": "delegate_test",
+        "start": "2026-12-01T04:58:17.330Z",
+        "end": "2026-12-01T04:58:18.023Z",
+        "exitCode": 0,
+        "counts": {
+          "passed": 1,
+          "failed": 0,
+          "skipped": 0
+        }
+      },
+      {
+        "file": "packages/web-data/tests/postgres-service-requests.integration.test.ts",
+        "id": "postgres-service-requests",
+        "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-service-requests.integration.test.ts",
+        "database": "delegate_test",
+        "start": "2026-12-01T04:58:18.224Z",
+        "end": "2026-12-01T04:58:20.327Z",
+        "exitCode": 0,
+        "counts": {
+          "passed": 25,
+          "failed": 0,
+          "skipped": 0
+        }
+      }
+    ]
+  },
+  "primary_gates": [
+    {
+      "id": "prisma-generate",
+      "command": "pnpm db:generate",
+      "start": "2026-12-01T05:00:03.077Z",
+      "end": "2026-12-01T05:00:05.020Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "prisma-validate",
+      "command": "pnpm db:validate",
+      "start": "2026-12-01T05:00:05.020Z",
+      "end": "2026-12-01T05:00:05.745Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "seed-typecheck",
+      "command": "pnpm typecheck:seed",
+      "start": "2026-12-01T05:00:05.746Z",
+      "end": "2026-12-01T05:00:07.656Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-config",
+      "command": "pnpm test:logto:config",
+      "start": "2026-12-01T05:00:07.657Z",
+      "end": "2026-12-01T05:00:08.217Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-compose",
+      "command": "bash -c pnpm logto:local:config > /dev/null",
+      "start": "2026-12-01T05:00:08.217Z",
+      "end": "2026-12-01T05:00:08.483Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-phone",
+      "command": "pnpm test:logto:phone",
+      "start": "2026-12-01T05:00:08.483Z",
+      "end": "2026-12-01T05:00:08.985Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-phone-runtime",
+      "command": "pnpm test:logto:phone:runtime",
+      "start": "2026-12-01T05:00:08.986Z",
+      "end": "2026-12-01T05:00:10.374Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-wechat",
+      "command": "pnpm test:logto:wechat",
+      "start": "2026-12-01T05:00:10.375Z",
+      "end": "2026-12-01T05:00:10.953Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-wechat-runtime",
+      "command": "pnpm test:logto:wechat:runtime",
+      "start": "2026-12-01T05:00:10.953Z",
+      "end": "2026-12-01T05:00:11.930Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-unified",
+      "command": "pnpm test:logto:unified",
+      "start": "2026-12-01T05:00:11.930Z",
+      "end": "2026-12-01T05:00:12.507Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-ses-runtime",
+      "command": "pnpm test:logto:ses:runtime",
+      "start": "2026-12-01T05:00:12.507Z",
+      "end": "2026-12-01T05:00:13.447Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-identity-contracts",
+      "command": "pnpm test:logto:identity-contracts",
+      "start": "2026-12-01T05:00:13.448Z",
+      "end": "2026-12-01T05:00:14.612Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "terminology",
+      "command": "pnpm test:terminology",
+      "start": "2026-12-01T05:00:14.612Z",
+      "end": "2026-12-01T05:00:15.303Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "workspace-typecheck",
+      "command": "pnpm exec turbo run typecheck --concurrency=1 --force",
+      "start": "2026-12-01T05:00:15.303Z",
+      "end": "2026-12-01T05:02:15.227Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "workspace-tests",
+      "command": "pnpm exec turbo run test --concurrency=1 --force --continue=always",
+      "start": "2026-12-01T05:02:15.227Z",
+      "end": "2026-12-01T05:03:13.802Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "wechat-callback-proxy",
+      "command": "pnpm test:wechat-callback-proxy",
+      "start": "2026-12-01T05:03:13.802Z",
+      "end": "2026-12-01T05:03:14.229Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "wechat-public-key-probe-cli",
+      "command": "pnpm test:wechat-public-key-probe-cli",
+      "start": "2026-12-01T05:03:14.229Z",
+      "end": "2026-12-01T05:03:15.548Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "wallet-reconcile-cli",
+      "command": "pnpm test:wallet-reconcile-cli",
+      "start": "2026-12-01T05:03:15.548Z",
+      "end": "2026-12-01T05:03:16.863Z",
+      "exitCode": 0,
+      "signal": null
+    }
+  ],
+  "ci_database_gates": [
+    {
+      "id": "owner-settings-pg16",
+      "command": "pnpm test:postgres:owner-settings",
+      "start": "2026-12-01T05:00:01.951Z",
+      "end": "2026-12-01T05:00:11.030Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-issuer-safe-pg16",
+      "command": "pnpm test:postgres:logto-issuer-safe",
+      "start": "2026-12-01T05:00:11.031Z",
+      "end": "2026-12-01T05:00:16.208Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "account-appsession-shadow-pg16",
+      "command": "pnpm test:postgres:account-appsession-shadow",
+      "start": "2026-12-01T05:00:16.208Z",
+      "end": "2026-12-01T05:00:23.536Z",
+      "exitCode": 0,
+      "signal": null
+    }
+  ],
+  "typecheck": {
+    "passed": 21,
+    "total": 21,
+    "cached": 0
+  },
+  "workspace_turbo": {
+    "passed": 30,
+    "total": 30,
+    "cached": 0
+  },
+  "build": {
+    "exitCode": 0,
+    "signal": null,
+    "passed": 4,
+    "total": 4,
+    "cached": 0,
+    "source_files": 2266,
+    "original_next_configs": true,
+    "new_untracked_route_test_included": true,
+    "source_changes_after_snapshot": []
+  },
+  "deduplicated_counts": {
+    "passed": 4441,
+    "failed": 0,
+    "skipped_by_user": 32,
+    "total": 4473
+  },
+  "deferred": {
+    "memory_files": [
+      "postgres-memory-namespace-lock.integration.test.ts",
+      "postgres-memory-extraction.integration.test.ts",
+      "postgres-memory-governance.integration.test.ts",
+      "postgres-memory-projection-execution.integration.test.ts",
+      "postgres-memory-settings-concurrency.integration.test.ts"
+    ],
+    "memory_cases": 31,
+    "cloud_probe_cases": 1,
+    "authorization": "User excluded namespace-lock, accepted Q5 and deferred Q6; real cloud probe deferred earlier. Files, implementation, constraints and historical failures retained."
+  },
+  "q7_boundary": "Route-function tests mock auth and data services; actor and transfer tests use real isolated PostgreSQL. No real IdP or end-to-end HTTP authorization claim.",
+  "q8": "Only resource count 6->5 and removal of pricing/index.md expectation; production sync code and all subsequent assertions unchanged; all 3 database tests passed.",
+  "q9": "Own owner/representative and explicit PUBLISHED version, no row cleanup of immutable fixture; local *_test database required; owning disposable container removed after tests.",
+  "r006_focused_counts": {
+    "passed": 68,
+    "failed": 0,
+    "skipped": 0
+  },
+  "captured_before_push": true
+}

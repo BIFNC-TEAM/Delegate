@@ -8,7 +8,7 @@ import { completeInlineGenerationRun, publishRepresentativeVersion } from "../sr
 import { setServiceBoundaryDraft, readPublishedServiceBoundaries, readPendingServiceRequestFollowUps, resolvePendingServiceRequestFollowUpQuote } from "../src/service-requests";
 import { flushServiceRequestNotification } from "../src/service-request-notifications";
 import { prisma } from "../src/prisma";
-import { createServiceRequestBatch, createServiceRequest, createServiceRequestSuccessor, resolveServiceRequest, getServiceRequestChain, listServiceRequests, type ServiceRequestActor } from "../src/service-requests";
+import { createServiceRequestBatch, createServiceRequest, createServiceRequestSuccessor, resolveServiceRequest, getServiceRequestChain, listServiceRequests, getServiceRequestOwnerActor, getServiceRequest, type ServiceRequestActor } from "../src/service-requests";
 const url = new URL(process.env.DATABASE_URL ?? "postgresql://invalid/none");
 const enabled = process.env.DELEGATE_SERVICE_REQUEST_E2E === "1" && ["127.0.0.1", "localhost"].includes(url.hostname) && url.pathname.endsWith("_test");
 async function fixture(actions: Record<string, string> = {}) {
@@ -179,6 +179,23 @@ describe.skipIf(!enabled)("PostgreSQL service requests", () => {
     expect(follow.ownerId).toBe(row.ownerId);
     await expect(createServiceRequestSuccessor({ ...args, content: "改问题" })).rejects.toThrow("idempotency_conflict");
     expect((await listServiceRequests({ ...f.ownerActor, representativeId: "" }, { box: "sent" })).items.some(item => item.id === follow.id)).toBe(true);
+  });
+  it("resolves owner actors without granting transferred or unrelated owners the original application", async () => {
+    const f = await fixture();
+    const row = await createServiceRequest(f.input);
+    const representative = await prisma.representative.findUniqueOrThrow({ where: { id: row.representativeId } });
+    const nextOwner = await prisma.owner.create({ data: { displayName: "Synthetic next owner" } });
+    const unrelated = await prisma.owner.create({ data: { displayName: "Synthetic unrelated owner" } });
+    await prisma.representative.update({ where: { id: representative.id }, data: { ownerId: nextOwner.id } });
+
+    const originalActor = await getServiceRequestOwnerActor(representative.slug, row.ownerId);
+    expect((await getServiceRequest(originalActor, row.id)).id).toBe(row.id);
+    expect((await listServiceRequests(originalActor, { box: "all" })).items.map(item => item.id)).toContain(row.id);
+
+    const currentActor = await getServiceRequestOwnerActor(representative.slug, nextOwner.id);
+    expect((await listServiceRequests(currentActor, { box: "all" })).items).toEqual([]);
+    await expect(getServiceRequest(currentActor, row.id)).rejects.toMatchObject({ code: "not_found", status: 404 });
+    await expect(getServiceRequestOwnerActor(representative.slug, unrelated.id)).rejects.toMatchObject({ code: "forbidden", status: 403 });
   });
   it("rejects overflow without writes and binds a message to one complete batch manifest", async () => {
     const f = await fixture();

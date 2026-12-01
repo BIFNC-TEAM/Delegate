@@ -157,13 +157,13 @@ export function ServiceRequestConversation({ messages, preparations, rows, busy,
             const request = rows.find(r => r.id === interaction?.requestId);
             const visitor = message.senderType === "audience" || message.role === "user";
             return <article key={message.id} data-message-id={message.id} className={`sr-message ${visitor ? "sr-visitor-message" : ""} ${editable || request ? "sr-interaction-message" : ""}`}>
-              <strong className="sr-message-author">{visitor ? "你" : request?.direction === "owner_to_visitor" && interaction?.type === "request" ? "Owner · 补充问题" : message.senderType === "operator" ? "人工接待者" : message.senderType === "system" ? "系统" : "数字代表"}</strong>
+              <strong className="sr-message-author">{visitor ? "你" : request?.direction === "owner_to_visitor" && interaction?.type === "request" ? "Owner · 补充问题" : message.senderType === "operator" ? "人工接待者" : message.senderType === "system" ? "系统" : "代表"}</strong>
               {editable ? <PreparationEditor key={`${preparation.id}:${preparation.revision}:${preparation.visitorName}:${preparation.ownerName}`} preparation={preparation} busy={busy} perform={perform} embedded />
                 : request && interaction?.type === "request" ? <RequestDetail row={request} canAct={request.status === "pending" && request.direction === "owner_to_visitor" && !active.some(p => p.parentId === request.id)} role="visitor" busy={busy} perform={perform} rows={rows} select={select} embedded />
                 : <><p>{message.text}</p>{preparation && ["draft", "clarification"].includes(interaction?.type ?? "") && <span className="sr-status">{statusLabels[preparation.status] ?? "已更新"}{["draft", "clarifying"].includes(preparation.status) ? " · 请在后续消息继续" : ""}</span>}{request && <><span className={`sr-status sr-${request.status}`}>{statusLabels[request.status] ?? request.status}</span><button onClick={() => select(request.id)}>查看申请链</button></>}</>}
             </article>;
           })}
-          {active.filter(p => !preparationAnchors.has(p.id)).map(p => <article className="sr-message sr-interaction-message" key={p.id}><strong className="sr-message-author">数字代表 · 待继续的申请</strong><PreparationEditor key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={perform} embedded /></article>)}
+          {active.filter(p => !preparationAnchors.has(p.id)).map(p => <article className="sr-message sr-interaction-message" key={p.id}><strong className="sr-message-author">代表 · 待继续的申请</strong><PreparationEditor key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={perform} embedded /></article>)}
   </>;
 }
 

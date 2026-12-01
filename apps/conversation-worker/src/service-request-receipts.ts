@@ -9,7 +9,7 @@ export function createServiceRequestReceiptGuard() {
     const record = value as Record<string, unknown>;
     if (typeof record.id === "string" && ["initial", "follow_up", "answer"].includes(String(record.mode)) && ["draft", "clarifying"].includes(String(record.status)) && record.payload) prepared = true;
     if (typeof record.id === "string" && record.direction === "visitor_to_owner") {
-      if (["pending", "accepted", "rejected", "disabled"].includes(String(record.status))) submitted = true;
+      if (["pending", "accepted", "rejected", "completed", "disabled"].includes(String(record.status))) submitted = true;
       if (record.status === "accepted") approved = true;
     }
     // Chain nodes intentionally omit status/direction, but carry saved receiver actions.

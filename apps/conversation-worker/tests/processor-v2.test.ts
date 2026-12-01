@@ -27,6 +27,7 @@ beforeEach(() => {
   mocks.servicePrepare.mockResolvedValue({ status: "draft" });
   mocks.servicePublish.mockResolvedValue({ results: [] });
   mocks.serviceRules.mockResolvedValue(null);
+  mocks.serviceQuery.mockResolvedValue(undefined);
   mocks.pendingFollowUps.mockResolvedValue({items:[],hasMore:false});
   vi.clearAllMocks(); mocks.adapters.mockReturnValue({}); mocks.prior.mockResolvedValue(null); mocks.authorizeUsage.mockResolvedValue(false);
   mocks.authority.mockResolvedValue({ compute: { enabled: true, capabilityModes: { exec: "ask", write: "ask", browser: "allow", mcp: "allow" } }, knowledgeResources: [] });
@@ -332,6 +333,24 @@ it("offers one deterministic receipt correction for a submission claim without a
   expect(feedback("已收到你的回答，并提交了商品a的申请")).toContain("No host receipt");
   expect(feedback("已更新申请为10件")).toContain("No host receipt");
   expect(feedback("你好，有什么可以帮助你？")).toBeUndefined();
+});
+
+it.each(["submission", "approval"])("uses compact completed query evidence for %s without conflating completion and approval", async claim => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.serviceQuery.mockResolvedValue({ items: [{ id: "formal", direction: "visitor_to_owner", status: "completed", reply: { action: "completed", selectedOptionLabel: "同意" } }] });
+  const text = claim === "submission" ? "已提交申请，Owner已完成答复。" : "申请已批准";
+  mocks.run.mockImplementationOnce(async (input: any) => {
+    const query = input.tools.find((tool: { name: string }) => tool.name === "query_service_requests");
+    await query.execute("read-completed", { id: "formal" }, new AbortController().signal, {});
+    expect(input.finalFeedback("已提交申请")).toBeUndefined();
+    expect(input.finalFeedback("申请已批准")).toContain("No host receipt");
+    return { runtime: "delegate-agent-v2", traceId: "trace", status: "completed", text, sources: [], artifacts: [], sourceBindings: {},
+      events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 1, totalDurationMs: 5, usage, taskUsage: usage };
+  });
+  await processV2ConversationTurn(makeHost() as any);
+  expect(mocks.serviceQuery).toHaveBeenCalledTimes(1);
+  expect(mocks.complete.mock.calls[0]![0].replyText).toBe(claim === "submission"
+    ? text : "本次尚未取得能够确认该申请状态的业务回执，请查询申请状态后再确认。");
 });
 
 it("never exposes a publish tool for model-forged confirmation arguments", async () => {

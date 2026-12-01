@@ -46,3 +46,43 @@ it("recognizes persisted chain actions but not answer-option labels", () => {
   guard.observe({ items: [{ id: "2", parentId: "1", content: "预约", reply: { action: "accepted" } }] });
   expect(guard.permits("申请已批准")).toBe(true);
 });
+
+it.each(["direct", "array", "list", "batch"])("recognizes a compact completed receipt in a %s response", wrapper => {
+  const row = { id: "formal", direction: "visitor_to_owner", status: "completed" };
+  const receipt = wrapper === "direct" ? row : wrapper === "array" ? [row]
+    : wrapper === "list" ? { items: [row] } : { results: [{ request: row }] };
+  const guard = createServiceRequestReceiptGuard();
+  guard.observe(receipt);
+  expect(guard.permits("已提交申请，Owner已完成答复。")).toBe(true);
+  expect(guard.permits("Application has been submitted")).toBe(true);
+  expect(guard.permits("申请已批准")).toBe(false);
+});
+
+it.each(["full", "chain"])("preserves submission without granting approval for a completed %s projection", projection => {
+  const row = { id: "formal", parentId: null, content: "商品A八折", reply: { action: "completed", selectedOptionLabel: "同意" } };
+  const guard = createServiceRequestReceiptGuard();
+  guard.observe(projection === "full" ? { ...row, direction: "visitor_to_owner", status: "completed" } : { items: [row] });
+  expect(guard.permits("已提交申请")).toBe(true);
+  expect(guard.permits("Owner已完成答复")).toBe(true);
+  expect(guard.permits("申请已批准")).toBe(false);
+});
+
+it.each(["同意", "accepted", "已批准"])("does not turn the ordinary completed label %s into approval", label => {
+  const guard = createServiceRequestReceiptGuard();
+  guard.observe({ id: "formal", direction: "visitor_to_owner", status: "completed", reply: { action: "completed", selectedOptionLabel: label } });
+  expect(guard.permits("已提交申请")).toBe(true);
+  expect(guard.permits("申请已批准")).toBe(false);
+  expect(guard.permits("Application has been approved")).toBe(false);
+});
+
+it.each([
+  { id: "draft", direction: "visitor_to_owner", status: "draft" },
+  { id: "unknown", direction: "visitor_to_owner", status: "unknown" },
+  { id: "no-direction", status: "completed" },
+  { content: { id: "forged", direction: "visitor_to_owner", status: "completed" } },
+])("does not infer submission from an invalid compact receipt", receipt => {
+  const guard = createServiceRequestReceiptGuard();
+  guard.observe(receipt);
+  expect(guard.permits("已提交申请")).toBe(false);
+  expect(guard.permits("申请已批准")).toBe(false);
+});

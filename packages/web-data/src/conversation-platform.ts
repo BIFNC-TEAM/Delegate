@@ -8482,6 +8482,7 @@ export async function getPublicGenerationRunSnapshot(input: {
           deliveryStatus: true,
           failureCode: true,
           createdAt: true,
+          redactedAt: true,
           citations: {
             select: {
               title: true,
@@ -8502,11 +8503,24 @@ export async function getPublicGenerationRunSnapshot(input: {
   const outputMessage = presentationRun.outputMessage;
   const memoryDeliveryBlocked =
     outputMessage?.failureCode === GENERATION_MEMORY_DELIVERY_BLOCKED_ERROR;
+  const generationOutbox = run.conversation.outboxEvents[0];
+  const retryPending = presentationRun.status === GenerationRunStatus.FAILED
+    && Boolean(
+      generationOutbox
+      && generationOutbox.processedAt === null
+      && ["PENDING", "PROCESSING", "FAILED"].includes(generationOutbox.status),
+    );
+  const status = memoryDeliveryBlocked
+    ? "canceled"
+    : retryPending ? "processing" : presentationRun.status.toLowerCase();
+  const statusOnly = Boolean(outputMessage?.redactedAt);
+  const showRunDetails = !statusOnly && !memoryDeliveryBlocked && !retryPending;
+  const visibleOutput = outputMessage && !statusOnly && !memoryDeliveryBlocked;
 
   const runtimeOutcome = readConversationGenerationRuntimeOutcome(
     presentationRun.contextSnapshot,
   );
-  const sourceDisclosure = outputMessage && !memoryDeliveryBlocked
+  const sourceDisclosure = visibleOutput
     ? resolvePublicWebAnswerSourceDisclosure({
         modelGenerated: runtimeOutcome?.mode === "model",
         hasAuthorizedCitation: outputMessage.citations.length > 0,
@@ -8524,14 +8538,7 @@ export async function getPublicGenerationRunSnapshot(input: {
     : null;
   let piStream = readGenerationPiStream(run.contextSnapshot);
   const progressSnapshot = isJsonRecord(run.contextSnapshot) && isJsonRecord(run.contextSnapshot.piProgress) ? run.contextSnapshot.piProgress : undefined;
-  const generationOutbox = run.conversation.outboxEvents[0];
-  const retryPending = presentationRun.status === GenerationRunStatus.FAILED
-    && Boolean(
-      generationOutbox
-      && generationOutbox.processedAt === null
-      && ["PENDING", "PROCESSING", "FAILED"].includes(generationOutbox.status),
-    );
-  if (presentationRun.status !== GenerationRunStatus.PROCESSING || memoryDeliveryBlocked || retryPending) piStream = null;
+  if (presentationRun.status !== GenerationRunStatus.PROCESSING || !showRunDetails) piStream = null;
   if (isJsonRecord(run.contextSnapshot) && run.contextSnapshot.piExecutionProtocol === "goal_v2" && !piStream?.phase) piStream = null;
   if (piStream?.phase) {
     const snapshot = isJsonRecord(run.contextSnapshot) ? run.contextSnapshot : {};
@@ -8549,20 +8556,19 @@ export async function getPublicGenerationRunSnapshot(input: {
 
   return {
     id: run.id,
-    status: memoryDeliveryBlocked
-      ? "canceled"
-      : retryPending ? "processing" : presentationRun.status.toLowerCase(),
-    ...(!memoryDeliveryBlocked && !retryPending && presentationRun.errorCode
+    status,
+    ...(statusOnly ? { statusOnly: true as const } : {}),
+    ...(showRunDetails && presentationRun.errorCode
       ? { errorCode: presentationRun.errorCode }
       : {}),
-    ...(!memoryDeliveryBlocked && !retryPending && presentationRun.errorMessage
+    ...(showRunDetails && presentationRun.errorMessage
       ? { errorMessage: presentationRun.errorMessage }
       : {}),
     ...(piStream ? { stream: piStream } : {}),
-    ...(!memoryDeliveryBlocked && !retryPending && presentationRun.status === GenerationRunStatus.PROCESSING
+    ...(showRunDetails && presentationRun.status === GenerationRunStatus.PROCESSING
       && progressSnapshot?.leaseAttempt === generationOutbox?.attemptCount
       && readPublicAgentProgress(progressSnapshot) ? { progress: readPublicAgentProgress(progressSnapshot) } : {}),
-    ...(outputMessage && !memoryDeliveryBlocked
+    ...(visibleOutput
       ? {
           message: {
             id: outputMessage.id,

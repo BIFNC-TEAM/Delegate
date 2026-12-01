@@ -7,13 +7,34 @@ import { c008Fixture } from "./c008-postgres-fixture";
 import { readWebServiceRequestContext, prepareWebServiceRequestContext, prepareInitialRequestTool, editPreparation, confirmInitialPreparation, publishConfirmedInitial, requestServiceHandoffs, beginRequestIntake, submitServiceRequestForm, previewRequestSuccessor, confirmRequestSuccessor, listPreparations } from "../src/service-request-preparations";
 import { normalizeRequestOptions } from "../src/conversation-service-request-contract";
 import { queryWorkflowRequests, executeConversationRequestOperation } from "../src/conversation-service-request-api";
-import { acceptInboundConversationMessage } from "../src/conversation-platform";
+import { acceptInboundConversationMessage, getPublicConversationHistory, getPublicGenerationRunSnapshot, redactConversationMessage } from "../src/conversation-platform";
 const target = new URL(process.env.DATABASE_URL ?? "postgresql://invalid/none");
 const enabled = process.env.DELEGATE_SERVICE_REQUEST_E2E === "1" && ["localhost", "127.0.0.1"].includes(target.hostname) && target.pathname.endsWith("_test");
 afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 const options = async () => [{ id: "a", label: "商品a" }];
 const summarize = async () => ({ content: "Q: 商品a八折\n\nA: 哪个商品？\n\nQ: 商品a八折", summary: "商品a八折", ruleIds: ["discount"] });
 describe.skipIf(!enabled)("c008 reviewed boundaries", () => {
+  it("returns only task status after its application reply was hidden from public history", async () => {
+    const f = await c008Fixture();
+    const accepted = await beginRequestIntake(f.context, { key: randomUUID(), text: f.item.content });
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: accepted.runId! } });
+    const question = "Synthetic private application details";
+    const interaction = { version: 1, type: "clarification", question };
+    const message = await prisma.message.create({ data: {
+      conversationId: run.conversationId, episodeId: run.episodeId,
+      senderType: "REPRESENTATIVE", deliveryStatus: "SENT", text: question, content: { serviceRequest: interaction },
+    } });
+    await prisma.generationRun.update({ where: { id: run.id }, data: { status: "COMPLETED", outputMessageId: message.id } });
+    const principal = { representativeSlug: f.rep.slug, audienceIdentityId: f.audience.id, audienceId: f.audienceId };
+    const read = { ...principal, runId: run.id };
+
+    expect(await getPublicGenerationRunSnapshot(read)).toMatchObject({ status: "completed", message: { text: question, serviceRequest: interaction } });
+    await redactConversationMessage({ representativeSlug: f.rep.slug, conversationId: run.conversationId, messageId: message.id });
+    expect((await getPublicConversationHistory(principal)).messages.some(item => item.id === message.id)).toBe(false);
+    expect(await prisma.message.findUniqueOrThrow({ where: { id: message.id } })).toMatchObject({ content: { serviceRequest: interaction } });
+    expect(await getPublicGenerationRunSnapshot({ ...read, allowDraftPreview: true })).toEqual({ id: run.id, status: "completed", statusOnly: true });
+  });
+
   it("projects authorized visitor names on list and detail, with verified-account and empty-name fallbacks", async () => {
     const f = await c008Fixture();
     await prisma.contact.update({ where: { id: f.context.actor.contactId }, data: { displayName: "一二三四五六七八九" } });

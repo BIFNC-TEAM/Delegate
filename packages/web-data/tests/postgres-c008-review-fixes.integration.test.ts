@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { afterAll, describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
 import { getServiceRequest, listServiceRequests } from "../src/service-requests";
@@ -14,6 +15,34 @@ afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 const options = async () => [{ id: "a", label: "商品a" }];
 const summarize = async () => ({ content: "Q: 商品a八折\n\nA: 哪个商品？\n\nQ: 商品a八折", summary: "商品a八折", ruleIds: ["discount"] });
 describe.skipIf(!enabled)("c008 reviewed boundaries", () => {
+  it.each(["new", "saved before the repair"] as const)("inherits the parent category for a draft %s", async mode => {
+    const f = await c008Fixture();
+    const first = (await submitServiceRequestForm(f.context, { key: randomUUID(), payload: { items: [{ ...f.item, options: normalizeRequestOptions([]) }] } })).results[0]!.request;
+    const ownerDraft = await previewRequestSuccessor(f.ownerActor, { parentId: first.id, key: randomUUID(), text: "哪个商品？" }, summarize, options);
+    const question = await confirmRequestSuccessor(f.ownerActor, { id: ownerDraft.id, revision: ownerDraft.revision }) as { id: string };
+    const input = { parentId: question.id, key: randomUUID(), selectedOptionId: "a", text: "周五到店" };
+    const content = "Q: 商品a八折\n\nA: 哪个商品？\n\nQ: 申请商品a八折，周五到店。";
+    const extraCategories = ["appointment", "discount", "scope"];
+    const draft = await previewRequestSuccessor(f.context.actor, input, async () => ({ content, summary: "商品a八折", ruleIds: extraCategories }), options);
+    if (mode === "new") {
+      expect(draft.payload).toMatchObject({ items: [{ content, ruleIds: ["discount"] }] });
+    } else {
+      const item = (draft.payload as { items: Prisma.InputJsonObject[] }).items[0]!;
+      await prisma.serviceRequestPreparation.update({ where: { id: draft.id }, data: { payload: { items: [{ ...item, ruleIds: extraCategories }] } } });
+    }
+
+    const confirmation = { id: draft.id, revision: draft.revision };
+    const result = await confirmRequestSuccessor(f.context.actor, confirmation) as { id: string };
+    expect(await confirmRequestSuccessor(f.context.actor, confirmation)).toEqual(JSON.parse(JSON.stringify(result)));
+    expect(await prisma.serviceRequest.findUniqueOrThrow({ where: { id: result.id } })).toMatchObject({
+      content, kind: "discount", ruleIds: ["discount"],
+    });
+    const rejected = await executeConversationRequestOperation({ actor: f.ownerActor, summarize, generateOptions: options },
+      { operation: "select", id: result.id, selectedOptionId: "reject" });
+    expect(rejected).toMatchObject({ status: "rejected" });
+    expect(await prisma.serviceRequest.count({ where: { parentId: result.id } })).toBe(0);
+  });
+
   it("returns only task status after its application reply was hidden from public history", async () => {
     const f = await c008Fixture();
     const accepted = await beginRequestIntake(f.context, { key: randomUUID(), text: f.item.content });

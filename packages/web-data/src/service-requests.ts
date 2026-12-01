@@ -191,12 +191,14 @@ export async function createServiceRequestSuccessor(input: {
     const version = await tx.representativeVersion.findFirst({ where: { id: input.representativeVersionId, representativeId: parent.representativeId } });
     if (!version) throw new ServiceRequestError("invalid_version", 400);
     if (!input.content.trim() || input.content.length > 8000 || !input.summary.trim() || input.summary.length > 2000) throw new ServiceRequestError("invalid_request", 400);
+    const kind = input.mode === "replace" ? input.kind : parent.kind;
+    const ruleIds = input.mode === "replace" ? input.ruleIds : serviceRequestItemSchema.shape.ruleIds.parse(parent.ruleIds);
     if (input.mode !== "follow_up") {
       const conversation = await tx.conversation.findUniqueOrThrow({ where: { id: parent.conversationId } });
       const episode = conversation.activeEpisodeId ? await tx.conversationEpisode.findUnique({ where: { id: conversation.activeEpisodeId } }) : null;
       if (input.preserveChainVersion ? version.id !== parent.representativeVersionId : episode?.representativeVersionId !== version.id) throw new ServiceRequestError("version_conflict", 409);
       const rules = publishedServiceBoundariesSchema.safeParse((version.snapshot as { knowledge?: { serviceBoundaries?: unknown } }).knowledge?.serviceBoundaries);
-      if (!rules.success || input.ruleIds.some(id => !rules.data.boundaries.some(rule => rule.id === id)) || resolveServiceBoundaryAction(rules.data, input.ruleIds) !== "approve") throw new ServiceRequestError("request_not_permitted", 403);
+      if (!rules.success || ruleIds.some(id => !rules.data.boundaries.some(rule => rule.id === id)) || resolveServiceBoundaryAction(rules.data, ruleIds) !== "approve") throw new ServiceRequestError("request_not_permitted", 403);
     }
 
     const result = await tx.serviceRequest.updateMany({ where: { id: parent.id, status: "pending" }, data: {
@@ -208,7 +210,7 @@ export async function createServiceRequestSuccessor(input: {
       ownerId: parent.ownerId, representativeId: parent.representativeId, conversationId: parent.conversationId, contactId: parent.contactId,
       audienceIdentityId: parent.audienceIdentityId, representativeVersionId: input.representativeVersionId,
       direction: input.mode === "follow_up" ? "owner_to_visitor" : "visitor_to_owner", parentId: parent.id,
-      kind: input.kind, content: input.content, summary: input.summary, ruleIds: input.ruleIds,
+      kind, content: input.content, summary: input.summary, ruleIds,
       options: json(input.mode === "follow_up" ? normalizeRequestOptions(input.options, "continue") : input.options.length ? input.options : readRequestOptions([], "visitor_to_owner")), idempotencyKey: input.idempotencyKey, payloadHash,
     } });
     if (input.mode === "follow_up") await tx.serviceRequestNotification.create({ data: { requestId: successor.id, conversationId: parent.conversationId,

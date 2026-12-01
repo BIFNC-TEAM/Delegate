@@ -443,7 +443,7 @@ export async function publishConfirmedInitial(context: PreparationContext, prepa
   return transaction ? write(transaction) : runServiceRequestTransaction(write);
 }
 
-export type SummarizeRequest = (input: { chain: unknown; question: string; reply: unknown; rules: unknown }) => Promise<{ content: string; summary: string; ruleIds: string[] }>;
+export type SummarizeRequest = (input: { chain: unknown; question: string; reply: unknown }) => Promise<{ content: string; summary: string }>;
 export async function previewRequestSuccessor(actor: ServiceRequestActor, input: { parentId: string; text?: string | undefined; selectedOptionId?: string | undefined; key: string }, summarize: SummarizeRequest, generateOptions: (q: string) => Promise<Array<{ id: string; label: string }>>) {
   const parent = await getServiceRequest(actor, input.parentId);
   if (parent.status !== "pending") throw new ServiceRequestError("state_conflict", 409);
@@ -463,12 +463,10 @@ export async function previewRequestSuccessor(actor: ServiceRequestActor, input:
   if (retry) return retry;
   const chain = await getServiceRequestChain(actor, parent.id, 0, 100, true);
   if (chain.nextOffset !== null) throw new ServiceRequestError("chain_too_long", 422);
-  const version = await prisma.representativeVersion.findUniqueOrThrow({ where: { id: parent.representativeVersionId } });
-  const rules = (version.snapshot as { knowledge?: { serviceBoundaries?: unknown } }).knowledge?.serviceBoundaries;
-  const item = followUp ? { content: input.text!, summary: input.text!.slice(0, 2000), ruleIds: parent.ruleIds as string[] }
-    : await summarize({ chain: chain.items, question: parent.content, reply, rules });
+  const item = followUp ? { content: input.text!, summary: input.text!.slice(0, 2000) }
+    : await summarize({ chain: chain.items, question: parent.content, reply });
   const options = followUp ? normalizeRequestOptions(await generateOptions(input.text!), "continue") : readRequestOptions([], "visitor_to_owner");
-  const payload = preparationPayloadSchema.parse({ items: [{ ...item, itemId: "1", options }] });
+  const payload = preparationPayloadSchema.parse({ items: [{ content: item.content, summary: item.summary, ruleIds: parent.ruleIds, itemId: "1", options }] });
   return prisma.$transaction(async tx => {
     await authorize(tx, context, true);
     const fresh = await tx.serviceRequest.findUniqueOrThrow({ where: { id: parent.id } });
@@ -494,11 +492,12 @@ export async function confirmRequestSuccessor(actor: ServiceRequestActor, input:
     if (row.status !== "draft" || !row.parentId || row.mode === "initial") throw new ServiceRequestError("invalid_target", 400);
     await authorize(tx, { actor, conversationId: row.conversationId, representativeVersionId: row.representativeVersionId }, true);
     const payload = preparationPayloadSchema.parse(row.payload);
-    if (row.mode !== "follow_up") await validateItems(tx, { actor, conversationId: row.conversationId, representativeVersionId: row.representativeVersionId }, payload);
+    if (payload.items.length !== 1) throw new ServiceRequestError("invalid_target", 400);
     const item = payload.items[0]!;
     const result = await createServiceRequestSuccessor({ actor, parentId: row.parentId, mode: row.mode as "follow_up" | "answer", content: item.content, summary: item.summary, ruleIds: item.ruleIds,
       kind: item.ruleIds[0]!, representativeVersionId: row.representativeVersionId, options: item.options, reply: row.reply, idempotencyKey: `preparation:${row.id}`, preserveChainVersion: true }, tx);
-    await tx.serviceRequestPreparation.update({ where: { id: row.id }, data: { status: "published", confirmedRevision: row.revision, result: json(result) } });
+    await tx.serviceRequestPreparation.update({ where: { id: row.id }, data: { status: "published", confirmedRevision: row.revision,
+      payload: json({ ...payload, items: [{ ...item, ruleIds: result.ruleIds }] }), result: json(result) } });
     return result;
   });
 }

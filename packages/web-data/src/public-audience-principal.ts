@@ -105,6 +105,7 @@ export async function resolvePublicAudiencePrincipal(
   input: {
     audienceId: string;
     verifiedAuthSession?: DelegateAuthSession | null;
+    recordActivity?: false;
     identityIssuerMode?: AuthIdentityIssuerMode;
     now?: Date;
   },
@@ -113,21 +114,17 @@ export async function resolvePublicAudiencePrincipal(
 ): Promise<PublicAudiencePrincipal> {
   const audienceId = normalizeWebAudienceId(input.audienceId);
   const now = input.now ?? new Date();
-  const webIdentity = await client.audienceIdentity.upsert({
-    where: { audienceKey: buildWebAudienceKey(audienceId) },
-    update: { lastSeenAt: now },
-    create: {
-      audienceKey: buildWebAudienceKey(audienceId),
-      status: "ANONYMOUS",
-      lastSeenAt: now,
-    },
-    select: {
-      id: true,
-      audienceKey: true,
-      status: true,
-      mergedIntoId: true,
-    },
-  });
+  const audienceKey = buildWebAudienceKey(audienceId);
+  const select = { id: true, audienceKey: true, status: true, mergedIntoId: true };
+  const webIdentity = input.recordActivity === false
+    ? await client.audienceIdentity.findUnique({ where: { audienceKey }, select })
+    : await client.audienceIdentity.upsert({
+        where: { audienceKey },
+        update: { lastSeenAt: now },
+        create: { audienceKey, status: "ANONYMOUS", lastSeenAt: now },
+        select,
+      });
+  if (!webIdentity) throw invalidAuthenticatedPrincipal();
 
   const authSession = input.verifiedAuthSession ?? null;
   if (!authSession) {

@@ -27,6 +27,7 @@ beforeEach(() => {
 it("uses only read context on polls and passes cursor filters without applying message admission", async () => {
   const result = await GET(new Request("http://local/reps/test/request-workflow?cursor=next&status=pending"), { params: Promise.resolve({ slug: "test" }) });
   expect(result.status).toBe(200); expect(m.prepare).not.toHaveBeenCalled(); expect(m.network).not.toHaveBeenCalled(); expect(m.admission).not.toHaveBeenCalled();
+  expect(m.principal).toHaveBeenCalledWith(expect.objectContaining({ authenticatedRead: true }));
   expect(m.query.mock.calls[0]![1].get("cursor")).toBe("next");
 });
 it("returns an empty workflow for a visitor with no persisted context instead of creating it", async () => {
@@ -63,4 +64,11 @@ it("rejects anonymous access before reading or writing request context", async (
   m.principal.mockResolvedValue({ principal: { mode: "anonymous" }, revalidate: async () => undefined });
   const result = await POST(new Request("http://local/reps/test/request-workflow", { method: "POST", body: "{}" }), { params: Promise.resolve({ slug: "test" }) });
   expect(result.status).toBe(401); expect(m.prepare).not.toHaveBeenCalled(); expect(m.read).not.toHaveBeenCalled();
+});
+it("continues to offer login when the GET has no verified auth session", async () => {
+  m.principal.mockResolvedValue(null);
+  const result = await GET(new Request("http://local/reps/test/request-workflow"), { params: Promise.resolve({ slug: "test" }) });
+  expect(result.status).toBe(401);
+  expect(await result.json()).toMatchObject({ error: "authentication_required", suggestedActions: [{ type: "login" }] });
+  expect(m.read).not.toHaveBeenCalled();
 });

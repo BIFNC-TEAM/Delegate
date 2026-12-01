@@ -12,9 +12,12 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
     const { slug } = await params;
     const runtime = await getPublicRepresentativeRuntime(slug);
     if (runtime.status !== "available") return response({ error: "representative_unavailable" }, 404);
-    const principal = await resolvePublicAudienceRequestPrincipal({ representativeSlug: slug, cookieStore: await cookies() });
-    await principal.revalidate();
-    if (principal.principal.mode !== "authenticated") return response({ error: "authentication_required", suggestedActions: [{ type: "login" }] }, 401);
+    const identityInput = { representativeSlug: slug, cookieStore: await cookies() };
+    const principal = request.method === "GET"
+      ? await resolvePublicAudienceRequestPrincipal({ ...identityInput, authenticatedRead: true })
+      : await resolvePublicAudienceRequestPrincipal(identityInput);
+    await principal?.revalidate();
+    if (principal?.principal.mode !== "authenticated") return response({ error: "authentication_required", suggestedActions: [{ type: "login" }] }, 401);
     const identity = { slug, audienceId: principal.principal.audienceId, audienceIdentityId: principal.principal.audienceIdentityId };
     let result: unknown;
     if (request.method === "GET") {

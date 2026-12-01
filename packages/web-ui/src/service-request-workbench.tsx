@@ -16,7 +16,7 @@ async function read(url: string, body?: unknown, signal?: AbortSignal) {
   if (!response.ok) throw Object.assign(new Error(value.error ?? "request_failed"), { status: response.status });
   return value;
 }
-export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memoryDisclosure }: { slug: string; role: "visitor" | "owner"; endpoint: string; backHref: string; memoryDisclosure?: unknown }) {
+export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memoryDisclosure }: { slug: string; role: "visitor" | "owner"; endpoint: string; backHref: string; memoryDisclosure?: string }) {
   const [snapshot, setSnapshot] = useState<Snapshot>(empty);
   const [messages, setMessages] = useState<Message[]>([]);
   const [error, setError] = useState("");
@@ -120,6 +120,10 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   const loginHref = role === "visitor" ? `/reps/${encodeURIComponent(slug)}/auth/login?returnTo=${encodeURIComponent(`/reps/${slug}/requests`)}` : `/auth/login?returnTo=${encodeURIComponent(`/dashboard/representatives/${slug}/requests`)}`;
   return <main className="sr-workbench">
     <header className="sr-header"><div><a className="sr-back" href={backHref}>← 返回{role === "owner" ? "工作台" : "代表主页"}</a><p className="sr-eyebrow">DELEGATE / SERVICE REQUESTS</p><h1>{role === "owner" ? "申请审批" : "与代表沟通，准备你的申请"}</h1><p className="sr-muted">{role === "owner" ? "查看诉求、提出补问，并对最新申请作出决定。" : "信息不完整时先补充；草稿确认后才会正式发送给 owner。"}</p></div><span className="sr-role">{role === "owner" ? "Owner 工作区" : "访客申请"}</span></header>
+    {role === "visitor" && memoryDisclosure && <details className="sr-memory-disclosure">
+      <summary>记忆与隐私说明</summary>
+      <p>{memoryDisclosure}</p>
+    </details>}
     <div className="sr-toolbar"><nav aria-label="申请工作区"><button aria-current={tab === "conversation" ? "page" : undefined} onClick={() => setTab("conversation")} disabled={role === "owner"}>与代表对话</button><button aria-current={tab === "applications" ? "page" : undefined} onClick={() => setTab("applications")}>申请记录 <span>{rows.length}</span></button></nav><span className="sr-muted">{pending} 条待你回复</span><button onClick={() => void reload()} disabled={busy}>刷新状态</button></div>
     {error && <div role="alert" className="sr-feedback sr-error">{error}{login && <a href={loginHref}> 前往登录 →</a>}</div>}
     {notice && <div role="status" className="sr-feedback">{notice}</div>}

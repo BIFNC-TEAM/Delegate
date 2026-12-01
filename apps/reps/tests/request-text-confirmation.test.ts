@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isRequestConfirmationText, requestTextConfirmation } from "../app/reps/[slug]/request-text-confirmation";
+import { isRequestConfirmationText, requestTextConfirmation, routeRequestTextConfirmation } from "../app/reps/[slug]/request-text-confirmation";
 import type { Preparation } from "@delegate/web-ui/service-request-controls";
 const draft: Preparation = { id: "draft-current", revision: 7, status: "draft", mode: "initial", parentId: null, expiresAt: "2099-01-01T00:00:00Z", payload: { items: [] } };
 describe("typed request confirmation", () => {
@@ -33,4 +33,34 @@ it("does not replace a displayed clarification or stale selection with an unrela
 });
 it("ignores a legacy expiry timestamp but still checks the current business state", () => {
   expect(requestTextConfirmation([{ ...draft, expiresAt: "2000-01-01T00:00:00Z" }], "preparation:draft-current", "确认", false)).toMatchObject({ id: draft.id, revision: draft.revision });
+});
+
+const chatState = { preparations: [] as Preparation[], selectedKey: null, displayedKey: null,
+  text: "确认", editing: false, busy: false, ready: true, hasAttachments: false };
+describe("confirmation applicability before publishing", () => {
+  it.each([{ preparations: [] }, { preparations: [{ ...draft, status: "published" }] }, { preparations: [{ ...draft, status: "canceled" }] }])("routes no active target to ordinary chat despite terminal history", ({ preparations }) => {
+    expect(routeRequestTextConfirmation({ ...chatState, preparations })).toEqual({ type: "chat" });
+  });
+  it("keeps attachments on an ordinary confirmation message", () => {
+    expect(routeRequestTextConfirmation({ ...chatState, hasAttachments: true })).toEqual({ type: "chat" });
+  });
+  it("confirms exactly the displayed saved draft", () => {
+    expect(routeRequestTextConfirmation({ ...chatState, preparations: [draft], displayedKey: "preparation:draft-current" }))
+      .toEqual({ type: "confirm", operation: { operation: "confirm", id: draft.id, revision: 7, text: "确认" } });
+  });
+  it.each([
+    { ready: false }, { busy: true }, { editing: true }, { selectedKey: "preparation:deleted" },
+    { displayedKey: "request:owner-question" }, { preparations: [draft], hasAttachments: true },
+    { preparations: [draft, { ...draft, id: "other" }] },
+    { preparations: [{ ...draft, status: "clarifying" }] },
+    { preparations: [{ ...draft, confirmationPending: true }] },
+    { preparations: [{ ...draft, publicationState: "failed" as const }] },
+    { preparations: [{ ...draft, status: "published" }], selectedKey: "preparation:draft-current" },
+    { preparations: [draft], selectedKey: "preparation:deleted", displayedKey: "preparation:draft-current" },
+  ])("retains a blocked confirmation instead of falling through", override => {
+    expect(routeRequestTextConfirmation({ ...chatState, ...override })).toHaveProperty("type", "blocked");
+  });
+  it("does not block ordinary conversation because request state is unavailable", () => {
+    expect(routeRequestTextConfirmation({ ...chatState, text: "确认一下价格", ready: false })).toEqual({ type: "chat" });
+  });
 });

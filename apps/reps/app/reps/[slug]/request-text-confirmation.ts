@@ -19,3 +19,19 @@ export function requestTextConfirmation(preparations: Preparation[], selectedKey
   if (!current) return { error: "当前没有已保存的待确认草稿；已发布或已取消的草稿不会重复发送。" };
   return { operation: "confirm", id: current.id, revision: current.revision, text: text.trim() };
 }
+
+export function routeRequestTextConfirmation(input: {
+  preparations: Preparation[]; selectedKey: string | null; displayedKey?: string | null;
+  text: string; editing: boolean; busy: boolean; ready: boolean; hasAttachments: boolean;
+}): { type: "chat" } | { type: "blocked"; error: string } |
+  { type: "confirm"; operation: { operation: "confirm"; id: string; revision: number; text: string } } {
+  if (!isRequestConfirmationText(input.text)) return { type: "chat" };
+  if (input.busy) return { type: "blocked", error: "正在处理当前申请，请稍后再确认。" };
+  if (!input.ready) return { type: "blocked", error: "正在读取当前申请草稿，请稍后再确认。" };
+  const active = input.preparations.some(p => p.status === "draft" || p.status === "clarifying");
+  if (!active && !input.selectedKey && !input.displayedKey && !input.editing) return { type: "chat" };
+  if (input.hasAttachments) return { type: "blocked", error: "确认草稿时请先移除聊天附件；附件不会被静默加入已检查的申请。" };
+  const operation = requestTextConfirmation(input.preparations, input.selectedKey, input.text, input.editing, input.displayedKey);
+  if (!operation) return { type: "chat" };
+  return "error" in operation ? { type: "blocked", error: operation.error } : { type: "confirm", operation };
+}

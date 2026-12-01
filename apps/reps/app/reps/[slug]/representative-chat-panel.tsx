@@ -660,11 +660,10 @@ export function RepresentativeChatPanel(props: {
     const text = value.trim();
     if (!text || busy || hydrating) return;
     if (props.audienceAuthenticated && isRequestConfirmationText(text)) {
-      if (pendingAttachments.length) { setError("确认草稿时请先移除聊天附件；附件不会被静默加入已检查的申请。"); return; }
       if (!requestPromptRef.current) { setError("正在读取当前申请草稿，请稍后再确认。"); return; }
-      const outcome = await requestPromptRef.current.confirmText(text);
-      if (outcome === "submitted") setInput("");
-      return;
+      const outcome = await requestPromptRef.current.confirmText(text, pendingAttachments.length > 0);
+      if (outcome === "submitted") { setInput(""); return; }
+      if (outcome !== "not_applicable") return;
     }
     const submittedAttachments = [...pendingAttachments];
     keepChatPinnedRef.current = true;

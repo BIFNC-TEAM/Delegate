@@ -1,11 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { PreparationEditor, RequestDetail, requestConversationDisplay, requestOperationKey, acknowledgeOperationKeys, type Preparation, type RequestRow, type Perform } from "@delegate/web-ui/service-request-controls";
 import "./representative-request-prompt.css";
-import { requestTextConfirmation } from "./request-text-confirmation";
+import { routeRequestTextConfirmation } from "./request-text-confirmation";
 
-export type RequestPromptApi = { confirmText(text: string): Promise<"submitted" | "blocked"> };
+export type RequestPromptApi = { confirmText(text: string, hasAttachments?: boolean): Promise<"submitted" | "blocked" | "not_applicable"> };
 
 type Snapshot = { preparations: Preparation[]; requests: { items: RequestRow[] } };
 export type RequestPromptTarget = { key: string; versionKey: string; label: string; compact: boolean } & (
@@ -81,38 +81,71 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
   const onEditingChange = useCallback((editing: boolean) => { editingDraft.current = editing; }, []);
   const requestKeys = useRef(new Map<string, string>());
   const loadEpoch = useRef(0);
+  const scopeKey = `${slug}:${authenticated}`;
+  const activeScope = useRef<string | null>(scopeKey);
+  const scopeEpoch = useRef(0);
+  const readyScope = useRef<string | null>(null);
+  // Invalidate before exposing the new imperative API or painting old controls.
+  useLayoutEffect(() => {
+    if (activeScope.current !== scopeKey) {
+      activeScope.current = scopeKey;
+      ++scopeEpoch.current; ++loadEpoch.current;
+      readyScope.current = null; editingDraft.current = false; busyRef.current = false;
+      requestKeys.current.clear();
+      setSnapshot(empty); setSelected(null); setExpandedVersion(null); setCollapsedVersions(new Set());
+      setBusy(false); setError(""); setLoginRequired(false);
+    }
+    return () => {
+      activeScope.current = null;
+      ++scopeEpoch.current; ++loadEpoch.current;
+      readyScope.current = null;
+    };
+  }, [scopeKey]);
   const panel = useRef<HTMLElement>(null);
   const endpoint = `/reps/${encodeURIComponent(slug)}/request-workflow`;
   const load = useCallback(async (signal?: AbortSignal) => {
+    if (activeScope.current !== scopeKey) return;
     const epoch = ++loadEpoch.current;
-    const items: RequestRow[] = [];
-    let first: Snapshot | undefined;
-    let cursor: string | null = null;
-    const seen = new Set<string>();
-    do {
-      const params = new URLSearchParams({ box: "received", status: "pending" });
-      if (cursor) params.set("cursor", cursor);
-      const response = await fetch(`${endpoint}?${params}`, { credentials: "same-origin", cache: "no-store", ...(signal ? { signal } : {}) });
-      const data = await response.json();
-      if (signal?.aborted || epoch !== loadEpoch.current) return;
-      if (response.status === 401 || response.status === 403) {
-        setSnapshot(empty); setLoginRequired(response.status === 401);
-        if (response.status === 403) setError("当前账号无权继续这条申请。");
-        return;
-      }
-      if (!response.ok) throw new Error(data.error ?? "request_workflow_unavailable");
-      first ??= data;
-      items.push(...data.requests.items);
-      cursor = data.requests.nextCursor ?? null;
-      if (cursor && seen.has(cursor)) throw new Error("invalid_cursor");
-      if (cursor) seen.add(cursor);
-    } while (cursor);
-    if (!first) return;
-    setLoginRequired(false); setSnapshot({ ...first, requests: { items } });
-    setError(current => ["申请交互暂时无法加载，正在重试。", "操作已保存，暂时无法刷新最新状态，请稍后重试刷新。"].includes(current) ? "" : current);
-  }, [endpoint]);
+    const contextEpoch = scopeEpoch.current;
+    const current = () => !signal?.aborted && epoch === loadEpoch.current
+      && contextEpoch === scopeEpoch.current && activeScope.current === scopeKey;
+    try {
+      const items: RequestRow[] = [];
+      let first: Snapshot | undefined;
+      let cursor: string | null = null;
+      const seen = new Set<string>();
+      do {
+        const params = new URLSearchParams({ box: "received", status: "pending" });
+        if (cursor) params.set("cursor", cursor);
+        const response = await fetch(`${endpoint}?${params}`, { credentials: "same-origin", cache: "no-store", ...(signal ? { signal } : {}) });
+        const data = await response.json();
+        if (!current()) return;
+        if (response.status === 401 || response.status === 403) {
+          readyScope.current = null;
+          setSnapshot(empty); setLoginRequired(response.status === 401);
+          if (response.status === 403) setError("当前账号无权继续这条申请。");
+          return;
+        }
+        if (!response.ok) throw new Error(data.error ?? "request_workflow_unavailable");
+        first ??= data;
+        items.push(...data.requests.items);
+        cursor = data.requests.nextCursor ?? null;
+        if (cursor && seen.has(cursor)) throw new Error("invalid_cursor");
+        if (cursor) seen.add(cursor);
+      } while (cursor);
+      if (!first) return;
+      if (!current()) return;
+      readyScope.current = scopeKey;
+      setLoginRequired(false); setSnapshot({ ...first, requests: { items } });
+      setError(current => ["申请交互暂时无法加载，正在重试。", "操作已保存，暂时无法刷新最新状态，请稍后重试刷新。"].includes(current) ? "" : current);
+    } catch (cause) {
+      if (!current()) return;
+      readyScope.current = null;
+      throw cause;
+    }
+  }, [endpoint, scopeKey]);
   useEffect(() => {
-    if (!authenticated) { setSnapshot(empty); return; }
+    if (!authenticated) { readyScope.current = null; setSnapshot(empty); return; }
     const controller = new AbortController();
     const refresh = () => {
       if (busyRef.current || document.visibilityState !== "visible") return;
@@ -138,7 +171,9 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
   }, [focusKey]);
 
   const perform: Perform = async body => {
-    if (busyRef.current) return null;
+    if (busyRef.current || activeScope.current !== scopeKey) return null;
+    const contextEpoch = scopeEpoch.current;
+    const current = () => contextEpoch === scopeEpoch.current && activeScope.current === scopeKey;
     busyRef.current = true; setBusy(true); setError("");
     ++loadEpoch.current; // Do not accept an older in-flight poll after this write.
     const key = requestOperationKey(requestKeys.current, body);
@@ -146,8 +181,9 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
       const response = await fetch(endpoint, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(["preview", "clarify", "form"].includes(String(body.operation)) ? { ...body, key } : body) });
       const result = await response.json();
+      if (!current()) return null;
       if (!response.ok) {
-        if ([401, 403].includes(response.status)) setSnapshot(empty);
+        if ([401, 403].includes(response.status)) { readyScope.current = null; setSnapshot(empty); }
         if (response.status === 401) setLoginRequired(true);
         throw new Error(result.error ?? "request_workflow_unavailable");
       }
@@ -162,26 +198,29 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
       if (result.id && ["draft", "clarifying"].includes(result.status)) setSelected(`preparation:${result.id}`);
       else if (["confirm", "select", "cancel"].includes(String(body.operation))) setSelected(null);
       try { await load(); }
-      catch { setError("操作已保存，暂时无法刷新最新状态，请稍后重试刷新。"); }
-      return result;
+      catch { if (current()) setError("操作已保存，暂时无法刷新最新状态，请稍后重试刷新。"); }
+      return current() ? result : null;
     } catch (cause) {
+      if (!current()) return null;
       const code = cause instanceof Error ? cause.message : "request_workflow_unavailable";
       setError(errors[code] ?? "操作尚未确认成功，请检查当前状态后重试。");
       if (target) setExpandedVersion(target.versionKey);
       await load().catch(() => undefined);
       return null;
-    } finally { busyRef.current = false; setBusy(false); }
+    } finally { if (current()) { busyRef.current = false; setBusy(false); } }
   };
 
-  useImperativeHandle(apiRef, () => ({ confirmText: async text => {
-    if (busyRef.current) return "blocked";
-    const operation = requestTextConfirmation(snapshot.preparations, selected, text, editingDraft.current, target?.key);
-    if (!operation || "error" in operation) {
-      setError(operation?.error ?? "请明确确认当前草稿。");
+  useImperativeHandle(apiRef, () => ({ confirmText: async (text, hasAttachments = false) => {
+    const decision = routeRequestTextConfirmation({ preparations: snapshot.preparations, selectedKey: selected, displayedKey: target?.key ?? null,
+      text, editing: editingDraft.current, busy: busyRef.current,
+      ready: authenticated && readyScope.current === scopeKey && activeScope.current === scopeKey, hasAttachments });
+    if (decision.type === "chat") return "not_applicable";
+    if (decision.type === "blocked") {
+      setError(decision.error);
       if (target) setExpandedVersion(target.versionKey);
       return "blocked";
     }
-    return await perform(operation) ? "submitted" : "blocked";
+    return await perform(decision.operation) ? "submitted" : "blocked";
   } }));
 
   if (!authenticated) return null;

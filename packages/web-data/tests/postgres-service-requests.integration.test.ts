@@ -1,3 +1,4 @@
+import { requestServiceHandoffs } from "../src/service-request-preparations";
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { fixture as historyFixture, nextRun } from "./citation-postgres-fixture";
@@ -12,13 +13,14 @@ const url = new URL(process.env.DATABASE_URL ?? "postgresql://invalid/none");
 const enabled = process.env.DELEGATE_SERVICE_REQUEST_E2E === "1" && ["127.0.0.1", "localhost"].includes(url.hostname) && url.pathname.endsWith("_test");
 async function fixture(actions: Record<string, string> = {}) {
   const owner = await prisma.owner.create({ data: { displayName: "Synthetic c007 owner" } });
-  const rep = await prisma.representative.create({ data: { ownerId: owner.id, slug: `c007-${randomUUID()}`, displayName: "Synthetic", roleSummary: "Assistant", tone: "neutral", languages: ["zh"], freeScope: [], paywalledIntents: [], handoffPrompt: "Help", allowedSkills: [], actionGate: {} } });
+  const rep = await prisma.representative.create({ data: { ownerId: owner.id, slug: `c007-${randomUUID()}`, displayName: "Synthetic", roleSummary: "Assistant", tone: "neutral", languages: ["zh"], publicMode: true, lifecycleState: "PUBLISHED", freeScope: [], paywalledIntents: [], handoffPrompt: "Help", allowedSkills: [], actionGate: {} } });
   const account = await prisma.account.create({ data: { authIdentities: { create: { provider: "LOGTO", issuer: "https://synthetic.invalid", subject: randomUUID(), verifiedAt: new Date(), lastAuthenticatedAt: new Date() } } } });
   const audience = await prisma.audienceIdentity.create({ data: { audienceKey: randomUUID(), status: "REGISTERED", accountId: account.id } });
   const contact = await prisma.contact.create({ data: { audienceIdentityId: audience.id, representativeId: rep.id, sourceChannel: "telegram" } });
   const conversation = await prisma.conversation.create({ data: { audienceIdentityId: audience.id, representativeId: rep.id, contactId: contact.id, channel: "PRIVATE_CHAT", sourceChannel: "telegram" } });
   const rules = ["appointment", "discount", "scope", "dispute", "human"].map(id => ({ id, request: "", action: actions[id] ?? "approve" }));
   const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1, status: "PUBLISHED", snapshot: { knowledge: { serviceBoundaries: { version: 1, boundaries: rules } } } } });
+  await prisma.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id } });
   const episode = await prisma.conversationEpisode.create({ data: { conversationId: conversation.id, representativeVersionId: version.id, sequence: 1 } });
   await prisma.conversation.update({ where: { id: conversation.id }, data: { activeEpisodeId: episode.id } });
   const visitor: ServiceRequestActor = { role: "visitor", representativeId: rep.id, contactId: contact.id, audienceIdentityId: audience.id };
@@ -197,10 +199,11 @@ describe.skipIf(!enabled)("PostgreSQL service requests", () => {
       { itemId: "human", content: "找本人", summary: "本人接待", ruleIds: ["human"] },
       { itemId: "scope", content: "额外交付", summary: "额外交付", ruleIds: ["scope"] },
     ] };
-    const result = await createServiceRequestBatch(context, body);
+    await expect(createServiceRequestBatch(context, body)).rejects.toThrow("request_not_permitted");
+    const handoff = { overflow: false, items: [body.items[0]!] };
+    const result = await requestServiceHandoffs(context, message.id, handoff);
     expect(result.results[0]!.status).toBe("created");
-    expect(result.results[1]!.status).toBe("declined");
-    await createServiceRequestBatch(context, body);
+    await requestServiceHandoffs(context, message.id, handoff);
     expect(await prisma.handoffRequest.count({ where: { conversationId: f.input.conversationId } })).toBe(1);
     expect(await prisma.serviceRequest.count({ where: { conversationId: f.input.conversationId } })).toBe(0);
   });
@@ -223,7 +226,7 @@ describe.skipIf(!enabled)("PostgreSQL service requests", () => {
       const f = await fixture({ human: "handoff" });
       await prisma.representative.update({ where: { id: f.visitor.representativeId }, data: { humanInLoop: !disabled, handoffAccessMode: "PACKAGE_REQUIRED" } });
       const message = await prisma.message.create({ data: { conversationId: f.input.conversationId, senderType: "AUDIENCE", text: "找本人" } });
-      const result = await createServiceRequestBatch({ actor: f.visitor, conversationId: f.input.conversationId, representativeVersionId: f.version.id }, { messageId: message.id, overflow: false, items: [{ itemId: "1", content: "找本人", summary: "本人接待", ruleIds: ["human"] }] });
+      const result = await requestServiceHandoffs({ actor: f.visitor, conversationId: f.input.conversationId, representativeVersionId: f.version.id }, message.id, { overflow: false, items: [{ itemId: "1", content: "找本人", summary: "本人接待", ruleIds: ["human"] }] });
       expect(result.results[0]!.status).toBe(disabled ? "handoff_disabled" : "entitlement_required");
       expect(await prisma.handoffRequest.count({ where: { conversationId: f.input.conversationId } })).toBe(0);
     }
@@ -280,6 +283,8 @@ describe.skipIf(!enabled)("PostgreSQL service requests", () => {
     expect((await getServiceRequestChain(f.visitor, third.id, page.nextOffset!, 2)).items.map(item => item.id)).toEqual([third.id]);
     expect(chain.items[1]!.reply).toEqual({ action: "answer", text: "100份" });
     expect(Object.keys(chain.items[0]!).sort()).toEqual(["content", "id", "parentId", "reply"]);
+    const summaryChain = await getServiceRequestChain(f.visitor, third.id, 0, 100, true);
+    expect(summaryChain.items.map(item => "direction" in item ? item.direction : null)).toEqual(["visitor_to_owner", "owner_to_visitor", "visitor_to_owner"]);
   });
   it("rolls back parent disabling if successor insertion fails", async () => {
     const f = await fixture(); const first = await createServiceRequest(f.input);
@@ -303,7 +308,7 @@ describe.skipIf(!enabled)("PostgreSQL service requests", () => {
     await Promise.all([flushServiceRequestNotification(notification.id), flushServiceRequestNotification(notification.id)]);
     const result = await prisma.serviceRequestNotification.findUniqueOrThrow({ where: { id: notification.id } });
     expect(result.status).toBe("queued");
-    expect(await prisma.message.count({ where: { conversationId: f.input.conversationId, senderType: "SYSTEM" } })).toBe(1);
+    expect(await prisma.message.count({ where: { conversationId: f.input.conversationId, senderType: "SYSTEM", content: { path: ["serviceRequest", "type"], equals: "reply" } } })).toBe(1);
   });
   it("isolates visitors and retains disabled requests in lists", async () => {
     const f = await fixture(); const row = await createServiceRequest(f.input);

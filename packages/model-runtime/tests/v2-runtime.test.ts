@@ -25,6 +25,16 @@ const citationAnswer: Responses[number] = context => {
 
 // These are mechanism tests with scripted model decisions, NOT evidence of model autonomy.
 describe("V2 PI native execution mechanisms (scripted model)", () => {
+  it("lets a host correct an unbound generic clarification before it terminates the turn", async () => {
+    const prepare = vi.fn(async () => ({ text: "persisted structured question" }));
+    const result = await new DelegateAgentV2().run(input([
+      call("request_clarification", { question: "商品a还是b？" }),
+      call("prepare", {}), fauxAssistantMessage("请选择面板中的商品。"),
+    ], { userText: "申请八折", tools: [tool("prepare", prepare, "write")], clarificationFeedback: () => "Use prepare to persist the bound question." }));
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(result.status).toBe("completed");
+    expect(result.text).toBe("请选择面板中的商品。");
+  });
   it.each([
     { operation: "successor", mode: "answer", text: "10件" },
     { operation: "successor", mode: "answer", text: "商品a，要10件" },
@@ -56,6 +66,21 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     const feedback = vi.fn(() => "Status unsupported.");
     const result = await new DelegateAgentV2().run(input([fauxAssistantMessage("unsupported"), fauxAssistantMessage("still unsupported")], { finalFeedback: feedback }));
     expect(result.modelCalls).toBe(2); expect(feedback).toHaveBeenCalledOnce();
+  });
+  it("does not let the generic clarification tool bypass a host-required structured question", async () => {
+    let prepared = false;
+    const save = vi.fn(async () => { prepared = true; return { text: "Question saved with choices a/b." }; });
+    const result = await new DelegateAgentV2().run(input([
+      call("request_clarification", { question: "Which product?" }),
+      context => {
+        expect(context.messages.some(m => m.role === "toolResult" && m.isError)).toBe(true);
+        return call("prepare_application");
+      },
+      fauxAssistantMessage("Please choose a product in the saved question."),
+    ], { tools: [tool("prepare_application", save, "write")], finalFeedback: () => prepared ? undefined : "Persist the structured clarification through prepare_application." }));
+    expect(save).toHaveBeenCalledOnce(); expect(result.status).toBe("completed");
+    expect(result.text).toBe("Please choose a product in the saved question.");
+    expect(result.session).toBeUndefined();
   });
   it("executes RAG once, maps real sources and stops without extra search/review", async () => {
     const rag = vi.fn(async () => ({ text: "12 天", sources: [{ id: "internal-doc", title: "休假制度", channel: "knowledge" as const, version: "2026", dataTime: "2026-01-01" }] }));

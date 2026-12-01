@@ -165,3 +165,8 @@ export * from "./service-request-contract";
 export * from "./service-requests";
 export * from "./service-request-api";
 export * from "./service-request-notifications";
+export * from "./conversation-service-request-contract";
+export * from "./service-request-preparations";
+export * from "./conversation-service-request-api";
+
+export { withServiceRequestPartyNames } from "./service-request-visitor-names";

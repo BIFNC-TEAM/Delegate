@@ -1,3 +1,4 @@
+import { readRequestInteraction, requestInteractionDisplayText } from "./conversation-service-request-contract";
 import { readPublicSuggestedActions, type PublicSuggestedAction, readPublicAgentProgress, readPublicAnswerSources, readPublicExecution, type PublicExecutionCall, type PublicAnswerSource, type PublicAgentStage } from "./public-agent-presentation";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -1279,6 +1280,7 @@ export async function getConversationDetailSnapshot(
           ...(message.editedAt ? { editedAt: message.editedAt.toISOString() } : {}),
           ...(message.redactedAt ? { redactedAt: message.redactedAt.toISOString() } : {}),
           createdAt: message.createdAt.toISOString(),
+          ...(message.redactedAt ? {} : { serviceRequest: readRequestInteraction(message.content) }),
           suggestedActions: readPublicSuggestedActions(message.content),
         sources: readPublicAnswerSources(message.content),
         execution: message.redactedAt ? [] : readPublicExecution(message.content),
@@ -8531,6 +8533,7 @@ export async function getPublicGenerationRunSnapshot(input: {
             createdAt: outputMessage.createdAt.toISOString(),
             ...(projectPublicCitationRanges(outputMessage) ? { citationRanges: projectPublicCitationRanges(outputMessage) } : {}),
             ...(sourceDisclosure ? { sourceDisclosure } : {}),
+            serviceRequest: readRequestInteraction(outputMessage.content),
             suggestedActions: readPublicSuggestedActions(outputMessage.content),
             sources: readPublicAnswerSources(outputMessage.content),
             execution: readPublicExecution(outputMessage.content),
@@ -8674,6 +8677,15 @@ export async function getPublicConversationHistory(input: {
       messages: [],
     };
   }
+  const interactions = conversation.messages.map(message => readRequestInteraction(message.content));
+  const preparationIds = [...new Set(interactions.flatMap(i => i?.preparationId ? [i.preparationId] : []))];
+  const requestIds = [...new Set(interactions.flatMap(i => i?.requestId ? [i.requestId] : []))];
+  const [preparations, requests] = await Promise.all([
+    preparationIds.length ? prisma.serviceRequestPreparation.findMany({ where: { id: { in: preparationIds }, conversationId: conversation.id, actorRole: "visitor", audienceIdentityId: input.audienceIdentityId }, select: { id: true, status: true, revision: true } }) : Promise.resolve([]),
+    requestIds.length ? prisma.serviceRequest.findMany({ where: { id: { in: requestIds }, conversationId: conversation.id, audienceIdentityId: input.audienceIdentityId }, select: { id: true, direction: true, parentId: true } }) : Promise.resolve([]),
+  ]);
+  const preparationById = new Map(preparations.map(p => [p.id, p]));
+  const requestById = new Map(requests.map(r => [r.id, r]));
   return {
     state: conversation.state.toLowerCase(),
     humanActive: Boolean(conversation.assignments[0]),
@@ -8685,6 +8697,7 @@ export async function getPublicConversationHistory(input: {
         && message.failureCode === GENERATION_MEMORY_DELIVERY_BLOCKED_ERROR
       ))
       .map((message) => {
+      const interaction = message.redactedAt ? null : readRequestInteraction(message.content);
       const displayRunId = message.citations.find(
         (citation) => Boolean(citation.memoryUseItem),
       )?.memoryUseItem?.useRun.generationRunId;
@@ -8713,7 +8726,7 @@ export async function getPublicConversationHistory(input: {
         role: message.senderType === MessageSenderType.AUDIENCE ? ("user" as const) : ("assistant" as const),
         senderType: normalizeSenderType(message.senderType),
         ...(message.senderDisplayName ? { senderDisplayName: message.senderDisplayName } : {}),
-        text: renderPublicConversationMessageText(message),
+        text: requestInteractionDisplayText(renderPublicConversationMessageText(message), interaction, preparationById.get(interaction?.preparationId ?? ""), requestById.get(interaction?.requestId ?? "")),
         ...(projectPublicCitationRanges(message) ? { citationRanges: projectPublicCitationRanges(message) } : {}),
         status: message.deliveryStatus.toLowerCase(),
         createdAt: message.createdAt.toISOString(),
@@ -8724,7 +8737,8 @@ export async function getPublicConversationHistory(input: {
             }
           : {}),
         ...(sourceDisclosure ? { sourceDisclosure } : {}),
-        suggestedActions: readPublicSuggestedActions(message.content),
+        ...(message.redactedAt ? {} : { serviceRequest: readRequestInteraction(message.content) }),
+          suggestedActions: readPublicSuggestedActions(message.content),
         sources: readPublicAnswerSources(message.content),
         execution: message.redactedAt ? [] : readPublicExecution(message.content),
         citations: message.citations.map((citation) => ({
@@ -10870,7 +10884,7 @@ export async function clearConversationCollectorState(input: {
   });
 }
 
-async function ensureConversationLeadAndHandoffInTransaction(
+export async function ensureConversationLeadAndHandoffInTransaction(
   tx: Prisma.TransactionClient,
   input: {
     conversationId: string;
@@ -10896,6 +10910,7 @@ async function ensureConversationLeadAndHandoffInTransaction(
         handoff: null,
         lead: null,
         skipped: "human_active" as const,
+        handoffOutcome: "human_active" as const,
       };
     }
     const priority = Math.max(0, Math.min(100, Math.round(input.priority || 50)));
@@ -10972,6 +10987,7 @@ async function ensureConversationLeadAndHandoffInTransaction(
     return {
       handoff,
       lead,
+      handoffOutcome: handoffResult?.outcome,
       ...(shouldRequestHandoff && !handoff
         ? { skipped: handoffResult?.outcome ?? "handoff_unavailable" }
         : {}),

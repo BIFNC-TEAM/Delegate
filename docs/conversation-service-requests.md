@@ -1,0 +1,39 @@
+# Web 服务申请与确认流程
+
+访客可以在公开代表页通过对话准备申请，或进入 `/reps/{slug}/requests` 手填。对话申请先澄清和生成草稿，访客检查并确认后才正式提交；手填申请按提交原文创建。Owner 在 `/dashboard/representatives/{slug}/requests` 处理申请。
+
+## 接口
+
+- 访客：`GET/POST /reps/{slug}/request-workflow`，使用当前访客注册账号及代表会话，不接受客户端身份或版本字段。
+- Owner：`GET/POST /api/dashboard/representatives/{slug}/request-workflow`，使用 Dashboard owner session，按申请的固定归属授权。
+- GET 返回 `catalog`（访客）、`preparations`、`requests.items/nextCursor`；支持 `id` 查询直接父子邻项及 `cursor/status/box/limit` 分页。GET 不创建会话或刷新消息活动时间。
+
+| operation | 输入 | 用途 |
+| --- | --- | --- |
+| intake | key, text | 明确要求准备申请，进入现有 Agent |
+| form | key, items:[{content,ruleIds,options:[{id,label}]}] | 原文整批提交；服务端准备会话及真实来源 |
+| clarify | id, revision, key, selectedOptionId?, text? | 回答确定的发布前澄清，选择和补充文字一次提交 |
+| retry_clarification | id, revision | 答案已保存但生成未完成时明确重试，保留答案及目标 |
+| edit | id, revision, items:[{content,options}] | 编辑未发布草稿，不能改绑类别、双方或父项；升版使旧确认失效 |
+| cancel | id, revision | 取消未发布准备，不改变正式父申请 |
+| preview | parentId, key, selectedOptionId?, text? | Owner补问或访客回答的后继预览；尚未发布 |
+| confirm | id, revision, text? | 确认当前草稿；首次由宿主确定发布，后继原子创建 |
+| select | id, selectedOptionId, text? | 接收方选择可终结的正式回复选项 |
+
+Owner 不能调用访客 intake/form/clarify/retry_clarification 或确认访客首次草稿。网络未确认重试保留原key；用户取消后重新生成使用新key。只有真实正式记录及其ID才表示提交成功。
+
+## 规则与状态
+
+首次申请目录、草稿编辑、确认及最终创建检查最新发布的需审批类别，独立表单及人工接待期间同样适用。已发申请链后继保留父项历史版本。普通业务回复为 `completed`，保存真实选项，不自动表示批准或兑现；系统拒绝结束，其他须补充文字并经预览确认形成后继。访客可拒绝Owner补问以结束本次链。
+
+准备记录使用 `clarifying/draft/published/canceled` 和 `revision`，不按时间过期。`publicationState=pending/failed` 区分确认发布中和未完成；`clarificationState=pending/failed/held` 区分答案生成中、终结未推进和人工接待。失败可在原对话明确重试或取消；人工期间保留答案，不用重试恢复普通AI。内部答案消息关联不返回客户端。
+
+正式申请正文与选项不可原地修改；确认后继时原子保存真实回复、禁用父项并创建唯一后继，重复确认复用结果。创建工具整批原子提交，默认上限5（由服务端配置），超限零申请写入。人工登记是独立事务，成功结果不因另一工具失败回滚，登记不代表真人已经加入。
+
+只有 Prisma P2034 确定回滚的事务冲突在宿主内最多重试两次；耗尽返回409 `transaction_retry_exhausted`。未知提交结果不自动重放。通知意图、业务落库与渠道实际送达分别记录。
+
+## 错误与验收
+
+401需登录，403 `request_not_permitted` 表示类别当前不可申请且内容保留；404目标不存在或不属于当前参与方。409包含修订/状态/幂等冲突、`clarification_in_progress`、`human_control_active` 或确定回滚重试耗尽。429沿用现有准入并返回Retry-After；未知故障先查询状态，不能换key掩盖重放。
+
+单元与数据库回归位于 `packages/web-data/tests/*service-request*`、`postgres-c008-*.integration.test.ts`，模型/worker和Reps目录有对应机制及组件测试。数据库用例需要显式测试门禁及本机专用 `_test` 库，未配置时跳过不代表通过。此功能沿用现有计费，不包含token计费迁移或真实支付承诺。

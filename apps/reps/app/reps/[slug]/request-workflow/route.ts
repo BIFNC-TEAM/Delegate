@@ -1,0 +1,61 @@
+import { cookies } from "next/headers";
+import { NextResponse } from "next/server";
+import { generateServiceRequestOptions, summarizeServiceRequest } from "@delegate/model-runtime";
+import { getPublicRepresentativeRuntime, prepareWebServiceRequestContext, readWebServiceRequestContext, publishedRequestCatalog, listPreparations, queryWorkflowRequests, prisma,
+  enforcePublicChatNetworkAdmission, enforcePublicChatPrincipalAdmission, PublicChatRateLimitError,
+  executeConversationRequestOperation, serviceRequestPublicResult, ServiceRequestError } from "@delegate/web-data";
+import { resolvePublicAudienceRequestPrincipal, publicAudiencePrincipalErrorStatus, setPublicAudienceSessionCookie } from "../public-principal";
+import { resolvePublicChatClientAddress } from "../public-client-address";
+
+async function handle(request: Request, params: Promise<{ slug: string }>) {
+  try {
+    const { slug } = await params;
+    const runtime = await getPublicRepresentativeRuntime(slug);
+    if (runtime.status !== "available") return response({ error: "representative_unavailable" }, 404);
+    const principal = await resolvePublicAudienceRequestPrincipal({ representativeSlug: slug, cookieStore: await cookies() });
+    await principal.revalidate();
+    if (principal.principal.mode !== "authenticated") return response({ error: "authentication_required", suggestedActions: [{ type: "login" }] }, 401);
+    const identity = { slug, audienceId: principal.principal.audienceId, audienceIdentityId: principal.principal.audienceIdentityId };
+    let result: unknown;
+    if (request.method === "GET") {
+      const context = await readWebServiceRequestContext(identity);
+      const representative = await prisma.representative.findUniqueOrThrow({ where: { slug }, select: { id: true, activeVersionId: true } });
+      const versionId = representative.activeVersionId;
+      const [catalog, preparations, requests] = await Promise.all([
+        versionId ? publishedRequestCatalog(representative.id, versionId) : { items: [] },
+        context ? listPreparations(context) : [],
+        context ? queryWorkflowRequests(context.actor, new URL(request.url).searchParams) : { items: [], nextCursor: null },
+      ]);
+      result = { conversationId: context?.conversationId ?? null, catalog, preparations, requests };
+    } else {
+      if (process.env.DATABASE_URL?.trim()) await enforcePublicChatNetworkAdmission({ clientAddress: resolvePublicChatClientAddress(request) });
+      const body = await request.text();
+      if (body.length > 128 * 1024) return response({ error: "payload_too_large" }, 413);
+      const value: unknown = JSON.parse(body);
+      const operation = value && typeof value === "object" && "operation" in value ? value.operation : null;
+      if (process.env.DATABASE_URL?.trim() && ["intake", "clarify", "retry_clarification", "preview", "confirm"].includes(String(operation))) {
+        await enforcePublicChatPrincipalAdmission({ representativeId: runtime.setup.id, audienceIdentityId: principal.principal.audienceIdentityId });
+      }
+      const context = { ...await prepareWebServiceRequestContext(identity),
+        ...(principal.principal.sourceIdentityLinkId ? { sourceIdentityLinkId: principal.principal.sourceIdentityLinkId } : {}) };
+      result = await executeConversationRequestOperation({ actor: context.actor, context, generateOptions: generateServiceRequestOptions,
+        summarize: async input => { const summary = await summarizeServiceRequest(input); await principal.revalidate(); return summary; } }, value);
+    }
+    await principal.revalidate();
+    const output = response(result);
+    setPublicAudienceSessionCookie(output, request, slug, principal.sessionState);
+    return output;
+  } catch (error) {
+    if (error instanceof PublicChatRateLimitError) {
+      const output = response({ error: "public_chat_rate_limited", scope: error.scope }, 429);
+      output.headers.set("Retry-After", String(error.retryAfterSeconds));
+      return output;
+    }
+    if (!(error instanceof ServiceRequestError) && error instanceof Error) console.warn("request_workflow_failed", error.name, error.stack?.split("\n").slice(1, 3).join("\n"));
+    return response({ error: error instanceof ServiceRequestError ? error.code : error instanceof SyntaxError ? "invalid_json" : "request_workflow_unavailable" },
+      publicAudiencePrincipalErrorStatus(error) ?? (error instanceof ServiceRequestError ? error.status : error instanceof SyntaxError ? 400 : 503));
+  }
+}
+function response(value: unknown, status = 200) { return NextResponse.json(serviceRequestPublicResult(value), { status, headers: { "Cache-Control": "private, no-store" } }); }
+export function GET(request: Request, { params }: { params: Promise<{ slug: string }> }) { return handle(request, params); }
+export function POST(request: Request, { params }: { params: Promise<{ slug: string }> }) { return handle(request, params); }

@@ -1,11 +1,12 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-const mocks = vi.hoisted(() => ({ run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn(), pendingFollowUps: vi.fn(), resolveFollowUpQuote: vi.fn() }));
+const mocks = vi.hoisted(() => ({ run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn(), pendingFollowUps: vi.fn(), resolveFollowUpQuote: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
 vi.mock("@delegate/model-runtime/v2", async original => ({ ...await original<typeof import("@delegate/model-runtime/v2")>(),
   createV2ModelBindingFromEnv: () => ({ ok: true, binding: { provider: "faux", modelId: "faux", model: { api: "faux" } } }), delegateAgentV2: { run: mocks.run } }));
 vi.mock("@delegate/web-data", async () => ({
+  serviceRequestMessageBinding: mocks.serviceBinding, prepareInitialRequestTool: mocks.servicePrepare, publishConfirmedInitial: mocks.servicePublish, requestServiceHandoffs: mocks.serviceHandoff,
   suggestedActionsForError: (await import("../../../packages/web-data/src/public-agent-presentation")).suggestedActionsForError,
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
   resolvePendingServiceRequestFollowUpQuote: mocks.resolveFollowUpQuote, readPendingServiceRequestFollowUps: mocks.pendingFollowUps, readPublishedServiceBoundaries: mocks.serviceRules, executeServiceRequestOperation: mocks.serviceExecute, queryServiceRequestOperation: mocks.serviceQuery, readServiceRequestLimit: () => 5,
@@ -22,6 +23,9 @@ const makeHost = () => ({ config: {}, item: { runId: "run", conversationId: "con
   setup: { id: "rep", ownerName: "Owner", name: "Test", tagline: "Assistant", tone: "concise", languages: ["zh-CN", "en"], skillPacks: [], knowledgePack: { faq: [], materials: [], policies: [] }, compute: { enabled: true } }, leaseGuard: { confirmOwned: vi.fn(async () => undefined) }, workLease: { outboxId: "outbox", leaseAttempt: 1 } });
 const usage = { modelTurns: 1, toolCalls: 0, attempts: 0, tokens: 10, inputTokens: 8, outputTokens: 2, costUsd: 0, activeMs: 5 };
 beforeEach(() => {
+  mocks.serviceBinding.mockResolvedValue(null);
+  mocks.servicePrepare.mockResolvedValue({ status: "draft" });
+  mocks.servicePublish.mockResolvedValue({ results: [] });
   mocks.serviceRules.mockResolvedValue(null);
   mocks.pendingFollowUps.mockResolvedValue({items:[],hasMore:false});
   vi.clearAllMocks(); mocks.adapters.mockReturnValue({}); mocks.prior.mockResolvedValue(null); mocks.authorizeUsage.mockResolvedValue(false);
@@ -275,21 +279,21 @@ it("binds service tools to the published version and host input message rather t
   await processV2ConversationTurn(host as never);
   const call = mocks.run.mock.calls[0]![0];
   expect(call.instructions).toContain("max independent requests per user message=5");
-  const tool = call.tools.find((entry: any) => entry.name === "submit_service_requests");
+  const tool = call.tools.find((entry: any) => entry.name === "prepare_service_requests");
   expect(tool).toBeTruthy();
   await tool.execute("submit", { overflow: false, items: [] }, new AbortController().signal, {});
-  expect(mocks.serviceExecute.mock.calls[0]![1].batch.messageId).toBe("message");
-  expect(mocks.serviceExecute.mock.calls[0]![0].actor.role).toBe("visitor");
+  expect(mocks.servicePrepare.mock.calls[0]![1]).toBe("message");
+  expect(mocks.servicePrepare.mock.calls[0]![0].actor.role).toBe("visitor");
 });
 
 it("attaches host login suggestions without adding them to the model history", async () => {
   const { ServiceRequestError } = await import("../../../packages/web-data/src/service-request-contract");
   mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
-  mocks.serviceExecute.mockRejectedValue(new ServiceRequestError("authentication_required", 401));
+  mocks.servicePrepare.mockRejectedValue(new ServiceRequestError("authentication_required", 401));
   const result = await mocks.run();
   mocks.run.mockImplementationOnce(async args => {
     expect(JSON.stringify(args.history)).not.toContain("suggestedActions");
-    const submit = args.tools.find((tool: { name: string }) => tool.name === "submit_service_requests");
+    const submit = args.tools.find((tool: { name: string }) => tool.name === "prepare_service_requests");
     await expect(submit.execute("call", { overflow: false, items: [] })).rejects.toMatchObject({ disposition: "not_dispatched", reason: "authentication_required" });
     return result;
   });
@@ -305,7 +309,7 @@ it.each(["web", "telegram", "matrix"])("does not let the model choose an existin
   await processV2ConversationTurn(host as any);
   const args = mocks.run.mock.calls[0]![0];
   expect(args.tools.map((tool: { name: string }) => tool.name)).not.toContain("change_service_request");
-  expect(args.instructions).toContain("Existing service requests are READ ONLY");
+  expect(args.instructions).toContain("Existing formal requests are READ ONLY");
   expect(args.instructions).not.toContain("PENDING_SERVICE_FOLLOW_UPS");
   expect(mocks.pendingFollowUps).not.toHaveBeenCalled();
   expect(mocks.resolveFollowUpQuote).not.toHaveBeenCalled();
@@ -315,9 +319,9 @@ it.each(["web", "telegram", "matrix"])("does not let the model choose an existin
 it("preserves unknown infrastructure effects on the remaining initial submission path", async () => {
   mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
   await processV2ConversationTurn(makeHost() as any);
-  const submit = mocks.run.mock.calls[0]![0].tools.find((tool: any) => tool.name === "submit_service_requests");
+  const submit = mocks.run.mock.calls[0]![0].tools.find((tool: any) => tool.name === "prepare_service_requests");
   const infrastructure = new Error("connection interrupted");
-  mocks.serviceExecute.mockRejectedValueOnce(infrastructure);
+  mocks.servicePrepare.mockRejectedValueOnce(infrastructure);
   await expect(submit.execute("unknown", { overflow: false, items: [] })).rejects.toBe(infrastructure);
 });
 
@@ -328,4 +332,62 @@ it("offers one deterministic receipt correction for a submission claim without a
   expect(feedback("已收到你的回答，并提交了商品a的申请")).toContain("No host receipt");
   expect(feedback("已更新申请为10件")).toContain("No host receipt");
   expect(feedback("你好，有什么可以帮助你？")).toBeUndefined();
+});
+
+it("never exposes a publish tool for model-forged confirmation arguments", async () => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  await processV2ConversationTurn(makeHost() as any);
+  const tools = mocks.run.mock.calls[0]![0].tools;
+  expect(tools.some((tool: any) => tool.name === "submit_service_requests")).toBe(false);
+  expect(tools.some((tool: any) => tool.name === "prepare_service_requests")).toBe(true);
+  expect(mocks.servicePublish).not.toHaveBeenCalled();
+});
+
+it("does not expose a prose-only draft as ready to confirm", async () => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.run.mockResolvedValue({ runtime: "delegate-agent-v2", traceId: "trace", status: "completed", text: "已为您准备好预约会议申请草稿，请确认。", sources: [], artifacts: [], sourceBindings: {}, events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, usage, taskUsage: usage });
+  await processV2ConversationTurn(makeHost() as any);
+  const input = mocks.run.mock.calls[0]![0];
+  expect(input.finalFeedback("已为您准备好预约会议申请草稿，请确认。")).toContain("prepare_service_requests");
+  expect(mocks.complete.mock.calls[0]![0].replyText).not.toContain("已为您准备好");
+  expect(mocks.servicePrepare).not.toHaveBeenCalled();
+});
+it("asks the existing model to persist service clarification even without an intake binding", async () => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.serviceBinding.mockResolvedValue(null);
+  await processV2ConversationTurn(makeHost() as any);
+  const input = mocks.run.mock.calls[0]![0];
+  expect(input.clarificationFeedback("商品a还是b？")).toContain("prepare_service_requests");
+  expect(input.clarificationFeedback("哪座城市？")).toContain("unrelated ordinary consultation");
+  expect(input.finalFeedback("<waiting_user>哪个商品？")).toContain("prepare_service_requests");
+});
+it("executes a bound confirmation without asking the model to choose a tool or invent a receipt", async () => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.serviceBinding.mockResolvedValue({ type: "confirmation", id: "bound-draft", revision: 3, payload: {} });
+  mocks.servicePublish.mockResolvedValue({ results: [{ request: { id: "formal-request", direction: "visitor_to_owner", status: "pending", content: "原始确认正文" } }] });
+  await processV2ConversationTurn(makeHost() as any);
+  expect(mocks.servicePublish).toHaveBeenCalledWith(expect.objectContaining({ conversationId: "conv" }), "bound-draft", "message");
+  expect(mocks.run).not.toHaveBeenCalled();
+  expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({ replyText: expect.stringContaining("申请编号：formal-request") }));
+  expect(mocks.complete.mock.calls[0]![0].replyText).not.toContain("bound-draft");
+});
+it("never claims publication when the bound creation tool rejects", async () => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.serviceBinding.mockResolvedValue({ type: "confirmation", id: "bound-draft", revision: 3, payload: {} });
+  const { ServiceRequestError } = await import("../../../packages/web-data/src/service-request-contract");
+  mocks.servicePublish.mockRejectedValue(new ServiceRequestError("revision_conflict", 409));
+  await processV2ConversationTurn(makeHost() as any);
+  expect(mocks.run).not.toHaveBeenCalled();
+  expect(mocks.complete.mock.calls[0]![0].replyText).toContain("尚未发布成功");
+  expect(mocks.complete.mock.calls[0]![0].replyText).toContain("revision_conflict");
+  expect(mocks.complete.mock.calls[0]![0].replyText).not.toContain("申请已成功发布");
+});
+
+it("finishes a stale confirmation binding as a business conflict without starting the model", async () => {
+  const { ServiceRequestError } = await import("../../../packages/web-data/src/service-request-contract");
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.serviceBinding.mockRejectedValueOnce(new ServiceRequestError("revision_conflict", 409));
+  await processV2ConversationTurn(makeHost() as any);
+  expect(mocks.run).not.toHaveBeenCalled(); expect(mocks.servicePublish).not.toHaveBeenCalled();
+  expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({ replyText: expect.stringContaining("revision_conflict"), countUsage: false }));
 });

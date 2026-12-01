@@ -17,6 +17,8 @@ import {
 import { buildPublicAudienceLoginHref } from "./public-auth";
 import type { PublicSuggestedAction } from "@delegate/web-data";
 import { PublicChatText } from "./public-chat-text";
+import { RepresentativeRequestPrompt, type RequestPromptApi } from "./representative-request-prompt";
+import { isRequestConfirmationText } from "./request-text-confirmation";
 import type { PublicCitationRange } from "@delegate/web-data";
 import {
   PUBLIC_WALLET_UPDATED_EVENT,
@@ -135,6 +137,7 @@ export function RepresentativeChatPanel(props: {
   );
   const governedContextEnabled = governedMemoryDisclosure.enabled;
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const requestPromptRef = useRef<RequestPromptApi>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const chatLogRef = useRef<HTMLDivElement>(null);
   const keepChatPinnedRef = useRef(true);
@@ -656,6 +659,13 @@ export function RepresentativeChatPanel(props: {
   async function submitMessage(value: string) {
     const text = value.trim();
     if (!text || busy || hydrating) return;
+    if (props.audienceAuthenticated && isRequestConfirmationText(text)) {
+      if (pendingAttachments.length) { setError("确认草稿时请先移除聊天附件；附件不会被静默加入已检查的申请。"); return; }
+      if (!requestPromptRef.current) { setError("正在读取当前申请草稿，请稍后再确认。"); return; }
+      const outcome = await requestPromptRef.current.confirmText(text);
+      if (outcome === "submitted") setInput("");
+      return;
+    }
     const submittedAttachments = [...pendingAttachments];
     keepChatPinnedRef.current = true;
     const userMessage = {
@@ -1328,6 +1338,14 @@ export function RepresentativeChatPanel(props: {
             </div>
           ) : null}
 
+          <div className="representative-chat-input-dock">
+          <RepresentativeRequestPrompt
+            apiRef={requestPromptRef}
+            key={`${props.representativeSlug}:${Boolean(props.audienceAuthenticated)}`}
+            slug={props.representativeSlug}
+            authenticated={Boolean(props.audienceAuthenticated)}
+            refreshKey={`${messages.at(-1)?.id ?? ""}:${busy}`}
+          />
           <form className="representative-chat-form representative-chat-composer" onSubmit={handleSubmit}>
             <header className="representative-chat-composer-header">
               <span className="representative-chat-composer-recipient">{responder.kind === "human"
@@ -1335,6 +1353,9 @@ export function RepresentativeChatPanel(props: {
                 : responder.kind === "waiting"
                   ? t.waitingComposerContext
                   : t.aiComposerContext}</span>
+              <a href={`/reps/${encodeURIComponent(props.representativeSlug)}/requests`} className="representative-request-history">
+                {props.locale === "zh" ? "申请记录 / 手填申请" : "Requests / application form"}
+              </a>
               {responder.kind === "waiting" || responder.kind === "human" ? (
                 <button
                   className="representative-handoff-control-trigger"
@@ -1527,6 +1548,7 @@ export function RepresentativeChatPanel(props: {
               </div>
             </footer>
           </form>
+          </div>
           {error && !serviceGateCoversError ? <p className="feedback-error" role="alert">{error}</p> : null}
         </div>
 

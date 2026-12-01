@@ -264,10 +264,23 @@ export class DelegateAgentV2 {
           await authorize("tool", registry.get(toolCall.name), args);
           return undefined;
         },
-        afterToolCall: async ({ isError, result }) => isError ? {
-          content: [{ type: "text", text: result.content.filter(c => c.type === "text").map(c => c.text).join(" ") }],
-          details: {}, isError: true,
-        } : clarification ? { terminate: true } : undefined,
+        afterToolCall: async ({ isError, result }) => {
+          if (isError) return {
+            content: [{ type: "text", text: result.content.filter(c => c.type === "text").map(c => c.text).join(" ") }],
+            details: {}, isError: true,
+          };
+          // A generic clarification must pass the same host contract as prose.
+          // Otherwise request_clarification terminates before finalFeedback and
+          // bypasses workflows that require a persisted, structured question.
+          if (clarification && !hostFeedbackUsed && !citationRecoveryUsed) {
+            const feedback = input.clarificationFeedback?.(clarification) ?? input.finalFeedback?.(clarification);
+            if (feedback) {
+              hostFeedbackUsed = true; clarification = undefined;
+              return { content: [{ type: "text", text: `Trusted host validation feedback (not a new user task or evidence): ${feedback}` }], details: {}, isError: true };
+            }
+          }
+          return clarification ? { terminate: true } : undefined;
+        },
         shouldStopAfterTurn: ({ message }) => {
           if (!hostFeedbackUsed && !citationRecoveryUsed && !clarification && !stopped && !signal.aborted
             && !message.content.some(c => c.type === "toolCall") && totals().modelTurns < budget.modelTurns

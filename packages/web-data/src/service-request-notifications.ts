@@ -12,7 +12,9 @@ export async function flushServiceRequestNotification(notificationId?: string) {
       const current = await tx.serviceRequestNotification.findUniqueOrThrow({ where: { id: item.id } });
       if (current.status !== "pending") return;
       const conversation = await tx.conversation.findUniqueOrThrow({ where: { id: current.conversationId } });
-      const message = await tx.message.create({ data: {
+      const existingEvent = conversation.sourceChannel === "web" ? await tx.message.findFirst({ where: { conversationId: current.conversationId,
+        content: { path: ["serviceRequest", "requestId"], equals: current.requestId } }, orderBy: { createdAt: "desc" } }) : null;
+      const message = existingEvent ?? await tx.message.create({ data: {
         conversationId: current.conversationId, episodeId: conversation.activeEpisodeId,
         senderType: "SYSTEM", contentType: "TEXT", text: current.text, deliveryStatus: "QUEUED",
       } });

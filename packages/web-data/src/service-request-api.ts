@@ -1,3 +1,5 @@
+import { readRequestOptions } from "./conversation-service-request-contract";
+import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
 import { z } from "zod";
 import { ServiceRequestError, serviceRequestItemSchema } from "./service-request-contract";
 import { createServiceRequestBatch, createServiceRequestSuccessor, getServiceRequest, getServiceRequestChain,
@@ -48,7 +50,7 @@ export async function queryServiceRequestOperation(actor: ServiceRequestActor, p
   const status = params.get("status");
   const limit = Number(params.get("limit") ?? 25);
   if (actor.role === "visitor" && params.has("objectId")) throw new ServiceRequestError("invalid_object", 400);
-  if (box && box !== "received" && box !== "sent" && box !== "all" || status && !["pending", "accepted", "rejected", "disabled"].includes(status)
+  if (box && box !== "received" && box !== "sent" && box !== "all" || status && !["pending", "accepted", "rejected", "completed", "disabled"].includes(status)
     || !Number.isInteger(limit) || limit < 1 || limit > 100) throw new ServiceRequestError("invalid_query", 400);
   return listServiceRequests(actor, {
     ...(box ? { box: box as "received" | "sent" | "all" } : {}), ...(status ? { status } : {}), limit,
@@ -64,7 +66,14 @@ export async function queryServiceRequestOperation(actor: ServiceRequestActor, p
 export function serviceRequestPublicResult(value: unknown): unknown {
   if (value instanceof Date) return value.toISOString();
   if (Array.isArray(value)) return value.map(serviceRequestPublicResult);
+  if (value && typeof value === "object" && "confirmedRevision" in value) value = { ...value, expiresAt: null, confirmationPending: (value as { confirmedRevision: unknown }).confirmedRevision !== null && (value as Record<string, unknown>).status === "draft" && (value as Record<string, unknown>).publicationState !== "failed" };
+  if (value && typeof value === "object" && "direction" in value && "options" in value) {
+    const request = value as Record<string, unknown>;
+    value = { ...value, options: readRequestOptions((value as { options: unknown }).options, String((value as { direction: unknown }).direction)),
+      ...(typeof request.content === "string" ? { displayContent: serviceRequestBusinessText(request.content) } : {}),
+      ...(typeof request.summary === "string" ? { displaySummary: serviceRequestBusinessText(request.summary) } : {}) };
+  }
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([key]) =>
-    !["audienceIdentityId", "contactId", "payloadHash", "idempotencyKey"].includes(key)).map(([key, item]) => [key, serviceRequestPublicResult(item)]));
+    !["audienceIdentityId", "contactId", "payloadHash", "idempotencyKey", "confirmedRevision", "confirmationMessageId", "answerMessageId"].includes(key)).map(([key, item]) => [key, serviceRequestPublicResult(item)]));
   return value;
 }

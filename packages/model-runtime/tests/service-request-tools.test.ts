@@ -20,3 +20,8 @@ describe("service request tools", () => {
     expect(await generateServiceRequestOptions(" ")).toEqual([{ id: "other", label: "其他" }]);
   });
 });
+
+it("leaves publication to the host when structured preparation is available", () => {
+  const tools = createServiceRequestTools({ query: vi.fn(), submit: vi.fn(), prepare: vi.fn(), handoff: vi.fn() });
+  expect(tools.map(t => t.name)).toEqual(["query_service_requests", "prepare_service_requests", "request_service_handoff"]);
+});

@@ -1,7 +1,10 @@
+import { runServiceRequestTransaction } from "./service-request-transaction";
 import { createHash } from "node:crypto";
 import { Prisma, type ServiceRequest } from "@prisma/client";
-import { createOrReuseHandoffRequestInTransaction } from "./handoff-entitlements";
+import { readRequestOptions, normalizeRequestOptions, type RequestOption } from "./conversation-service-request-contract";
+import { writeRequestEvent } from "./service-request-events";
 import { prisma } from "./prisma";
+import { withServiceRequestPartyNames } from "./service-request-visitor-names";
 import { requireRegisteredServiceVisitor } from "./service-visitor-auth";
 import { ServiceRequestError, publishedServiceBoundariesSchema, resolveServiceBoundaryAction, serviceRequestItemSchema } from "./service-request-contract";
 
@@ -40,7 +43,8 @@ export async function getServiceRequest(actor: ServiceRequestActor, id: string) 
     const row = await get(tx, actor, id);
     const notification = await tx.serviceRequestNotification.findUnique({ where: { requestId: row.id } });
     const message = notification?.messageId ? await tx.message.findUnique({ where: { id: notification.messageId }, select: { deliveryStatus: true } }) : null;
-    return { ...row, notification: notification ? { status: message?.deliveryStatus?.toLowerCase() ?? notification.status, preparationStatus: notification.status } : null };
+    const [named] = await withServiceRequestPartyNames(tx, [row]);
+    return { ...named!, notification: notification ? { status: message?.deliveryStatus?.toLowerCase() ?? notification.status, preparationStatus: notification.status } : null };
   });
 }
 /** Routing hints only; full business content must still be read through authorized tools. */
@@ -79,12 +83,21 @@ export async function resolvePendingServiceRequestFollowUpQuote(actor: ServiceRe
     return rows.length === 1 ? rows[0]!.id : null;
   });
 }
+/** Initial applications use current policy even while a human episode stays
+ * pinned. Hold the publication pointer stable until this transaction commits. */
+export async function currentServiceRequestVersion(tx: Tx, representativeId: string) {
+  await tx.$queryRaw`SELECT id FROM "Representative" WHERE id = ${representativeId} FOR SHARE`;
+  const representative = await tx.representative.findUnique({ where: { id: representativeId }, select: { activeVersionId: true } });
+  const version = representative?.activeVersionId ? await tx.representativeVersion.findFirst({ where: { id: representative.activeVersionId, representativeId } }) : null;
+  if (!version) throw new ServiceRequestError("representative_unavailable", 409);
+  return version;
+}
 export async function createServiceRequest(input: {
   actor: ServiceRequestActor; conversationId: string; representativeVersionId: string;
-  kind: string; content: string; summary: string; ruleIds: string[]; idempotencyKey: string;
-}) {
+  kind: string; content: string; summary: string; ruleIds: string[]; idempotencyKey: string; options?: RequestOption[] | undefined;
+}, transaction?: Tx) {
   if (input.actor.role !== "visitor") throw new ServiceRequestError("forbidden", 403);
-  return prisma.$transaction(async tx => {
+  const write = async (tx: Tx) => {
     await authorizeServiceRequestActor(tx, input.actor);
     await requireRegisteredVisitor(tx, input.actor);
     const conversation = await tx.conversation.findFirst({ where: {
@@ -92,51 +105,64 @@ export async function createServiceRequest(input: {
       contactId: input.actor.role === "visitor" ? input.actor.contactId : "",
       audienceIdentityId: input.actor.role === "visitor" ? input.actor.audienceIdentityId : null,
     } });
-    const version = await tx.representativeVersion.findFirst({ where: { id: input.representativeVersionId, representativeId: input.actor.representativeId } });
-    if (!conversation || !version) throw new ServiceRequestError("forbidden", 403);
+    if (!conversation) throw new ServiceRequestError("forbidden", 403);
     const item = serviceRequestItemSchema.omit({ itemId: true }).safeParse({ content: input.content, summary: input.summary, ruleIds: input.ruleIds });
     if (!item.success || !input.idempotencyKey || input.idempotencyKey.length > 250) throw new ServiceRequestError("invalid_request", 400);
+    const prior = await tx.serviceRequest.findUnique({ where: { conversationId_idempotencyKey: { conversationId: input.conversationId, idempotencyKey: input.idempotencyKey } } });
+    if (prior) {
+      if (prior.payloadHash !== hash([input.kind, input.content, input.summary, input.ruleIds, prior.representativeVersionId, input.options ?? null])) throw new ServiceRequestError("idempotency_conflict", 409);
+      return prior;
+    }
+    const version = await currentServiceRequestVersion(tx, input.actor.representativeId);
     const snapshot = version.snapshot as { knowledge?: { serviceBoundaries?: unknown } };
     const rules = publishedServiceBoundariesSchema.safeParse(snapshot.knowledge?.serviceBoundaries);
-    if (!rules.success || resolveServiceBoundaryAction(rules.data, input.ruleIds) !== "approve") throw new ServiceRequestError("request_not_permitted", 403);
-    const episode = conversation.activeEpisodeId ? await tx.conversationEpisode.findUnique({ where: { id: conversation.activeEpisodeId } }) : null;
-    if (!episode || episode.representativeVersionId !== version.id) throw new ServiceRequestError("version_conflict", 409);
+    if (!rules.success || input.ruleIds.some(id => !rules.data.boundaries.some(rule => rule.id === id)) || resolveServiceBoundaryAction(rules.data, input.ruleIds) !== "approve") throw new ServiceRequestError("request_not_permitted", 403);
     const owner = await tx.representative.findUniqueOrThrow({ where: { id: input.actor.representativeId }, select: { ownerId: true } });
-    const payloadHash = hash([input.kind, input.content, input.summary, input.ruleIds, input.representativeVersionId]);
+    const payloadHash = hash([input.kind, input.content, input.summary, input.ruleIds, version.id, input.options ?? null]);
     const row = await tx.serviceRequest.upsert({
       where: { conversationId_idempotencyKey: { conversationId: input.conversationId, idempotencyKey: input.idempotencyKey } },
       update: {},
       create: { ownerId: owner.ownerId, representativeId: input.actor.representativeId, conversationId: input.conversationId,
         contactId: conversation.contactId, audienceIdentityId: conversation.audienceIdentityId,
-        representativeVersionId: input.representativeVersionId, direction: "visitor_to_owner", kind: input.kind,
-        content: input.content, summary: input.summary, ruleIds: input.ruleIds, options: [],
+        representativeVersionId: version.id, direction: "visitor_to_owner", kind: input.kind,
+        content: input.content, summary: input.summary, ruleIds: input.ruleIds, options: json(input.options ?? readRequestOptions([], "visitor_to_owner")),
         idempotencyKey: input.idempotencyKey, payloadHash },
     });
     if (row.payloadHash !== payloadHash) throw new ServiceRequestError("idempotency_conflict", 409);
+    await writeRequestEvent(tx, row, `你的申请已提交，等待owner回复：${row.summary}`);
     return row;
-  });
+  };
+  return transaction ? write(transaction) : runServiceRequestTransaction(write);
 }
-export async function resolveServiceRequest(actor: ServiceRequestActor, id: string, action: "accepted" | "rejected" | "withdraw", text = "") {
-  return prisma.$transaction(async tx => {
+export async function resolveServiceRequest(actor: ServiceRequestActor, id: string, action: "accepted" | "rejected" | "withdraw", text = "", selectedOptionId?: string, transaction?: Tx) {
+  const write = async (tx: Tx) => {
+    await requireRegisteredVisitor(tx, actor);
     const row = await get(tx, actor, id);
     const withdrawing = action === "withdraw";
-    if (withdrawing ? recipient(actor, row) : actor.role !== "owner" || !recipient(actor, row)) throw new ServiceRequestError("forbidden", 403);
+    if (withdrawing ? recipient(actor, row) : !recipient(actor, row) || (actor.role !== "owner" && action !== "rejected")) throw new ServiceRequestError("forbidden", 403);
     if (row.status !== "pending") throw new ServiceRequestError("state_conflict", 409);
+    const selected = selectedOptionId ? readRequestOptions(row.options, row.direction).find(o => o.id === selectedOptionId) : undefined;
+    if (selectedOptionId && (!selected || !["accept", "reject", "complete"].includes(selected.action))) throw new ServiceRequestError("invalid_option", 400);
+    const state = selected ? selected.action === "reject" ? "rejected" : "completed" : action;
     const result = await tx.serviceRequest.updateMany({ where: { id, status: "pending" }, data: {
-      status: withdrawing ? "disabled" : action, disabledReason: withdrawing ? "withdrawn" : null,
-      resolvedAt: new Date(), ...(withdrawing ? {} : { reply: { action, text } }),
+      status: withdrawing ? "disabled" : state, disabledReason: withdrawing ? "withdrawn" : null,
+      resolvedAt: new Date(), ...(withdrawing ? {} : { reply: { action: state, text, ...(selected ? { selectedOptionId: selected.id, selectedOptionLabel: selected.label } : {}) } }),
     } });
     if (result.count !== 1) throw new ServiceRequestError("state_conflict", 409);
-    if (!withdrawing) await tx.serviceRequestNotification.create({ data: { requestId: row.id, conversationId: row.conversationId, text: `你的服务申请（${row.summary.slice(0, 80)}）：${action === "accepted" ? "owner已接受" : "owner已拒绝"}${text ? `。${text}` : ""}` } });
-    return { ...await tx.serviceRequest.findUniqueOrThrow({ where: { id } }), notification: withdrawing ? null : { status: "pending" } };
-  });
+    if (!withdrawing && row.direction === "visitor_to_owner") await tx.serviceRequestNotification.create({ data: { requestId: row.id, conversationId: row.conversationId, text: `你的服务申请（${row.summary.slice(0, 80)}）：${state === "completed" ? `已选择${selected?.label ?? "普通选项"}` : state === "accepted" ? "owner已接受" : "接收方已拒绝"}${text ? `。${text}` : ""}` } });
+    const updated = await tx.serviceRequest.findUniqueOrThrow({ where: { id } });
+    if (!withdrawing) await writeRequestEvent(tx, updated, `申请处理结果：${selected?.label ?? (action === "accepted" ? "同意" : "拒绝")}。${text}`);
+    return { ...updated, notification: withdrawing ? null : { status: "pending" } };
+  };
+  return transaction ? write(transaction) : runServiceRequestTransaction(write);
 }
 export async function createServiceRequestSuccessor(input: {
   actor: ServiceRequestActor; parentId: string; mode: "follow_up" | "answer" | "replace";
   content: string; summary: string; ruleIds: string[]; kind: string; representativeVersionId: string;
-  options: Array<{ id: string; label: string }>; reply: unknown; idempotencyKey: string;
+  options: Array<{ id: string; label: string; action?: string }>; reply: unknown; idempotencyKey: string;
   generateOptions?: (question: string) => Promise<Array<{ id: string; label: string }>>;
-}) {
+  preserveChainVersion?: boolean;
+}, transaction?: Tx) {
   // Generate outside the write transaction, and never regenerate for an existing successor.
   if (input.mode === "follow_up" && input.generateOptions) {
     const parent = await prisma.$transaction(tx => get(tx, input.actor, input.parentId));
@@ -144,7 +170,7 @@ export async function createServiceRequestSuccessor(input: {
     const existing = await prisma.serviceRequest.findUnique({ where: { parentId: input.parentId } });
     if (!existing) input = { ...input, options: [...(await input.generateOptions(input.content)).filter(option => option.id !== "other"), { id: "other", label: "其他" }] };
   }
-  return prisma.$transaction(async tx => {
+  const write = async (tx: Tx) => {
     await requireRegisteredVisitor(tx, input.actor);
     if (!input.idempotencyKey || input.idempotencyKey.length > 250) throw new ServiceRequestError("invalid_request", 400);
     // Serialize successors before reading their idempotency record. A retry
@@ -168,9 +194,9 @@ export async function createServiceRequestSuccessor(input: {
     if (input.mode !== "follow_up") {
       const conversation = await tx.conversation.findUniqueOrThrow({ where: { id: parent.conversationId } });
       const episode = conversation.activeEpisodeId ? await tx.conversationEpisode.findUnique({ where: { id: conversation.activeEpisodeId } }) : null;
-      if (episode?.representativeVersionId !== version.id) throw new ServiceRequestError("version_conflict", 409);
+      if (input.preserveChainVersion ? version.id !== parent.representativeVersionId : episode?.representativeVersionId !== version.id) throw new ServiceRequestError("version_conflict", 409);
       const rules = publishedServiceBoundariesSchema.safeParse((version.snapshot as { knowledge?: { serviceBoundaries?: unknown } }).knowledge?.serviceBoundaries);
-      if (!rules.success || resolveServiceBoundaryAction(rules.data, input.ruleIds) !== "approve") throw new ServiceRequestError("request_not_permitted", 403);
+      if (!rules.success || input.ruleIds.some(id => !rules.data.boundaries.some(rule => rule.id === id)) || resolveServiceBoundaryAction(rules.data, input.ruleIds) !== "approve") throw new ServiceRequestError("request_not_permitted", 403);
     }
 
     const result = await tx.serviceRequest.updateMany({ where: { id: parent.id, status: "pending" }, data: {
@@ -183,12 +209,14 @@ export async function createServiceRequestSuccessor(input: {
       audienceIdentityId: parent.audienceIdentityId, representativeVersionId: input.representativeVersionId,
       direction: input.mode === "follow_up" ? "owner_to_visitor" : "visitor_to_owner", parentId: parent.id,
       kind: input.kind, content: input.content, summary: input.summary, ruleIds: input.ruleIds,
-      options: json(input.options), idempotencyKey: input.idempotencyKey, payloadHash,
+      options: json(input.mode === "follow_up" ? normalizeRequestOptions(input.options, "continue") : input.options.length ? input.options : readRequestOptions([], "visitor_to_owner")), idempotencyKey: input.idempotencyKey, payloadHash,
     } });
     if (input.mode === "follow_up") await tx.serviceRequestNotification.create({ data: { requestId: successor.id, conversationId: parent.conversationId,
       text: `owner请求补充信息：${input.content}\n${input.options.map(option => `${option.id}: ${option.label}`).join("\n")}` } });
+    await writeRequestEvent(tx, successor, input.mode === "follow_up" ? `owner请求补充信息：${successor.content}` : "补充后的申请已提交给 owner，提交步骤已完成，无需再次确认。");
     return { ...successor, notification: input.mode === "follow_up" ? { status: "pending" } : null };
-  });
+  };
+  return transaction ? write(transaction) : runServiceRequestTransaction(write);
 }
 export async function listServiceRequests(actor: ServiceRequestActor, input: {
   box?: "sent" | "received" | "all"; contactId?: string; kind?: string; status?: string;
@@ -210,28 +238,32 @@ export async function listServiceRequests(actor: ServiceRequestActor, input: {
     const order = input.ascending ? "asc" : "desc";
     const rows = await tx.serviceRequest.findMany({ where, orderBy: [{ createdAt: order }, { id: order }], take: limit + 1,
       ...(input.cursor ? { cursor: { id: input.cursor }, skip: 1 } : {}) });
-    return { items: rows.slice(0, limit), nextCursor: rows.length > limit ? rows[limit - 1]!.id : null };
+    const named = await withServiceRequestPartyNames(tx, rows.slice(0, limit));
+    return { items: named, nextCursor: rows.length > limit ? rows[limit - 1]!.id : null };
   });
 }
-export async function getServiceRequestChain(actor: ServiceRequestActor, id: string, offset = 0, limit = 25) {
+export async function getServiceRequestChain(actor: ServiceRequestActor, id: string, offset = 0, limit = 25, includeDirections = false) {
   if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) throw new ServiceRequestError("invalid_pagination", 400);
   return prisma.$transaction(async tx => {
     // Recursive SQL is fixed by the host, never model/user-provided SQL.
     const root = await get(tx, actor, id);
-    const rows = await tx.$queryRaw<Array<{ id: string; parentId: string | null; content: string; reply: Prisma.JsonValue | null; depth: number }>>`
+    const rows = await tx.$queryRaw<Array<{ id: string; parentId: string | null; direction: string; content: string; reply: Prisma.JsonValue | null; depth: number }>>`
       WITH RECURSIVE chain AS (
-        SELECT id, "parentId", content, reply, 0 AS depth FROM "ServiceRequest" WHERE id = ${id}
-        UNION ALL SELECT p.id, p."parentId", p.content, p.reply, c.depth + 1
+        SELECT id, "parentId", direction, content, reply, 0 AS depth FROM "ServiceRequest" WHERE id = ${id}
+        UNION ALL SELECT p.id, p."parentId", p.direction, p.content, p.reply, c.depth + 1
         FROM "ServiceRequest" p JOIN chain c ON p.id = c."parentId"
         WHERE p."representativeId" = ${root.representativeId} AND p."ownerId" = ${root.ownerId}
       ) SELECT * FROM chain ORDER BY depth DESC OFFSET ${offset} LIMIT ${limit + 1}`;
-    return { items: rows.slice(0, limit).map(({ depth: _depth, ...row }) => row), nextOffset: rows.length > limit ? offset + limit : null };
+    // Preserve the public c007 chain projection. The summary host explicitly
+    // opts in to trusted role evidence; it is not chosen by model parameters.
+    return { items: rows.slice(0, limit).map(({ depth: _depth, direction, ...row }) => includeDirections ? { ...row, direction } : row), nextOffset: rows.length > limit ? offset + limit : null };
   });
 }
 
 export async function getServiceRequestOwnerActor(slug: string, ownerId: string): Promise<ServiceRequestActor> {
-  const representative = await prisma.representative.findFirst({ where: { slug }, select: { id: true } });
+  const representative = await prisma.representative.findFirst({ where: { slug }, select: { id: true, ownerId: true } });
   if (!representative) throw new ServiceRequestError("not_found", 404);
+  if (representative.ownerId !== ownerId && !await prisma.serviceRequest.findFirst({ where: { representativeId: representative.id, ownerId } })) throw new ServiceRequestError("forbidden", 403);
   return { role: "owner", ownerId, representativeId: representative.id };
 }
 export async function getServiceRequestVisitorContext(slug: string, audienceIdentityId: string, conversationId: string) {
@@ -260,54 +292,34 @@ export async function setServiceBoundaryDraft(actor: ServiceRequestActor, value:
 
 export async function createServiceRequestBatch(context: {
   actor: ServiceRequestActor; conversationId: string; representativeVersionId: string;
-}, value: unknown) {
+}, value: unknown, transaction?: Tx, itemOptions?: Record<string, RequestOption[]>) {
   const { validateServiceRequestBatch } = await import("./service-request-contract");
   const batch = validateServiceRequestBatch(value);
-  await prisma.$transaction(async tx => {
+  const write = async (tx: Tx) => {
     await authorizeServiceRequestActor(tx, context.actor);
     if (context.actor.role !== "visitor") throw new ServiceRequestError("forbidden", 403);
     await requireRegisteredVisitor(tx, context.actor);
     const message = await tx.message.findFirst({ where: { id: batch.messageId, conversationId: context.conversationId, senderType: "AUDIENCE",
       conversation: { representativeId: context.actor.representativeId, contactId: context.actor.contactId, audienceIdentityId: context.actor.audienceIdentityId } } });
     if (!message) throw new ServiceRequestError("invalid_source_message", 403);
-    const payloadHash = hash(batch);
+    const payloadHash = hash([batch, itemOptions ?? null]);
+    const prior = await tx.serviceRequestBatch.findUnique({ where: { messageId: batch.messageId } });
+    if (!prior) {
+      const version = await currentServiceRequestVersion(tx, context.actor.representativeId);
+      const rules = publishedServiceBoundariesSchema.safeParse((version.snapshot as { knowledge?: { serviceBoundaries?: unknown } }).knowledge?.serviceBoundaries);
+      if (!rules.success || batch.items.some(item => item.ruleIds.some(id => !rules.data.boundaries.some(rule => rule.id === id)) || resolveServiceBoundaryAction(rules.data, item.ruleIds) !== "approve")) throw new ServiceRequestError("request_not_permitted", 403);
+    }
     const reservation = await tx.serviceRequestBatch.upsert({ where: { messageId: batch.messageId }, update: {},
       create: { id: hash([context.conversationId, batch.messageId]), conversationId: context.conversationId, messageId: batch.messageId, payloadHash } });
     if (reservation.payloadHash !== payloadHash) throw new ServiceRequestError("batch_manifest_conflict", 409);
-  });
-  const results = [];
-  for (const item of batch.items) {
-    try {
-      const rules = await readPublishedServiceBoundaries(context.actor.representativeId, context.representativeVersionId);
-      if (!rules) throw new ServiceRequestError("request_not_permitted", 403);
-      const action = resolveServiceBoundaryAction(rules, item.ruleIds);
-      if (action === "decline") {
-        results.push({ itemId: item.itemId, status: "declined" });
-      } else if (action === "handoff") {
-        if (context.actor.role !== "visitor") throw new ServiceRequestError("forbidden", 403);
-        const result = await prisma.$transaction(async tx => {
-          await authorizeServiceRequestActor(tx, context.actor);
-          const conversation = await tx.conversation.findFirst({ where: { id: context.conversationId,
-            representativeId: context.actor.representativeId,
-            contactId: context.actor.role === "visitor" ? context.actor.contactId : "",
-            audienceIdentityId: context.actor.role === "visitor" ? context.actor.audienceIdentityId : null } });
-          const episode = conversation?.activeEpisodeId ? await tx.conversationEpisode.findUnique({ where: { id: conversation.activeEpisodeId } }) : null;
-          if (!conversation || episode?.representativeVersionId !== context.representativeVersionId) throw new ServiceRequestError("version_conflict", 409);
-          return createOrReuseHandoffRequestInTransaction({ representativeId: context.actor.representativeId,
-            contactId: conversation.contactId, conversationId: conversation.id, episodeId: episode.id,
-            reason: item.ruleIds.join(","), summary: item.summary, recommendedPriority: 0,
-            recommendedOwnerAction: "Review the visitor service boundary request" }, tx);
-        });
-        results.push({ itemId: item.itemId, status: result.outcome, handoffId: result.request?.id ?? null });
-      } else {
-        const request = await createServiceRequest({ ...context, ...item, kind: item.ruleIds[0]!, idempotencyKey: `${batch.messageId}:${item.itemId}` });
-        results.push({ itemId: item.itemId, status: "created", request });
-      }
-    } catch (error) {
-      results.push({ itemId: item.itemId, status: "failed", code: error instanceof ServiceRequestError ? error.code : "service_unavailable" });
+    const results = [];
+    for (const item of batch.items) {
+      const request = await createServiceRequest({ ...context, ...item, options: itemOptions?.[item.itemId], kind: item.ruleIds[0]!, idempotencyKey: `${batch.messageId}:${item.itemId}` }, tx);
+      results.push({ itemId: item.itemId, status: "created", request });
     }
-  }
-  return { results };
+    return { results };
+  };
+  return transaction ? write(transaction) : runServiceRequestTransaction(write);
 }
 
 export async function readPublishedServiceBoundaries(representativeId: string, versionId: string) {

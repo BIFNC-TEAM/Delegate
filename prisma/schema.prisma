@@ -5233,6 +5233,35 @@ model ServiceRequest {
   @@index([audienceIdentityId, createdAt, id])
 }
 
+model ServiceRequestPreparation {
+  id                      String   @id @default(cuid())
+  ownerId                 String
+  representativeId        String
+  conversationId          String
+  contactId               String
+  audienceIdentityId      String?
+  representativeVersionId String
+  actorRole               String
+  mode                    String
+  parentId                String?
+  sourceMessageId         String?
+  status                  String   @default("draft")
+  revision                Int      @default(1)
+  confirmedRevision       Int?
+  confirmationMessageId   String?  @unique
+  payload                 Json
+  reply                   Json?
+  result                  Json?
+  idempotencyKey          String
+  payloadHash             String
+  expiresAt               DateTime?
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  @@unique([conversationId, actorRole, idempotencyKey])
+  @@index([representativeId, conversationId, createdAt])
+}
+
 model ServiceRequestNotification {
   id             String @id @default(cuid())
   requestId      String @unique

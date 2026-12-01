@@ -300,5 +300,417 @@
     "failed": 0,
     "skipped": 0
   },
-  "captured_before_push": true
+  "captured_before_push": true,
+  "q10Followup": {
+    "date": "2026-12-01",
+    "scope": "Q10 user-approved test precondition only",
+    "test": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+    "sha256": "0a1cd7af895f6fdf7caccaf2d9cf589f13c119aba3afd279531277f0d0818cd5",
+    "firstPrepush": {
+      "integrationFiles": 44,
+      "passedFiles": 43,
+      "failedFiles": 1,
+      "isolatedUnchangedRetryPassed": 7
+    },
+    "beforeFixDiagnostic": {
+      "runs": 40,
+      "passed": 37,
+      "failed": 3,
+      "claimFailures": [
+        {
+          "status": "QUEUED",
+          "attemptCount": 0,
+          "availableAt": "2026-12-01 06:31:00.661",
+          "claimTransactionTime": "2026-12-01 06:31:00.660476+00",
+          "millisecondsUntilDue": "0.524"
+        },
+        {
+          "status": "QUEUED",
+          "attemptCount": 0,
+          "availableAt": "2026-12-01 06:31:01.528",
+          "claimTransactionTime": "2026-12-01 06:31:01.527701+00",
+          "millisecondsUntilDue": "0.299"
+        },
+        {
+          "status": "QUEUED",
+          "attemptCount": 0,
+          "availableAt": "2026-12-01 06:31:03.211",
+          "claimTransactionTime": "2026-12-01 06:31:03.210249+00",
+          "millisecondsUntilDue": "0.751"
+        }
+      ],
+      "instrumentation": "Only failed-claim diagnostic added in isolated copy; original assertions preserved; diagnostic production-source copy restored afterward"
+    },
+    "fix": "Bounded database-clock readiness polling, at most 1 second; availableAt unchanged, process called once, production code and original assertions preserved",
+    "afterFix": {
+      "runs": 40,
+      "passed": 40,
+      "failed": 0,
+      "testsPerRun": 7,
+      "totalAssertionsCasesPassed": 280,
+      "results": [
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:17.009Z",
+          "end": "2026-12-01T06:34:17.863Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:17.997Z",
+          "end": "2026-12-01T06:34:18.753Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:18.872Z",
+          "end": "2026-12-01T06:34:19.641Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:19.771Z",
+          "end": "2026-12-01T06:34:20.624Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:20.750Z",
+          "end": "2026-12-01T06:34:21.497Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:21.616Z",
+          "end": "2026-12-01T06:34:22.357Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:22.489Z",
+          "end": "2026-12-01T06:34:23.247Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:23.366Z",
+          "end": "2026-12-01T06:34:24.118Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:24.255Z",
+          "end": "2026-12-01T06:34:25.015Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:25.144Z",
+          "end": "2026-12-01T06:34:25.898Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:26.037Z",
+          "end": "2026-12-01T06:34:26.809Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:26.942Z",
+          "end": "2026-12-01T06:34:27.690Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:27.830Z",
+          "end": "2026-12-01T06:34:28.595Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:28.728Z",
+          "end": "2026-12-01T06:34:29.593Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:29.729Z",
+          "end": "2026-12-01T06:34:30.517Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:30.651Z",
+          "end": "2026-12-01T06:34:31.426Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:31.549Z",
+          "end": "2026-12-01T06:34:32.320Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:32.461Z",
+          "end": "2026-12-01T06:34:33.223Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:33.347Z",
+          "end": "2026-12-01T06:34:34.103Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:34.245Z",
+          "end": "2026-12-01T06:34:35.011Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:35.147Z",
+          "end": "2026-12-01T06:34:35.915Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:36.041Z",
+          "end": "2026-12-01T06:34:36.795Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:36.942Z",
+          "end": "2026-12-01T06:34:37.689Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:37.809Z",
+          "end": "2026-12-01T06:34:38.561Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:38.695Z",
+          "end": "2026-12-01T06:34:39.484Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:39.633Z",
+          "end": "2026-12-01T06:34:40.512Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:40.656Z",
+          "end": "2026-12-01T06:34:41.451Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:41.582Z",
+          "end": "2026-12-01T06:34:42.326Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:42.449Z",
+          "end": "2026-12-01T06:34:43.210Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:43.352Z",
+          "end": "2026-12-01T06:34:44.112Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:44.235Z",
+          "end": "2026-12-01T06:34:44.992Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:45.120Z",
+          "end": "2026-12-01T06:34:45.861Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:45.982Z",
+          "end": "2026-12-01T06:34:46.729Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:46.860Z",
+          "end": "2026-12-01T06:34:47.693Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:47.815Z",
+          "end": "2026-12-01T06:34:48.596Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:48.725Z",
+          "end": "2026-12-01T06:34:49.483Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:49.611Z",
+          "end": "2026-12-01T06:34:50.371Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:50.487Z",
+          "end": "2026-12-01T06:34:51.246Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:51.378Z",
+          "end": "2026-12-01T06:34:52.136Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:52.270Z",
+          "end": "2026-12-01T06:34:53.126Z",
+          "exitCode": 0
+        }
+      ]
+    },
+    "finalFullValidation": "Pending final committed-source rerun before push"
+  }
 }

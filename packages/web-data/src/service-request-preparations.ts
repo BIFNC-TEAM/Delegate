@@ -6,7 +6,8 @@ import { Prisma, type ServiceRequestPreparation } from "@prisma/client";
 import { prisma } from "./prisma";
 import { withServiceRequestPartyNames } from "./service-request-visitor-names";
 import { requireRegisteredServiceVisitor } from "./service-visitor-auth";
-import { acceptInboundConversationMessage, ensureConversationLeadAndHandoffInTransaction } from "./conversation-platform";
+import { acceptInboundConversationMessage, ensureConversationLeadAndHandoffInTransaction, GENERATION_WORK_MAX_ATTEMPTS, queueClarificationRetryInTransaction } from "./conversation-platform";
+import { clarificationRetryRunKey, readClarificationRetryBinding } from "./clarification-retry-run";
 import { resolveWebAudienceContact, resolveWebAudienceConversation, buildWebConversationThreadId } from "./web-audience";
 import { currentServiceRequestVersion, authorizeServiceRequestActor, createServiceRequestBatch, createServiceRequestSuccessor, getServiceRequest, getServiceRequestChain, type ServiceRequestActor } from "./service-requests";
 import { publishedServiceBoundariesSchema, resolveServiceBoundaryAction, readServiceRequestLimit, ServiceRequestError } from "./service-request-contract";
@@ -50,18 +51,39 @@ export async function getPreparation(actor: ServiceRequestActor, id: string) {
   return prisma.$transaction(async tx => (await withServiceRequestPartyNames(tx, [await owned(tx, actor, id)]))[0]!);
 }
 const endedGeneration = new Set(["COMPLETED", "FAILED", "CANCELED", "WAITING_HUMAN"]);
+const legacyClarificationRetryKey = (id: string, revision: number) => `clarification-retry:${id}:${revision}`;
+
+function findClarificationAnswer(tx: Tx, row: ServiceRequestPreparation, revision: number) {
+  return tx.message.findFirst({ where: {
+    conversationId: row.conversationId, senderType: "AUDIENCE",
+    AND: [
+      { content: { path: ["serviceRequest", "preparationId"], equals: row.id } },
+      { content: { path: ["serviceRequest", "revision"], equals: revision } },
+      { content: { path: ["serviceRequest", "type"], equals: "clarification_answer" } },
+    ],
+  }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
+}
+
 async function clarificationProgress(tx: Tx, row: ServiceRequestPreparation, humanControlled: boolean) {
   const payload = preparationPayloadSchema.parse(row.payload);
   if (row.status !== "clarifying" || !payload.awaitingAgent) return null;
-  const message = await tx.message.findFirst({ where: { conversationId: row.conversationId, senderType: "AUDIENCE",
-    ...(payload.answerMessageId ? { id: payload.answerMessageId } : { AND: [
-      { content: { path: ["serviceRequest", "preparationId"], equals: row.id } },
-      { content: { path: ["serviceRequest", "revision"], equals: row.revision } },
-      { content: { path: ["serviceRequest", "type"], equals: "clarification_answer" } },
-    ] }) }, orderBy: { createdAt: "desc" } });
+  const message = payload.answerMessageId
+    ? await tx.message.findFirst({ where: { conversationId: row.conversationId, senderType: "AUDIENCE", id: payload.answerMessageId } })
+    : await findClarificationAnswer(tx, row, row.revision);
   if (humanControlled) return { state: "held" as const, message };
-  const run = message ? await tx.generationRun.findFirst({ where: { conversationId: row.conversationId, inputMessageId: message.id }, orderBy: { createdAt: "desc" }, select: { status: true } }) : null;
-  return { state: run && !endedGeneration.has(run.status) ? "pending" as const : "failed" as const, message };
+  const sourceRevision = readRequestInteraction(message?.content)?.revision;
+  const run = message ? await tx.generationRun.findFirst({ where: {
+    conversationId: row.conversationId, inputMessageId: message.id,
+    idempotencyKey: sourceRevision === row.revision && message.clientMessageId
+      ? `reply:${row.conversationId}:${message.clientMessageId}`
+      : clarificationRetryRunKey(row.conversationId, row.id, row.revision - 1),
+  }, select: { id: true, status: true } }) : null;
+  const retrying = run?.status === "FAILED" && await tx.outboxEvent.findFirst({
+    where: { conversationId: row.conversationId, aggregateType: "generation_run", aggregateId: run.id, eventType: "generation.requested",
+      OR: [{ status: "PROCESSING" }, { status: { in: ["PENDING", "FAILED"] }, attemptCount: { lt: GENERATION_WORK_MAX_ATTEMPTS } }] },
+    select: { id: true },
+  });
+  return { state: run && (!endedGeneration.has(run.status) || retrying) ? "pending" as const : "failed" as const, message };
 }
 export async function listPreparations(context: PreparationContext) {
   return prisma.$transaction(async tx => {
@@ -281,7 +303,8 @@ export async function answerClarification(context: PreparationContext, input: { 
     const prior = await tx.message.findUnique({ where: { conversationId_clientMessageId: { conversationId: context.conversationId, clientMessageId: sourceKey } } });
     if (prior) {
       if ((prior.content as Record<string, unknown> | null)?.serviceRequestAnswerHash !== inputHash) throw new ServiceRequestError("idempotency_conflict", 409);
-      const run = await tx.generationRun.findFirst({ where: { conversationId: context.conversationId, inputMessageId: prior.id }, orderBy: { createdAt: "desc" } });
+      const run = await tx.generationRun.findFirst({ where: { conversationId: context.conversationId, inputMessageId: prior.id,
+        idempotencyKey: `reply:${context.conversationId}:${sourceKey}` } });
       return { status: "accepted", messageId: prior.id, runId: run?.id ?? null, heldForOperator: !run };
     }
     active(row, input.revision);
@@ -307,33 +330,66 @@ export async function retryClarification(context: PreparationContext, input: { i
     const conversation = await authorize(tx, context, true);
     await tx.$queryRaw`SELECT id FROM "ServiceRequestPreparation" WHERE id = ${input.id} FOR UPDATE`;
     const row = await owned(tx, context.actor, input.id);
-    if (row.conversationId !== context.conversationId) throw new ServiceRequestError("invalid_target", 400);
-    const key = `clarification-retry:${row.id}:${input.revision}`;
-    const prior = await tx.message.findUnique({ where: { conversationId_clientMessageId: { conversationId: row.conversationId, clientMessageId: key } } });
-    if (prior && row.status !== "canceled") return row;
+    if (context.actor.role !== "visitor" || row.conversationId !== context.conversationId) throw new ServiceRequestError("invalid_target", 400);
+    if (row.status !== "canceled" && row.revision > input.revision) {
+      const prior = await tx.generationRun.findUnique({
+        where: { idempotencyKey: clarificationRetryRunKey(row.conversationId, row.id, input.revision) }, include: { inputMessage: true },
+      });
+      const legacyKey = legacyClarificationRetryKey(row.id, input.revision);
+      const legacy = prior ? null : await tx.generationRun.findUnique({
+        where: { idempotencyKey: `reply:${row.conversationId}:${legacyKey}` }, include: { inputMessage: true },
+      });
+      const previousAnswer = readRequestInteraction(legacy?.inputMessage.content);
+      if ((prior && readClarificationRetryBinding(prior, prior.inputMessage))
+        || (legacy?.inputMessage.conversationId === row.conversationId && legacy.inputMessage.senderType === "AUDIENCE"
+          && legacy.inputMessage.clientMessageId === legacyKey && previousAnswer?.type === "clarification_answer"
+          && previousAnswer.preparationId === row.id && previousAnswer.revision === input.revision + 1)) return row;
+    }
     active(row, input.revision);
     const progress = await clarificationProgress(tx, row, ["NEEDS_HUMAN", "HUMAN_ACTIVE"].includes(conversation.state));
     if (!progress || !progress.message) throw new ServiceRequestError("invalid_target", 400);
     if (progress.state === "held") throw new ServiceRequestError("human_control_active", 409);
     if (progress.state !== "failed") throw new ServiceRequestError("clarification_in_progress", 409);
     const payload = preparationPayloadSchema.parse(row.payload);
+    // Historical retries wrote a copy for each consecutive revision. Follow
+    // those exact revisions to the visitor's answer, including redacted rows.
+    let answer = progress.message;
+    let interaction = readRequestInteraction(answer.content);
+    while (interaction?.revision && answer.clientMessageId === legacyClarificationRetryKey(row.id, interaction.revision - 1)) {
+      const original = await findClarificationAnswer(tx, row, interaction.revision - 1);
+      if (!original || original.redactedAt || answer.redactedAt) throw new ServiceRequestError("invalid_target", 400);
+      answer = original;
+      interaction = readRequestInteraction(answer.content);
+    }
+    if (answer.redactedAt || (answer.retentionExpiresAt && answer.retentionExpiresAt <= new Date())
+      || !answer.episodeId || !answer.text || interaction?.type !== "clarification_answer"
+      || interaction.preparationId !== row.id || !interaction.revision || interaction.revision > row.revision) {
+      throw new ServiceRequestError("invalid_target", 400);
+    }
     await validateInitialItems(tx, context, payload);
-    const accepted = await ensureSource(tx, context, progress.message.text ?? payload.answers?.at(-1)?.answer ?? "", key, true);
+    const accepted = await queueClarificationRetryInTransaction(tx, {
+      representativeSlug: conversation.representative.slug,
+      ...(context.sourceIdentityLinkId ? { sourceIdentityLinkId: context.sourceIdentityLinkId } : {}),
+    }, answer, { preparationId: row.id, revision: row.revision + 1, answerMessageId: answer.id });
     if (!accepted.run) throw new ServiceRequestError("human_control_active", 409);
-    await tx.message.update({ where: { id: accepted.message.id }, data: { content: { ...(accepted.message.content as object ?? {}), serviceRequest: {
-      version: 1, type: "clarification_answer", preparationId: row.id, revision: row.revision + 1, text: payload.answers?.at(-1)?.answer ?? "",
-    } } } });
-    return tx.serviceRequestPreparation.update({ where: { id: row.id }, data: { revision: { increment: 1 }, payload: json({ ...payload, answerMessageId: accepted.message.id }) } });
+    return tx.serviceRequestPreparation.update({ where: { id: row.id }, data: { revision: { increment: 1 }, payload: json({ ...payload, answerMessageId: answer.id }) } });
   });
 }
 /** Host reads the exact ingress message; the model cannot choose or forge this binding. */
-export async function serviceRequestMessageBinding(context: PreparationContext, messageId: string) {
+export async function serviceRequestMessageBinding(context: PreparationContext, messageId: string, runId?: string) {
   const message = await prisma.message.findFirst({ where: { id: messageId, conversationId: context.conversationId, senderType: "AUDIENCE" } });
   const interaction = readRequestInteraction(message?.content);
   if (interaction?.type === "intake") return { type: "intake" as const, id: "", revision: 0, payload: null };
   if (!interaction?.preparationId || !interaction.revision || !["confirmation", "clarification_answer"].includes(interaction.type)) return null;
   const row = await getPreparation(context.actor, interaction.preparationId);
-  if (row.conversationId !== context.conversationId || row.revision !== interaction.revision) throw new ServiceRequestError("revision_conflict", 409);
+  if (!message || message.redactedAt || row.conversationId !== context.conversationId) throw new ServiceRequestError("revision_conflict", 409);
+  if (row.revision !== interaction.revision) {
+    const payload = preparationPayloadSchema.parse(row.payload);
+    const run = runId && interaction.type === "clarification_answer" && row.status === "clarifying" && payload.awaitingAgent && payload.answerMessageId === messageId
+      ? await prisma.generationRun.findFirst({ where: { id: runId, conversationId: row.conversationId, inputMessageId: messageId } })
+      : null;
+    if (!run || readClarificationRetryBinding(run, message)?.revision !== row.revision) throw new ServiceRequestError("revision_conflict", 409);
+  }
   return { type: interaction.type, id: row.id, revision: row.revision, payload: row.payload };
 }
 export async function confirmInitialPreparation(context: PreparationContext, input: { id: string; revision: number; text?: string | undefined }) {

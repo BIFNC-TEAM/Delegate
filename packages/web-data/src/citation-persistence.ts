@@ -37,7 +37,8 @@ function bindings(snapshot: Record<string, unknown>) { return bindingsSchema.par
 type Authority = Awaited<ReturnType<typeof citationAuthorityInTransaction>>;
 function identityHash(authority: Authority) {
   const s = authority.scope;
-  if (!s.episodeId || s.episodeId !== s.messageEpisodeId || s.sourceChannel !== "web") return reject();
+  if (!s.episodeId || s.sourceChannel !== "web"
+    || (!s.clarificationInputFromPreviousEpisode && s.episodeId !== s.messageEpisodeId)) return reject();
   return citationFingerprint([s.representativeId, s.representativeVersionId, s.conversationId, s.contactId, s.audienceIdentityId, s.episodeId]);
 }
 

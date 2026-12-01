@@ -6,7 +6,9 @@ import { c008Fixture } from "./c008-postgres-fixture";
 import { submitServiceRequestForm, prepareInitialRequestTool, editPreparation, confirmInitialPreparation, publishConfirmedInitial,
   answerClarification, retryClarification, listPreparations, serviceRequestMessageBinding } from "../src/service-request-preparations";
 import { serviceRequestPublicResult } from "../src/service-request-api";
-import { acceptInboundConversationMessage } from "../src/conversation-platform";
+import { acceptInboundConversationMessage, claimNextGenerationWorkItem, completeInlineGenerationRun, failGenerationRun, redactConversationMessage } from "../src/conversation-platform";
+import { createAgentContextAuthorization } from "../src/agent-context-authorization";
+import { loadSafeCitationHistory } from "../src/citation-history";
 import { readPublishedServiceBoundaries } from "../src/service-requests";
 const target = new URL(process.env.DATABASE_URL ?? "postgresql://invalid/none");
 const enabled = process.env.DELEGATE_SERVICE_REQUEST_E2E === "1" && ["localhost", "127.0.0.1"].includes(target.hostname) && target.pathname.endsWith("_test");
@@ -21,9 +23,11 @@ const payload = (f: Fixture) => ({ items: [{ ...f.item, options: [{ id: "yes", l
 async function clarification() {
   const f = await c008Fixture();
   const p = await prepareInitialRequestTool(f.context, f.source.id, { overflow: false, items: [f.item], question: "商品a还是b？", choices: [{ id: "a", label: "商品a" }] });
-  const answer = await answerClarification(f.context, { id: p.id, revision: p.revision, selectedOptionId: "a", key: randomUUID() });
+  const input = { id: p.id, revision: p.revision, selectedOptionId: "a", key: randomUUID() };
+  const answer = await answerClarification(f.context, input);
+  if (!answer.runId) throw new Error("Expected generation for the saved answer.");
   const row = await prisma.serviceRequestPreparation.findUniqueOrThrow({ where: { id: p.id } });
-  return { f, row, answer };
+  return { f, row, answer, input, runId: answer.runId };
 }
 afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 describe.skipIf(!enabled)("c008 current policy and clarification recovery", () => {
@@ -162,17 +166,33 @@ describe.skipIf(!enabled)("c008 current policy and clarification recovery", () =
     expect((await prisma.serviceRequestPreparation.findUniqueOrThrow({ where: { id: p.id } })).status).toBe("draft");
   });
   it.each(["FAILED", "COMPLETED", "CANCELED"] as const)("recovers a %s clarification without resubmitting or duplicating the answer", async status => {
-    const { f, row, answer } = await clarification();
+    const { f, row, answer, input, runId } = await clarification();
     expect((await listPreparations(f.context))[0]).toMatchObject({ clarificationState: "pending" });
     await expect(retryClarification(f.context, { id: row.id, revision: row.revision })).rejects.toThrow("clarification_in_progress");
     await prisma.generationRun.updateMany({ where: { inputMessageId: answer.messageId }, data: { status, completedAt: new Date() } });
+    await prisma.outboxEvent.updateMany({ where: { aggregateId: runId }, data: { status: status === "FAILED" ? "DEAD_LETTER" : "PROCESSED" } });
     expect((await listPreparations(f.context))[0]).toMatchObject({ clarificationState: "failed" });
+    const conversationId = f.context.conversationId;
+    const activityFields = { unreadCount: true, lastMessageAt: true };
+    const activity = await prisma.conversation.findUniqueOrThrow({ where: { id: conversationId }, select: activityFields });
+    const messages = await prisma.message.findMany({ where: { conversationId }, orderBy: { id: "asc" } });
+    const outboxCount = await prisma.outboxEvent.count({ where: { conversationId } });
     const [a, b] = await Promise.all([retryClarification(f.context, { id: row.id, revision: row.revision }), retryClarification(f.context, { id: row.id, revision: row.revision })]);
     expect(a).toEqual(b); expect(a.revision).toBe(row.revision + 1);
+    expect(a.payload).toMatchObject({ answerMessageId: answer.messageId });
     expect((a.payload as { answers: unknown }).answers).toEqual((row.payload as { answers: unknown }).answers);
-    expect(await prisma.generationRun.count({ where: { conversationId: f.context.conversationId } })).toBe(2);
+    expect(await prisma.message.findMany({ where: { conversationId }, orderBy: { id: "asc" } })).toEqual(messages);
+    expect(await prisma.conversation.findUniqueOrThrow({ where: { id: conversationId }, select: activityFields })).toEqual(activity);
+    const runs = await prisma.generationRun.findMany({ where: { conversationId } });
+    expect(runs).toHaveLength(2);
+    const retryRun = runs.find(run => run.id !== answer.runId)!;
+    expect(retryRun).toMatchObject({ inputMessageId: answer.messageId, status: "QUEUED" });
+    expect(await prisma.outboxEvent.count({ where: { aggregateId: retryRun.id, eventType: "generation.requested" } })).toBe(1);
+    expect(await prisma.outboxEvent.count({ where: { conversationId } })).toBe(outboxCount + 1);
     expect((await listPreparations(f.context))[0]).toMatchObject({ clarificationState: "pending" });
-    await expect(serviceRequestMessageBinding(f.context, answer.messageId)).rejects.toThrow("revision_conflict");
+    expect(await answerClarification(f.context, input)).toEqual(answer);
+    await expect(serviceRequestMessageBinding(f.context, answer.messageId, runId)).rejects.toThrow("revision_conflict");
+    expect(await serviceRequestMessageBinding(f.context, answer.messageId, retryRun.id)).toMatchObject({ id: row.id, revision: a.revision });
     expect(JSON.stringify(serviceRequestPublicResult(a))).not.toContain("answerMessageId");
     expect(await prisma.serviceRequest.count({ where: { conversationId: f.context.conversationId } })).toBe(0);
     const outsider = await c008Fixture();
@@ -181,10 +201,11 @@ describe.skipIf(!enabled)("c008 current policy and clarification recovery", () =
     await expect(retryClarification(f.context, { id: row.id, revision: row.revision })).rejects.toThrow("preparation_state_conflict");
   });
   it("recovers legacy answer bindings and holds during human control", async () => {
-    const { f, row, answer } = await clarification();
+    const { f, row, answer, runId } = await clarification();
     const { answerMessageId: _, ...legacy } = row.payload as Record<string, unknown>;
     await prisma.serviceRequestPreparation.update({ where: { id: row.id }, data: { payload: legacy as Prisma.InputJsonObject } });
     await prisma.generationRun.updateMany({ where: { inputMessageId: answer.messageId }, data: { status: "FAILED" } });
+    await prisma.outboxEvent.updateMany({ where: { aggregateId: runId }, data: { status: "DEAD_LETTER" } });
     expect((await listPreparations(f.context))[0]).toMatchObject({ clarificationState: "failed" });
     await prisma.conversation.update({ where: { id: f.context.conversationId }, data: { state: "NEEDS_HUMAN" } });
     expect((await listPreparations(f.context))[0]).toMatchObject({ clarificationState: "held" });
@@ -196,5 +217,110 @@ describe.skipIf(!enabled)("c008 current policy and clarification recovery", () =
     await prepareInitialRequestTool(f.context, messageId, { overflow: false, items: [f.item] }, { id: row.id, revision: retried.revision });
     expect((await listPreparations(f.context))[0]).toMatchObject({ status: "draft" });
     expect((await listPreparations(f.context))[0]).not.toHaveProperty("clarificationState");
+  });
+
+  it("leaves manual retry disabled while the worker will retry the failed answer", async () => {
+    const { f, row, runId } = await clarification();
+    const outbox = await prisma.outboxEvent.update({ where: { idempotencyKey: `generation.requested:${runId}` },
+      data: { status: "PROCESSING", attemptCount: 1, availableAt: new Date(Date.now() + 60_000) } });
+    await prisma.generationRun.update({ where: { id: runId }, data: { status: "PROCESSING" } });
+    await failGenerationRun({ conversationId: f.context.conversationId, runId, outboxId: outbox.id, leaseAttempt: 1, errorCode: "synthetic_failure", errorMessage: "Retryable test failure" });
+    expect((await listPreparations(f.context))[0]).toMatchObject({ clarificationState: "pending" });
+    await expect(retryClarification(f.context, { id: row.id, revision: row.revision })).rejects.toThrow("clarification_in_progress");
+    expect(await prisma.generationRun.count({ where: { conversationId: f.context.conversationId } })).toBe(1);
+  });
+
+  it.each([false, true])("resolves an old retry copy back to its real answer (redacted: %s)", async hidden => {
+    const { f, row, answer, runId } = await clarification();
+    const original = await prisma.message.findUniqueOrThrow({ where: { id: answer.messageId } });
+    const oldRetry = await acceptInboundConversationMessage({
+      representativeSlug: f.rep.slug, conversationId: original.conversationId, text: original.text!,
+      clientMessageId: `clarification-retry:${row.id}:${row.revision}`, channel: "web", sourceIdentityLinkId: f.context.sourceIdentityLinkId,
+    });
+    const legacy = await prisma.serviceRequestPreparation.update({ where: { id: row.id }, data: {
+      revision: { increment: 1 }, payload: { ...row.payload as Prisma.InputJsonObject, answerMessageId: oldRetry.message.id },
+    } });
+    const originalContent = original.content as Prisma.InputJsonObject;
+    await prisma.message.update({ where: { id: oldRetry.message.id }, data: {
+      content: { serviceRequest: { ...originalContent.serviceRequest as Prisma.InputJsonObject, revision: legacy.revision } },
+    } });
+    const terminalRunIds = [runId, oldRetry.run!.id];
+    await prisma.generationRun.updateMany({ where: { id: { in: terminalRunIds } }, data: { status: "FAILED" } });
+    await prisma.outboxEvent.updateMany({ where: { aggregateId: { in: terminalRunIds } }, data: { status: "DEAD_LETTER" } });
+    expect(await retryClarification(f.context, { id: row.id, revision: row.revision })).toEqual(legacy);
+    const count = await prisma.message.count({ where: { conversationId: original.conversationId } });
+    if (hidden) {
+      await redactConversationMessage({ representativeSlug: f.rep.slug, conversationId: original.conversationId, messageId: original.id });
+      await expect(retryClarification(f.context, { id: row.id, revision: legacy.revision })).rejects.toThrow("invalid_target");
+      expect(await prisma.generationRun.count({ where: { conversationId: original.conversationId } })).toBe(2);
+    } else {
+      const result = await retryClarification(f.context, { id: row.id, revision: legacy.revision });
+      expect(result.payload).toMatchObject({ answerMessageId: original.id });
+      expect(await prisma.generationRun.count({ where: { conversationId: original.conversationId, inputMessageId: original.id } })).toBe(2);
+    }
+    expect(await prisma.message.count({ where: { conversationId: original.conversationId } })).toBe(count);
+  });
+
+  it("keeps ordinary chat keys separate from clarification retries", async () => {
+    const { f, row, answer, runId } = await clarification();
+    const ordinary = await acceptInboundConversationMessage({
+      representativeSlug: f.rep.slug, conversationId: f.context.conversationId, text: "普通咨询",
+      clientMessageId: `clarification-retry:${row.id}:${row.revision}`, channel: "web", sourceIdentityLinkId: f.context.sourceIdentityLinkId,
+    });
+    await prisma.generationRun.update({ where: { id: runId }, data: { status: "FAILED" } });
+    await prisma.outboxEvent.updateMany({ where: { aggregateId: runId }, data: { status: "DEAD_LETTER" } });
+    const retried = await retryClarification(f.context, { id: row.id, revision: row.revision });
+    expect(retried).toMatchObject({ revision: row.revision + 1, payload: { answerMessageId: answer.messageId } });
+    await expect(serviceRequestMessageBinding(f.context, answer.messageId, ordinary.run!.id)).rejects.toThrow("revision_conflict");
+    expect(await prisma.generationRun.count({ where: { conversationId: f.context.conversationId } })).toBe(3);
+  });
+
+  it.each(["complete", "redact"] as const)("retries with only the bound old answer on a new version (%s)", async outcome => {
+    const { f, row, answer, runId } = await clarification();
+    const original = await prisma.message.findUniqueOrThrow({ where: { id: answer.messageId } });
+    const unrelated = await prisma.message.create({ data: {
+      conversationId: original.conversationId, episodeId: original.episodeId, senderType: "AUDIENCE", text: "Unrelated old history",
+    } });
+    await prisma.generationRun.update({ where: { id: runId }, data: { status: "FAILED" } });
+    await prisma.outboxEvent.updateMany({ where: { aggregateId: runId }, data: { status: "DEAD_LETTER" } });
+    const version = await publish(f, "approve");
+    await prisma.conversationEpisode.update({ where: { id: original.episodeId! }, data: { status: "WAITING_USER" } });
+
+    const retried = await retryClarification(f.context, { id: row.id, revision: row.revision });
+    const run = await prisma.generationRun.findFirstOrThrow({ where: { conversationId: original.conversationId, id: { not: runId } } });
+    expect(run).toMatchObject({ representativeVersionId: version.id, inputMessageId: original.id });
+    expect(run.episodeId).not.toBe(original.episodeId);
+    const retryOutbox = await prisma.outboxEvent.findUniqueOrThrow({ where: { idempotencyKey: `generation.requested:${run.id}` } });
+    await prisma.outboxEvent.update({ where: { id: retryOutbox.id }, data: { createdAt: new Date(0) } });
+    const item = await claimNextGenerationWorkItem();
+    expect(item).toMatchObject({ runId: run.id, inputMessageId: original.id, clarificationInputFromPreviousEpisode: true });
+    const workerInput = {
+      runId: run.id, outboxId: retryOutbox.id, leaseAttempt: item!.leaseAttempt, representativeId: f.rep.id,
+      representativeVersionId: version.id, conversationId: original.conversationId, contactId: f.context.actor.contactId,
+      audienceIdentityId: f.audience.id, sourceChannel: "web", history: [], restoring: false, userText: original.text!,
+    };
+    await expect(createAgentContextAuthorization({ ...workerInput, history: [{ id: unrelated.id, text: unrelated.text! }] })).rejects.toThrow("authorization_failed");
+    const authority = await createAgentContextAuthorization(workerInput);
+    const history = await loadSafeCitationHistory({ ...workerInput, byteBudget: 20_000 });
+    expect(history.messages).toEqual([]);
+    await authority.registerDerivedHistory(history);
+    await authority.check("model");
+    const context = { ...f.context, representativeVersionId: version.id };
+    const binding = await serviceRequestMessageBinding(context, original.id, run.id);
+    expect(binding).toMatchObject({ id: row.id, revision: retried.revision });
+
+    if (outcome === "complete") {
+      const draft = await prepareInitialRequestTool(context, original.id, { overflow: false, items: [f.item] }, binding!);
+      expect(draft).toMatchObject({ id: row.id, status: "draft", revision: retried.revision + 1 });
+      const result = await completeInlineGenerationRun({ ...workerInput, replyText: "请检查最新申请草稿。", senderDisplayName: f.rep.displayName,
+        countUsage: false, citationRanges: [] });
+      expect(result.message).toMatchObject({ episodeId: run.episodeId, content: { citationProtocol: "reference-v1" } });
+    } else {
+      await redactConversationMessage({ representativeSlug: f.rep.slug, conversationId: original.conversationId, messageId: original.id });
+      await expect(authority.check("release")).rejects.toThrow();
+      expect(await prisma.generationRun.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ status: "CANCELED" });
+      expect(await prisma.conversationEpisode.findUniqueOrThrow({ where: { id: run.episodeId! } })).toMatchObject({ status: "WAITING_USER" });
+      await expect(retryClarification(context, { id: row.id, revision: retried.revision })).rejects.toThrow("invalid_target");
+    }
   });
 });

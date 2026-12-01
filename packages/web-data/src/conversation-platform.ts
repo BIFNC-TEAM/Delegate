@@ -1,4 +1,5 @@
 import { readRequestInteraction, requestInteractionDisplayText } from "./conversation-service-request-contract";
+import { clarificationRetryRunKey, readClarificationRetryBinding, type ClarificationRetryBinding } from "./clarification-retry-run";
 import { readPublicSuggestedActions, type PublicSuggestedAction, readPublicAgentProgress, readPublicAnswerSources, readPublicExecution, type PublicExecutionCall, type PublicAnswerSource, type PublicAgentStage } from "./public-agent-presentation";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -38,6 +39,7 @@ import {
   WorkspaceSkillInstallStatus,
   WorkspaceSkillReleaseStatus,
   WorkspaceSkillReviewStatus,
+  type Message,
 } from "@prisma/client";
 import {
   assertConversationEpisodeTransition,
@@ -1648,9 +1650,36 @@ export async function getRepresentativeOperationsSnapshot(
   }
 }
 
+/** Called by the clarification transaction after it authorizes and locks the preparation. */
+export async function queueClarificationRetryInTransaction(
+  tx: Prisma.TransactionClient,
+  input: { representativeSlug: string; sourceIdentityLinkId?: string },
+  message: Message,
+  retry: ClarificationRetryBinding,
+) {
+  if (!message.text || message.redactedAt || message.id !== retry.answerMessageId) {
+    throw new Error("Clarification retry requires a visible answer.");
+  }
+  return acceptConversationInput({
+    ...input,
+    conversationId: message.conversationId,
+    text: message.text,
+    clientMessageId: message.clientMessageId ?? message.id,
+    channel: "web",
+  }, tx, { message, retry });
+}
+
 export async function acceptInboundConversationMessage(
   input: AcceptInboundMessageInput,
   existingTransaction?: Prisma.TransactionClient,
+) {
+  return acceptConversationInput(input, existingTransaction);
+}
+
+async function acceptConversationInput(
+  input: AcceptInboundMessageInput,
+  existingTransaction?: Prisma.TransactionClient,
+  reusedAnswer?: { message: Message; retry: ClarificationRetryBinding },
 ) {
   const text = input.text.trim();
   const attachments = validateInboundConversationPayload({ ...input, text });
@@ -1813,23 +1842,25 @@ export async function acceptInboundConversationMessage(
       );
     }
 
+    const runKey = reusedAnswer
+      ? clarificationRetryRunKey(conversation.id, reusedAnswer.retry.preparationId, reusedAnswer.retry.revision - 1)
+      : `reply:${conversation.id}:${input.clientMessageId}`;
+    if (reusedAnswer && !readClarificationRetryBinding({
+      conversationId: conversation.id, inputMessageId: reusedAnswer.message.id,
+      idempotencyKey: runKey, contextSnapshot: { clarificationRetry: reusedAnswer.retry },
+    }, reusedAnswer.message)) throw new Error("Invalid clarification retry binding.");
     const existingRun = await tx.generationRun.findUnique({
-      where: {
-        idempotencyKey: `reply:${conversation.id}:${input.clientMessageId}`,
-      },
+      where: { idempotencyKey: runKey },
       include: { inputMessage: true },
     });
+    const originalMessage = reusedAnswer?.message ?? existingRun?.inputMessage;
+    if (originalMessage && (
+      originalMessage.sourceIdentityLinkId !== (ingressIdentityProvenance?.sourceIdentityLinkId ?? null)
+      || originalMessage.sourceIdentityConnectionProofId !== (ingressIdentityProvenance?.sourceIdentityConnectionProofId ?? null)
+    )) {
+      throw new ChannelUnavailableError("identity_provenance_invalid");
+    }
     if (existingRun) {
-      if (
-        (existingRun.inputMessage.sourceIdentityLinkId ?? null)
-          !== (ingressIdentityProvenance?.sourceIdentityLinkId ?? null)
-        || (existingRun.inputMessage.sourceIdentityConnectionProofId ?? null)
-          !== (ingressIdentityProvenance?.sourceIdentityConnectionProofId ?? null)
-      ) {
-        throw new ChannelUnavailableError(
-          "identity_provenance_invalid",
-        );
-      }
       return {
         message: existingRun.inputMessage,
         run: existingRun,
@@ -1844,6 +1875,9 @@ export async function acceptInboundConversationMessage(
     const action = resolveInboundEpisodeAction(latestState);
     const shouldQueueAi =
       action !== "hold_for_operator" && input.queueGeneration !== false;
+    if (reusedAnswer && !shouldQueueAi) {
+      return { message: reusedAnswer.message, run: null, heldForOperator: true, walletReservation: null, replayed: false };
+    }
     let episode = latestEpisode;
     const shouldAdvancePublishedVersion = Boolean(
       episode
@@ -1978,7 +2012,7 @@ export async function acceptInboundConversationMessage(
       }
     }
     const createdAt = inboundOccurredAt;
-    const message = await tx.message.upsert({
+    const message = reusedAnswer?.message ?? await tx.message.upsert({
       where: {
         conversationId_clientMessageId: {
           conversationId: conversation.id,
@@ -2034,48 +2068,49 @@ export async function acceptInboundConversationMessage(
       update: {},
     });
 
-    if (normalizedChannel === "matrix" || normalizedChannel === "telegram") {
-      await activateCurrentMemoryChannelDisclosureAfterMessage(tx, {
-        representativeId: conversation.representative.id,
-        contactId: conversation.contactId,
-        conversationId: conversation.id,
-        messageId: message.id,
-        channel: normalizedChannel,
-      });
-    }
-
-    if (isDeterministicContactMemoryDeleteCommand(text)) {
-      await requestAutomaticContactChannelMemoryDeletionInTransaction(tx, {
-        representativeId: conversation.representative.id,
-        contactId: conversation.contactId,
-        sourceChannel: channelKind,
-        sourceMessageId: message.id,
-        sourceHash: createHash("sha256").update(text).digest("hex"),
-        occurredAt: new Date(),
-      });
-    } else if (!resolveDeterministicContactMemorySharingCommand(text)) {
-      await enqueueInboundMessageMemoryExtraction(tx, {
-        representativeId: conversation.representative.id,
-        contactId: conversation.contactId,
-        conversationId: conversation.id,
-        messageId: message.id,
-        channel: normalizedChannel,
-      });
+    if (!reusedAnswer) {
+      if (normalizedChannel === "matrix" || normalizedChannel === "telegram") {
+        await activateCurrentMemoryChannelDisclosureAfterMessage(tx, {
+          representativeId: conversation.representative.id,
+          contactId: conversation.contactId,
+          conversationId: conversation.id,
+          messageId: message.id,
+          channel: normalizedChannel,
+        });
+      }
+      if (isDeterministicContactMemoryDeleteCommand(text)) {
+        await requestAutomaticContactChannelMemoryDeletionInTransaction(tx, {
+          representativeId: conversation.representative.id,
+          contactId: conversation.contactId,
+          sourceChannel: channelKind,
+          sourceMessageId: message.id,
+          sourceHash: createHash("sha256").update(text).digest("hex"),
+          occurredAt: new Date(),
+        });
+      } else if (!resolveDeterministicContactMemorySharingCommand(text)) {
+        await enqueueInboundMessageMemoryExtraction(tx, {
+          representativeId: conversation.representative.id,
+          contactId: conversation.contactId,
+          conversationId: conversation.id,
+          messageId: message.id,
+          channel: normalizedChannel,
+        });
+      }
     }
 
     let run = shouldQueueAi
       ? await tx.generationRun.upsert({
-          where: { idempotencyKey: `reply:${conversation.id}:${input.clientMessageId}` },
+          where: { idempotencyKey: runKey },
           create: {
             conversationId: conversation.id,
             episodeId: episode.id,
             inputMessageId: message.id,
             representativeVersionId: episode.representativeVersionId,
             status: GenerationRunStatus.QUEUED,
-            idempotencyKey: `reply:${conversation.id}:${input.clientMessageId}`,
+            idempotencyKey: runKey,
             // Select the agent under the worker lease. A PI protocol here would
             // incorrectly make a never-executed request look like pinned PI work.
-            contextSnapshot: {},
+            contextSnapshot: reusedAnswer ? { clarificationRetry: reusedAnswer.retry } : {},
             ...(accessPolicySnapshot
               ? {
                   runtimePolicySnapshot: {
@@ -2175,8 +2210,7 @@ export async function acceptInboundConversationMessage(
         data: {
           activeEpisodeId: episode.id,
           state: "AI_QUEUED",
-          unreadCount: { increment: 1 },
-          lastMessageAt: createdAt,
+          ...(!reusedAnswer ? { unreadCount: { increment: 1 }, lastMessageAt: createdAt } : {}),
         },
       });
 
@@ -3526,6 +3560,7 @@ export type ClaimedGenerationWorkItem = {
   controlState: string;
   collectorState?: unknown;
   episodeId?: string;
+  clarificationInputFromPreviousEpisode?: true;
   inputMessageId: string;
   userText: string;
   inputAttachments: Array<{
@@ -4965,6 +5000,9 @@ export async function claimNextGenerationWorkItem(
         ? { collectorState: run.conversation.collectorState }
         : {}),
       ...(run.episodeId ? { episodeId: run.episodeId } : {}),
+      ...(run.episodeId !== run.inputMessage.episodeId && readClarificationRetryBinding(run, run.inputMessage)
+        ? { clarificationInputFromPreviousEpisode: true as const }
+        : {}),
       inputMessageId: run.inputMessageId,
       userText: run.inputMessage.text || "",
       inputAttachments: (run.inputMessage.attachments ?? []).map((attachment) => ({
@@ -10352,7 +10390,6 @@ export async function redactConversationMessage(input: {
       select: {
         id: true,
         conversationId: true,
-        episodeId: true,
         inputForGenerationRuns: {
           orderBy: { createdAt: "asc" },
           select: { id: true },
@@ -10376,6 +10413,7 @@ export async function redactConversationMessage(input: {
     }
 
     let canceledRunCount = 0;
+    const canceledEpisodeIds = new Set<string>();
     const releasedWalletReservations = new Set<string>();
     const runIds = message.inputForGenerationRuns
       .map((run) => run.id)
@@ -10387,6 +10425,7 @@ export async function redactConversationMessage(input: {
         select: {
           id: true,
           status: true,
+          episodeId: true,
           outputMessageId: true,
           outputMessage: {
             select: {
@@ -10530,6 +10569,7 @@ export async function redactConversationMessage(input: {
         releasedWalletReservations.add(walletReservation.usageChargeId);
       }
       canceledRunCount += 1;
+      if (run.episodeId) canceledEpisodeIds.add(run.episodeId);
 
       await tx.outboxEvent.updateMany({
         where: {
@@ -10581,10 +10621,11 @@ export async function redactConversationMessage(input: {
         },
         data: { state: "WAITING_USER" },
       });
-      if (message.episodeId) {
+      if (canceledEpisodeIds.size) {
         await tx.conversationEpisode.updateMany({
           where: {
-            id: message.episodeId,
+            id: { in: [...canceledEpisodeIds] },
+            conversationId: message.conversationId,
             status: {
               in: [
                 ConversationEpisodeStatus.ACTIVE,

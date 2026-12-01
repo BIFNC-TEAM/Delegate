@@ -9,11 +9,13 @@ import { revalidateMemoryUseContextSourcesInTransaction } from "./memory-use-exe
 import { resolveServerOwnedMcpCapabilityPolicy } from "./mcp-server-policy";
 import { derivedCitationHistorySchema, type CitationHistoryMessage, type DerivedCitationHistoryProof } from "./citation-history-types";
 import { revalidateDerivedCitationHistoryInTransaction } from "./citation-history";
+import { readClarificationRetryBinding } from "./clarification-retry-run";
 
 const scopeSchema = z.object({
   runId: z.string(), representativeId: z.string(), ownerId: z.string(), representativeVersionId: z.string().nullable(),
   conversationId: z.string(), contactId: z.string().nullable(), audienceIdentityId: z.string().nullable(),
   sourceChannel: z.string(), channel: z.string(), inputMessageId: z.string(), episodeId: z.string().nullable(), messageEpisodeId: z.string().nullable(),
+  clarificationInputFromPreviousEpisode: z.literal(true).optional(),
 }).strict();
 const remoteSchema = z.object({ executionId: z.string(), revision: z.string().regex(/^[a-f0-9]{64}$/u), toolName: z.string() }).strict();
 const stateSchema = z.object({
@@ -48,9 +50,11 @@ type Graph = { visiting: Set<string>; checked: Set<string> };
 
 async function frame(tx: Tx, runId: string, delivery = false) {
   const run = await tx.generationRun.findUnique({ where: { id: runId }, select: {
-    id: true, status: true, conversationId: true, representativeVersionId: true, inputMessageId: true, episodeId: true, contextSnapshot: true,
+    id: true, status: true, conversationId: true, representativeVersionId: true, inputMessageId: true, episodeId: true, contextSnapshot: true, idempotencyKey: true,
+    episode: { select: { conversationId: true, representativeVersionId: true } },
     representativeVersion: { select: { representativeId: true, status: true } },
-    inputMessage: { select: { conversationId: true, episodeId: true, redactedAt: true } },
+    inputMessage: { select: { conversationId: true, episodeId: true, redactedAt: true, retentionExpiresAt: true, senderType: true, content: true,
+      episode: { select: { conversationId: true } } } },
     conversation: { select: { representativeId: true, contactId: true, audienceIdentityId: true, sourceChannel: true, channel: true,
       representative: { select: { ownerId: true } },
       audienceIdentity: { select: { status: true, mergedIntoId: true } },
@@ -64,13 +68,21 @@ async function frame(tx: Tx, runId: string, delivery = false) {
     || run.representativeVersion?.representativeId !== c.representativeId || run.representativeVersion.status !== "PUBLISHED") return fail();
   if (c.audienceIdentityId && (!c.audienceIdentity || !["REGISTERED", "ANONYMOUS"].includes(c.audienceIdentity.status)
     || c.audienceIdentity.mergedIntoId || c.contact?.audienceIdentityId !== c.audienceIdentityId)) return fail();
+  const snapshot = record(run.contextSnapshot);
+  const retry = snapshot.clarificationRetry === undefined ? null : readClarificationRetryBinding(run, run.inputMessage);
+  if (snapshot.clarificationRetry !== undefined && (!retry || c.sourceChannel !== "web" || c.audienceIdentity?.status !== "REGISTERED"
+    || run.episode?.conversationId !== run.conversationId || run.episode.representativeVersionId !== run.representativeVersionId
+    || run.inputMessage.episode?.conversationId !== run.conversationId
+    || (run.inputMessage.retentionExpiresAt && run.inputMessage.retentionExpiresAt <= new Date()))) return fail();
   const scope: State["scope"] = { runId, representativeId: c.representativeId, ownerId: c.representative.ownerId, representativeVersionId: run.representativeVersionId,
     conversationId: run.conversationId, contactId: c.contactId, audienceIdentityId: c.audienceIdentityId,
-    sourceChannel: (c.sourceChannel ?? "web").toLowerCase(), channel: c.channel, inputMessageId: run.inputMessageId, episodeId: run.episodeId, messageEpisodeId: run.inputMessage.episodeId };
-  return { scope, snapshot: record(run.contextSnapshot) };
+    sourceChannel: (c.sourceChannel ?? "web").toLowerCase(), channel: c.channel, inputMessageId: run.inputMessageId, episodeId: run.episodeId, messageEpisodeId: run.inputMessage.episodeId,
+    ...(retry && run.episodeId !== run.inputMessage.episodeId ? { clarificationInputFromPreviousEpisode: true } : {}) };
+  return { scope, snapshot };
 }
 async function messageStamps(tx: Tx, scope: State["scope"], ids: string[]) {
-  if (new Set(ids).size !== ids.length || !ids.includes(scope.inputMessageId)) return fail();
+  if (new Set(ids).size !== ids.length || !ids.includes(scope.inputMessageId)
+    || (scope.clarificationInputFromPreviousEpisode && ids.length !== 1)) return fail();
   const rows = await tx.message.findMany({ where: { id: { in: ids }, conversationId: scope.conversationId, episodeId: scope.messageEpisodeId,
     senderType: "AUDIENCE", redactedAt: null }, select: { id: true, text: true } });
   if (rows.length !== ids.length) return fail();
@@ -325,7 +337,8 @@ export type CitationHistoryScope = State["scope"];
 /** Scope resolution precedes loading any candidate historical answer. */
 export async function citationHistoryScopeInTransaction(tx: Tx, runId: string, completedRead = false) {
   const current = await frame(tx, runId, completedRead);
-  if (current.scope.sourceChannel !== "web" || !current.scope.episodeId || current.scope.episodeId !== current.scope.messageEpisodeId) return fail();
+  if (current.scope.sourceChannel !== "web" || !current.scope.episodeId
+    || (!current.scope.clarificationInputFromPreviousEpisode && current.scope.episodeId !== current.scope.messageEpisodeId)) return fail();
   return current.scope;
 }
 

@@ -68,6 +68,13 @@ describe("V2 worker integration", () => {
     expect(session.messages.map((message: { role: string }) => message.role)).toEqual(["user", "assistant", "user"]);
     expect(JSON.stringify(session.messages).match(/原待补充问题/g)).toHaveLength(1);
   });
+  it("does not resume the old episode when retrying an explicitly bound answer", async () => {
+    const host = makeHost();
+    await processV2ConversationTurn({ ...host, item: { ...host.item, clarificationInputFromPreviousEpisode: true } } as any);
+    expect(mocks.prior).not.toHaveBeenCalled();
+    expect(mocks.contextAuthorization).toHaveBeenCalledWith(expect.objectContaining({ userText: host.item.userText, history: [] }));
+    expect(mocks.run.mock.calls[0]![0].session).toBeUndefined();
+  });
   it.each(["telegram", "matrix"])("keeps the old history and citation contract on %s", async channel => {
     const host = makeHost(); host.item.channel = channel;
     await processV2ConversationTurn(host as any);
@@ -418,7 +425,7 @@ describe("trusted confirmations independent of the task's service catalog", () =
     if (catalog === "invalid") mocks.serviceRules.mockRejectedValue(new Error("invalid_published_rules"));
     mocks.serviceBinding.mockResolvedValue(binding); mocks.servicePublish.mockResolvedValue(receipt);
     await processV2ConversationTurn(makeHost() as never);
-    expect(mocks.serviceBinding).toHaveBeenCalledWith(expect.objectContaining({ representativeVersionId: "version", conversationId: "conv" }), "message");
+    expect(mocks.serviceBinding).toHaveBeenCalledWith(expect.objectContaining({ representativeVersionId: "version", conversationId: "conv" }), "message", "run");
     expect(mocks.servicePublish).toHaveBeenCalledWith(expect.objectContaining({ actor: expect.objectContaining({ audienceIdentityId: "audience" }) }), "bound-draft", "message");
     expect(mocks.serviceRules).not.toHaveBeenCalled(); expect(mocks.run).not.toHaveBeenCalled();
     expect(mocks.gate.mock.calls.map(call => call[0])).toEqual(["tool", "release"]);

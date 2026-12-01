@@ -54,8 +54,9 @@ export async function processV2ConversationTurn(input: HostInput) {
   const scope = createHash("sha256").update(JSON.stringify([setup.id, item.representativeVersionId, item.conversationId, item.contactId, item.audienceIdentityId, item.channel])).digest("hex");
   const [authority, history, previous] = await Promise.all([
     getRepresentativeRuntimeAuthoritySnapshot(item.representativeSlug, item.representativeVersionId),
-    referenceProtocol ? Promise.resolve([]) : loadGenerationRecentTurns({ representativeId: setup.id, conversationId: item.conversationId, beforeMessageId: item.inputMessageId, limit: 8, includeRequestState: true }),
-    loadGenerationV2Task({ conversationId: item.conversationId, representativeId: setup.id, representativeVersionId: item.representativeVersionId ?? null, beforeMessageId: item.inputMessageId, scope }),
+    referenceProtocol || item.clarificationInputFromPreviousEpisode ? Promise.resolve([]) : loadGenerationRecentTurns({ representativeId: setup.id, conversationId: item.conversationId, beforeMessageId: item.inputMessageId, limit: 8, includeRequestState: true }),
+    item.clarificationInputFromPreviousEpisode ? Promise.resolve(null)
+      : loadGenerationV2Task({ conversationId: item.conversationId, representativeId: setup.id, representativeVersionId: item.representativeVersionId ?? null, beforeMessageId: item.inputMessageId, scope }),
   ]);
   localTraceEvent("history.candidates", { authority, history, previous });
   const contextMessages = new Map(history.map(t => [t.id, { id: t.id, text: t.messageText }]));
@@ -120,7 +121,7 @@ export async function processV2ConversationTurn(input: HostInput) {
     : null;
   let messageBinding: Awaited<ReturnType<typeof serviceRequestMessageBinding>> = null;
   if (serviceContext) {
-    try { messageBinding = await serviceRequestMessageBinding(serviceContext, item.inputMessageId); }
+    try { messageBinding = await serviceRequestMessageBinding(serviceContext, item.inputMessageId, item.runId); }
     catch (error) {
       if (!(error instanceof ServiceRequestError) || error.status >= 500) throw error;
       suggestionCodes.add(error.code);

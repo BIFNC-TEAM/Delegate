@@ -10,6 +10,25 @@ it("requires a persisted preparation before claiming an editable draft is ready"
   expect(guard.needsPreparation(text)).toBe(false);
   expect(guard.permits(text)).toBe(true);
 });
+it.each([
+  { text: "申请草稿如下，请回复确认发送。", linked: false },
+  { text: "### 申请草稿：\n商品 A 八折", linked: false },
+  { text: "以下是为您整理的草稿，请确认提交。", linked: false },
+  { text: "以下是为您整理的草稿。", linked: true },
+  { text: "Here is your application draft. Please confirm.", linked: false },
+])("requires a preparation receipt for $text", ({ text, linked }) => {
+  const guard = createServiceRequestReceiptGuard();
+  expect(guard.needsPreparation(text, linked)).toBe(true);
+  expect(guard.permits(text, linked)).toBe(false);
+  guard.observe({ id: "prep", mode: "initial", status: "clarifying", payload: { items: [] } });
+  expect(guard.permits(text, linked)).toBe(false);
+  guard.observe({ id: "prep", mode: "initial", status: "draft", payload: { items: [] } });
+  expect(guard.permits(text, linked)).toBe(true);
+});
+it.each(["以下是为您整理的邮件草稿。", "已为您准备好邮件草稿，请确认发送。", "以下是申请草稿的示例。", "申请草稿保存后，可以点击确认。"])
+("keeps non-claim wording available: %s", text => {
+  expect(createServiceRequestReceiptGuard().permits(text)).toBe(true);
+});
 it("does not accept published-success wording with only a draft as evidence", () => {
   const guard = createServiceRequestReceiptGuard();
   guard.observe({ id: "preparation", parentId: null, status: "draft", payload: { items: [{ content: "会议" }] } });

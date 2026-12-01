@@ -151,6 +151,7 @@ export async function processV2ConversationTurn(input: HostInput) {
   // Publication itself checks current policy and can replay its saved receipt.
   const serviceRules = item.representativeVersionId ? await readPublishedServiceBoundaries(setup.id, item.representativeVersionId) : null;
   const serviceBinding = serviceRules ? messageBinding : null;
+  const linkedApplication = serviceBinding?.type === "intake" || serviceBinding?.type === "clarification_answer";
   if (serviceRules && serviceContext) {
     tools.push(...createServiceRequestTools({
       query: args => observeServiceReceipt(queryServiceRequestOperation(serviceContext.actor, new URLSearchParams(Object.entries(args).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])))),
@@ -210,11 +211,11 @@ export async function processV2ConversationTurn(input: HostInput) {
     clarificationFeedback,
     finalFeedback: draft => /<waiting_user>/.test(draft) && clarificationFeedback()
       ? clarificationFeedback()
-      : serviceRules && serviceReceipts.needsPreparation(draft)
+      : serviceRules && serviceReceipts.needsPreparation(draft, linkedApplication)
       ? "You have no host receipt for the draft you claim is ready. Call prepare_service_requests to persist the draft using the provided current information before asking for confirmation. Do not query formal applications to stand in for draft creation. Do not invent missing facts."
-      : serviceBinding && ["intake", "clarification_answer"].includes(serviceBinding.type) && !preparedServiceRequest && !serviceHandoffAttempted
+      : linkedApplication && !preparedServiceRequest && !serviceHandoffAttempted
       ? "This is an explicit application-preparation interaction. You must persist the clarification or draft through prepare_service_requests, not only ask a question or print options in prose. If a published rule prohibits the service, explain the refusal instead. Use the provided authorized preparation context, never publish without confirmation."
-      : serviceRules && !serviceReceipts.permits(draft)
+      : serviceRules && !serviceReceipts.permits(draft, linkedApplication)
       ? "No host receipt supports the claimed service request status in this turn. Query actual status if needed and explain the limitation. A prepared draft is not submitted. Existing formal requests are read-only in this chat: do not select a target or submit an answer, replacement or withdrawal, and do not turn a follow-up reply into a new application. Do not replay completed or unknown-outcome writes. Never invent success or an available reply UI." : undefined,
     authorize: async (boundary, tool) => {
       await leaseGuard.confirmOwned();
@@ -225,8 +226,10 @@ export async function processV2ConversationTurn(input: HostInput) {
       await progress.onEvent(event);
     },
   });
-  if (serviceRules && !serviceReceipts.permits(result.text)) {
-    result.text = "本次尚未取得能够确认该申请状态的业务回执，请查询申请状态后再确认。";
+  if (serviceRules && !serviceReceipts.permits(result.text, linkedApplication)) {
+    result.text = serviceReceipts.needsPreparation(result.text, linkedApplication)
+      ? "本次尚未保存申请草稿。"
+      : "本次尚未取得能够确认该申请状态的业务回执，请查询申请状态后再确认。";
     result.status = "partial";
     result.citationRanges = [];
     result.citationStatus = "not_cited";

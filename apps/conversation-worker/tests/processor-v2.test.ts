@@ -369,13 +369,18 @@ it("never exposes a publish tool for model-forged confirmation arguments", async
   expect(mocks.servicePublish).not.toHaveBeenCalled();
 });
 
-it("does not expose a prose-only draft as ready to confirm", async () => {
+it.each([
+  { text: "已为您准备好预约会议申请草稿，请确认。", linked: false },
+  { text: "申请草稿如下，请回复确认发送。", linked: false },
+  { text: "以下是为您整理的草稿。", linked: true },
+])("does not expose a prose-only draft as ready to confirm: $text", async ({ text, linked }) => {
   mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
-  mocks.run.mockResolvedValue({ runtime: "delegate-agent-v2", traceId: "trace", status: "completed", text: "已为您准备好预约会议申请草稿，请确认。", sources: [], artifacts: [], sourceBindings: {}, events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, usage, taskUsage: usage });
+  if (linked) mocks.serviceBinding.mockResolvedValue({ type: "intake", id: "", revision: 0, payload: null });
+  mocks.run.mockResolvedValue({ runtime: "delegate-agent-v2", traceId: "trace", status: "completed", text, sources: [], artifacts: [], sourceBindings: {}, events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, usage, taskUsage: usage });
   await processV2ConversationTurn(makeHost() as any);
   const input = mocks.run.mock.calls[0]![0];
-  expect(input.finalFeedback("已为您准备好预约会议申请草稿，请确认。")).toContain("prepare_service_requests");
-  expect(mocks.complete.mock.calls[0]![0].replyText).not.toContain("已为您准备好");
+  expect(input.finalFeedback(text)).toContain("no host receipt");
+  expect(mocks.complete.mock.calls[0]![0].replyText).toBe("本次尚未保存申请草稿。");
   expect(mocks.servicePrepare).not.toHaveBeenCalled();
 });
 it("asks the existing model to persist service clarification even without an intake binding", async () => {

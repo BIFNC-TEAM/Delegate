@@ -6,9 +6,15 @@ import { executeConversationRequestOperation } from "../src/conversation-service
 import { prepareInitialRequestTool, editPreparation, publishConfirmedInitial } from "../src/service-request-preparations";
 import { c008Fixture } from "./c008-postgres-fixture";
 
-const target = new URL(process.env.DATABASE_URL ?? "postgresql://invalid/none");
-const enabled = process.env.DELEGATE_SERVICE_REQUEST_E2E === "1"
-  && ["localhost", "127.0.0.1"].includes(target.hostname) && target.pathname.endsWith("_test");
+const enabled = process.env.DELEGATE_SERVICE_REQUEST_E2E === "1";
+if (enabled) {
+  const databaseUrl = process.env.DATABASE_URL ?? "";
+  const target = URL.canParse(databaseUrl) ? new URL(databaseUrl) : null;
+  if (!target || !["postgres:", "postgresql:"].includes(target.protocol)
+    || !["localhost", "127.0.0.1"].includes(target.hostname) || !target.pathname.endsWith("_test")) {
+    throw new Error("r008 legacy create regression requires a loopback PostgreSQL _test database.");
+  }
+}
 afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 
 describe.skipIf(!enabled)("r008 legacy create retirement", () => {

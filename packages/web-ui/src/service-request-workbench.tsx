@@ -4,6 +4,7 @@ import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type K
 import "./service-request-workbench.css";
 import { buildLocalizedHref, formatHtmlLang, type Locale } from "./locale";
 import { PreparationEditor, RequestDetail, type Preparation, type RequestRow, type Perform, requestStatusLabel, requestOperationKey, acknowledgeOperationKeys } from "./service-request-controls";
+import { requestWorkflowErrorMessage } from "./service-request-errors";
 
 const copy = {
   zh: {
@@ -149,40 +150,6 @@ type RequestView = "conversation" | "applications";
 type Snapshot = { conversationId?: string; preparations: Preparation[]; requests: { items: RequestRow[]; nextCursor?: string | null }; catalog?: { items: { id: string; label: string; action: string; canApply: boolean }[] } };
 const empty: Snapshot = { preparations: [], requests: { items: [] } };
 
-const errorCopy: Record<Locale, Record<string, string>> = {
-  zh: {
-    transaction_retry_exhausted: "服务冲突重试后仍未成功，内容已保留，请稍后重试。",
-    additional_information_required: "该选项还需补充具体信息，请填写后再提交。",
-    authentication_required: "请先登录后再申请或回复。",
-    confirmation_required: "请先检查并确认当前草稿。",
-    revision_conflict: "草稿已更新，请检查最新内容。",
-    state_conflict: "这条申请已被处理，请查看最新状态。",
-    preparation_state_conflict: "草稿已处理，请查看最新状态。",
-    request_workflow_unavailable: "服务暂时不可用，尚未确认本次操作成功，请刷新状态后重试。",
-    request_not_permitted: "当前服务类别不允许创建业务申请。",
-    invalid_operation: "请检查必填内容和选项。",
-    invalid_answer: "请填写补充信息。",
-    clarification_already_answered: "答案已保存，请等待代表整理。",
-    human_control_active: "当前由人工接待，请通过右侧独立表单提交申请。",
-    version_conflict: "服务版本已更新，请刷新后重新准备。",
-  },
-  en: {
-    transaction_retry_exhausted: "The operation could not be saved after a conflict. Your content was kept. Try again later.",
-    additional_information_required: "This option requires more information. Add it before submitting.",
-    authentication_required: "Sign in to send or answer a request.",
-    confirmation_required: "Review and confirm the current draft first.",
-    revision_conflict: "The draft changed. Review the latest version.",
-    state_conflict: "This request was already handled. Check its latest status.",
-    preparation_state_conflict: "This draft was already handled. Check its latest status.",
-    request_workflow_unavailable: "The service is temporarily unavailable. Refresh before trying again.",
-    request_not_permitted: "This service category does not accept requests right now.",
-    invalid_operation: "Check the required information and options.",
-    invalid_answer: "Enter the additional information.",
-    clarification_already_answered: "Your answer was saved. Wait for the representative to continue.",
-    human_control_active: "A human is assisting you. Use the manual form to submit a request.",
-    version_conflict: "The service changed. Refresh and prepare the request again.",
-  },
-};
 function key() { return crypto.randomUUID(); }
 async function read(url: string, body?: unknown, signal?: AbortSignal) {
   const response = await fetch(url, { method: body ? "POST" : "GET", credentials: "same-origin", cache: "no-store", ...(signal ? { signal } : {}), headers: body ? { "Content-Type": "application/json" } : {}, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -192,7 +159,6 @@ async function read(url: string, body?: unknown, signal?: AbortSignal) {
 }
 export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memoryDisclosure, locale = "zh" }: { slug: string; role: "visitor" | "owner"; endpoint: string; backHref: string; memoryDisclosure?: string; locale?: Locale }) {
   const t = copy[locale];
-  const errors = errorCopy[locale];
   const [snapshot, setSnapshot] = useState<Snapshot>(empty);
   const [messages, setMessages] = useState<Message[]>([]);
   const [error, setError] = useState("");
@@ -244,9 +210,9 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
       if (signal?.aborted || generation !== epoch.current) return;
       const e = cause as Error & { status?: number };
       if (e.status === 401 || e.status === 403) { setSnapshot(empty); setMessages([]); setLogin(e.status === 401); }
-      setError(errors[e.message] ?? t.unavailable); setLoaded(true);
+      setError(requestWorkflowErrorMessage(cause, locale, t.unavailable)); setLoaded(true);
     }
-  }, [endpoint, role, slug, errors, t.unavailable]);
+  }, [endpoint, role, slug, locale, t.unavailable]);
   useEffect(() => {
     const controller = new AbortController(); void reload(controller.signal);
     const timer = setInterval(() => { if (document.visibilityState === "visible" && !busyRef.current) void reload(controller.signal); }, 2500);
@@ -265,7 +231,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
       else setNotice(t.saved);
       await reload();
       return result;
-    } catch (cause) { const e = cause as Error & { status?: number }; setError(errors[e.message] ?? t.unavailable); if (e.status === 401) { setLogin(true); setSnapshot(empty); setMessages([]); } await reload(); return null; }
+    } catch (cause) { const e = cause as Error & { status?: number }; setError(requestWorkflowErrorMessage(cause, locale, t.unavailable)); if (e.status === 401) { setLogin(true); setSnapshot(empty); setMessages([]); } await reload(); return null; }
     finally { busyRef.current = false; setBusy(false); }
   }
   async function sendChat(event: FormEvent) {
@@ -277,7 +243,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
       const response = await read(endpoint, { operation: "intake", text, key: chatSubmission.current.id });
       if (response.error) throw new Error(response.error);
       setChatText(""); chatSubmission.current = null; setNotice(response.heldForOperator ? t.intakeHeld : t.intakeReceived); await reload();
-    } catch (cause) { setError(errors[(cause as Error).message] ?? t.unavailable); }
+    } catch (cause) { setError(requestWorkflowErrorMessage(cause, locale, t.unavailable)); }
     finally { busyRef.current = false; setBusy(false); }
   }
   const canReceive = (r: RequestRow) => r.status === "pending" && r.direction === (role === "owner" ? "visitor_to_owner" : "owner_to_visitor");

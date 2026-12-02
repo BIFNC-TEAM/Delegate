@@ -5,6 +5,7 @@ import { PreparationEditor, RequestDetail, requestOptionLabel, requestConversati
 import "./representative-request-prompt.css";
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
 import { routeRequestTextConfirmation } from "./request-text-confirmation";
+import { requestWorkflowErrorMessage } from "@delegate/web-ui/service-request-errors";
 
 const copy = {
   zh: {
@@ -78,34 +79,6 @@ export type RequestPromptTarget = { key: string; versionKey: string; label: stri
   { preparation: Preparation; request?: never } | { request: RequestRow; preparation?: never }
 );
 const empty: Snapshot = { preparations: [], requests: { items: [] } };
-const errorCopy: Record<Locale, Record<string, string>> = {
-  zh: {
-    authentication_required: "登录已失效，请重新登录后继续。",
-    revision_conflict: "草稿已更新，请检查最新版本。",
-    state_conflict: "申请已处理，正在读取最新结果。",
-    preparation_state_conflict: "草稿已处理，正在读取最新结果。",
-    invalid_options: "请检查回复选项。",
-    duplicate_options: "回复选项不能重复。",
-    additional_information_required: "该选项还需要补充具体信息，请填写后再提交。",
-    request_not_permitted: "服务规则已更新，此类别当前不能申请。已填写内容保留，可取消后选择其他类别。",
-    clarification_in_progress: "代表仍在整理，请等待当前任务完成。",
-    transaction_retry_exhausted: "服务冲突重试后仍未成功，内容已保留，请稍后重试。",
-    human_control_active: "当前由人工接待，可通过独立申请表单提交。",
-  },
-  en: {
-    authentication_required: "Your session expired. Sign in again to continue.",
-    revision_conflict: "The draft changed. Review the latest version.",
-    state_conflict: "This request was already handled. Loading the latest status.",
-    preparation_state_conflict: "This draft was already handled. Loading the latest status.",
-    invalid_options: "Check the reply options.",
-    duplicate_options: "Reply options must be unique.",
-    additional_information_required: "This option requires more information. Add it before submitting.",
-    request_not_permitted: "The service rules changed. This category is unavailable. Your details were kept. Cancel to choose another category.",
-    clarification_in_progress: "The representative is preparing your request. Wait for the current step to finish.",
-    transaction_retry_exhausted: "The operation could not be saved after a conflict. Your content was kept. Try again later.",
-    human_control_active: "A human is assisting you. Use the manual form to submit a request.",
-  },
-};
 
 export function requestPromptTargets(snapshot: Snapshot, locale: Locale = "zh"): RequestPromptTarget[] {
   const t = copy[locale];
@@ -152,7 +125,6 @@ export function acknowledgeRequestPrompt(snapshot: Snapshot, body: Record<string
  * pending, explicitly bound interactions above that chat's input composer. */
 export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, apiRef, locale = "zh" }: { slug: string; authenticated: boolean; refreshKey: string; apiRef?: Ref<RequestPromptApi>; locale?: Locale }) {
   const t = copy[locale];
-  const errors = errorCopy[locale];
   const [snapshot, setSnapshot] = useState<Snapshot>(empty);
   const [selected, setSelected] = useState<string | null>(null);
   const [collapsedVersions, setCollapsedVersions] = useState(new Set<string>());
@@ -286,8 +258,7 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
       return current() ? result : null;
     } catch (cause) {
       if (!current()) return null;
-      const code = cause instanceof Error ? cause.message : "request_workflow_unavailable";
-      setError(errors[code] ?? t.unknownError);
+      setError(requestWorkflowErrorMessage(cause, locale, t.unknownError));
       if (target) setExpandedVersion(target.versionKey);
       await load().catch(() => undefined);
       return null;

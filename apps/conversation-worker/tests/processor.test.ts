@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-const mocks = vi.hoisted(() => ({ claim: vi.fn(), operator: vi.fn(), deliveryWork: vi.fn(), setup: vi.fn(), pin: vi.fn(), fail: vi.fn(), run: vi.fn(), deliver: vi.fn(), defer: vi.fn(), cancel: vi.fn(), complete: vi.fn() }));
+import { AgentContextTemporaryError, agentContextTemporaryMessage } from "@delegate/runtime";
+const mocks = vi.hoisted(() => ({ claim: vi.fn(), operator: vi.fn(), deliveryWork: vi.fn(), setup: vi.fn(), pin: vi.fn(), fail: vi.fn(), run: vi.fn(), deliver: vi.fn(), defer: vi.fn(), cancel: vi.fn(), complete: vi.fn(), retryDelivery: vi.fn() }));
 vi.mock("@delegate/web-data", async original => ({
   ...await original<typeof import("@delegate/web-data")>(),
   claimNextGenerationWorkItem: mocks.claim, claimNextOperatorMessageWorkItem: mocks.operator,
   claimNextConversationMessageDeliveryWorkItem: mocks.deliveryWork, getRepresentativeRuntimeSetupSnapshot: mocks.setup,
   pinGenerationAgentVariant: mocks.pin, failGenerationRun: mocks.fail, deferGenerationRunForHuman: mocks.defer,
   cancelGenerationPendingApprovals: mocks.cancel, completeInlineGenerationRun: mocks.complete,
+  retryGenerationDelivery: mocks.retryDelivery,
 }));
 vi.mock("../src/generation-lease", () => ({ startGenerationLeaseHeartbeat: () => ({ confirmOwned: async () => undefined, assertOwned() { }, isLost: () => false, stop() { } }) }));
 vi.mock("../src/processor-v2", () => ({ processV2ConversationTurn: mocks.run }));
@@ -20,6 +22,27 @@ beforeEach(() => {
   mocks.complete.mockResolvedValue({ message: { id: "output" } });
 });
 describe("single V2 worker entry", () => {
+  it("saves a source-independent temporary failure without charging or replaying the generation", async () => {
+    mocks.run.mockRejectedValueOnce(new AgentContextTemporaryError());
+    await processNextConversationWork(config);
+    expect(mocks.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      replyText: agentContextTemporaryMessage, countUsage: false,
+      evidenceIndependentSystemFailure: { failureCode: "agent_context_temporarily_unavailable" },
+    }));
+    expect(mocks.run).toHaveBeenCalledOnce();
+    expect(mocks.fail).not.toHaveBeenCalled();
+  });
+  it("retries delivery using the already committed reply", async () => {
+    mocks.run.mockImplementationOnce(async (input) => {
+      input.onOutputCommitted("output");
+      throw new Error("temporary transport failure");
+    });
+    await processNextConversationWork(config);
+    expect(mocks.retryDelivery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      outputMessageId: "output", errorMessage: "temporary transport failure",
+    }));
+    expect(mocks.fail).not.toHaveBeenCalled();
+  });
   it("routes a new request for any representative to V2 without an allowlist", async () => {
     await processNextConversationWork(config);
     expect(mocks.pin).toHaveBeenCalledExactlyOnceWith({ runId: "run", outboxId: "outbox", leaseAttempt: 1 });

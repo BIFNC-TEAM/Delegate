@@ -40,6 +40,8 @@ export type V2RunInput = {
    * A stable episode number is not itself an authorization grant.
    */
   citationSourceNumber?(source: PiSource, acquisition: Pick<PiCapabilityResult, "contextSourceRef" | "resultRef">): Promise<string>;
+  /** Recheck retained tool sources at model dispatch and return the usable subset. */
+  exposePublicKnowledge?(itemIds: string[]): Promise<string[]>;
   /** Required host gate; rechecked before each model/tool/result/release boundary. */
   authorize(boundary: "model" | "tool" | "tool_result" | "release", tool?: V2Tool, args?: unknown): Promise<void>;
   /** Host-supplied task store. Save must succeed before exposing a clarification. */
@@ -56,6 +58,7 @@ export type V2RunResult = {
   text: string; sources: PiSource[]; artifacts: PiArtifact[]; invalidCitations: string[];
   /** Host-only ledger mapping; omit from public API/telemetry. */
   sourceBindings: Record<string, string>;
+  publicKnowledgeIncomplete?: boolean;
   citationRanges?: CitationRange[];
   citationStatus?: CitationDiagnostics["status"];
   citationDiagnostics?: CitationDiagnostics;
@@ -66,7 +69,7 @@ export type V2RunResult = {
   events: PiRuntimeEvent[]; spans: PiSpan[]; calls: V2TraceCall[]; error?: string;
 };
 export class V2Error extends Error {
-  constructor(readonly code: "permission_denied" | "unavailable" | "invalid_result" | "empty_result" | "transient" | "timeout" | "cancelled" | "budget_exhausted" | "no_progress" | "unknown_effect" | "context_limit" | "session_scope_mismatch") { super(code); }
+  constructor(readonly code: "permission_denied" | "context_temporarily_unavailable" | "unavailable" | "invalid_result" | "empty_result" | "transient" | "timeout" | "cancelled" | "budget_exhausted" | "no_progress" | "unknown_effect" | "context_limit" | "session_scope_mismatch") { super(code); }
 }
 
 /** A trusted host has established that parameter correction is safe. */

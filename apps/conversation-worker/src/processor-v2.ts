@@ -10,7 +10,7 @@ import {
   type V2RunResult, type V2Session, type V2Tool
 } from "@delegate/model-runtime/v2";
 import { isAgentBehaviorSupportedByV2 } from "@delegate/domain";
-import { AgentContextAuthorizationError, auditReference } from "@delegate/runtime";
+import { AgentContextAuthorizationError, AgentContextTemporaryError, auditReference } from "@delegate/runtime";
 import {
   allocateEpisodeCitationSource, loadSafeCitationHistory,
   readPublishedServiceBoundaries, queryServiceRequestOperation, readServiceRequestLimit,
@@ -31,7 +31,7 @@ import { createPublicProgress } from "./public-progress";
 
 type HostInput = Pick<Parameters<typeof buildAgentCapabilities>[0], "config" | "item" | "setup" | "leaseGuard" | "workLease">;
 
-export async function processV2ConversationTurn(input: HostInput) {
+export async function processV2ConversationTurn(input: HostInput & { onOutputCommitted?: (messageId: string) => void }) {
   const { item, setup, workLease, leaseGuard } = input;
   const suggestionCodes = new Set<string>();
   const budget = resolveV2Budget();
@@ -73,7 +73,7 @@ export async function processV2ConversationTurn(input: HostInput) {
   const memoryItems = new Set<string>();
   const computeAttachments: Parameters<typeof buildAgentCapabilities>[0]["computeAttachments"] = [];
   const adapters = buildAgentCapabilities({ ...input, authority, computeAttachments,
-    registerKnowledgeSources: (id, items) => contextAuthorization.registerKnowledge(id, items),
+    admitPublicKnowledge: contextAuthorization.admitPublicKnowledge,
     registerToolSource: id => contextAuthorization.registerToolResult(id),
     onMemoryUse: (id, items) => { if (id) memoryUseRunId = id; items.forEach(id => memoryItems.add(id)); },
     onPendingApproval: () => { throw new V2Error("unknown_effect"); },
@@ -210,6 +210,11 @@ export async function processV2ConversationTurn(input: HostInput) {
     ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}),
     timezone: context.timezone, context, model: binding.binding, budget, tools, ...(session ? { session } : {}),
     history: modelHistory,
+    exposePublicKnowledge: async itemIds => {
+      const exposed = await contextAuthorization.exposePublicKnowledge(itemIds);
+      exposed.forEach(id => memoryItems.add(id));
+      return exposed;
+    },
     ...(referenceProtocol ? { citationSourceNumber: (source, acquisition) => allocateEpisodeCitationSource({ runId: item.runId, ...workLease, source, ...(acquisition.contextSourceRef ? { receiptReference: acquisition.contextSourceRef } : {}) }) } : {}),
     instructions,
     clarificationFeedback,
@@ -241,6 +246,14 @@ export async function processV2ConversationTurn(input: HostInput) {
   }
   localTraceEvent("worker.runtime_result", result);
   if (result.error === "permission_denied") throw new AgentContextAuthorizationError();
+  const hasCitedPublicKnowledge = result.sources.some(source => {
+    const itemId = result.sourceBindings[source.id];
+    return source.channel === "knowledge" && itemId !== undefined && memoryItems.has(itemId);
+  });
+  if (result.error === "context_temporarily_unavailable"
+    || (result.status !== "cancelled" && result.publicKnowledgeIncomplete && !hasCitedPublicKnowledge)) {
+    throw new AgentContextTemporaryError();
+  }
   await contextAuthorization.check("release");
   const text = referenceProtocol ? result.text : result.text.replace(/\[S:([^\]\s]+)\]/g, (_match, id: string) => {
     const source = result.sources.find(s => s.id === id);
@@ -259,6 +272,7 @@ export async function processV2ConversationTurn(input: HostInput) {
         provider: model.provider, model: model.modelId, inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,
         ...(referenceProtocol && result.citationRanges ? { citationRanges: result.citationRanges } : {}),
         runtimeOutcome: { mode: "model" as const }, publicSources: projectPublicAnswerSources(result.sources),
+        ...(result.publicKnowledgeIncomplete && result.status !== "cancelled" ? { publicKnowledgeIncomplete: true as const } : {}),
         publicExecution: readPublicExecution({ publicExecution: result.calls }),
         agentTrace: { ...(result.error ? { error: result.error } : {}), runtime: result.runtime, traceId: result.traceId, status: result.status, totalDurationMs: result.totalDurationMs,
           modelCalls: result.modelCalls, toolCalls: result.toolCalls, ...(result.firstTextMs !== undefined ? { firstTextMs: result.firstTextMs } : {}),
@@ -273,6 +287,7 @@ export async function processV2ConversationTurn(input: HostInput) {
         ...(result.artifacts.length ? { attachments: computeAttachments.filter(a => result.artifacts.some(r => r.id === a.artifactId)) } : {}),
       } : {}),
     });
+    input.onOutputCommitted?.(completed.message.id);
     localTraceEvent("output.committed", { message: completed.message, runId: item.runId, countUsage });
     localTraceEvent("delivery.started", { messageId: completed.message.id, channel: item.channel });
     try {

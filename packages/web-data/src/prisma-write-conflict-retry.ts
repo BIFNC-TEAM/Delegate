@@ -3,6 +3,11 @@ import { Prisma } from "@prisma/client";
 const MAX_WRITE_CONFLICT_ATTEMPTS = 3;
 const DEFAULT_RETRY_DELAY_MS = 10;
 const RETRYABLE_RAW_DATABASE_CODES = new Set(["40001", "40P01"]);
+const RETRYABLE_PRISMA_CODES = new Set(["P2034"]);
+
+export function isPrismaWriteConflict(error: unknown): boolean {
+  return isRetryablePrismaWriteError(error, RETRYABLE_PRISMA_CODES);
+}
 
 export async function runWithPrismaWriteConflictRetry<T>(
   operation: () => Promise<T>,
@@ -18,7 +23,7 @@ export async function runWithPrismaWriteConflictRetry<T>(
   );
   const sleep = options.sleep ?? wait;
   const retryableCodes = new Set([
-    "P2034",
+    ...RETRYABLE_PRISMA_CODES,
     ...(options.additionalRetryableCodes ?? []),
   ]);
 

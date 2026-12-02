@@ -2,10 +2,19 @@ import { localTraceEvent } from "@delegate/runtime/local-trace";
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { AgentContextAuthorizationError, agentContextProofSchema, type AgentContextAuthorization, type AgentContextProof } from "@delegate/runtime";
+import { AgentContextAuthorizationError, AgentContextTemporaryError, agentContextProofSchema, type AgentContextAuthorization, type AgentContextProof } from "@delegate/runtime";
 import { prisma } from "./prisma";
 import { fenceGenerationWorkLease, isGenerationWorkLeaseLostError } from "./conversation-platform";
-import { revalidateMemoryUseContextSourcesInTransaction } from "./memory-use-execution";
+import {
+  MemoryUseExecutionError,
+  markMemoryUseRunDegradedInTransaction,
+  recordMemoryUseSearchHitsInTransaction,
+  revalidateMemoryUseContextSourcesInTransaction,
+  startOrReuseMemoryUseRunInTransaction,
+  type PublicKnowledgeBatchInput,
+  type RecordMemoryUseSearchHitsResult,
+} from "./memory-use-execution";
+import { isPrismaWriteConflict, runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
 import { resolveServerOwnedMcpCapabilityPolicy } from "./mcp-server-policy";
 import { derivedCitationHistorySchema, type CitationHistoryMessage, type DerivedCitationHistoryProof } from "./citation-history-types";
 import { revalidateDerivedCitationHistoryInTransaction } from "./citation-history";
@@ -18,11 +27,12 @@ const scopeSchema = z.object({
   clarificationInputFromPreviousEpisode: z.literal(true).optional(),
 }).strict();
 const remoteSchema = z.object({ executionId: z.string(), revision: z.string().regex(/^[a-f0-9]{64}$/u), toolName: z.string() }).strict();
+const memoryGrantSchema = z.object({ useRunId: z.string(), itemIds: z.array(z.string()).max(256) }).strict();
 const stateSchema = z.object({
   version: z.literal(1), scope: scopeSchema,
   messages: z.array(z.object({ id: z.string(), hash: z.string() }).strict()).max(32),
   attachmentsHash: z.string(),
-  memory: z.array(z.object({ useRunId: z.string(), itemIds: z.array(z.string()).max(256) }).strict()).max(1),
+  memory: z.array(memoryGrantSchema).max(1),
   // Optional preserves the proof of existing v1 manifests without remote data.
   remote: z.array(remoteSchema).max(64).optional(),
   derivedHistory: derivedCitationHistorySchema.optional(),
@@ -39,6 +49,7 @@ export type AgentExecutionSourceCapture = { input: z.infer<typeof stateSchema>; 
 type State = z.infer<typeof stateSchema>;
 type Tx = Prisma.TransactionClient;
 const key = "agentContextAuthorization";
+const candidateKey = "agentPublicKnowledgeCandidates";
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const record = (value: unknown): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
 const fail = (): never => { throw new AgentContextAuthorizationError(); };
@@ -195,8 +206,15 @@ function snapshotWithState(snapshot: Record<string, any>, previous: State, next:
   }
   return { ...snapshot, [key]: next };
 }
-async function safe<T>(call: () => Promise<T>): Promise<T> {
-  try { return await call(); } catch (error) { localTraceEvent("authorization.internal_error", { error }); if (isGenerationWorkLeaseLostError(error)) throw error; return fail(); }
+async function safe<T>(call: () => Promise<T>, retryConflicts = false): Promise<T> {
+  try {
+    return await (retryConflicts ? runWithPrismaWriteConflictRetry(call) : call());
+  } catch (error) {
+    localTraceEvent("authorization.internal_error", { error });
+    if (isGenerationWorkLeaseLostError(error)) throw error;
+    if (retryConflicts && isPrismaWriteConflict(error)) throw new AgentContextTemporaryError();
+    return fail();
+  }
 }
 
 export async function createAgentContextAuthorization(input: {
@@ -207,6 +225,8 @@ export async function createAgentContextAuthorization(input: {
   checkpointProof?: unknown; restoring: boolean;
 }): Promise<AgentContextAuthorization & {
   registerKnowledge(useRunId: string, itemIds: string[]): Promise<void>;
+  admitPublicKnowledge(batch: PublicKnowledgeBatchInput): Promise<RecordMemoryUseSearchHitsResult>;
+  exposePublicKnowledge(itemIds: string[]): Promise<string[]>;
   registerToolResult(executionId: string): Promise<string | undefined>;
   registerDerivedHistory(history: { messages: CitationHistoryMessage[]; proof: DerivedCitationHistoryProof }): Promise<void>;
   memorySources(): { useRunId?: string; itemIds: string[] };
@@ -238,10 +258,26 @@ export async function createAgentContextAuthorization(input: {
     await tx.generationRun.update({ where: { id: input.runId }, data: { contextSnapshot: { ...current.snapshot, [key]: created } as Prisma.InputJsonObject } });
     return created;
   }));
+  // The row lock protects persisted state. This queue also orders updates to
+  // the live proof after transaction commits on different pooled connections.
+  let pending: Promise<unknown> = Promise.resolve();
+  function serialize<T>(run: () => Promise<T>) {
+    const next = pending.then(run, run);
+    pending = next.catch(() => undefined);
+    return next;
+  }
+
+  function addKnowledgeToState(latest: State, useRunId: string, itemIds: string[]) {
+    if (latest.memory[0] && latest.memory[0].useRunId !== useRunId) return fail();
+    return stateSchema.parse({ ...latest, memory: [{
+      useRunId, itemIds: [...new Set([...(latest.memory[0]?.itemIds ?? []), ...itemIds])].sort(),
+    }] });
+  }
+
   return {
     snapshot: () => proof(state),
     hasResultSource: (reference, toolName) => (state.remote ?? []).some(item => `${item.executionId}:${item.revision}` === reference && item.toolName === toolName),
-    async registerDerivedHistory(history) {
+    registerDerivedHistory: (history) => serialize(async () => {
       state = await safe(() => prisma.$transaction(async tx => {
         await fenceGenerationWorkLease(tx, input);
         await tx.$queryRaw`SELECT "id" FROM "GenerationRun" WHERE "id" = ${input.runId} FOR UPDATE`;
@@ -258,30 +294,87 @@ export async function createAgentContextAuthorization(input: {
         await tx.generationRun.update({ where: { id: input.runId }, data: { contextSnapshot: snapshotWithState(current.snapshot, latest, updated) as Prisma.InputJsonObject } });
         return updated;
       }));
-    },
+    }),
     memorySources: () => ({ ...(state.memory[0] ? { useRunId: state.memory[0].useRunId } : {}), itemIds: [...(state.memory[0]?.itemIds ?? [])] }),
-    async check(_boundary, expected) {
+    check: (_boundary, expected) => serialize(async () => {
       await safe(() => prisma.$transaction(async tx => {
         await fenceGenerationWorkLease(tx, input);
         const current = await frame(tx, input.runId); const latest = stateSchema.parse(current.snapshot[key]);
         if (hash(latest) !== hash(state) || (expected && JSON.stringify(agentContextProofSchema.parse(expected)) !== JSON.stringify(proof(latest)))) return fail();
         await validate(tx, latest);
-      }));
-    },
-    async registerKnowledge(useRunId, itemIds) {
+      }), true);
+    }),
+    registerKnowledge: (useRunId, itemIds) => serialize(async () => {
       state = await safe(() => prisma.$transaction(async tx => {
         await fenceGenerationWorkLease(tx, input);
         await tx.$queryRaw`SELECT "id" FROM "GenerationRun" WHERE "id" = ${input.runId} FOR UPDATE`;
         const current = await frame(tx, input.runId); const latest = stateSchema.parse(current.snapshot[key]);
         if (hash(latest) !== hash(state) || (latest.memory[0] && latest.memory[0].useRunId !== useRunId)) return fail();
         await validate(tx, latest);
-        const updated = stateSchema.parse({ ...latest, memory: [{ useRunId, itemIds: [...new Set([...(latest.memory[0]?.itemIds ?? []), ...itemIds])].sort() }] });
+        const updated = addKnowledgeToState(latest, useRunId, itemIds);
         await validate(tx, updated);
         await tx.generationRun.update({ where: { id: input.runId }, data: { contextSnapshot: snapshotWithState(current.snapshot, latest, updated) as Prisma.InputJsonObject } });
         return updated;
       }));
-    },
-    async registerToolResult(executionId) {
+    }),
+    admitPublicKnowledge: (batch) => serialize(() => safe(() => prisma.$transaction(async tx => {
+      // Completion takes the advisory run lock before the lease. Starting the
+      // ledger inside this transaction must follow that order as well.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${input.runId}))`;
+      await fenceGenerationWorkLease(tx, input);
+      await tx.$queryRaw`SELECT "id" FROM "GenerationRun" WHERE "id" = ${input.runId} FOR UPDATE`;
+      const current = await frame(tx, input.runId);
+      const latest = stateSchema.parse(current.snapshot[key]);
+      if (hash(latest) !== hash(state)) return fail();
+      await validate(tx, latest);
+      const channel = latest.scope.sourceChannel;
+      if (channel !== "web" && channel !== "matrix" && channel !== "telegram") return fail();
+      const started = await startOrReuseMemoryUseRunInTransaction(tx, { generationRunId: input.runId, sourceChannel: channel });
+      const useRunId = started.run.id;
+      const result = await recordMemoryUseSearchHitsInTransaction(tx, {
+        useRunId, hits: batch.hits,
+        ...(batch.observedUnmappedCandidateCount !== undefined ? { observedUnmappedCandidateCount: batch.observedUnmappedCandidateCount } : {}),
+      }, undefined, { checkCurrentPublicAssets: true });
+      if (batch.degradationReason && !started.run.reasonCode) {
+        await markMemoryUseRunDegradedInTransaction(tx, useRunId, batch.degradationReason);
+      }
+      const previous = current.snapshot[candidateKey] === undefined ? undefined : memoryGrantSchema.parse(current.snapshot[candidateKey]);
+      if (previous && previous.useRunId !== useRunId) return fail();
+      const itemIds = [...new Set([...(previous?.itemIds ?? []), ...result.eligibleItems.map(item => item.memoryUseItemId)])].sort();
+      const grant = memoryGrantSchema.parse({ useRunId, itemIds });
+      await tx.generationRun.update({ where: { id: input.runId }, data: {
+        contextSnapshot: { ...current.snapshot, [candidateKey]: grant } as Prisma.InputJsonObject,
+      } });
+      return result;
+    }), true)),
+    exposePublicKnowledge: (itemIds) => serialize(async () => {
+      if (!itemIds.length) return [];
+      const { next, exposed } = await safe(() => prisma.$transaction(async tx => {
+        await fenceGenerationWorkLease(tx, input);
+        await tx.$queryRaw`SELECT "id" FROM "GenerationRun" WHERE "id" = ${input.runId} FOR UPDATE`;
+        const current = await frame(tx, input.runId);
+        const latest = stateSchema.parse(current.snapshot[key]);
+        if (hash(latest) !== hash(state)) return fail();
+        const candidates = memoryGrantSchema.parse(current.snapshot[candidateKey]);
+        if (itemIds.some(itemId => !candidates.itemIds.includes(itemId))) return fail();
+        await validate(tx, latest);
+        const exposed = await revalidateMemoryUseContextSourcesInTransaction(tx, {
+          generationRunId: input.runId,
+          conversationId: latest.scope.conversationId,
+          useRunId: candidates.useRunId,
+          itemIds,
+        }, { skipWithdrawnPublicKnowledge: true });
+        if (!exposed.length) return { next: latest, exposed };
+        const updated = addKnowledgeToState(latest, candidates.useRunId, exposed);
+        await tx.generationRun.update({ where: { id: input.runId }, data: {
+          contextSnapshot: snapshotWithState(current.snapshot, latest, updated) as Prisma.InputJsonObject,
+        } });
+        return { next: updated, exposed };
+      }), true);
+      state = next;
+      return exposed;
+    }),
+    registerToolResult: (executionId) => serialize(async () => {
       let reference: string | undefined;
       state = await safe(() => prisma.$transaction(async tx => {
         await fenceGenerationWorkLease(tx, input);
@@ -300,7 +393,7 @@ export async function createAgentContextAuthorization(input: {
         reference = `${executionId}:${item.revision}`; return updated;
       }));
       return reference;
-    },
+    }),
   };
 }
 
@@ -326,11 +419,14 @@ export async function assertAgentContextForExecution(generationRunId: string) {
  * set as execution. It does not turn an episode registry into an allowlist.
  * Caller holds the generation row lock and preserves the surrounding snapshot.
  */
-export async function citationAuthorityInTransaction(tx: Tx, generationRunId: string) {
+export async function citationAuthorityInTransaction(tx: Tx, generationRunId: string, includeKnowledgeCandidates = false) {
   const current = await frame(tx, generationRunId);
   const state = stateSchema.parse(current.snapshot[key]);
   await validate(tx, state);
-  return { scope: state.scope, snapshot: current.snapshot, memory: state.memory, remote: state.remote ?? [] };
+  const candidates = includeKnowledgeCandidates && current.snapshot[candidateKey] !== undefined
+    ? [memoryGrantSchema.parse(current.snapshot[candidateKey])]
+    : [];
+  return { scope: state.scope, snapshot: current.snapshot, memory: [...state.memory, ...candidates], remote: state.remote ?? [] };
 }
 
 export type CitationHistoryScope = State["scope"];
@@ -368,7 +464,14 @@ export async function revalidateAgentContextDeliveryInTransaction(tx: Tx, input:
   const snapshot = record(run?.contextSnapshot);
   if (!snapshot[key]) return !snapshot.piExecutionProtocol && !snapshot.piApprovalContinuation;
   if (run?.conversationId !== input.conversationId || run.outputMessageId !== input.outputMessageId) return false;
-  try { await validate(tx, stateSchema.parse(snapshot[key]), true); return true; } catch { return false; }
+  try {
+    await validate(tx, stateSchema.parse(snapshot[key]), true);
+    return true;
+  } catch (error) {
+    if (error instanceof AgentContextAuthorizationError
+      || error instanceof MemoryUseExecutionError || error instanceof z.ZodError) return false;
+    throw error;
+  }
 }
 
 /** Conservative inheritance of all registered generation sources. Unrelated

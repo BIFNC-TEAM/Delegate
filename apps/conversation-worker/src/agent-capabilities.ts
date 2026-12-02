@@ -27,7 +27,7 @@ import {
   resolveServerOwnedMcpCapabilityPolicy
 } from "@delegate/web-data";
 
-import { AgentContextAuthorizationError } from "@delegate/runtime";
+import { AgentContextAuthorizationError, AgentContextTemporaryError } from "@delegate/runtime";
 
 import type { ConversationWorkerConfig } from "./config";
 
@@ -53,6 +53,7 @@ export function buildAgentCapabilities(input: {
   }>;
   onMemoryUse(runId: string | undefined, itemIds: string[]): void;
   registerKnowledgeSources?(runId: string, itemIds: string[]): Promise<void>;
+  admitPublicKnowledge?: Parameters<typeof recallRepresentativeContext>[0]["admitPublicKnowledge"];
   registerToolSource?(executionId: string): Promise<string | undefined>;
   onPendingApproval(approvalId: string): void;
 }): PiCapabilityAdapters {
@@ -543,13 +544,20 @@ export function buildAgentCapabilities(input: {
             generationRunId: input.item.runId,
             queryText: retrievalQuery,
             allowedSourceKinds: ["PUBLIC_KNOWLEDGE"],
-          }).catch(error => { localTraceEvent("knowledge.recall_failed", { error }); return { items: [], citations: [], memoryUseRunId: undefined, searchIncomplete: true }; });
+            ...(input.admitPublicKnowledge ? { admitPublicKnowledge: input.admitPublicKnowledge } : {}),
+          }).catch(error => {
+            localTraceEvent("knowledge.recall_failed", { error });
+            if (error instanceof AgentContextTemporaryError || error instanceof AgentContextAuthorizationError) throw error;
+            return { items: [], citations: [], memoryUseRunId: undefined, searchIncomplete: true };
+          });
           localTraceEvent("knowledge.recall_result", recalled);
-          if(recalled.items.length && (!recalled.memoryUseRunId || !input.registerKnowledgeSources)) throw new AgentContextAuthorizationError();
-          if(recalled.memoryUseRunId && input.registerKnowledgeSources) await input.registerKnowledgeSources(recalled.memoryUseRunId, recalled.items.map(item => item.memoryUseItemId));
+          if (recalled.items.length && (!recalled.memoryUseRunId || !(input.admitPublicKnowledge || input.registerKnowledgeSources))) throw new AgentContextAuthorizationError();
+          if (!input.admitPublicKnowledge && recalled.memoryUseRunId && input.registerKnowledgeSources) {
+            await input.registerKnowledgeSources(recalled.memoryUseRunId, recalled.items.map(item => item.memoryUseItemId));
+          }
           input.onMemoryUse(
             recalled.memoryUseRunId,
-            recalled.memoryUseRunId ? recalled.items.map((entry) => entry.memoryUseItemId) : [],
+            recalled.memoryUseRunId && !input.admitPublicKnowledge ? recalled.items.map((entry) => entry.memoryUseItemId) : [],
           );
           const sources = recalled.items.map((entry, index) => ({
             id: entry.memoryUseItemId,

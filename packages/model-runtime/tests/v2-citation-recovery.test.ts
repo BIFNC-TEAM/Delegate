@@ -1,4 +1,5 @@
 import { createAssistantMessageEventStream, createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, Type } from "@earendil-works/pi-ai";
+import { AgentContextTemporaryError } from "@delegate/runtime";
 import { describe, expect, it, vi } from "vitest";
 import { CITATION_FAILURE_TEXT, DelegateAgentV2, V2Error, type V2RunInput, type V2Tool } from "../src/v2";
 
@@ -18,6 +19,71 @@ const answer = '<reference source="1">**结论😀**</reference>';
 
 // Scripted provider decisions: mechanism evidence, not real-model/HTTP tests.
 describe("reference recovery within the native PI loop", () => {
+  it("keeps a successful search with no matches separate from a temporary transaction failure", async () => {
+    const exposePublicKnowledge = vi.fn(async (itemIds: string[]) => itemIds);
+    const result = await new DelegateAgentV2().run(input([call(), context => {
+      const message = context.messages.find(item => item.role === "toolResult")!;
+      expect(message.content[0]).toMatchObject({ type: "text", text: expect.stringContaining('"status":"not_found"') });
+      return fauxAssistantMessage("<partial>没有查到支持此问题的资料。");
+    }], {
+      exposePublicKnowledge,
+      tools: [{ ...tool, execute: async () => ({ status: "not_found", text: "No matches." }) }],
+    }));
+    expect(exposePublicKnowledge).not.toHaveBeenCalled();
+    expect(result.publicKnowledgeIncomplete).toBeUndefined();
+    expect(result.calls[0]).toMatchObject({ status: "ok", attempts: 1 });
+    expect(result.sources).toEqual([]);
+  });
+
+  it("preserves a parallel successful retrieval after one source transaction exhausts its retries", async () => {
+    const executeFailed = vi.fn(async () => { throw new AgentContextTemporaryError(); });
+    const executeSuccessful = vi.fn(evidence);
+    const exposePublicKnowledge = vi.fn(async (itemIds: string[]) => itemIds);
+    const result = await new DelegateAgentV2().run(input([
+      fauxAssistantMessage([fauxToolCall("failed_lookup", {}), fauxToolCall("lookup", {})], { stopReason: "toolUse" }),
+      context => {
+        const messages = context.messages.filter(m => m.role === "toolResult");
+        expect(messages).toHaveLength(2);
+        expect(JSON.parse(messages[0]!.content.filter(c => c.type === "text").map(c => c.text).join("")))
+          .toMatchObject({ status: "unavailable", searchIncomplete: true, sources: [] });
+        expect(exposePublicKnowledge).toHaveBeenCalledExactlyOnceWith(["memory-item"]);
+        return fauxAssistantMessage(answer);
+      },
+    ], { exposePublicKnowledge, budget: { readRetries: 2 }, tools: [
+      { ...tool, name: "failed_lookup", execute: executeFailed }, { ...tool, execute: executeSuccessful },
+    ] }));
+    expect(executeFailed).toHaveBeenCalledTimes(1);
+    expect(executeSuccessful).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ publicKnowledgeIncomplete: true, status: "completed", citationStatus: "valid",
+      sourceBindings: { "1": "memory-item" } });
+    expect(result.calls.find(call => call.toolName === "failed_lookup")).toMatchObject({
+      error: "agent_context_temporarily_unavailable", attempts: 1, sourceIds: [],
+    });
+  });
+
+  it("removes a withdrawn candidate's body and reference before every model request", async () => {
+    const sources = [{ id: "retained", title: "Retained", channel: "knowledge" as const },
+      { id: "withdrawn", title: "Withdrawn", channel: "knowledge" as const }];
+    const readContext = (context: Parameters<Extract<Responses[number], (...args: any[]) => unknown>>[0]) => {
+      const messages = context.messages.filter(message => message.role === "toolResult");
+      const envelope = JSON.parse(messages[0]!.content.filter(part => part.type === "text").map(part => part.text).join(""));
+      expect(envelope.sources.map((source: { id: string }) => source.id)).toEqual(["1"]);
+      expect(envelope.text).toContain("retained_BODY");
+      expect(envelope.text).not.toContain("withdrawn_BODY");
+    };
+    const result = await new DelegateAgentV2().run(input([
+      call(), context => { readContext(context); return fauxAssistantMessage('<reference source="2">invalid</reference>'); },
+      context => { readContext(context); return fauxAssistantMessage(answer); },
+    ], {
+      exposePublicKnowledge: async itemIds => itemIds.filter(id => id !== "withdrawn"),
+      citationSourceNumber: async source => source.id === "withdrawn" ? "2" : "1",
+      tools: [{ ...tool, execute: async () => ({ text: "sources", sources,
+        sourceContents: sources.map(source => ({ sourceId: source.id, text: `${source.id}_BODY` })) }) }],
+    }));
+    expect(result).toMatchObject({ status: "completed", sourceBindings: { "1": "retained" }, citationStatus: "valid" });
+    expect(result.sourceBindings).not.toHaveProperty("2");
+  });
+
   it("[r004] keeps repeated sources aligned across parallel tool results", async () => {
     let release!: (id: string) => void;
     const breakfastNumber = new Promise<string>(resolve => { release = resolve; });
@@ -52,11 +118,12 @@ describe("reference recovery within the native PI loop", () => {
     const sources = [{ id: "breakfast", title: "Breakfast", channel: "knowledge" as const },
       { id: "chicken", title: "Chicken", channel: "knowledge" as const }];
     let payload: { text: string; sources: Array<{ id: string }>; truncated: boolean; searchIncomplete: boolean } | undefined;
+    const exposePublicKnowledge = vi.fn(async (itemIds: string[]) => itemIds);
     const result = await new DelegateAgentV2().run(input([call(), context => {
       const message = context.messages.filter(m => m.role === "toolResult").at(-1)!;
       payload = JSON.parse(message.content.filter(c => c.type === "text").map(c => c.text).join(""));
       return fauxAssistantMessage('<reference source="2">Breakfast</reference>');
-    }], { budget: { toolOutputBytes: 600 }, tools: [{ ...tool, execute: async () => ({ text: "legacy", sources,
+    }], { exposePublicKnowledge, budget: { toolOutputBytes: 600 }, tools: [{ ...tool, execute: async () => ({ text: "legacy", sources,
       details: { searchIncomplete: true }, sourceContents: sources.map(source => ({ sourceId: source.id, text: `${source.id}_BODY `.repeat(200) })) }) }],
       citationSourceNumber: async source => {
         if (source.id === "breakfast") return first;
@@ -67,6 +134,7 @@ describe("reference recovery within the native PI loop", () => {
     expect(payload?.text).toContain("breakfast_BODY"); expect(payload?.text).not.toContain("chicken_BODY");
     expect(result.calls[0]?.outputBytes).toBeLessThanOrEqual(600);
     expect(result.sourceBindings).toEqual({ "2": "breakfast" });
+    expect(exposePublicKnowledge).toHaveBeenCalledExactlyOnceWith(["breakfast"]);
   });
   it.each(["failure", "cancel"] as const)("[r004] does not publish pending sources after numbering %s", async mode => {
     const controller = new AbortController();

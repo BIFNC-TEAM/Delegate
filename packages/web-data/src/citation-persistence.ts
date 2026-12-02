@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { AgentContextAuthorizationError } from "@delegate/runtime";
+import { AgentContextAuthorizationError, AgentContextTemporaryError } from "@delegate/runtime";
 import { citationAuthorityInTransaction } from "./agent-context-authorization";
 import { prisma } from "./prisma";
 import { fenceGenerationWorkLease } from "./conversation-platform";
+import { isPrismaWriteConflict, runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
 
 type Tx = Prisma.TransactionClient;
 export type PersistedCitationRangeInput = { start: number; end: number; sourceIds: string[] };
@@ -92,14 +93,21 @@ async function resolveVersion(tx: Tx, authority: Authority, source: Source, rece
 
 /** The caller is a trusted host adapter, never a public/model endpoint. */
 export async function allocateEpisodeCitationSource(input: AllocationInput) {
-  return prisma.$transaction(tx => allocateEpisodeCitationSourceInTransaction(tx, input));
+  try {
+    return await runWithPrismaWriteConflictRetry(() => prisma.$transaction(
+      tx => allocateEpisodeCitationSourceInTransaction(tx, input),
+    ));
+  } catch (error) {
+    if (isPrismaWriteConflict(error)) throw new AgentContextTemporaryError();
+    throw error;
+  }
 }
 
 export async function allocateEpisodeCitationSourceInTransaction(tx: Tx, input: AllocationInput) {
   await fenceGenerationWorkLease(tx, input);
   // Same-run registrations serialize before touching the episode allocation lock.
   await tx.$queryRaw`SELECT "id" FROM "GenerationRun" WHERE "id" = ${input.runId} FOR UPDATE`;
-  const authority = await citationAuthorityInTransaction(tx, input.runId);
+  const authority = await citationAuthorityInTransaction(tx, input.runId, true);
   const scopeHash = identityHash(authority);
   const episodeId = authority.scope.episodeId!;
   const version = await resolveVersion(tx, authority, input.source, input.receiptReference);

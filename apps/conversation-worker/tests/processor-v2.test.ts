@@ -1,5 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { AgentContextTemporaryError } from "@delegate/runtime";
+import type { V2RunInput } from "@delegate/model-runtime/v2";
 const mocks = vi.hoisted(() => ({ run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
@@ -33,12 +35,35 @@ beforeEach(() => {
   mocks.history.mockResolvedValue([]);
   mocks.safeHistory.mockResolvedValue({ messages: [], proof: { version: 1, byteBudget: 20000, transcriptHash: "a".repeat(64), pairs: [] } });
   mocks.allocate.mockResolvedValue("1");
-  mocks.contextAuthorization.mockResolvedValue({ check: mocks.gate, registerKnowledge: vi.fn(), registerToolResult: vi.fn(), registerDerivedHistory: mocks.registerHistory });
+  mocks.contextAuthorization.mockResolvedValue({ check: mocks.gate, exposePublicKnowledge: vi.fn(async (itemIds: string[]) => itemIds), registerToolResult: vi.fn(), registerDerivedHistory: mocks.registerHistory });
   mocks.complete.mockResolvedValue({ message: { id: "reply", text: "answer" } });
   mocks.run.mockResolvedValue({ runtime: "delegate-agent-v2", traceId: "trace", status: "completed", text: "answer", sources: [], artifacts: [], sourceBindings: {},
     events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
 });
 describe("V2 worker integration", () => {
+  it.each(["completed", "partial"])("persists the incomplete retrieval notice with a cited %s answer", async (status) => {
+    const result = await mocks.run();
+    mocks.run.mockClear();
+    mocks.run.mockImplementationOnce(async (input: V2RunInput) => {
+      await input.exposePublicKnowledge?.(["public-item"]);
+      return { ...result, status, publicKnowledgeIncomplete: true, sources: [{ id: "1", title: "Published", channel: "knowledge" }],
+        sourceBindings: { "1": "public-item" }, citationRanges: [{ start: 0, end: 6, sourceIds: ["1"] }] };
+    });
+    await processV2ConversationTurn(makeHost() as any);
+    expect(mocks.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      replyText: "answer", countUsage: true, publicKnowledgeIncomplete: true,
+      citationRanges: [{ start: 0, end: 6, sourceIds: ["1"] }],
+    }));
+  });
+
+  it("does not save or deliver a model answer without cited evidence after temporary retrieval failure", async () => {
+    const result = await mocks.run();
+    mocks.run.mockClear();
+    mocks.run.mockResolvedValueOnce({ ...result, publicKnowledgeIncomplete: true });
+    await expect(processV2ConversationTurn(makeHost() as any)).rejects.toBeInstanceOf(AgentContextTemporaryError);
+    expect(mocks.complete).not.toHaveBeenCalled();
+    expect(mocks.deliver).not.toHaveBeenCalled();
+  });
   it("passes Web paired history through a separate derived proof and binds the current source grant", async () => {
     const safe = { messages: [{ id: "old-user", role: "user", text: "旧问题", timestamp: 1 }, { id: "old-reply", role: "assistant", text: "安全历史回答", timestamp: 2 }],
       proof: { version: 1, byteBudget: 20000, transcriptHash: "a".repeat(64), pairs: [] } };

@@ -5,7 +5,7 @@ import { Type } from "@earendil-works/pi-ai";
 import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 
 const MIN_OUTPUT_TOKENS = 1024;
-import { auditReference, summarizeAuditArguments } from "@delegate/runtime";
+import { AgentContextTemporaryError, auditReference, isAgentContextAuthorizationError, summarizeAuditArguments } from "@delegate/runtime";
 import { PiTelemetry } from "../pi/telemetry";
 import type { PiArtifact, PiCapabilityResult, PiSource } from "../pi/types";
 import { PI_THINKING_ANSWER_RESERVE_TOKENS, v2BudgetSchema } from "./config";
@@ -49,8 +49,17 @@ export class DelegateAgentV2 {
     } } : {}) });
     const sources = new Map<string, PiSource>();
     const sourceBindings: Record<string, string> = {};
+    const pendingPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
+    const revisedKnowledgeResults = new Map<string, string>();
+    let publicKnowledgeIncomplete = false;
     const artifacts = new Map<string, PiArtifact>();
     const calls: V2TraceCall[] = [];
+    function recordModelSources(visible: PiSource[], bindings: Map<string, string>) {
+      for (const source of visible) {
+        sources.set(source.id, source);
+        sourceBindings[source.id] = bindings.get(source.id)!;
+      }
+    }
     const callRecords = new Map<string, { trace: V2TraceCall; span: string; start: number }>();
     const attempts = new Map<string, number>();
     const ordinals = new Map<string, number>();
@@ -91,8 +100,39 @@ export class DelegateAgentV2 {
       completedToolResultsThisRequest: calls.filter(call => call.attempts > 0).map(call => ({ tool: call.toolName, status: call.status, sourceCount: call.sourceIds.length })),
       attachments: input.context.attachments, remainingBudget: budgetSummary() })}\n${input.instructions ?? ""}`;
     const authorize = async (boundary: Parameters<V2RunInput["authorize"]>[0], tool?: V2Tool, args?: unknown) => {
-      try { localTraceEvent("authorization.started", { boundary, tool: tool?.name }); await bounded(() => input.authorize(boundary, tool, args), signal); localTraceEvent("authorization.passed", { boundary, tool: tool?.name }); }
-      catch (error) { localTraceEvent("authorization.failed", { boundary, tool: tool?.name, error }); if (signal.aborted) throw error; stopped = "permission_denied"; throw new V2Error("permission_denied"); }
+      try {
+        localTraceEvent("authorization.started", { boundary, tool: tool?.name });
+        if (boundary === "model" && input.exposePublicKnowledge && pendingPublicKnowledge.size) {
+          const itemIds = [...new Set([...pendingPublicKnowledge.values()].flatMap(({ envelope, bindings }) =>
+            envelope.sources.map(source => bindings.get(source.id)!),
+          ))];
+          const eligible = new Set(await bounded(() => input.exposePublicKnowledge!(itemIds), signal));
+          for (const [callId, { envelope, sourceSections, bindings }] of pendingPublicKnowledge) {
+            const retained = envelope.sources.filter(source => eligible.has(bindings.get(source.id)!));
+            recordModelSources(retained, bindings);
+            if (retained.length === envelope.sources.length) continue;
+            if (retained.some(source => !sourceSections.has(source.id))) throw new V2Error("invalid_result");
+            const text = retained.length ? retained.map(source => sourceSections.get(source.id)).join("\n\n")
+              : "本批没有仍可使用的公开资料。";
+            const revised = { ...envelope, sources: retained, text, status: retained.length ? envelope.status : "not_found" };
+            revisedKnowledgeResults.set(callId, JSON.stringify(revised));
+            const trace = callRecords.get(callId)?.trace;
+            if (trace) {
+              trace.sourceIds = retained.map(source => auditReference(source.id));
+              trace.outputBytes = byteLength(revised);
+            }
+          }
+          pendingPublicKnowledge.clear();
+        }
+        await bounded(() => input.authorize(boundary, tool, args), signal);
+        localTraceEvent("authorization.passed", { boundary, tool: tool?.name });
+      } catch (error) {
+        localTraceEvent("authorization.failed", { boundary, tool: tool?.name, error });
+        if (signal.aborted) throw error;
+        const code = error instanceof AgentContextTemporaryError ? "context_temporarily_unavailable" : "permission_denied";
+        stopped = code;
+        throw new V2Error(code);
+      }
     };
     const wrap = (tool: V2Tool): AgentTool<any> => ({
       name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters,
@@ -128,7 +168,8 @@ export class DelegateAgentV2 {
               active.throwIfAborted();
               await authorize("tool_result", tool, args);
               if (tool.category === "knowledge" && result.status === "found" && !result.sources?.length) throw new V2Error("invalid_result");
-              const normalized = await bounded(() => normalizeResult(result, budget.toolOutputBytes, input.scope, sources, artifacts, sourceBindings, tool.effect, active, input.citationSourceNumber), active);
+              const assembled = await bounded(() => normalizeResult(result, budget.toolOutputBytes, input.scope, tool.effect, active, input.citationSourceNumber), active);
+              const normalized = assembled.envelope;
               localTraceEvent("tool.normalized_result", { callId, name: tool.name, normalized });
               const outputHash = fingerprint(normalized);
               const previous = repeated.get(key);
@@ -136,6 +177,13 @@ export class DelegateAgentV2 {
               if (tool.category === "knowledge") await telemetry.event({ type: "retrieval.completed", module: "knowledge", status: result.status ?? "completed", data: { sourceCount: normalized.sources.length } });
               const record = callRecords.get(callId)?.trace;
               if (record) { record.sourceIds = normalized.sources.map(s => auditReference(s.id)); record.outputBytes = byteLength(normalized); }
+              active.throwIfAborted();
+              if (tool.category === "knowledge" && input.exposePublicKnowledge && normalized.sources.length) {
+                pendingPublicKnowledge.set(callId, assembled);
+              } else {
+                recordModelSources(normalized.sources, assembled.bindings);
+              }
+              for (const artifact of normalized.artifacts) artifacts.set(artifact.id, artifact);
               return { content: [{ type: "text" as const, text: JSON.stringify(normalized) }], details: { sourceCount: normalized.sources.length } };
             } catch (error) {
               localTraceEvent("tool.attempt_failed", { callId, name: tool.name, attempt: attempt + 1, error });
@@ -150,6 +198,18 @@ export class DelegateAgentV2 {
         } finally { clearTimeout(timeout); }
       }).catch(error => {
         localTraceEvent("tool.rejected", { callId, name: tool.name, error });
+        if (!signal.aborted && tool.category === "knowledge" && error instanceof AgentContextTemporaryError) {
+          publicKnowledgeIncomplete = true;
+          const result = JSON.stringify({ status: "unavailable", searchIncomplete: true, sources: [],
+            text: "本批资料暂时未能核验。只根据其他仍获授权的资料回答，并注明暂时未能查证的部分。" });
+          const record = callRecords.get(callId)?.trace;
+          if (record) record.error = error.code;
+          return { content: [{ type: "text" as const, text: result }], details: { sourceCount: 0 }, isError: true };
+        }
+        if (!signal.aborted && isAgentContextAuthorizationError(error)) {
+          stopped = "permission_denied";
+          throw new V2Error("permission_denied");
+        }
         const code = signal.aborted ? signal.reason instanceof V2Error ? signal.reason.code : "cancelled" : error instanceof V2Error ? error.code : "unavailable";
         if (code === "permission_denied") stopped = code;
         if (code !== "no_progress") {
@@ -223,7 +283,6 @@ export class DelegateAgentV2 {
         streamFn: async (model, context, options) => {
           localTraceEvent("model.preflight", { nextTurn: totals().modelTurns + 1, usage: totals(), remaining: budgetSummary(), citationRecoveryUsed });
           try {
-            await authorize("model");
             if (totals().modelTurns >= budget.modelTurns) throw new V2Error("budget_exhausted");
             finalMode = emptyTruncationFinalization || totals().modelTurns >= budget.modelTurns - 1 || totals().toolCalls >= budget.toolCalls
               || totals().attempts >= budget.attempts - 1 || remainingMs() <= budget.finalReserveMs;
@@ -242,6 +301,14 @@ export class DelegateAgentV2 {
               const price = model.cost;
               if (!(price.input > 0 && price.output > 0)) throw new Error("v2_cost_pricing_unavailable");
               if (totals().costUsd + (modelInputCeiling * price.input + maxTokens * price.output) / 1e6 > budget.costUsd) throw new V2Error("budget_exhausted");
+            }
+            await authorize("model");
+            if (revisedKnowledgeResults.size) {
+              projected.messages = projected.messages.map(message => {
+                if (message.role !== "toolResult") return message;
+                const text = revisedKnowledgeResults.get(message.toolCallId);
+                return text === undefined ? message : { ...message, content: [{ type: "text", text }] };
+              });
             }
             if (citationRecoveryUsed) citationDiagnostics.recoveryCount = 1;
             usage.modelTurns++;
@@ -475,6 +542,7 @@ export class DelegateAgentV2 {
     return { runtime: "delegate-agent-v2", requestId: input.requestId, traceId: telemetry.traceId, status, text: answer,
       ...(referenceProtocol ? { citationRanges: citationResult?.ranges ?? [], citationStatus: citationDiagnostics.status, citationDiagnostics } : {}),
       sources: [...cited].map(id => sources.get(id)!), sourceBindings, artifacts: [...artifacts.values()], invalidCitations,
+      ...(publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true } : {}),
       modelCalls: usage.modelTurns, toolCalls: usage.toolCalls, totalDurationMs: telemetry.offset(),
       costAvailable: input.model.model.cost.input > 0 && input.model.model.cost.output > 0,
       ...(firstTextMs !== undefined ? { firstTextMs } : {}), usage, taskUsage: totals(), ...(session ? { session } : {}),
@@ -482,7 +550,7 @@ export class DelegateAgentV2 {
   }
 }
 
-async function normalizeResult(result: PiCapabilityResult, limit: number, scope: string, sources: Map<string, PiSource>, artifacts: Map<string, PiArtifact>, sourceBindings: Record<string, string>, effect: V2Tool["effect"], signal: AbortSignal, sourceNumber?: V2RunInput["citationSourceNumber"]) {
+async function normalizeResult(result: PiCapabilityResult, limit: number, scope: string, effect: V2Tool["effect"], signal: AbortSignal, sourceNumber?: V2RunInput["citationSourceNumber"]) {
   if (!result || typeof result.text !== "string") throw new V2Error("invalid_result");
   if (!result.text.trim()) throw new V2Error("empty_result");
   const status = result.status ?? "completed";
@@ -523,16 +591,22 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
   });
   const envelope = { status, text: "", sources: mapped, artifacts: visibleArtifacts, truncated: false,
     ...(result.details?.searchIncomplete === true ? { searchIncomplete: true } : {}) };
-  if (sourceNumber && result.sourceContents?.length) {
-    if (result.sourceContents.length !== mapped.length || new Set(result.sourceContents.map(item => item.sourceId)).size !== mapped.length) throw new V2Error("invalid_result");
+  const sourceSections = new Map<string, string>();
+  if (result.sourceContents?.length) {
+    const suppliedSourceCount = result.sources?.length ?? 0;
+    if (result.sourceContents.length !== suppliedSourceCount
+      || new Set(result.sourceContents.map(item => item.sourceId)).size !== suppliedSourceCount) throw new V2Error("invalid_result");
     envelope.sources = [];
     for (const { source, originalSourceId } of records) {
       const body = result.sourceContents.find(item => item.sourceId === originalSourceId);
       if (!body || typeof body.text !== "string" || !body.text.trim()) throw new V2Error("invalid_result");
-      const prefix = `${envelope.text ? "\n\n" : ""}〔来源编号：${source.id}〕 ${source.title}\n`;
+      const marker = sourceNumber ? `〔来源编号：${source.id}〕` : `[S:${source.id}]`;
+      const heading = `${marker} ${source.title}\n`;
+      const prefix = (envelope.text ? "\n\n" : "") + heading;
       const candidate = { ...envelope, sources: [...envelope.sources, source], text: envelope.text + prefix + body.text };
       if (byteLength(candidate) <= limit) {
         envelope.sources.push(source); envelope.text = candidate.text;
+        sourceSections.set(source.id, heading + body.text);
       } else {
         // Retain a bounded prefix of the last source, or omit that source and
         // body together. Earlier source bodies are never left without IDs.
@@ -540,13 +614,16 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
         while (tail && byteLength({ ...candidate, truncated: true, text: envelope.text + prefix + tail }) > limit) {
           tail = truncateUtf8(tail, Math.floor(byteLength(tail) * 0.8));
         }
-        if (tail.trim()) { envelope.sources.push(source); envelope.text += prefix + tail; }
+        if (tail.trim()) {
+          envelope.sources.push(source); envelope.text += prefix + tail;
+          sourceSections.set(source.id, heading + tail);
+        }
         envelope.truncated = true;
         break;
       }
     }
     if (mapped.length && !envelope.sources.length) throw new V2Error("invalid_result");
-    if (envelope.sources.length !== mapped.length) envelope.truncated = true;
+    if (envelope.sources.length !== suppliedSourceCount) envelope.truncated = true;
   } else {
     const available = limit - byteLength(envelope) - 128;
     if (available < 64) throw new V2Error("invalid_result");
@@ -555,10 +632,8 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
     while (byteLength(envelope) > limit) { envelope.text = truncateUtf8(envelope.text, Math.floor(byteLength(envelope.text) * 0.8)); envelope.truncated = true; }
   }
   signal.throwIfAborted();
-  for (const source of envelope.sources) sources.set(source.id, source);
-  for (const { source, originalSourceId } of records) if (envelope.sources.some(visible => visible.id === source.id)) sourceBindings[source.id] = originalSourceId;
-  for (const artifact of visibleArtifacts) artifacts.set(artifact.id, artifact);
-  return envelope;
+  const bindings = new Map(records.map(({ source, originalSourceId }) => [source.id, originalSourceId]));
+  return { envelope, sourceSections, bindings };
 }
 function safeUrl(value: string): boolean {
   if (value.startsWith("/reps/") && !value.includes("\\")) {

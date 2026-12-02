@@ -2620,6 +2620,7 @@ export async function completeInlineGenerationRun(input: {
   runtimeOutcome?: GenerationRuntimeOutcome;
   /** Operational Pi lifecycle/timing evidence. It contains no hidden reasoning or raw tool payloads. */
   agentTrace?: GenerationAgentTrace;
+  publicKnowledgeIncomplete?: true;
   publicSources?: PublicAnswerSource[];
   /** Final LF Markdown ranges; persisted atomically with the output message. */
   citationRanges?: PersistedCitationRangeInput[];
@@ -3077,12 +3078,16 @@ export async function completeInlineGenerationRun(input: {
           || input.publicExecution?.length
           || input.humanHandoff
           || input.evidenceIndependentSystemFailure
+          || input.agentTrace
+          || input.publicKnowledgeIncomplete
           || input.sourceIndependentPublicRecovery
           ? {
               content: {
                 ...(input.suggestedActions?.length ? { suggestedActions: readPublicSuggestedActions(input) as unknown as Prisma.InputJsonArray } : {}),
                 ...(input.intent ? { intent: input.intent } : {}),
                 ...(input.citationRanges ? { citationProtocol: "reference-v1" } : {}),
+                ...(input.agentTrace ? { requiresGenerationDelivery: true } : {}),
+                ...(input.publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true } : {}),
                 ...(input.publicSources?.length ? { publicSources: readPublicAnswerSources({ publicSources: input.publicSources }) as unknown as Prisma.InputJsonArray } : {}),
                 ...(input.publicExecution?.length ? { publicExecution: readPublicExecution({ publicExecution: input.publicExecution }) as unknown as Prisma.InputJsonArray } : {}),
                 ...(input.humanHandoff
@@ -6283,6 +6288,7 @@ export async function prepareGenerationMessageChannelDelivery(input: {
       preparation: {
         conversationState: conversation.state,
         allowNeedsHumanDelivery,
+        publicKnowledgeIncomplete: hasIncompletePublicKnowledge(run.outputMessage?.content),
         leaseExpiresAt: new Date(
           Date.now() + GENERATION_WORK_LEASE_DURATION_MS,
         ),
@@ -8504,18 +8510,21 @@ export async function getPublicGenerationRunSnapshot(input: {
   const memoryDeliveryBlocked =
     outputMessage?.failureCode === GENERATION_MEMORY_DELIVERY_BLOCKED_ERROR;
   const generationOutbox = run.conversation.outboxEvents[0];
+  const outputAwaitingDelivery = Boolean(outputMessage && isUnpublishedGenerationOutput(outputMessage));
+  const deliveryCanceled = outputAwaitingDelivery && outputMessage?.deliveryStatus === MessageDeliveryStatus.CANCELED;
   const retryPending = presentationRun.status === GenerationRunStatus.FAILED
     && Boolean(
       generationOutbox
       && generationOutbox.processedAt === null
       && ["PENDING", "PROCESSING", "FAILED"].includes(generationOutbox.status),
     );
-  const status = memoryDeliveryBlocked
-    ? "canceled"
-    : retryPending ? "processing" : presentationRun.status.toLowerCase();
+  let status = presentationRun.status.toLowerCase();
+  if (memoryDeliveryBlocked || deliveryCanceled) status = "canceled";
+  else if (outputAwaitingDelivery && generationOutbox?.status === "DEAD_LETTER") status = "failed";
+  else if (outputAwaitingDelivery || retryPending) status = "processing";
   const statusOnly = Boolean(outputMessage?.redactedAt);
-  const showRunDetails = !statusOnly && !memoryDeliveryBlocked && !retryPending;
-  const visibleOutput = outputMessage && !statusOnly && !memoryDeliveryBlocked;
+  const showRunDetails = !statusOnly && !memoryDeliveryBlocked && !retryPending && !outputAwaitingDelivery;
+  const visibleOutput = outputMessage && !statusOnly && !memoryDeliveryBlocked && !outputAwaitingDelivery;
 
   const runtimeOutcome = readConversationGenerationRuntimeOutcome(
     presentationRun.contextSnapshot,
@@ -8577,6 +8586,7 @@ export async function getPublicGenerationRunSnapshot(input: {
             createdAt: outputMessage.createdAt.toISOString(),
             ...(projectPublicCitationRanges(outputMessage) ? { citationRanges: projectPublicCitationRanges(outputMessage) } : {}),
             ...(sourceDisclosure ? { sourceDisclosure } : {}),
+            ...(hasIncompletePublicKnowledge(outputMessage.content) ? { publicKnowledgeIncomplete: true as const } : {}),
             serviceRequest: readRequestInteraction(outputMessage.content),
             suggestedActions: readPublicSuggestedActions(outputMessage.content),
             sources: readPublicAnswerSources(outputMessage.content),
@@ -8737,8 +8747,10 @@ export async function getPublicConversationHistory(input: {
     messages: [...conversation.messages]
       .reverse()
       .filter((message) => !(
-        message.senderType === MessageSenderType.REPRESENTATIVE
-        && message.failureCode === GENERATION_MEMORY_DELIVERY_BLOCKED_ERROR
+        message.senderType === MessageSenderType.REPRESENTATIVE && (
+          message.failureCode === GENERATION_MEMORY_DELIVERY_BLOCKED_ERROR
+          || isUnpublishedGenerationOutput(message)
+        )
       ))
       .map((message) => {
       const interaction = message.redactedAt ? null : readRequestInteraction(message.content);
@@ -8781,6 +8793,7 @@ export async function getPublicConversationHistory(input: {
             }
           : {}),
         ...(sourceDisclosure ? { sourceDisclosure } : {}),
+        ...(hasIncompletePublicKnowledge(message.content) ? { publicKnowledgeIncomplete: true as const } : {}),
         ...(message.redactedAt ? {} : { serviceRequest: readRequestInteraction(message.content) }),
           suggestedActions: readPublicSuggestedActions(message.content),
         sources: readPublicAnswerSources(message.content),
@@ -8809,6 +8822,16 @@ export async function getPublicConversationHistory(input: {
       };
       }),
   };
+}
+
+function hasIncompletePublicKnowledge(content: unknown) {
+  return isJsonRecord(content) && content.publicKnowledgeIncomplete === true;
+}
+
+function isUnpublishedGenerationOutput(message: { content: unknown; deliveryStatus: MessageDeliveryStatus }) {
+  return message.deliveryStatus !== MessageDeliveryStatus.SENT
+    && isJsonRecord(message.content)
+    && (message.content.requiresGenerationDelivery === true || message.content.citationProtocol === "reference-v1");
 }
 
 export function renderPublicConversationMessageText(message: {

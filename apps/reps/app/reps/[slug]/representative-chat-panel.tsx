@@ -61,6 +61,7 @@ type ChatMessage = {
   displayAck?: PublicMemoryDisplayAck;
   suggestedActions?: PublicSuggestedAction[];
   sourceDisclosure?: PublicWebAnswerSourceDisclosure;
+  publicKnowledgeIncomplete?: true;
   generationInputClientMessageId?: string;
 };
 type RepresentativeAccessMode =
@@ -353,6 +354,7 @@ export function RepresentativeChatPanel(props: {
             suggestedActions: readPublicSuggestedActions(message),
             ...(message.displayAck ? { displayAck: message.displayAck } : {}),
             ...(message.sourceDisclosure ? { sourceDisclosure: message.sourceDisclosure } : {}),
+            ...(message.publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true as const } : {}),
             ...(message.generationInputClientMessageId
               ? {
                   generationInputClientMessageId:
@@ -411,6 +413,7 @@ export function RepresentativeChatPanel(props: {
             suggestedActions: readPublicSuggestedActions(message),
             ...(message.displayAck ? { displayAck: message.displayAck } : {}),
             ...(message.sourceDisclosure ? { sourceDisclosure: message.sourceDisclosure } : {}),
+            ...(message.publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true as const } : {}),
             ...(message.generationInputClientMessageId
               ? {
                   generationInputClientMessageId:
@@ -974,7 +977,8 @@ export function RepresentativeChatPanel(props: {
             attachments?: ChatAttachment[];
             displayAck?: PublicMemoryDisplayAck;
             suggestedActions?: PublicSuggestedAction[];
-  sourceDisclosure?: PublicWebAnswerSourceDisclosure;
+            sourceDisclosure?: PublicWebAnswerSourceDisclosure;
+            publicKnowledgeIncomplete?: true;
           };
         };
         setProgress(snapshot.statusOnly ? undefined : snapshot.progress);
@@ -1010,6 +1014,7 @@ export function RepresentativeChatPanel(props: {
             ...(snapshot.message.sourceDisclosure
               ? { sourceDisclosure: snapshot.message.sourceDisclosure }
               : {}),
+            ...(snapshot.message.publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true as const } : {}),
           });
           setConversationState("active");
           if (snapshot.status === "completed") { activeTaskRef.current = null; setActiveTaskId(null); }
@@ -1237,6 +1242,9 @@ export function RepresentativeChatPanel(props: {
                   </div>
                   <div className="representative-message-content">
                     <div className="representative-message-bubble">
+                      {message.publicKnowledgeIncomplete ? (
+                        <small className="representative-answer-source-disclosure">{t.publicKnowledgeIncomplete}</small>
+                      ) : null}
                       <PublicChatText text={message.text} ranges={message.citationRanges} messageId={message.id} representativeSlug={props.representativeSlug} locale={props.locale} />
                   {message.role === "assistant" && !isOperator ? <>{message.citationRanges === undefined ? <PublicAnswerSources sources={message.sources} citations={message.citations} locale={props.locale} /> : null}<PublicExecution calls={message.execution} locale={props.locale} /></> : null}
                   {message.role === "assistant"
@@ -1892,6 +1900,7 @@ const zhCopy = {
   authorizedKnowledgeOrMemorySourceDisclosure: "来源说明：本回答引用了已授权知识或记忆。",
   unverifiedToolFallbackSourceDisclosure: "来源说明：外部工具本轮未执行，以下内容由通用模型根据已有知识概括；未核验相关项目或仓库的最新内容，也未引用已授权知识或记忆。",
   sameConversationSourceDisclosure: "来源说明：根据本次对话记录整理。",
+  publicKnowledgeIncomplete: "部分资料暂时未能核验，以下回答基于已核验的资料。",
   artifactsLabel: "任务结果", downloadArtifact: "下载",
   addAttachments: "添加附件", attach: "附件", selectedAttachments: "待发送附件",
   removeAttachment: (name: string) => `移除附件 ${name}`,
@@ -1977,6 +1986,7 @@ const enCopy = {
   authorizedKnowledgeOrMemorySourceDisclosure: "Source note: This answer cited authorized knowledge or memory.",
   unverifiedToolFallbackSourceDisclosure: "Source note: The external tool was not run. This answer is a general-model summary, was not checked against the latest project or repository content, and did not cite authorized knowledge or memory.",
   sameConversationSourceDisclosure: "Source note: Based on this conversation's record.",
+  publicKnowledgeIncomplete: "Some sources could not be verified. This answer uses the sources that were verified.",
   artifactsLabel: "Task results", downloadArtifact: "Download",
   addAttachments: "Add attachments", attach: "Attach", selectedAttachments: "Selected attachments",
   removeAttachment: (name: string) => `Remove attachment ${name}`,

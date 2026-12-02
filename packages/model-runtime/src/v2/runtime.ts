@@ -204,7 +204,8 @@ export class DelegateAgentV2 {
             text: "本批资料暂时未能核验。只根据其他仍获授权的资料回答，并注明暂时未能查证的部分。" });
           const record = callRecords.get(callId)?.trace;
           if (record) record.error = error.code;
-          return { content: [{ type: "text" as const, text: result }], details: { sourceCount: 0 }, isError: true };
+          // Pi records thrown tool errors as failed results for the next model turn.
+          throw new Error(result);
         }
         if (!signal.aborted && isAgentContextAuthorizationError(error)) {
           stopped = "permission_denied";

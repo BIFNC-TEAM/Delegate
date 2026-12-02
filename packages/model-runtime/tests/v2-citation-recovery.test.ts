@@ -57,7 +57,7 @@ describe("reference recovery within the native PI loop", () => {
     expect(result).toMatchObject({ publicKnowledgeIncomplete: true, status: "completed", citationStatus: "valid",
       sourceBindings: { "1": "memory-item" } });
     expect(result.calls.find(call => call.toolName === "failed_lookup")).toMatchObject({
-      error: "agent_context_temporarily_unavailable", attempts: 1, sourceIds: [],
+      status: "error", error: "agent_context_temporarily_unavailable", attempts: 1, sourceIds: [],
     });
   });
 

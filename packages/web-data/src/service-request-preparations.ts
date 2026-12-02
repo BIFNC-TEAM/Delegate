@@ -19,6 +19,7 @@ type Tx = Prisma.TransactionClient;
 export type PreparationContext = { actor: ServiceRequestActor; conversationId: string; representativeVersionId: string; sourceIdentityLinkId?: string };
 const json = (value: unknown) => value as Prisma.InputJsonValue;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const isHumanControlled = (status: string | undefined) => status === "NEEDS_HUMAN" || status === "HUMAN_ACTIVE";
 
 async function authorize(tx: Tx, context: PreparationContext, historicalChain = false) {
   if (context.actor.role === "visitor") await authorizeServiceRequestActor(tx, context.actor);
@@ -33,7 +34,7 @@ async function authorize(tx: Tx, context: PreparationContext, historicalChain = 
   if (historicalChain) {
     if (!await tx.representativeVersion.findFirst({ where: { id: context.representativeVersionId, representativeId: context.actor.representativeId } })) throw new ServiceRequestError("version_conflict", 409);
   } else if (!episode || episode.representativeVersionId !== context.representativeVersionId) throw new ServiceRequestError("version_conflict", 409);
-  const humanControlled = [conversation.state, episode?.status].some(status => status === "NEEDS_HUMAN" || status === "HUMAN_ACTIVE");
+  const humanControlled = [conversation.state, episode?.status].some(isHumanControlled);
   return { ...conversation, humanControlled };
 }
 async function owned(tx: Tx, actor: ServiceRequestActor, id: string) {
@@ -158,7 +159,7 @@ export async function listPreparations(context: PreparationContext) {
     const progressById = await readClarificationProgress(tx, context.conversationId, actionable, conversation.humanControlled);
     const failedConfirmations = new Set(confirming.filter(row => {
       const status = byMessage.get(row.confirmationMessageId!);
-      return ["NEEDS_HUMAN", "HUMAN_ACTIVE"].includes(conversation.state) || !status || endedGeneration.has(status);
+      return isHumanControlled(conversation.state) || !status || endedGeneration.has(status);
     }).map(row => row.id));
     // Business writes may commit before the observed generation status changes.
     // Re-read affected drafts together to avoid returning a stale progress label.
@@ -222,7 +223,7 @@ async function ensureSource(tx: Tx, context: PreparationContext, text: string, c
       if (existing.text !== text || existing.sourceIdentityLinkId !== (context.sourceIdentityLinkId ?? null)) throw new ServiceRequestError("idempotency_conflict", 409);
       const conversation = await tx.conversation.findUniqueOrThrow({ where: { id: context.conversationId } });
       const run = await tx.generationRun.findFirst({ where: { conversationId: context.conversationId, inputMessageId: existing.id }, orderBy: { createdAt: "desc" } });
-      return { message: existing, run, heldForOperator: !run && ["NEEDS_HUMAN", "HUMAN_ACTIVE"].includes(conversation.state), replayed: true };
+      return { message: existing, run, heldForOperator: !run && isHumanControlled(conversation.state), replayed: true };
     }
   }
   const representative = await tx.representative.findUniqueOrThrow({ where: { id: context.actor.representativeId }, select: { slug: true } });
@@ -480,7 +481,7 @@ export async function confirmInitialPreparation(context: PreparationContext, inp
     if (row.mode !== "initial" || row.status !== "draft" || row.conversationId !== context.conversationId) throw new ServiceRequestError("invalid_target", 400);
     await validateInitialItems(tx, context, preparationPayloadSchema.parse(row.payload));
     const episode = conversation.activeEpisodeId ? await tx.conversationEpisode.findUnique({ where: { id: conversation.activeEpisodeId } }) : null;
-    const humanControlled = [conversation.state, episode?.status].some(status => status === "NEEDS_HUMAN" || status === "HUMAN_ACTIVE");
+    const humanControlled = [conversation.state, episode?.status].some(isHumanControlled);
     const accepted = await ensureSource(tx, context, input.text?.trim() || "我已检查并确认当前申请草稿，请发布申请。", `confirm-request:${row.id}:${row.revision}`, !humanControlled);
     await tx.message.update({ where: { id: accepted.message.id }, data: { content: { ...(accepted.message.content as object ?? {}), serviceRequest: { version: 1, type: "confirmation", preparationId: row.id, revision: row.revision } } } });
     const confirmed = await tx.serviceRequestPreparation.update({ where: { id: row.id }, data: { confirmedRevision: row.revision, confirmationMessageId: accepted.message.id } });

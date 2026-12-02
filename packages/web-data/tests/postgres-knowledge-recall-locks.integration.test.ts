@@ -220,8 +220,8 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
     }
   });
 
-  it.each([false, true])("withholds reply, ranges and notice until authorized delivery (withdrawal: %s)", async (withdrawn) => {
-    const f = await prepared(withdrawn);
+  it.each(["none", "before preparation", "after preparation"])("withholds reply, ranges and notice until authorized delivery (withdrawal: %s)", async (withdrawal) => {
+    const f = await prepared(withdrawal !== "none");
     const audienceId = `r009-${f.runId}`;
     await prisma.conversation.update({ where: { id: f.conversationId }, data: { channelThreadId: `web:${audienceId}` } });
     const coordinates = { representativeSlug: f.slug, audienceIdentityId: f.audienceId, audienceId };
@@ -244,8 +244,11 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
     };
     await expectHidden("processing");
     const delivery = { ...f.input, outputMessageId: message.id };
-    if (withdrawn) {
-      await prisma.knowledgeAssetRepresentative.updateMany({ where: { assetId: f.assetId }, data: { enabled: false } });
+    const withdraw = () => prisma.knowledgeAssetRepresentative.updateMany({
+      where: { assetId: f.assetId, representativeId: f.repId }, data: { enabled: false },
+    });
+    if (withdrawal === "before preparation") {
+      await withdraw();
       await expect(prepareGenerationMessageChannelDelivery(delivery)).rejects.toBeInstanceOf(GenerationMemoryDeliveryBlockedError);
       await expectHidden("canceled");
       return;
@@ -253,7 +256,14 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
     const preparation = await prepareGenerationMessageChannelDelivery(delivery);
     expect(preparation.publicKnowledgeIncomplete).toBe(true);
     await expectHidden("processing");
-    await markGenerationDeliveryComplete({ ...delivery, deliveryAdmission: preparation.deliveryAdmission });
+    const publish = () => markGenerationDeliveryComplete({ ...delivery, deliveryAdmission: preparation.deliveryAdmission });
+    if (withdrawal === "after preparation") {
+      await withdraw();
+      await expect(publish()).rejects.toBeInstanceOf(GenerationMemoryDeliveryBlockedError);
+      await expectHidden("canceled");
+      return;
+    }
+    await publish();
     const published = { id: message.id, text, publicKnowledgeIncomplete: true, citationRanges: [{ id: range.id, start: 0, end: text.length }] };
     expect(await snapshot()).toMatchObject({ status: "completed", message: published });
     expect((await history()).messages).toContainEqual(expect.objectContaining(published));

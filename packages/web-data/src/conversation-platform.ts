@@ -5665,12 +5665,6 @@ export async function markGenerationDeliveryComplete(input: {
       tx,
       input.outputMessageId,
     );
-    const currentDelivery =
-      await validateGenerationMessageDeliveryCompletionInTransaction(
-        tx,
-        { ...input, conversationId: deliveryConversationId },
-      );
-    if (!currentDelivery) return false;
     const run = await tx.generationRun.findUnique({
       where: { id: input.runId },
       select: {
@@ -5682,10 +5676,23 @@ export async function markGenerationDeliveryComplete(input: {
         provider: true,
         costCents: true,
         conversation: {
-          select: { representativeId: true, contactId: true },
+          select: { representativeId: true, contactId: true, sourceChannel: true },
         },
       },
     });
+    const publishToWeb = run?.conversation.sourceChannel === "web"
+      && run.outputMessageId === input.outputMessageId
+      && run.conversationId === deliveryConversationId;
+    if (publishToWeb) {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${deliveryConversationId}))`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${input.runId}))`;
+    }
+    const currentDelivery = await validateGenerationMessageDeliveryCompletionInTransaction(
+      tx,
+      { ...input, conversationId: deliveryConversationId },
+      publishToWeb,
+    );
+    if (currentDelivery !== true) return currentDelivery;
     if (!run) throw new Error("Generation run not found during delivery completion.");
     if (run.outputMessageId !== input.outputMessageId) {
       throw new Error("Output message does not belong to the generation run.");
@@ -5798,6 +5805,7 @@ export async function markGenerationDeliveryComplete(input: {
     }
     return true;
   });
+  if (outcome === "source_revoked") throw new GenerationMemoryDeliveryBlockedError();
   if (!outcome) throw new GenerationPlanDeliverySupersededError();
 }
 
@@ -5977,6 +5985,7 @@ async function markGenerationMessageProviderResponseReceivedInTransaction(
 async function validateGenerationMessageDeliveryCompletionInTransaction(
   tx: Prisma.TransactionClient,
   input: GenerationMessageDeliveryFenceInput,
+  publishToWeb: boolean,
 ) {
   const attempt = await tx.messageDeliveryAttempt.findUnique({
     where: {
@@ -6004,20 +6013,9 @@ async function validateGenerationMessageDeliveryCompletionInTransaction(
       input.leaseAttempt,
     );
   }
-  if (
-    attempt.status === MessageDeliveryAttemptStatus.PROCESSING
-    && attempt.attemptPhase === MessageDeliveryAttemptPhase.CALL_PREPARED
-  ) {
-    const admitted = await admitGenerationMessageProviderCallInTransaction(
-      tx,
-      input,
-    );
-    if (!admitted) return false;
-    await markGenerationMessageProviderResponseReceivedInTransaction(tx, input);
-    return true;
-  }
-  await fenceGenerationWorkLease(tx, input);
-  return (
+  const awaitingCall = attempt.status === MessageDeliveryAttemptStatus.PROCESSING
+    && attempt.attemptPhase === MessageDeliveryAttemptPhase.CALL_PREPARED;
+  const callAccepted = (
     attempt.status === MessageDeliveryAttemptStatus.PROVIDER_ACCEPTED
     && attempt.attemptPhase
       === MessageDeliveryAttemptPhase.PROVIDER_ACCEPTED
@@ -6026,6 +6024,18 @@ async function validateGenerationMessageDeliveryCompletionInTransaction(
     && attempt.attemptPhase
       === MessageDeliveryAttemptPhase.RESPONSE_RECEIVED
   );
+  if (!awaitingCall || publishToWeb) await fenceGenerationWorkLease(tx, input);
+  // The SENT commit publishes Web replies. A source may be withdrawn
+  // after preparation and must still be valid in this transaction.
+  if (publishToWeb && (awaitingCall || callAccepted)
+    && !await revalidateGenerationMessageMemoryDeliveryInTransaction(tx, input)) return "source_revoked";
+  if (awaitingCall) {
+    const admitted = await admitGenerationMessageProviderCallInTransaction(tx, input);
+    if (!admitted) return false;
+    await markGenerationMessageProviderResponseReceivedInTransaction(tx, input);
+    return true;
+  }
+  return callAccepted;
 }
 
 async function revalidateGenerationMessageMemoryDeliveryInTransaction(

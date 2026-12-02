@@ -4,7 +4,7 @@ import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, u
 import { PreparationEditor, RequestDetail, requestOptionLabel, requestConversationDisplay, requestOperationKey, acknowledgeOperationKeys, type Preparation, type RequestRow, type Perform } from "@delegate/web-ui/service-request-controls";
 import "./representative-request-prompt.css";
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
-import { routeRequestTextConfirmation } from "./request-text-confirmation";
+import { requestConfirmationLabel, routeRequestTextConfirmation } from "./request-text-confirmation";
 import { requestWorkflowErrorMessage } from "@delegate/web-ui/service-request-errors";
 
 const copy = {
@@ -37,7 +37,7 @@ const copy = {
     editDraft: "修改草稿",
     submittingButton: "已确认，正在提交申请…",
     working: "正在处理…",
-    confirm: "确认并发送申请",
+    confirm: requestConfirmationLabel.zh,
   },
   en: {
     itemCount: (count: number) => ` · ${count} items`,
@@ -68,7 +68,7 @@ const copy = {
     editDraft: "Edit draft",
     submittingButton: "Confirmed. Submitting request…",
     working: "Working…",
-    confirm: "Confirm and send request",
+    confirm: requestConfirmationLabel.en,
   },
 };
 

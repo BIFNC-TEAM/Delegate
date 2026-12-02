@@ -1,6 +1,17 @@
 import type { Locale } from "@delegate/web-ui";
 import type { Preparation } from "@delegate/web-ui/service-request-controls";
 
+export const requestConfirmationLabel = {
+  zh: "确认并发送申请",
+  en: "Confirm and send request",
+} as const;
+
+const confirmationPhrases = new Set([
+  "确认", "确认发送", "确认提交", "确认发布", "确认并发送", "确认提交申请", "提交申请", "发送申请",
+  "confirm", "Confirm", "confirm and send", "Confirm and send",
+  ...Object.values(requestConfirmationLabel),
+]);
+
 const copy = {
   zh: {
     editing: "请先保存草稿修改，再确认发送。",
@@ -25,8 +36,7 @@ const copy = {
 };
 
 export function isRequestConfirmationText(text: string): boolean {
-  const normalized = text.normalize("NFKC").trim().toLowerCase().replace(/[。！!，,、\s]/g, "");
-  return ["确认", "确认发送", "确认提交", "确认发布", "确认并发送", "确认并发送申请", "确认提交申请", "提交申请", "发送申请", "confirm", "confirmandsend"].includes(normalized);
+  return confirmationPhrases.has(text.trim());
 }
 
 export function requestTextConfirmation(preparations: Preparation[], selectedKey: string | null, text: string, editing: boolean, displayedKey?: string | null, locale: Locale = "zh"):

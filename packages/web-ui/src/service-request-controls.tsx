@@ -37,6 +37,7 @@ const copy = {
     addOption: "＋ 添加普通选项",
     cancelDraft: "取消草稿",
     saveDraft: "保存修改，再检查确认",
+    unsavedDraft: "当前修改尚未保存，保存后再确认发送。",
     submitting: "已确认，正在提交申请…",
     working: "正在处理…",
     confirm: "确认并发送申请",
@@ -85,6 +86,7 @@ const copy = {
     addOption: "+ Add an option",
     cancelDraft: "Cancel draft",
     saveDraft: "Save changes for review",
+    unsavedDraft: "Save your changes before confirming and sending.",
     submitting: "Confirmed. Submitting request…",
     working: "Working…",
     confirm: "Confirm and send request",
@@ -165,7 +167,8 @@ export function PreparationEditor({ preparation: p, busy, perform, embedded = fa
   </section>;
   return <section className={`${embedded ? "sr-inline-card" : "sr-panel"} sr-draft`}><div className="sr-section-heading"><div><span className="sr-eyebrow">{t.preview}</span><h2>{p.mode === "initial" ? t.reviewDraft : p.mode === "follow_up" ? t.reviewFollowUp : t.reviewUpdated}</h2></div><span className="sr-status">{role === "owner" ? `${t.version} ${p.revision}` : t.notSent}</span></div>
     {items.map((item, index) => <div className="sr-draft-item" key={index}><label htmlFor={`content-${p.id}-${index}`}>{t.requestText}{items.length > 1 ? ` ${index + 1}` : ""}</label><textarea disabled={busy || p.confirmationPending} id={`content-${p.id}-${index}`} value={item.content} onChange={e => setItems(items.map((v, i) => i === index ? { ...v, content: e.target.value } : v))} maxLength={8000} /><fieldset><legend>{t.replyOptions}</legend>{item.options.map((option, oi) => <div className="sr-option-edit" key={option.id}><input disabled={busy || p.confirmationPending} aria-label={`${t.option} ${oi + 1}`} value={requestOptionLabel(option, locale)} readOnly={["reject", "other"].includes(option.id)} onChange={e => setItems(items.map((v, i) => i === index ? { ...v, options: v.options.map((o, j) => j === oi ? { ...o, label: e.target.value } : o) } : v))} maxLength={500} />{["reject", "other"].includes(option.id) ? <small>{t.reserved}</small> : <button aria-label={`${t.removeOption} ${option.label}`} disabled={busy || p.confirmationPending} onClick={() => setItems(items.map((v, i) => i === index ? { ...v, options: v.options.filter((_, j) => j !== oi) } : v))}>{t.remove}</button>}</div>)}<button disabled={busy || p.confirmationPending || item.options.filter(o => !["reject", "other"].includes(o.id)).length >= 10} onClick={() => setItems(items.map((v, i) => i === index ? { ...v, options: [...v.options.filter(o => !["reject", "other"].includes(o.id)), { id: `custom-${key().slice(0, 8)}`, label: "" }, ...v.options.filter(o => ["reject", "other"].includes(o.id))] } : v))}>{t.addOption}</button></fieldset></div>)}
-    <div className="sr-actions"><button disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelDraft}</button>{dirty ? <button className="sr-primary" disabled={busy || p.confirmationPending || items.some(i => !i.content.trim() || i.options.some(o => !o.label.trim()))} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: items.map(item => ({ ...item, content: requestConversationCanonical(item.content, role, p) })) })}>{t.saveDraft}</button> : <button className="sr-primary" disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "confirm", id: p.id, revision: p.revision })}>{p.confirmationPending ? t.submitting : busy ? t.working : t.confirm}</button>}</div>{dirty && <p className="sr-muted">当前修改尚未保存，保存后再确认发送。</p>}
+    <div className="sr-actions"><button disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelDraft}</button>{dirty ? <button className="sr-primary" disabled={busy || p.confirmationPending || items.some(i => !i.content.trim() || i.options.some(o => !o.label.trim()))} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: items.map(item => ({ ...item, content: requestConversationCanonical(item.content, role, p) })) })}>{t.saveDraft}</button> : <button className="sr-primary" disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "confirm", id: p.id, revision: p.revision })}>{p.confirmationPending ? t.submitting : busy ? t.working : t.confirm}</button>}</div>
+    {dirty && <p className="sr-muted">{t.unsavedDraft}</p>}
   </section>;
 }
 export function RequestDetail({ row, canAct, role, busy, perform, rows, select, embedded = false, preparations = [], locale = "zh" }: { row: RequestRow; canAct: boolean; role: RequestViewer; busy: boolean; perform: Perform; rows: RequestRow[]; select: (id: string) => void; embedded?: boolean; preparations?: Preparation[]; locale?: Locale }) {

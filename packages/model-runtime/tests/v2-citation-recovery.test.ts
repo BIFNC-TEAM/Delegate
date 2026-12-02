@@ -82,10 +82,11 @@ describe("reference recovery within the native PI loop", () => {
     ], {
       tools: [{ ...tool, name: "early", execute: early }, { ...tool, name: "failed", execute: failed }, { ...tool, name: "later", execute: later }],
       citationSourceNumber: async source => sourceNumbers.get(source.id)!,
-      exposePublicKnowledge: async ids => {
+      reviewPublicKnowledgeBatch: async ids => {
         if (ids.includes("failed")) throw new AgentContextTemporaryError();
         return ids;
       },
+      exposePublicKnowledge: async ids => ids,
     }));
     for (const executeLookup of [early, failed, later]) expect(executeLookup).toHaveBeenCalledOnce();
     expect(result).toMatchObject({ status: "completed", publicKnowledgeIncomplete: true, citationStatus: "valid",
@@ -106,10 +107,49 @@ describe("reference recovery within the native PI loop", () => {
     const answerModel = vi.fn(() => fauxAssistantMessage("This must not be produced"));
     const result = await new DelegateAgentV2().run(input([call(), answerModel], {
       authorize,
-      exposePublicKnowledge: async () => { throw new AgentContextTemporaryError(); },
+      reviewPublicKnowledgeBatch: async () => { throw new AgentContextTemporaryError(); },
+      exposePublicKnowledge: async ids => ids,
     }));
     expect(answerModel).not.toHaveBeenCalled();
     expect(result).toMatchObject({ status: "failed", error: code, sources: [] });
+  });
+
+  it("excludes a newly reviewed source withdrawn between batches without losing earlier evidence", async () => {
+    const lookup = (id: string): V2Tool => ({ ...tool, name: id, execute: async () => ({
+      text: `${id}_BODY`, sources: [{ id, title: id, channel: "knowledge" }],
+    }) });
+    const active = new Set<string>();
+    let withdrawn = false;
+    const reviewPublicKnowledgeBatch = async (ids: string[]) => {
+      if (ids.includes("second")) withdrawn = true;
+      if (withdrawn && active.has("first")) throw new AgentContextAuthorizationError();
+      return ids.filter(id => !withdrawn || id !== "first");
+    };
+    const guard = {
+      reviewPublicKnowledgeBatch,
+      exposePublicKnowledge: async (ids: string[]) => {
+        const eligible = await reviewPublicKnowledgeBatch(ids);
+        for (const id of eligible) active.add(id);
+        return eligible;
+      },
+    };
+    const result = await new DelegateAgentV2().run(input([
+      call("earlier"),
+      fauxAssistantMessage([fauxToolCall("first", {}), fauxToolCall("second", {})], { stopReason: "toolUse" }),
+      context => {
+        const messages = JSON.stringify(context.messages.filter(message => message.role === "toolResult"));
+        expect(messages).toContain("earlier_BODY");
+        expect(messages).toContain("second_BODY");
+        expect(messages).not.toContain("first_BODY");
+        return fauxAssistantMessage('<reference source="1">Earlier</reference> and <reference source="3">second</reference>.');
+      },
+    ], {
+      ...guard,
+      tools: [lookup("earlier"), lookup("first"), lookup("second")],
+      citationSourceNumber: async source => new Map([["earlier", "1"], ["first", "2"], ["second", "3"]]).get(source.id)!,
+    }));
+    expect(result).toMatchObject({ status: "completed", sourceBindings: { "1": "earlier", "3": "second" } });
+    expect(result.sourceBindings).not.toHaveProperty("2");
   });
 
   it("keeps the receipt only for a cited tool result", async () => {

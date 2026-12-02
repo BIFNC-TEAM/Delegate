@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 
 import {
   ConversationEpisodeStatus,
@@ -225,6 +226,21 @@ export type FinalizeMemoryUseGenerationResult = {
     memoryUseItemId: string;
     sourceKind: MemoryUseSourceKind;
   }>;
+  webPublicKnowledge?: WebPublicKnowledgeGrant;
+};
+
+export const webPublicKnowledgeDeliveryProofSchema = z.object({
+  version: z.literal(1), generationRunId: z.string(), conversationId: z.string(), outputMessageId: z.string(), bodyHash: z.string(),
+  grant: z.object({
+    useRunId: z.string(),
+    items: z.array(z.object({ id: z.string(), projectionId: z.string(), assetId: z.string(), contentHash: z.string() })).min(1),
+  }),
+});
+export type WebPublicKnowledgeGrant = z.infer<typeof webPublicKnowledgeDeliveryProofSchema>["grant"];
+
+type PublicKnowledgeCheckOptions = {
+  lockPublicKnowledge?: true;
+  authorizedWebKnowledge?: WebPublicKnowledgeGrant | undefined;
 };
 
 export type MarkMemoryUseItemsDisplayedInput = {
@@ -588,6 +604,7 @@ export async function finalizeMemoryUseGenerationInTransaction(
   tx: MemoryUseTransaction,
   input: FinalizeMemoryUseGenerationInput,
   occurredAt = new Date(),
+  options: { lockPublicKnowledge?: true } = {},
 ): Promise<FinalizeMemoryUseGenerationResult> {
   const useRunId = requiredOpaqueId(input.useRunId, "useRunId");
   const outputMessageId = requiredOpaqueId(input.outputMessageId, "outputMessageId");
@@ -662,6 +679,7 @@ export async function finalizeMemoryUseGenerationInTransaction(
       item,
       occurredAt,
       sharedSourceEvidence,
+      options,
     );
   }
 
@@ -709,12 +727,19 @@ export async function finalizeMemoryUseGenerationInTransaction(
   });
 
   const sourceById = new Map(items.map((item) => [item.id, item.sourceKind]));
+  const webItems = options.lockPublicKnowledge ? items.flatMap(item => {
+    const assetId = item.publicKnowledgeProjection?.knowledgeAssetId;
+    return item.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE && item.publicKnowledgeProjectionId && item.contentHash && assetId
+      ? [{ id: item.id, projectionId: item.publicKnowledgeProjectionId, assetId, contentHash: item.contentHash }]
+      : [];
+  }) : [];
   return {
     run: await loadRunSnapshot(tx, run.id),
     deliveryReadyCitations: citedItemIds.map((memoryUseItemId) => ({
       memoryUseItemId,
       sourceKind: sourceById.get(memoryUseItemId)!,
     })),
+    ...(webItems.length ? { webPublicKnowledge: { useRunId: run.id, items: webItems } } : {}),
   };
 }
 
@@ -732,6 +757,7 @@ export async function revalidateMemoryUseDeliverySourcesInTransaction(
     outputMessageId: string;
   },
   occurredAt = new Date(),
+  authorizedWebKnowledge?: WebPublicKnowledgeGrant,
 ): Promise<MemoryUseDeliveryRevalidationResult> {
   const run = await tx.memoryUseRun.findUnique({
     where: {
@@ -803,6 +829,7 @@ export async function revalidateMemoryUseDeliverySourcesInTransaction(
         item,
         occurredAt,
         sharedSourceEvidence,
+        { authorizedWebKnowledge },
       );
     }
   } catch (error) {
@@ -823,7 +850,7 @@ export async function revalidateMemoryUseDeliverySourcesInTransaction(
 export async function revalidateMemoryUseContextSourcesInTransaction(
   tx: MemoryUseTransaction,
   input: { generationRunId: string; conversationId: string; useRunId: string; itemIds: string[] },
-  options: { skipWithdrawnPublicKnowledge?: true } = {},
+  options: PublicKnowledgeCheckOptions & { skipWithdrawnPublicKnowledge?: true } = {},
 ): Promise<string[]> {
   const run = await tx.memoryUseRun.findUnique({ where: { id: input.useRunId }, select: memoryUseRunSnapshotSelect });
   if (!run || run.generationRunId !== input.generationRunId || run.conversationId !== input.conversationId
@@ -837,7 +864,7 @@ export async function revalidateMemoryUseContextSourcesInTransaction(
   const authorized: string[] = [];
   for (const item of items) {
     try {
-      await assertItemStillInjectable(tx, run, item, new Date(), evidence);
+      await assertItemStillInjectable(tx, run, item, new Date(), evidence, options);
       authorized.push(item.id);
     } catch (error) {
       if (options.skipWithdrawnPublicKnowledge && item.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE
@@ -1696,17 +1723,38 @@ async function isCurrentPublicAsset(
   tx: MemoryUseTransaction,
   run: RunSnapshotRecord,
   source: PublicProjectionSource,
+  options: { lockForAdmission?: true; permitWithdrawal?: true } = {},
 ) {
   if (source.sourceKind !== "KNOWLEDGE_ASSET") return true;
   const assetId = source.knowledgeAssetId;
   if (!assetId) return false;
+  if (options.lockForAdmission) {
+    // Lock the rows that established permission. A concurrent change newer
+    // than the enclosing Serializable snapshot aborts that snapshot. NOWAIT
+    // avoids reversing lock order against either owner modification path.
+    const rows = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT asset."id"
+      FROM "KnowledgeAsset" asset
+      JOIN "KnowledgeAssetRepresentative" binding ON binding."assetId" = asset."id"
+      JOIN "Representative" rep ON rep."id" = binding."representativeId"
+      WHERE asset."id" = ${assetId} AND rep."id" = ${run.representativeId}
+        AND asset."ownerId" = rep."ownerId" AND asset."archivedAt" IS NULL AND asset."status" <> 'ARCHIVED'
+        AND binding."enabled" AND binding."reviewStatus" = 'APPROVED'
+      FOR SHARE OF asset, binding NOWAIT
+    `;
+    return rows.length === 1;
+  }
   const [asset, binding] = await Promise.all([
-    tx.knowledgeAsset.findUnique({ where: { id: assetId }, select: { status: true, archivedAt: true } }),
+    tx.knowledgeAsset.findUnique({ where: { id: assetId }, select: { ownerId: true, status: true, archivedAt: true } }),
     tx.knowledgeAssetRepresentative.findUnique({
       where: { assetId_representativeId: { assetId, representativeId: run.representativeId } },
       select: { enabled: true, reviewStatus: true },
     }),
   ]);
+  if (asset && options.permitWithdrawal) {
+    const representative = await tx.representative.findUnique({ where: { id: run.representativeId }, select: { ownerId: true } });
+    return representative?.ownerId === asset.ownerId;
+  }
   return Boolean(asset && asset.status !== "ARCHIVED" && !asset.archivedAt
     && binding?.enabled && binding.reviewStatus === "APPROVED");
 }
@@ -1717,6 +1765,7 @@ async function assertItemStillInjectable(
   item: FinalizationItem,
   occurredAt: Date,
   sharedSourceEvidence: ExactMessageIdentityEvidence | null,
+  options: PublicKnowledgeCheckOptions = {},
 ) {
   if (item.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE) {
     if (!item.publicKnowledgeProjectionId) throw rejectedSource();
@@ -1730,7 +1779,15 @@ async function assertItemStillInjectable(
       || !publicSourceMatchesRun(source, run)
       || source.contentHash !== item.contentHash
     ) throw rejectedSource();
-    if (!await isCurrentPublicAsset(tx, run, source)) throw rejectedSource();
+    const grant = options.authorizedWebKnowledge;
+    const permitsWithdrawal = grant?.useRunId === run.id && grant.items.some(verified =>
+      verified.id === item.id && verified.projectionId === source.id
+      && verified.assetId === source.knowledgeAssetId && verified.contentHash === source.contentHash,
+    );
+    if (!await isCurrentPublicAsset(tx, run, source, {
+      ...(options.lockPublicKnowledge ? { lockForAdmission: true } : {}),
+      ...(permitsWithdrawal ? { permitWithdrawal: true } : {}),
+    })) throw rejectedSource();
     return;
   }
   if (!item.projectionItemId || !item.memoryVersionId) throw rejectedSource();

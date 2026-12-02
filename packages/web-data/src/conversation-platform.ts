@@ -10,7 +10,7 @@ import {
 } from "@delegate/domain";
 
 import { revalidateAgentContextDeliveryInTransaction } from "./agent-context-authorization";
-import { persistCitationRangesInTransaction, type PersistedCitationRangeInput } from "./citation-persistence";
+import { citationBodyHash, persistCitationRangesInTransaction, type PersistedCitationRangeInput } from "./citation-persistence";
 import { publicCitationRangeProjection, projectPublicCitationRanges } from "./public-citation-sources";
 import {
   ChannelDesiredState,
@@ -42,6 +42,8 @@ import {
   type Message,
 } from "@prisma/client";
 import {
+  AgentContextAuthorizationError,
+  AgentContextTemporaryError,
   assertConversationEpisodeTransition,
   buildMessageRetentionExpiry,
   buildRedactionPurgeAt,
@@ -64,7 +66,7 @@ import {
 } from "./agent-wallet-usage-charge";
 import { markPiApprovalContinuationPending } from "./pi-approval-continuation";
 import { prisma } from "./prisma";
-import { runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
+import { isPrismaWriteConflict, POSTGRES_LOCK_NOT_AVAILABLE, runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
 import { isWorkspaceSkillReleaseRuntimeTrusted } from "./workspace-skills";
 import {
   ChannelUnavailableError,
@@ -105,7 +107,9 @@ import {
   cancelMemoryUseRunInTransaction,
   failMemoryUseRunInTransaction,
   finalizeMemoryUseGenerationInTransaction,
+  MemoryUseExecutionError,
   revalidateMemoryUseDeliverySourcesInTransaction,
+  webPublicKnowledgeDeliveryProofSchema,
 } from "./memory-use-execution";
 import {
   lockMatrixRoomSecurityState,
@@ -532,13 +536,14 @@ export function hasGenerationServiceCreditEntitlement(
 
 export function runConversationWriteTransaction<T>(
   operation: (tx: Prisma.TransactionClient) => Promise<T>,
+  additionalRetryableDatabaseCodes: readonly string[] = [],
 ): Promise<T> {
   return runWithPrismaWriteConflictRetry(
     () => prisma.$transaction(
       operation,
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     ),
-    { additionalRetryableCodes: ["P2002"] },
+    { additionalRetryableCodes: ["P2002"], additionalRetryableDatabaseCodes },
   );
 }
 
@@ -2698,6 +2703,8 @@ export async function completeInlineGenerationRun(input: {
     );
   }
 
+  const queuedV2 = input.intent === "agent_v2" && input.completeOutbox === false && input.memoryUse?.outcome === "completed";
+  const retryableKnowledgeLocks = queuedV2 ? [POSTGRES_LOCK_NOT_AVAILABLE] : [];
   const completedResult = await runConversationWriteTransaction(async (tx) => {
     await tx.$executeRaw`
       SELECT pg_advisory_xact_lock(hashtext(${input.conversationId}))
@@ -2736,6 +2743,7 @@ export async function completeInlineGenerationRun(input: {
             state: true,
             audienceIdentityId: true,
             representativeId: true,
+            sourceChannel: true,
           },
         },
       },
@@ -3144,10 +3152,18 @@ export async function completeInlineGenerationRun(input: {
           : {}),
       },
     });
+    const checkWebEnqueue = queuedV2 && run.conversation.sourceChannel === "web"
+      && input.memoryUse?.outcome === "completed" && input.memoryUse.injectedItemIds.length > 0;
+    const rethrowSourceError = (error: unknown): never => {
+      if (checkWebEnqueue && error instanceof MemoryUseExecutionError && error.code === "memory_use_source_rejected") {
+        throw new AgentContextAuthorizationError();
+      }
+      throw error;
+    };
     if (input.citationRanges) message = await persistCitationRangesInTransaction(tx, {
       runId: run.id, messageId: message.id, text: resolvedReplyText,
       ranges: resolvedReplyText === replyText ? input.citationRanges : [],
-    });
+    }).catch(rethrowSourceError);
     const completed = await tx.generationRun.update({
       where: { id: run.id },
       data: {
@@ -3180,12 +3196,26 @@ export async function completeInlineGenerationRun(input: {
       },
     });
     if (input.memoryUse?.outcome === "completed") {
-      await finalizeMemoryUseGenerationInTransaction(tx, {
+      const delivery = { runId: run.id, conversationId: run.conversationId, outputMessageId: message.id };
+      if (checkWebEnqueue && !await revalidateAgentContextDeliveryInTransaction(tx, delivery)) {
+        throw new AgentContextAuthorizationError();
+      }
+      const finalized = await finalizeMemoryUseGenerationInTransaction(tx, {
         useRunId: input.memoryUse.runId,
         outputMessageId: message.id,
         injectedItemIds: input.memoryUse.injectedItemIds,
         citedItemIds: input.memoryUse.citedItemIds,
-      }, now);
+      }, now, checkWebEnqueue ? { lockPublicKnowledge: true } : {}).catch(rethrowSourceError);
+      if (finalized.webPublicKnowledge) {
+        const content = isJsonRecord(message.content) ? message.content : {};
+        message = await tx.message.update({ where: { id: message.id }, data: { content: {
+          ...content,
+          webPublicKnowledgeDeliveryProof: {
+            version: 1, generationRunId: run.id, conversationId: run.conversationId, outputMessageId: message.id,
+            bodyHash: citationBodyHash(message.text ?? ""), grant: finalized.webPublicKnowledge,
+          },
+        } } });
+      }
     } else if (input.memoryUse?.outcome === "generation_failed") {
       await failMemoryUseRunInTransaction(
         tx,
@@ -3319,6 +3349,9 @@ export async function completeInlineGenerationRun(input: {
       }
     }
     return { run: completed, message };
+  }, retryableKnowledgeLocks).catch(error => {
+    if (queuedV2 && isPrismaWriteConflict(error, retryableKnowledgeLocks)) throw new AgentContextTemporaryError();
+    throw error;
   });
   if ("channelUnavailableCode" in completedResult) {
     throw new ChannelUnavailableError(
@@ -6042,25 +6075,31 @@ async function revalidateGenerationMessageMemoryDeliveryInTransaction(
   tx: Prisma.TransactionClient,
   input: GenerationMessageDeliveryCoordinates,
 ) {
-  const sourceIndependentMessage = await tx.message.findFirst({
+  const message = await tx.message.findFirst({
     where: {
       id: input.outputMessageId,
       conversationId: input.conversationId,
     },
-    select: { content: true },
+    select: { content: true, text: true, conversation: { select: { sourceChannel: true } } },
   });
   if (isSourceIndependentDeliveryAuthorized(
-    sourceIndependentMessage?.content,
+    message?.content,
     input.runId,
   )) return true;
-  const contextAuthorized = await revalidateAgentContextDeliveryInTransaction(tx, input);
+  const grant = message?.conversation.sourceChannel === "web" && isJsonRecord(message.content)
+    ? webPublicKnowledgeDeliveryProofSchema.safeParse(message.content.webPublicKnowledgeDeliveryProof).data
+    : undefined;
+  const authorizedWebKnowledge = grant?.generationRunId === input.runId
+    && grant.conversationId === input.conversationId && grant.outputMessageId === input.outputMessageId
+    && grant.bodyHash === citationBodyHash(message?.text ?? "") ? grant.grant : undefined;
+  const contextAuthorized = await revalidateAgentContextDeliveryInTransaction(tx, { ...input, authorizedWebKnowledge });
   const memoryDelivery = contextAuthorized ? await revalidateMemoryUseDeliverySourcesInTransaction(
     tx,
     {
       generationRunId: input.runId,
       conversationId: input.conversationId,
       outputMessageId: input.outputMessageId,
-    },
+    }, undefined, authorizedWebKnowledge,
   ) : { authorized: false as const };
   if (memoryDelivery.authorized) return true;
 

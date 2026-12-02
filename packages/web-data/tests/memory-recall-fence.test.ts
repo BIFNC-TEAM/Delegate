@@ -151,6 +151,38 @@ describe("governed memory recall fence", () => {
     }));
   });
 
+  it.each(["legacy", "atomic"] as const)("uses only approved local text after %s recall", async (mode) => {
+    const [valid, withdrawn, stale] = installPublicKnowledgeAssets([
+      { assetId: "valid", safeText: "星河科技年假：本地审核版本每年 12 天。" },
+      { assetId: "withdrawn", safeText: "星河科技年假：已撤回版本每年 99 天。" },
+      { assetId: "stale", safeText: "星河科技年假：旧版本每年 88 天。" },
+    ]);
+    const versionRows = await mockPrisma.representativeVersionResource.findMany();
+    clientMocks.read.mockResolvedValue("REMOTE_BODY_SENTINEL");
+    clientMocks.search.mockImplementation(async () => {
+      mockPrisma.knowledgeAssetRepresentative.findMany.mockResolvedValue([{ assetId: "valid" }, { assetId: "stale" }]);
+      mockPrisma.representativeVersionResource.findMany.mockResolvedValue(versionRows.map((row: typeof versionRows[number]) =>
+        row.knowledgeAssetId === "stale" ? { ...row, contentHash: "f".repeat(64) } : row,
+      ));
+      return {
+        resources: [valid!, withdrawn!, stale!].map(asset => remoteMatch(asset.remoteUri, "resource", "REMOTE_BODY_SENTINEL")),
+        memories: [],
+      };
+    });
+    const admitPublicKnowledge: NonNullable<Parameters<typeof recallRepresentativeContext>[0]["admitPublicKnowledge"]> = async ({ hits }) => ({
+      ...await memoryUseMocks.record({ hits }),
+      run: (await memoryUseMocks.start()).run,
+      anonymousRejectedCount: 0,
+    });
+    const recalled = await recallRepresentativeContext({
+      representativeSlug, conversationId: "conversation-1", contactId, sourceChannel: "web", generationRunId: "generation-run-1",
+      queryText: "星河科技年假", allowedSourceKinds: ["PUBLIC_KNOWLEDGE"],
+      ...(mode === "atomic" ? { admitPublicKnowledge } : {}),
+    });
+    expect(recalled.items).toMatchObject([{ uri: valid!.remoteUri, content: "星河科技年假：本地审核版本每年 12 天。" }]);
+    expect(clientMocks.read).not.toHaveBeenCalled();
+  });
+
   it("lets V2 assess partial topic coverage while only sending corpus-authorized query terms", async () => {
     const resource = installPublicKnowledgeAsset("星河科技正式员工每年年假 12 天；试用期不适用。", "v2-policy");
     clientMocks.search.mockResolvedValue({ resources: [remoteMatch(resource, "resource", "untrusted remote text")], memories: [] });

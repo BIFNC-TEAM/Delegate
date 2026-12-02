@@ -117,17 +117,29 @@ export class DelegateAgentV2 {
       try {
         localTraceEvent("authorization.started", { boundary, tool: tool?.name });
         if (boundary === "model" && input.exposePublicKnowledge && pendingPublicKnowledge.size) {
-          for (const [callId, { envelope, sourceSections, bindings }] of pendingPublicKnowledge) {
+          const reviewed = new Map<string, Set<string>>();
+          for (const [callId, { envelope, bindings }] of pendingPublicKnowledge) {
             const itemIds = [...new Set(envelope.sources.map(source => bindings.get(source.id)!))];
-            let eligible: Set<string>;
             try {
-              eligible = new Set(await bounded(() => input.exposePublicKnowledge!(itemIds), signal));
+              reviewed.set(callId, new Set(input.reviewPublicKnowledgeBatch
+                ? await bounded(() => input.reviewPublicKnowledgeBatch!(itemIds), signal)
+                : itemIds));
             } catch (error) {
               if (signal.aborted || !(error instanceof AgentContextTemporaryError)) throw error;
               revisedKnowledgeResults.set(callId, { text: markKnowledgeBatchUnavailable(callId, error), isError: true });
-              continue;
             }
-            const retained = envelope.sources.filter(source => eligible.has(bindings.get(source.id)!));
+          }
+          await bounded(() => input.authorize(boundary, tool, args), signal);
+          const proposed = [...new Set([...reviewed.values()].flatMap(ids => [...ids]))];
+          const exposed = new Set(proposed.length
+            ? await bounded(() => input.exposePublicKnowledge!(proposed), signal)
+            : []);
+          for (const [callId, eligible] of reviewed) {
+            const { envelope, sourceSections, bindings } = pendingPublicKnowledge.get(callId)!;
+            const retained = envelope.sources.filter(source => {
+              const itemId = bindings.get(source.id)!;
+              return eligible.has(itemId) && exposed.has(itemId);
+            });
             recordModelSources(retained, bindings);
             if (retained.length === envelope.sources.length) continue;
             if (retained.some(source => !sourceSections.has(source.id))) throw new V2Error("invalid_result");
@@ -142,8 +154,9 @@ export class DelegateAgentV2 {
             }
           }
           pendingPublicKnowledge.clear();
+        } else {
+          await bounded(() => input.authorize(boundary, tool, args), signal);
         }
-        await bounded(() => input.authorize(boundary, tool, args), signal);
         localTraceEvent("authorization.passed", { boundary, tool: tool?.name });
       } catch (error) {
         localTraceEvent("authorization.failed", { boundary, tool: tool?.name, error });

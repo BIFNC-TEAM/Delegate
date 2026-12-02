@@ -210,6 +210,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}),
     timezone: context.timezone, context, model: binding.binding, budget, tools, ...(session ? { session } : {}),
     history: modelHistory,
+    reviewPublicKnowledgeBatch: itemIds => contextAuthorization.reviewPublicKnowledgeBatch(itemIds),
     exposePublicKnowledge: async itemIds => {
       const exposed = await contextAuthorization.exposePublicKnowledge(itemIds);
       exposed.forEach(id => memoryItems.add(id));

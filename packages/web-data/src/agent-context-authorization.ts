@@ -13,8 +13,9 @@ import {
   startOrReuseMemoryUseRunInTransaction,
   type PublicKnowledgeBatchInput,
   type RecordMemoryUseSearchHitsResult,
+  type WebPublicKnowledgeGrant,
 } from "./memory-use-execution";
-import { isPrismaWriteConflict, runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
+import { isPrismaWriteConflict, POSTGRES_LOCK_NOT_AVAILABLE, runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
 import { resolveServerOwnedMcpCapabilityPolicy } from "./mcp-server-policy";
 import { derivedCitationHistorySchema, type CitationHistoryMessage, type DerivedCitationHistoryProof } from "./citation-history-types";
 import { revalidateDerivedCitationHistoryInTransaction } from "./citation-history";
@@ -104,7 +105,8 @@ async function attachmentStamp(tx: Tx, messageId: string) {
     select: { id: true, fileName: true, mimeType: true, sizeBytes: true, checksum: true, objectKey: true } });
   return hash(rows);
 }
-async function validate(tx: Tx, state: State, delivery = false, graph: Graph = { visiting: new Set(), checked: new Set() }, historical = false, modelTime = Date.now()) {
+async function validate(tx: Tx, state: State, delivery = false, graph: Graph = { visiting: new Set(), checked: new Set() }, historical = false,
+  modelTime = Date.now(), directKnowledge?: { authorizedWebKnowledge?: WebPublicKnowledgeGrant | undefined; lockPublicKnowledge?: true }) {
   const current = await frame(tx, state.scope.runId, delivery || historical);
   // Compare recipient/scope before reading any message body for its fingerprint.
   if (hash(current.scope) !== hash(state.scope)) return fail();
@@ -117,7 +119,7 @@ async function validate(tx: Tx, state: State, delivery = false, graph: Graph = {
   if (state.derivedHistory) await revalidateDerivedCitationHistoryInTransaction(tx, state.scope, state.derivedHistory, delivery, modelTime);
   for (const memory of state.memory) await revalidateMemoryUseContextSourcesInTransaction(tx, {
     generationRunId: state.scope.runId, conversationId: state.scope.conversationId, ...memory,
-  });
+  }, directKnowledge);
   for (const remote of state.remote ?? []) await validateRemote(tx, state.scope, remote, delivery, graph, historical, modelTime);
 }
 
@@ -206,13 +208,13 @@ function snapshotWithState(snapshot: Record<string, any>, previous: State, next:
   }
   return { ...snapshot, [key]: next };
 }
-async function safe<T>(call: () => Promise<T>, retryConflicts = false): Promise<T> {
+async function safe<T>(call: () => Promise<T>, retryConflicts = false, additionalRetryableDatabaseCodes: readonly string[] = []): Promise<T> {
   try {
-    return await (retryConflicts ? runWithPrismaWriteConflictRetry(call) : call());
+    return await (retryConflicts ? runWithPrismaWriteConflictRetry(call, { additionalRetryableDatabaseCodes }) : call());
   } catch (error) {
     localTraceEvent("authorization.internal_error", { error });
     if (isGenerationWorkLeaseLostError(error)) throw error;
-    if (retryConflicts && isPrismaWriteConflict(error)) throw new AgentContextTemporaryError();
+    if (retryConflicts && isPrismaWriteConflict(error, additionalRetryableDatabaseCodes)) throw new AgentContextTemporaryError();
     return fail();
   }
 }
@@ -226,6 +228,7 @@ export async function createAgentContextAuthorization(input: {
 }): Promise<AgentContextAuthorization & {
   registerKnowledge(useRunId: string, itemIds: string[]): Promise<void>;
   admitPublicKnowledge(batch: PublicKnowledgeBatchInput): Promise<RecordMemoryUseSearchHitsResult>;
+  reviewPublicKnowledgeBatch(itemIds: string[]): Promise<string[]>;
   exposePublicKnowledge(itemIds: string[]): Promise<string[]>;
   registerToolResult(executionId: string): Promise<string | undefined>;
   registerDerivedHistory(history: { messages: CitationHistoryMessage[]; proof: DerivedCitationHistoryProof }): Promise<void>;
@@ -272,6 +275,37 @@ export async function createAgentContextAuthorization(input: {
     return stateSchema.parse({ ...latest, memory: [{
       useRunId, itemIds: [...new Set([...(latest.memory[0]?.itemIds ?? []), ...itemIds])].sort(),
     }] });
+  }
+
+  function checkPublicKnowledge(itemIds: string[], expose: boolean) {
+    return serialize(async () => {
+      if (!itemIds.length) return [];
+      const { next, eligible } = await safe(() => prisma.$transaction(async tx => {
+        await fenceGenerationWorkLease(tx, input);
+        await tx.$queryRaw`SELECT "id" FROM "GenerationRun" WHERE "id" = ${input.runId} FOR UPDATE`;
+        const current = await frame(tx, input.runId);
+        const latest = stateSchema.parse(current.snapshot[key]);
+        if (hash(latest) !== hash(state) || current.snapshot[candidateKey] === undefined) return fail();
+        const candidates = memoryGrantSchema.parse(current.snapshot[candidateKey]);
+        if (itemIds.some(itemId => !candidates.itemIds.includes(itemId))) return fail();
+        const lock = expose ? { lockPublicKnowledge: true as const } : undefined;
+        await validate(tx, latest, false, undefined, false, undefined, lock);
+        const eligible = await revalidateMemoryUseContextSourcesInTransaction(tx, {
+          generationRunId: input.runId,
+          conversationId: latest.scope.conversationId,
+          useRunId: candidates.useRunId,
+          itemIds,
+        }, { ...lock, skipWithdrawnPublicKnowledge: true });
+        if (!expose || !eligible.length) return { next: latest, eligible };
+        const updated = addKnowledgeToState(latest, candidates.useRunId, eligible);
+        await tx.generationRun.update({ where: { id: input.runId }, data: {
+          contextSnapshot: snapshotWithState(current.snapshot, latest, updated) as Prisma.InputJsonObject,
+        } });
+        return { next: updated, eligible };
+      }), true, expose ? [POSTGRES_LOCK_NOT_AVAILABLE] : []);
+      state = next;
+      return eligible;
+    });
   }
 
   return {
@@ -347,36 +381,8 @@ export async function createAgentContextAuthorization(input: {
       } });
       return result;
     }), true)),
-    exposePublicKnowledge: (itemIds) => serialize(async () => {
-      if (!itemIds.length) return [];
-      const { next, exposed } = await safe(() => prisma.$transaction(async tx => {
-        await fenceGenerationWorkLease(tx, input);
-        await tx.$queryRaw`SELECT "id" FROM "GenerationRun" WHERE "id" = ${input.runId} FOR UPDATE`;
-        const current = await frame(tx, input.runId);
-        const latest = stateSchema.parse(current.snapshot[key]);
-        if (hash(latest) !== hash(state)) return fail();
-        // Old snapshots can be read as active proof. Only a fresh batch
-        // admission can supply candidates for a non-empty exposure request.
-        if (current.snapshot[candidateKey] === undefined) return fail();
-        const candidates = memoryGrantSchema.parse(current.snapshot[candidateKey]);
-        if (itemIds.some(itemId => !candidates.itemIds.includes(itemId))) return fail();
-        await validate(tx, latest);
-        const exposed = await revalidateMemoryUseContextSourcesInTransaction(tx, {
-          generationRunId: input.runId,
-          conversationId: latest.scope.conversationId,
-          useRunId: candidates.useRunId,
-          itemIds,
-        }, { skipWithdrawnPublicKnowledge: true });
-        if (!exposed.length) return { next: latest, exposed };
-        const updated = addKnowledgeToState(latest, candidates.useRunId, exposed);
-        await tx.generationRun.update({ where: { id: input.runId }, data: {
-          contextSnapshot: snapshotWithState(current.snapshot, latest, updated) as Prisma.InputJsonObject,
-        } });
-        return { next: updated, exposed };
-      }), true);
-      state = next;
-      return exposed;
-    }),
+    reviewPublicKnowledgeBatch: itemIds => checkPublicKnowledge(itemIds, false),
+    exposePublicKnowledge: itemIds => checkPublicKnowledge(itemIds, true),
     registerToolResult: (executionId) => serialize(async () => {
       let reference: string | undefined;
       state = await safe(() => prisma.$transaction(async tx => {
@@ -461,14 +467,16 @@ export async function revalidateCitationHistoryAcquisitionInTransaction(tx: Tx, 
 
 /** Called inside the existing provider delivery fence. Source-independent
  * system notifications are handled by that fence before this function. */
-export async function revalidateAgentContextDeliveryInTransaction(tx: Tx, input: { runId: string; conversationId: string; outputMessageId: string }) {
+export async function revalidateAgentContextDeliveryInTransaction(tx: Tx, input: {
+  runId: string; conversationId: string; outputMessageId: string; authorizedWebKnowledge?: WebPublicKnowledgeGrant | undefined;
+}) {
   const run = await tx.generationRun.findUnique({ where: { id: input.runId }, select: { contextSnapshot: true, conversationId: true, outputMessageId: true } });
   if (!run) return false;
   const snapshot = record(run?.contextSnapshot);
   if (!snapshot[key]) return !snapshot.piExecutionProtocol && !snapshot.piApprovalContinuation;
   if (run?.conversationId !== input.conversationId || run.outputMessageId !== input.outputMessageId) return false;
   try {
-    await validate(tx, stateSchema.parse(snapshot[key]), true);
+    await validate(tx, stateSchema.parse(snapshot[key]), true, undefined, false, undefined, { authorizedWebKnowledge: input.authorizedWebKnowledge });
     return true;
   } catch (error) {
     if (error instanceof AgentContextAuthorizationError

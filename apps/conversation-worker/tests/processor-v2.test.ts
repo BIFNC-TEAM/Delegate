@@ -35,7 +35,8 @@ beforeEach(() => {
   mocks.history.mockResolvedValue([]);
   mocks.safeHistory.mockResolvedValue({ messages: [], proof: { version: 1, byteBudget: 20000, transcriptHash: "a".repeat(64), pairs: [] } });
   mocks.allocate.mockResolvedValue("1");
-  mocks.contextAuthorization.mockResolvedValue({ check: mocks.gate, exposePublicKnowledge: vi.fn(async (itemIds: string[]) => itemIds), registerToolResult: vi.fn(), registerDerivedHistory: mocks.registerHistory });
+  mocks.contextAuthorization.mockResolvedValue({ check: mocks.gate, reviewPublicKnowledgeBatch: vi.fn(async (itemIds: string[]) => itemIds),
+    exposePublicKnowledge: vi.fn(async (itemIds: string[]) => itemIds), registerToolResult: vi.fn(), registerDerivedHistory: mocks.registerHistory });
   mocks.complete.mockResolvedValue({ message: { id: "reply", text: "answer" } });
   mocks.run.mockResolvedValue({ runtime: "delegate-agent-v2", traceId: "trace", status: "completed", text: "answer", sources: [], artifacts: [], sourceBindings: {},
     events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });

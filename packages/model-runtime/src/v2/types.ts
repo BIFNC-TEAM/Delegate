@@ -41,6 +41,7 @@ export type V2RunInput = {
    */
   citationSourceNumber?(source: PiSource, acquisition: Pick<PiCapabilityResult, "contextSourceRef" | "resultRef">): Promise<string>;
   /** Recheck retained tool sources at model dispatch and return the usable subset. */
+  reviewPublicKnowledgeBatch?(itemIds: string[]): Promise<string[]>;
   exposePublicKnowledge?(itemIds: string[]): Promise<string[]>;
   /** Required host gate; rechecked before each model/tool/result/release boundary. */
   authorize(boundary: "model" | "tool" | "tool_result" | "release", tool?: V2Tool, args?: unknown): Promise<void>;

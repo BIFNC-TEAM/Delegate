@@ -47,4 +47,10 @@
 
 用户确认Q10纳入r007。仅在该测试入队后轮询数据库确认availableAt已到期（最多1秒），随后仍只调用一次原处理函数。未修改任务时间、生产领取逻辑、记忆安全规则或任何原安全断言。修复后在独立临时数据库重复原7项用例40次，40/40通过，共280个用例执行通过。此重复次数不累加到前述去重计数。
 
-诊断和修复记录见JSON的q10Followup。最终提交还须重新完成全量本地检查后才能推送；最终提交号和这一轮执行结果记录于PR描述及外层OpenSpec验收材料，前轮记录不代替新一轮检测。
+诊断和修复记录见 JSON 的 `q10Followup`。Q10 之后的最终复跑基于 `f26d9050e3d196439b092200c1d27e4a35015a5d` 的干净源码。JSON 的 `baseline` 和 `source_hashes` 保留早期执行记录，`finalCommittedSourceValidation` 单独保存最终提交、18 个主检查、44 份额外数据库文件、三个 CI 数据库检查、四应用构建、知识入库及相同提交的四个远端 CI job。最终去重结果为 4441 通过、0 失败，31 项记忆用例和 1 项真实云探针按当时决定暂缓。
+
+## 按提交重跑
+
+在该提交的独立源码副本中使用 pnpm 10.23.0，按 `finalCommittedSourceValidation.commands` 运行。构建可用 `pnpm exec turbo run build --concurrency=1 --force`。检查时将报告中的命令分组与相同提交的 `.github/workflows/verify.yml` 对照，保持 Turbo 子进程使用相同的 pnpm。
+
+44 个额外数据库文件使用隔离的 PostgreSQL 16。先在模板库执行 `pnpm db:deploy`，每个文件使用独立的测试库，库名按文件的测试保护要求设置。技能并发和信任用例需要先在各自测试库执行 `pnpm db:seed`。在该次执行中启用了 `DELEGATE_POSTGRES_E2E=1`、`DELEGATE_SERVICE_REQUEST_E2E=1`、`DELEGATE_CITATION_POSTGRES_E2E=1` 和 `DELEGATE_TELEGRAM_LEASE_POSTGRES_E2E=1`。知识入库用例需要 `KNOWLEDGE_LOCAL_PG_TEST=1`，该版本会检查本机端口 15432，使用独立测试容器并先迁移。检查 Vitest 逐文件结果，将跳过用例与记录的暂缓范围对照。当前版本的申请专项门禁可用 `pnpm test:postgres:service-requests` 独立复跑。

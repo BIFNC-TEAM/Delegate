@@ -8,8 +8,8 @@ export const requestConfirmationLabel = {
 
 const confirmationPhrases = new Set([
   "确认", "确认发送", "确认提交", "确认发布", "确认并发送", "确认提交申请", "提交申请", "发送申请",
-  "confirm", "Confirm", "confirm and send", "Confirm and send",
-  ...Object.values(requestConfirmationLabel),
+  "confirm", "confirm and send",
+  ...Object.values(requestConfirmationLabel).map(label => label.toLowerCase()),
 ]);
 
 const copy = {
@@ -36,7 +36,11 @@ const copy = {
 };
 
 export function isRequestConfirmationText(text: string): boolean {
-  return confirmationPhrases.has(text.trim());
+  const phrase = text.trim().toLowerCase()
+    .replace(/[\p{Zs}\t]+/gu, " ")
+    .replace(/ ?[.。]$/u, "")
+    .replace(/(?<=\p{Script=Han}) (?=\p{Script=Han})/gu, "");
+  return confirmationPhrases.has(phrase);
 }
 
 export function requestTextConfirmation(preparations: Preparation[], selectedKey: string | null, text: string, editing: boolean, displayedKey?: string | null, locale: Locale = "zh"):

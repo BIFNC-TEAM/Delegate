@@ -3,13 +3,17 @@ import { isRequestConfirmationText, requestTextConfirmation, routeRequestTextCon
 import type { Preparation } from "@delegate/web-ui/service-request-controls";
 const draft: Preparation = { id: "draft-current", revision: 7, status: "draft", mode: "initial", parentId: null, expiresAt: "2099-01-01T00:00:00Z", payload: { items: [] } };
 describe("typed request confirmation", () => {
-  it.each(["确认", "  确认发送  ", "确认并发送申请", "confirm", "Confirm and send", " \tConfirm and send request\n"])("binds %s to the displayed current revision", text => {
+  it.each([
+    "确认", "  确认发送  ", "确认并发送申请", "confirm", "Confirm and send", " \tConfirm and send request\n",
+    "确认。", "确 认", "确　认。", "CONFIRM", "confirm and send request", "Confirm and send  request",
+    "Confirm and send request.", "  CONFIRM AND SEND  REQUEST.  ", "Confirm and send request 。",
+  ])("binds %s to the displayed current revision", text => {
     expect(requestTextConfirmation([draft], null, text, false)).toEqual({ operation: "confirm", id: "draft-current", revision: 7, text: text.trim() });
   });
   it.each([
     "确认不发送", "先不要确认", "确认一下价格", "我确认明天有空",
-    "确认。", "确 认", "Ｃｏｎｆｉｒｍ", "CONFIRM", "Confirm and send!",
-    "confirm and send request", "Confirm and send  request", "Confirm and send request.",
+    "确认？", "确认...", "Ｃｏｎｆｉｒｍ", "Confirm and send!", "Confirm and send request?",
+    "Con firm", "confirmandsendrequest", "Confirm and\nsend request", "Confirm and send request tomorrow.",
   ])("keeps unlisted text out of publication: %s", text => {
     expect(isRequestConfirmationText(text)).toBe(false);
     expect(requestTextConfirmation([draft], null, text, false)).toBeNull();
@@ -52,13 +56,13 @@ describe("confirmation applicability before publishing", () => {
     expect(routeRequestTextConfirmation({ ...chatState, preparations: [draft], displayedKey: "preparation:draft-current" }))
       .toEqual({ type: "confirm", operation: { operation: "confirm", id: draft.id, revision: 7, text: "确认" } });
   });
-  it("routes the English button phrase to the bound draft, while non-matches stay in chat", () => {
+  it("routes a variation of the English button phrase to the bound draft", () => {
     const state = { ...chatState, preparations: [draft], displayedKey: "preparation:draft-current", locale: "en" as const };
-    const text = "Confirm and send request";
+    const text = "CONFIRM and send  request.";
     expect(routeRequestTextConfirmation({ ...state, text: `  ${text}\t` })).toEqual({
       type: "confirm", operation: { operation: "confirm", id: draft.id, revision: 7, text },
     });
-    expect(routeRequestTextConfirmation({ ...state, text: `${text}!` })).toEqual({ type: "chat" });
+    expect(routeRequestTextConfirmation({ ...state, text: "Confirm and send request?" })).toEqual({ type: "chat" });
     expect(routeRequestTextConfirmation({ ...chatState, text, locale: "en" })).toEqual({ type: "chat" });
     expect(routeRequestTextConfirmation({ ...state, text, hasAttachments: true })).toHaveProperty("type", "blocked");
   });

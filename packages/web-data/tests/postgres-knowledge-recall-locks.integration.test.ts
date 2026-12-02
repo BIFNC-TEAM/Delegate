@@ -112,6 +112,8 @@ async function addPublicProjection(f: Awaited<ReturnType<typeof fixture>>, resou
   return { sourceKind: "PUBLIC_KNOWLEDGE" as const, publicKnowledgeProjectionId: projection.id };
 }
 
+// The first two cases fail with 40P01 against the be90f23 implementation.
+// The barrier above verifies the competing backend actually waits on the first.
 suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
   afterAll(async () => { await prisma.$disconnect(); });
 
@@ -146,6 +148,8 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
   it("merges successful batches, skips withdrawn assets and exposes only the sources used", async () => {
     const f = await fixture();
     const guard = await createAgentContextAuthorization(f.input);
+    await expect(guard.exposePublicKnowledge([])).resolves.toEqual([]);
+    await expect(guard.exposePublicKnowledge(["never-admitted"])).rejects.toBeInstanceOf(AgentContextAuthorizationError);
     const one = await addPublicProjection(f, "identity/profile.md");
     const two = await addPublicProjection(f, "faq/index.md");
     const withdrawn = await addPublicProjection(f, `knowledge/${f.assetId}.md`, true);

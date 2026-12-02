@@ -113,6 +113,36 @@ jobs:
       - name: Run service-request database migration and regression gate
         run: pnpm test:postgres:service-requests
 
+  knowledge-recall-postgres:
+    name: Knowledge Recall PostgreSQL 16
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996 # v6
+        with:
+          version: 10.23.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma Client
+        run: pnpm db:generate
+
+      - name: Run knowledge recall concurrency and withdrawal tests
+        run: pnpm test:postgres:knowledge-recall
+
   owner-settings-postgres:
     name: Owner Settings PostgreSQL 16
     runs-on: ubuntu-latest

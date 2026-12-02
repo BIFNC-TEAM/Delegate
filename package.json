@@ -87,6 +87,7 @@
     "test:service-request-postgres-gate": "vitest run scripts/tests/service-requests-postgres-gate.test.ts",
     "test:postgres:owner-settings": "bash scripts/tests/owner-settings.pg16.sh",
     "test:postgres:openviking": "bash scripts/tests/openviking-operations.pg16.sh",
+    "test:postgres:knowledge-recall": "bash scripts/tests/knowledge-recall.pg16.sh",
     "test:postgres:telegram-lease": "bash scripts/tests/telegram-runtime-lease.pg16.sh",
     "test:postgres:wallet": "bash scripts/tests/wallet-concurrency.pg16.sh",
     "test:postgres:skills": "pnpm --filter @delegate/web-data test:postgres:skills",

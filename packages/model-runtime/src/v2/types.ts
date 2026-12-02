@@ -58,6 +58,8 @@ export type V2RunResult = {
   text: string; sources: PiSource[]; artifacts: PiArtifact[]; invalidCitations: string[];
   /** Host-only ledger mapping; omit from public API/telemetry. */
   sourceBindings: Record<string, string>;
+  /** Trusted tool receipt coordinates for cited sources, only for host authorization. */
+  citedSourceReceipts?: Record<string, { reference: string; toolName: string }>;
   publicKnowledgeIncomplete?: boolean;
   citationRanges?: CitationRange[];
   citationStatus?: CitationDiagnostics["status"];

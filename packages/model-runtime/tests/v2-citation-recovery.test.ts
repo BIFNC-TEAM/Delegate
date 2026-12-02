@@ -1,5 +1,5 @@
 import { createAssistantMessageEventStream, createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, Type } from "@earendil-works/pi-ai";
-import { AgentContextTemporaryError } from "@delegate/runtime";
+import { AgentContextAuthorizationError, AgentContextTemporaryError } from "@delegate/runtime";
 import { describe, expect, it, vi } from "vitest";
 import { CITATION_FAILURE_TEXT, DelegateAgentV2, V2Error, type V2RunInput, type V2Tool } from "../src/v2";
 
@@ -59,6 +59,85 @@ describe("reference recovery within the native PI loop", () => {
     expect(result.calls.find(call => call.toolName === "failed_lookup")).toMatchObject({
       status: "error", error: "agent_context_temporarily_unavailable", attempts: 1, sourceIds: [],
     });
+  });
+
+  it("removes a batch that fails model-dispatch revalidation and keeps both earlier and parallel evidence", async () => {
+    const execute = (id: string) => vi.fn(async () => ({ text: `${id}_BODY`, sources: [{ id, title: id, channel: "knowledge" as const }] }));
+    const early = execute("early");
+    const failed = execute("failed");
+    const later = execute("later");
+    const sourceNumbers = new Map([["early", "1"], ["failed", "2"], ["later", "3"]]);
+    const result = await new DelegateAgentV2().run(input([
+      call("early"),
+      fauxAssistantMessage([fauxToolCall("failed", {}), fauxToolCall("later", {})], { stopReason: "toolUse" }),
+      context => {
+        const tools = context.messages.filter(message => message.role === "toolResult");
+        expect(tools.map(message => message.isError)).toEqual([false, true, false]);
+        const payload = JSON.stringify(tools);
+        expect(payload).toContain("early_BODY");
+        expect(payload).toContain("later_BODY");
+        expect(payload).not.toContain("failed_BODY");
+        return fauxAssistantMessage('<reference source="1">Previous evidence</reference> and <reference source="3">Current evidence</reference>.');
+      },
+    ], {
+      tools: [{ ...tool, name: "early", execute: early }, { ...tool, name: "failed", execute: failed }, { ...tool, name: "later", execute: later }],
+      citationSourceNumber: async source => sourceNumbers.get(source.id)!,
+      exposePublicKnowledge: async ids => {
+        if (ids.includes("failed")) throw new AgentContextTemporaryError();
+        return ids;
+      },
+    }));
+    for (const executeLookup of [early, failed, later]) expect(executeLookup).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ status: "completed", publicKnowledgeIncomplete: true, citationStatus: "valid",
+      sourceBindings: { "1": "early", "3": "later" } });
+    expect(result.sourceBindings).not.toHaveProperty("2");
+    expect(result.calls.find(trace => trace.toolName === "failed")).toMatchObject({
+      status: "error", error: "agent_context_temporarily_unavailable", sourceIds: [],
+    });
+  });
+
+  it.each([
+    [new AgentContextTemporaryError(), "context_temporarily_unavailable"],
+    [new AgentContextAuthorizationError(), "permission_denied"],
+  ] as const)("still stops when the active proof fails after dropping a new batch (%s)", async (error, code) => {
+    const authorize = vi.fn()
+      .mockResolvedValueOnce(undefined)
+      .mockImplementation(async boundary => { if (boundary === "model") throw error; });
+    const answerModel = vi.fn(() => fauxAssistantMessage("This must not be produced"));
+    const result = await new DelegateAgentV2().run(input([call(), answerModel], {
+      authorize,
+      exposePublicKnowledge: async () => { throw new AgentContextTemporaryError(); },
+    }));
+    expect(answerModel).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ status: "failed", error: code, sources: [] });
+  });
+
+  it("keeps the receipt only for a cited tool result", async () => {
+    const result = await new DelegateAgentV2().run(input([call("browser"), fauxAssistantMessage(answer)], {
+      tools: [{ ...tool, name: "browser", category: "web", execute: async () => ({
+        text: "Synthetic web result",
+        contextSourceRef: "execution:revision",
+        sources: [{ id: "result-artifact", title: "Source", channel: "web" }],
+      }) }],
+    }));
+    expect(result.citedSourceReceipts).toEqual({ "1": { reference: "execution:revision", toolName: "browser" } });
+  });
+
+  it("reports the 12-source protocol cap as truncation with each retained body still paired", async () => {
+    const sources = Array.from({ length: 13 }, (_, index) => ({ id: `item-${index}`, title: `Source ${index}`, channel: "knowledge" as const }));
+    const { citationSourceNumber: _, ...nonReference } = input([call(), context => {
+      const result = context.messages.find(message => message.role === "toolResult");
+      const part = result?.content[0];
+      expect(part?.type).toBe("text");
+      const envelope = JSON.parse(part?.type === "text" ? part.text : "");
+      expect(envelope.sources).toHaveLength(12);
+      expect(envelope.truncated).toBe(true);
+      expect(envelope.text).toContain("BODY_11");
+      expect(envelope.text).not.toContain("BODY_12");
+      return fauxAssistantMessage(`<answer>Verified [S:${envelope.sources[0].id}]`);
+    }], { tools: [{ ...tool, execute: async () => ({ text: "Sources", sources,
+      sourceContents: sources.map((source, index) => ({ sourceId: source.id, text: `BODY_${index}` })) }) }] });
+    expect((await new DelegateAgentV2().run(nonReference)).status).toBe("completed");
   });
 
   it("removes a withdrawn candidate's body and reference before every model request", async () => {

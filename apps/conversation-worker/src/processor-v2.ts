@@ -242,16 +242,23 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     result.status = "partial";
     result.citationRanges = [];
     result.citationStatus = "not_cited";
+    result.sources = [];
+    delete result.citedSourceReceipts;
     delete result.citationDiagnostics;
   }
-  localTraceEvent("worker.runtime_result", result);
+  const { citedSourceReceipts, ...traceResult } = result;
+  localTraceEvent("worker.runtime_result", traceResult);
   if (result.error === "permission_denied") throw new AgentContextAuthorizationError();
-  const hasCitedPublicKnowledge = result.sources.some(source => {
-    const itemId = result.sourceBindings[source.id];
-    return source.channel === "knowledge" && itemId !== undefined && memoryItems.has(itemId);
+  const hasCitedEvidence = result.publicKnowledgeIncomplete && result.sources.some(source => {
+    if (source.channel === "knowledge") {
+      const itemId = result.sourceBindings[source.id];
+      return itemId !== undefined && memoryItems.has(itemId);
+    }
+    const receipt = citedSourceReceipts?.[source.id];
+    return receipt !== undefined && contextAuthorization.hasResultSource?.(receipt.reference, receipt.toolName) === true;
   });
   if (result.error === "context_temporarily_unavailable"
-    || (result.status !== "cancelled" && result.publicKnowledgeIncomplete && !hasCitedPublicKnowledge)) {
+    || (result.status !== "cancelled" && result.publicKnowledgeIncomplete && !hasCitedEvidence)) {
     throw new AgentContextTemporaryError();
   }
   await contextAuthorization.check("release");

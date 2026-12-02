@@ -355,6 +355,9 @@ export async function createAgentContextAuthorization(input: {
         const current = await frame(tx, input.runId);
         const latest = stateSchema.parse(current.snapshot[key]);
         if (hash(latest) !== hash(state)) return fail();
+        // Old snapshots can be read as active proof. Only a fresh batch
+        // admission can supply candidates for a non-empty exposure request.
+        if (current.snapshot[candidateKey] === undefined) return fail();
         const candidates = memoryGrantSchema.parse(current.snapshot[candidateKey]);
         if (itemIds.some(itemId => !candidates.itemIds.includes(itemId))) return fail();
         await validate(tx, latest);

@@ -41,6 +41,31 @@ beforeEach(() => {
     events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
 });
 describe("V2 worker integration", () => {
+  it.each([
+    ["web", "browse_in_sandbox", true],
+    ["mcp", "mcp__published_lookup", true],
+    ["web", "browse_in_sandbox", false],
+  ] as const)("uses %s evidence after a batch failure only with a current receipt (%s, %s)", async (channel, toolName, authorized) => {
+    const guard = await mocks.contextAuthorization();
+    const hasResultSource = vi.fn((reference, name) => authorized && reference === "execution:revision" && name === toolName);
+    mocks.contextAuthorization.mockResolvedValueOnce({ ...guard, hasResultSource });
+    const result = await mocks.run();
+    mocks.run.mockClear();
+    mocks.run.mockResolvedValueOnce({
+      ...result, publicKnowledgeIncomplete: true, sources: [{ id: "1", title: "Verified", channel }],
+      sourceBindings: { "1": "artifact" }, citedSourceReceipts: { "1": { reference: "execution:revision", toolName } },
+    });
+    if (authorized) {
+      await processV2ConversationTurn(makeHost() as any);
+      expect(mocks.gate).toHaveBeenCalledWith("release");
+      expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({ publicKnowledgeIncomplete: true, countUsage: true }));
+    } else {
+      await expect(processV2ConversationTurn(makeHost() as any)).rejects.toBeInstanceOf(AgentContextTemporaryError);
+      expect(mocks.complete).not.toHaveBeenCalled();
+    }
+    expect(hasResultSource).toHaveBeenCalledWith("execution:revision", toolName);
+  });
+
   it.each(["completed", "partial"])("persists the incomplete retrieval notice with a cited %s answer", async (status) => {
     const result = await mocks.run();
     mocks.run.mockClear();

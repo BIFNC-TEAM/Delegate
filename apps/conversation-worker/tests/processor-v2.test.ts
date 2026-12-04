@@ -36,7 +36,8 @@ beforeEach(() => {
   mocks.safeHistory.mockResolvedValue({ messages: [], proof: { version: 1, byteBudget: 20000, transcriptHash: "a".repeat(64), pairs: [] } });
   mocks.allocate.mockResolvedValue("1");
   mocks.contextAuthorization.mockResolvedValue({ check: mocks.gate, reviewPublicKnowledgeBatch: vi.fn(async (itemIds: string[]) => itemIds),
-    exposePublicKnowledge: vi.fn(async (itemIds: string[]) => itemIds), registerToolResult: vi.fn(), registerDerivedHistory: mocks.registerHistory });
+    preparePublicKnowledgeDispatch: vi.fn(async (eligible: string[], prepare: (ids: string[]) => { accepted: boolean }) =>
+      ({ eligible, prepared: prepare(eligible) })), registerToolResult: vi.fn(), registerDerivedHistory: mocks.registerHistory });
   mocks.complete.mockResolvedValue({ message: { id: "reply", text: "answer" } });
   mocks.run.mockResolvedValue({ runtime: "delegate-agent-v2", traceId: "trace", status: "completed", text: "answer", sources: [], artifacts: [], sourceBindings: {},
     events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
@@ -71,7 +72,8 @@ describe("V2 worker integration", () => {
     const result = await mocks.run();
     mocks.run.mockClear();
     mocks.run.mockImplementationOnce(async (input: V2RunInput) => {
-      await input.exposePublicKnowledge?.(["public-item"]);
+      if (!input.publicKnowledgeDispatch) throw new Error("The conversation worker must configure public knowledge dispatch.");
+      await input.publicKnowledgeDispatch.expose({ itemIds: ["public-item"], prepare: () => ({ accepted: true }) });
       return { ...result, status, publicKnowledgeIncomplete: true, sources: [{ id: "1", title: "Published", channel: "knowledge" }],
         sourceBindings: { "1": "public-item" }, citationRanges: [{ start: 0, end: 6, sourceIds: ["1"] }] };
     });

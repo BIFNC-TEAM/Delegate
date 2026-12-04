@@ -10,7 +10,7 @@ import {
   type V2RunResult, type V2Session, type V2Tool
 } from "@delegate/model-runtime/v2";
 import { isAgentBehaviorSupportedByV2 } from "@delegate/domain";
-import { AgentContextAuthorizationError, AgentContextTemporaryError, auditReference } from "@delegate/runtime";
+import { AgentContextAuthorizationError, AgentContextTemporaryError, AgentContextUnavailableError, auditReference } from "@delegate/runtime";
 import {
   allocateEpisodeCitationSource, loadSafeCitationHistory,
   readPublishedServiceBoundaries, queryServiceRequestOperation, readServiceRequestLimit,
@@ -68,7 +68,8 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   const contextAuthorization = await createAgentContextAuthorization({ runId: item.runId, ...workLease, representativeId: setup.id,
     representativeVersionId: item.representativeVersionId ?? null, conversationId: item.conversationId, contactId: item.contactId,
     audienceIdentityId: item.audienceIdentityId ?? null, sourceChannel: item.channel, userText: item.userText,
-    history: [...contextMessages.values()], restoring: false });
+    history: [...contextMessages.values()], restoring: false,
+    ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}) });
   let memoryUseRunId: string | undefined;
   const memoryItems = new Set<string>();
   const computeAttachments: Parameters<typeof buildAgentCapabilities>[0]["computeAttachments"] = [];
@@ -210,11 +211,13 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}),
     timezone: context.timezone, context, model: binding.binding, budget, tools, ...(session ? { session } : {}),
     history: modelHistory,
-    reviewPublicKnowledgeBatch: itemIds => contextAuthorization.reviewPublicKnowledgeBatch(itemIds),
-    exposePublicKnowledge: async itemIds => {
-      const exposed = await contextAuthorization.exposePublicKnowledge(itemIds);
-      exposed.forEach(id => memoryItems.add(id));
-      return exposed;
+    publicKnowledgeDispatch: {
+      reviewBatch: contextAuthorization.reviewPublicKnowledgeBatch,
+      expose: async ({ itemIds, prepare }) => {
+        const { eligible, prepared } = await contextAuthorization.preparePublicKnowledgeDispatch(itemIds, prepare);
+        if (prepared.accepted) eligible.forEach(id => memoryItems.add(id));
+        return prepared;
+      },
     },
     ...(referenceProtocol ? { citationSourceNumber: (source, acquisition) => allocateEpisodeCitationSource({ runId: item.runId, ...workLease, source, ...(acquisition.contextSourceRef ? { receiptReference: acquisition.contextSourceRef } : {}) }) } : {}),
     instructions,
@@ -228,8 +231,8 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       : serviceRules && !serviceReceipts.permits(draft, linkedApplication)
       ? "No host receipt supports the claimed service request status in this turn. Query actual status if needed and explain the limitation. A prepared draft is not submitted. Existing formal requests are read-only in this chat: do not select a target or submit an answer, replacement or withdrawal, and do not turn a follow-up reply into a new application. Do not replay completed or unknown-outcome writes. Never invent success or an available reply UI." : undefined,
     authorize: async (boundary, tool) => {
-      await leaseGuard.confirmOwned();
       await contextAuthorization.check(boundary);
+      await leaseGuard.confirmOwned();
       if (tool && !isToolAvailable(tool)) throw new V2Error("permission_denied");
     },
     onEvent: async event => {
@@ -250,6 +253,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   const { citedSourceReceipts, ...traceResult } = result;
   localTraceEvent("worker.runtime_result", traceResult);
   if (result.error === "permission_denied") throw new AgentContextAuthorizationError();
+  if (result.error === "context_unavailable") throw new AgentContextUnavailableError();
   const hasCitedEvidence = result.publicKnowledgeIncomplete && result.sources.some(source => {
     if (source.channel === "knowledge") {
       const itemId = result.sourceBindings[source.id];

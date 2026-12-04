@@ -57,7 +57,8 @@ suite("r003 correction, persistence and delivery on isolated PostgreSQL", () => 
       context: { traceId: f.runId, runId: f.runId, sessionId: f.conversationId, timezone: "Asia/Shanghai", attachments: [], idempotencyKey: f.runId },
       citationSourceNumber: source => allocateEpisodeCitationSource({ ...f.input, source }),
       tools: [{ name: "lookup", label: "lookup", description: "Read synthetic authorized evidence", category: "knowledge", effect: "read", parameters: Type.Object({}),
-        execute: async () => ({ text: "synthetic evidence", sources: [f.source] }) }] });
+        execute: async () => ({ text: "synthetic evidence", sources: [f.source],
+          sourceContents: [{ sourceId: f.source.id, text: "synthetic evidence" }] }) }] });
     expect(result).toMatchObject({ status: "completed", requestId: f.runId, modelCalls: 3, toolCalls: 1, citationStatus: "valid" });
     expect(result.citationDiagnostics?.recoveryCount).toBe(1);
     expect(result.usage).toMatchObject({ inputTokens: 300, outputTokens: 30, tokens: 330 });

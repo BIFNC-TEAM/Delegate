@@ -65,6 +65,26 @@ describe("provider recovery over real local MCP HTTP", () => {
     await expect(callRemoteMcpTool({ ...input, requestedToolName: "read", retrySafe: true, onBeforeToolCall: async () => { if (++checks > 1) throw new AgentContextAuthorizationError(); } })).rejects.toThrow("authorization_failed");
     expect(checks).toBe(2); expect(fixture.calls.filter(call => call.name === "read")).toHaveLength(1);
   });
+  it("starts one health observation after authorization even if the transport retries", async () => {
+    const onBeforeConnect = vi.fn(async () => undefined);
+    await expect(callRemoteMcpTool({
+      ...request(), authorize: async () => { throw new AgentContextAuthorizationError(); },
+      onBeforeConnect,
+    })).rejects.toThrow("authorization_failed");
+    expect(onBeforeConnect).not.toHaveBeenCalled();
+    expect(fixture.calls).toHaveLength(0);
+
+    const input = request();
+    input.providerOperation.contract = { version: 1, id: "read", mode: "natural_read" };
+    fixture.controls.dropReads = 1;
+    const authorize = vi.fn(async () => undefined);
+    await expect(callRemoteMcpTool({
+      ...input, requestedToolName: "read", authorize, onBeforeConnect,
+    })).resolves.toMatchObject({ attempts: 2 });
+    expect(onBeforeConnect).toHaveBeenCalledOnce();
+    expect(authorize.mock.invocationCallOrder[0]!).toBeLessThan(onBeforeConnect.mock.invocationCallOrder[0]!);
+    expect(fixture.calls.filter(call => call.name === "read")).toHaveLength(2);
+  });
   it("rejects an unverified contract instead of sending keys as authorization headers", async () => {
     const input = request("header");
     input.providerOperation.contract = { ...input.providerOperation.contract, key: { kind: "header", name: "authorization" } } as never;

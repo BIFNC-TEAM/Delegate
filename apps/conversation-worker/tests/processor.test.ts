@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AgentContextTemporaryError, agentContextTemporaryMessage } from "@delegate/runtime";
+import { AgentContextTemporaryError, AgentContextUnavailableError, agentContextTemporaryMessage } from "@delegate/runtime";
 const mocks = vi.hoisted(() => ({ claim: vi.fn(), operator: vi.fn(), deliveryWork: vi.fn(), setup: vi.fn(), pin: vi.fn(), fail: vi.fn(), run: vi.fn(), deliver: vi.fn(), defer: vi.fn(), cancel: vi.fn(), complete: vi.fn(), retryDelivery: vi.fn() }));
 vi.mock("@delegate/web-data", async original => ({
   ...await original<typeof import("@delegate/web-data")>(),
@@ -41,6 +41,16 @@ describe("single V2 worker entry", () => {
     expect(mocks.retryDelivery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       outputMessageId: "output", errorMessage: "temporary transport failure",
     }));
+    expect(mocks.fail).not.toHaveBeenCalled();
+  });
+  it("saves a generic server failure after authorization could not be checked, without replay or usage", async () => {
+    mocks.run.mockRejectedValueOnce(new AgentContextUnavailableError({ cause: new Error("database fixture") }));
+    await processNextConversationWork(config);
+    expect(mocks.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      replyText: "服务器异常，请稍候重试", countUsage: false,
+      evidenceIndependentSystemFailure: { failureCode: "agent_context_unavailable" },
+    }));
+    expect(mocks.run).toHaveBeenCalledOnce();
     expect(mocks.fail).not.toHaveBeenCalled();
   });
   it("routes a new request for any representative to V2 without an allowlist", async () => {

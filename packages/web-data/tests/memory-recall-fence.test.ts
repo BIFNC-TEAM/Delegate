@@ -152,8 +152,9 @@ describe("governed memory recall fence", () => {
   });
 
   it.each(["legacy", "atomic"] as const)("uses only approved local text after %s recall", async (mode) => {
+    const approvedText = "星河科技年假：本地审核版本每年 12 天。";
     const [valid, withdrawn, stale] = installPublicKnowledgeAssets([
-      { assetId: "valid", safeText: "星河科技年假：本地审核版本每年 12 天。" },
+      { assetId: "valid", safeText: approvedText },
       { assetId: "withdrawn", safeText: "星河科技年假：已撤回版本每年 99 天。" },
       { assetId: "stale", safeText: "星河科技年假：旧版本每年 88 天。" },
     ]);
@@ -179,7 +180,8 @@ describe("governed memory recall fence", () => {
       queryText: "星河科技年假", allowedSourceKinds: ["PUBLIC_KNOWLEDGE"],
       ...(mode === "atomic" ? { admitPublicKnowledge } : {}),
     });
-    expect(recalled.items).toMatchObject([{ uri: valid!.remoteUri, content: "星河科技年假：本地审核版本每年 12 天。" }]);
+    expect(recalled.items).toMatchObject([{ uri: valid!.remoteUri, content: approvedText }]);
+    expect(recalled.items[0]?.abstract, "模型回答中可能包含不准确的摘要").toBe(approvedText);
     expect(clientMocks.read).not.toHaveBeenCalled();
   });
 

@@ -1,7 +1,7 @@
 import { setTimeout as wait } from "node:timers/promises";
-import type { Prisma } from "@prisma/client";
-import { afterAll, describe, expect, it } from "vitest";
-import { AgentContextAuthorizationError, AgentContextTemporaryError } from "@delegate/runtime";
+import { Prisma } from "@prisma/client";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { AgentContextAuthorizationError, AgentContextTemporaryError, AgentContextUnavailableError } from "@delegate/runtime";
 import { createAgentContextAuthorization } from "../src/agent-context-authorization";
 import { allocateEpisodeCitationSource } from "../src/citation-persistence";
 import {
@@ -11,7 +11,7 @@ import {
 import { failMemoryUseRunInTransaction, recordMemoryUseSearchHitsInTransaction } from "../src/memory-use-execution";
 import { getPublicCitationSources } from "../src/public-citation-sources";
 import { prisma } from "../src/prisma";
-import { canary, digest, fixture, prepared, webObservation } from "./citation-postgres-fixture";
+import { addKnowledge, canary, digest, fixture, prepared, webObservation } from "./citation-postgres-fixture";
 
 const enabled = process.env.DELEGATE_R009_POSTGRES_E2E === "1";
 if (enabled) {
@@ -27,10 +27,10 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function pauseOnAdvisoryLock<T>(
+async function pauseOnDatabaseLock<T>(
   takeLock: (tx: Prisma.TransactionClient) => Promise<unknown>,
   operation: () => Promise<T>,
-  whileBlocked: () => Promise<unknown>,
+  whileBlocked: (waitingPid: number) => Promise<unknown>,
 ) {
   const locked = deferred();
   const proceed = deferred();
@@ -44,10 +44,10 @@ async function pauseOnAdvisoryLock<T>(
   }, { timeout: 12_000 });
   let settled: Promise<[PromiseSettledResult<T>]> | undefined;
   try {
-    await Promise.race([locked.promise, blocker.then(() => { throw new Error("Expected to hold the test advisory lock"); })]);
+    await Promise.race([locked.promise, blocker.then(() => { throw new Error("Expected to hold the test database lock"); })]);
     settled = Promise.allSettled([operation()]);
-    await waitForBlockedTransaction(backendPid);
-    await whileBlocked();
+    const waiting = await waitForBlockedTransaction(backendPid);
+    await whileBlocked(waiting.pid);
   } finally {
     proceed.resolve();
     await Promise.all([blocker, settled]);
@@ -58,15 +58,14 @@ async function pauseOnAdvisoryLock<T>(
 async function waitForBlockedTransaction(backendPid: number) {
   const deadline = Date.now() + 5_000;
   do {
-    const [row] = await prisma.$queryRaw<Array<{ blocked: boolean }>>`
-      SELECT EXISTS (
-        SELECT 1 FROM pg_stat_activity
-        WHERE datname = current_database()
-          AND wait_event_type = 'Lock'
-          AND ${backendPid}::integer = ANY(pg_blocking_pids(pg_stat_activity.pid))
-      ) AS blocked
+    const [row] = await prisma.$queryRaw<Array<{ pid: number; waitEvent: string }>>`
+      SELECT pid, wait_event AS "waitEvent"
+      FROM pg_stat_activity
+      WHERE datname = current_database()
+        AND wait_event_type = 'Lock'
+        AND ${backendPid}::integer = ANY(pg_blocking_pids(pid))
     `;
-    if (row?.blocked) return;
+    if (row) return row;
     await wait(15);
   } while (Date.now() < deadline);
   throw new Error("The competing transaction did not wait on the expected backend");
@@ -145,7 +144,66 @@ async function addPublicProjection(f: Awaited<ReturnType<typeof fixture>>, resou
 suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
   afterAll(async () => { await prisma.$disconnect(); });
 
-  it("retains both sources when a search overlaps source authorization", async () => {
+  it("reconnects during a read-only review and resumes with the same candidate", async () => {
+    const f = await fixture();
+    const guard = await createAgentContextAuthorization(f.input);
+    const source = await addPublicProjection(f, "identity/profile.md");
+    const admitted = await guard.admitPublicKnowledge({ hits: [source] });
+    const ids = admitted.eligibleItems.map(item => item.memoryUseItemId);
+    expect(ids).toHaveLength(1);
+    const connection = new Prisma.PrismaClientInitializationError("synthetic connection failure", "fixture", "P1001");
+    const transaction = vi.spyOn(prisma, "$transaction")
+      .mockRejectedValueOnce(connection)
+      .mockRejectedValueOnce(connection);
+    try {
+      await expect(guard.reviewPublicKnowledgeBatch(ids)).resolves.toEqual(ids);
+      expect(transaction).toHaveBeenCalledTimes(3);
+      expect(guard.memorySources().itemIds).toEqual([]);
+    } finally {
+      transaction.mockRestore();
+    }
+  }, 16_000);
+
+  it("stops after three reconnect attempts and does not replay a write with an unknown outcome", async () => {
+    const f = await prepared(true);
+    const connection = new Prisma.PrismaClientKnownRequestError("synthetic connection closed", {
+      code: "P1017", clientVersion: "fixture",
+    });
+    const transaction = vi.spyOn(prisma, "$transaction").mockRejectedValue(connection);
+    try {
+      const proof = f.guard.snapshot();
+      await expect(f.guard.check("model")).rejects.toMatchObject({
+        name: "AgentContextUnavailableError", cause: connection,
+      });
+      expect(transaction).toHaveBeenCalledTimes(4);
+      transaction.mockClear();
+      await expect(f.guard.exposePublicKnowledge([f.knowledge.itemId])).rejects.toBeInstanceOf(AgentContextUnavailableError);
+      expect(transaction).toHaveBeenCalledTimes(1);
+      expect(f.guard.snapshot()).toEqual(proof);
+    } finally {
+      transaction.mockRestore();
+    }
+  }, 16_000);
+
+  it("does not reconnect for a verified denial or an unclassified error", async () => {
+    const f = await prepared(true);
+    await prisma.knowledgeAssetRepresentative.updateMany({
+      where: { assetId: f.assetId, representativeId: f.repId }, data: { enabled: false },
+    });
+    const transaction = vi.spyOn(prisma, "$transaction");
+    try {
+      await expect(f.guard.check("model")).rejects.toBeInstanceOf(AgentContextAuthorizationError);
+      expect(transaction).toHaveBeenCalledTimes(1);
+      const fault = new Error("synthetic internal failure");
+      transaction.mockClear().mockRejectedValueOnce(fault);
+      await expect(f.guard.check("model")).rejects.toMatchObject({ name: "AgentContextUnavailableError", cause: fault });
+      expect(transaction).toHaveBeenCalledTimes(1);
+    } finally {
+      transaction.mockRestore();
+    }
+  }, 16_000);
+
+  it("retains both sources when a search overlaps legacy source registration", async () => {
     const f = await prepared(true);
     const hit = await addPublicProjection(f, "identity/profile.md");
 
@@ -171,6 +229,53 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
 
     await expect(prisma.generationRun.findUnique({ where: { id: f.runId } })).resolves.toMatchObject({ status: "FAILED" });
     await expect(prisma.memoryUseRun.findUnique({ where: { id: f.knowledge.runId } })).resolves.toMatchObject({ status: "FAILED" });
+  }, 16_000);
+
+  it("takes the run advisory lock before the lease during admission and generation completion", async () => {
+    const f = await fixture();
+    const guard = await createAgentContextAuthorization(f.input);
+    const first = await addPublicProjection(f, "identity/profile.md");
+    const later = await addPublicProjection(f, "faq/index.md");
+    const initial = await guard.admitPublicKnowledge({ hits: [first] });
+    const injectedId = initial.eligibleItems[0]!.memoryUseItemId;
+    await expect(guard.exposePublicKnowledge([injectedId])).resolves.toEqual([injectedId]);
+
+    let completion: ReturnType<typeof completeInlineGenerationRun> | undefined;
+    try {
+      const admission = await pauseOnDatabaseLock(
+        tx => tx.$queryRaw`SELECT id FROM "OutboxEvent" WHERE id = ${f.outboxId} FOR UPDATE`,
+        () => guard.admitPublicKnowledge({ hits: [later] }),
+        async admissionPid => {
+          // Admission is waiting for the lease. Its run lock must already keep
+          // the independent completion transaction from reaching that lease.
+          const [lock] = await prisma.$queryRaw<Array<{ available: boolean }>>`
+            SELECT pg_try_advisory_xact_lock(hashtext(${f.runId})) AS available
+          `;
+          expect(lock?.available, "admission must hold the run advisory lock while waiting for the lease").toBe(false);
+          completion = completeInlineGenerationRun({ ...f.input, replyText: "Verified answer", senderDisplayName: "Synthetic",
+            intent: "agent_v2", countUsage: false, completeOutbox: false,
+            memoryUse: { runId: initial.run.id, outcome: "completed", injectedItemIds: [injectedId], citedItemIds: [] },
+          });
+          void completion.catch(() => undefined);
+          expect(await waitForBlockedTransaction(admissionPid)).toMatchObject({ waitEvent: "advisory" });
+        },
+      );
+      expect(admission.status).toBe("fulfilled");
+      if (admission.status === "rejected") throw admission.reason;
+      expect(admission.value.run.id).toBe(initial.run.id);
+      expect(admission.value.eligibleItems).toHaveLength(1);
+      const candidateId = admission.value.eligibleItems[0]!.memoryUseItemId;
+      const { message } = await completion!;
+      await expect(prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } }))
+        .resolves.toMatchObject({ status: "COMPLETED", outputMessageId: message.id });
+      await expect(prisma.memoryUseItem.findMany({ where: { useRunId: initial.run.id }, select: { id: true, injectedAt: true } }))
+        .resolves.toEqual(expect.arrayContaining([
+          { id: injectedId, injectedAt: expect.any(Date) },
+          { id: candidateId, injectedAt: null },
+        ]));
+    } finally {
+      await completion?.catch(() => undefined);
+    }
   }, 16_000);
 
   it("merges successful batches, skips withdrawn assets and exposes only the sources used", async () => {
@@ -264,7 +369,19 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
     expect(guard.memorySources().itemIds).toEqual([first!.memoryUseItemId]);
     await prisma.knowledgeAssetRepresentative.updateMany({ where: { assetId: f.assetId, representativeId: f.repId }, data: { enabled: false } });
     await expect(guard.reviewPublicKnowledgeBatch([next!.memoryUseItemId])).resolves.toEqual([next!.memoryUseItemId]);
-    await expect(guard.exposePublicKnowledge([retiring!.memoryUseItemId, next!.memoryUseItemId])).resolves.toEqual([next!.memoryUseItemId]);
+    const candidates = [retiring!.memoryUseItemId, next!.memoryUseItemId];
+    const snapshotQuery = { where: { id: f.runId }, select: { contextSnapshot: true } } as const;
+    const before = await prisma.generationRun.findUniqueOrThrow(snapshotQuery);
+    const refuse = vi.fn(() => ({ accepted: false, error: "context_limit" }));
+    await expect(guard.preparePublicKnowledgeDispatch(candidates, refuse)).resolves.toEqual({
+      eligible: [next!.memoryUseItemId], prepared: { accepted: false, error: "context_limit" },
+    });
+    expect(refuse).toHaveBeenCalledExactlyOnceWith([next!.memoryUseItemId]);
+    expect(guard.memorySources().itemIds).toEqual([first!.memoryUseItemId]);
+    expect(await prisma.generationRun.findUniqueOrThrow(snapshotQuery)).toEqual(before);
+    await expect(guard.preparePublicKnowledgeDispatch(candidates, eligible => ({ accepted: true, eligible }))).resolves.toEqual({
+      eligible: [next!.memoryUseItemId], prepared: { accepted: true, eligible: [next!.memoryUseItemId] },
+    });
     expect(guard.memorySources().itemIds).toEqual([first!.memoryUseItemId, next!.memoryUseItemId].sort());
   });
 
@@ -279,7 +396,7 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
 
   it("rejects a withdrawal committed after the enqueue transaction starts but before its source check", async () => {
     const f = await prepared(true);
-    const enqueue = await pauseOnAdvisoryLock(
+    const enqueue = await pauseOnDatabaseLock(
       tx => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${f.conversationId}))`,
       () => completeInlineGenerationRun({ ...f.input, replyText: "Verified answer", senderDisplayName: "Synthetic",
         intent: "agent_v2", countUsage: true, completeOutbox: false,
@@ -307,19 +424,32 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
     expect(await prisma.conversation.findUnique({ where: { id: f.conversationId } })).toMatchObject({ freeRepliesUsed: 0 });
   });
 
-  it.each(["none", "before preparation", "after preparation", "during publication", "legacy", "other source revoked", "changed body"])("withholds reply, ranges and notice until authorized delivery (withdrawal: %s)", async (withdrawal) => {
-    const f = await prepared(withdrawal !== "none");
-    const observation = withdrawal === "other source revoked" ? await webObservation(f, f.guard) : undefined;
+  it.each([
+    "none", "before preparation", "after preparation", "during publication", "legacy", "changed body",
+    "web receipt after preparation", "public knowledge and web receipt after preparation",
+  ])("withholds reply, ranges and notice until authorized delivery (withdrawal: %s)", async (withdrawal) => {
+    const f = await fixture();
+    const guard = await createAgentContextAuthorization(f.input);
+    const revokeWebReceipt = withdrawal === "web receipt after preparation" || withdrawal === "public knowledge and web receipt after preparation";
+    // Capture the web receipt before registering the knowledge item so the
+    // webpage does not itself depend on the public source being withdrawn.
+    const observation = withdrawal === "after preparation" || revokeWebReceipt ? await webObservation(f, guard) : undefined;
+    const knowledge = await addKnowledge(f, withdrawal !== "none");
+    await guard.registerKnowledge(knowledge.runId, [knowledge.itemId]);
+    const source = { id: knowledge.itemId, title: "Synthetic", channel: "knowledge" as const };
     const audienceId = `r009-${f.runId}`;
     await prisma.conversation.update({ where: { id: f.conversationId }, data: { channelThreadId: `web:${audienceId}` } });
     const coordinates = { representativeSlug: f.slug, audienceIdentityId: f.audienceId, audienceId };
-    await allocateEpisodeCitationSource({ ...f.input, source: f.source });
+    const sourceIds = [await allocateEpisodeCitationSource({ ...f.input, source })];
+    if (observation) {
+      sourceIds.push(await allocateEpisodeCitationSource({ ...f.input, source: observation.source, receiptReference: observation.reference }));
+    }
     const text = "Verified answer";
     const { message } = await completeInlineGenerationRun({ ...f.input, replyText: text, senderDisplayName: "Synthetic",
       ...(withdrawal === "legacy" ? {} : { intent: "agent_v2" }),
       countUsage: true, completeOutbox: false, publicKnowledgeIncomplete: true,
-      citationRanges: [{ start: 0, end: text.length, sourceIds: ["1"] }],
-      memoryUse: { runId: f.knowledge.runId, outcome: "completed", injectedItemIds: [f.source.id], citedItemIds: [f.source.id] },
+      citationRanges: [{ start: 0, end: text.length, sourceIds }],
+      memoryUse: { runId: knowledge.runId, outcome: "completed", injectedItemIds: [source.id], citedItemIds: [source.id] },
     });
     const range = await prisma.messageCitationRange.findFirstOrThrow({ where: { messageId: message.id } });
     const readSources = () => getPublicCitationSources({ ...coordinates, messageId: message.id, rangeId: range.id });
@@ -336,9 +466,8 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
     const withdraw = () => prisma.knowledgeAssetRepresentative.updateMany({
       where: { assetId: f.assetId, representativeId: f.repId }, data: { enabled: false },
     });
-    if (["legacy", "other source revoked", "changed body"].includes(withdrawal)) {
+    if (withdrawal === "legacy" || withdrawal === "changed body") {
       await withdraw();
-      if (observation) await prisma.toolExecution.delete({ where: { id: observation.reference.split(":")[0]! } });
       if (withdrawal === "changed body") await prisma.message.update({ where: { id: message.id }, data: { text: "Changed reply" } });
       await expect(prepareGenerationMessageChannelDelivery(delivery)).rejects.toBeInstanceOf(GenerationMemoryDeliveryBlockedError);
       await expectHidden("canceled");
@@ -349,6 +478,13 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
     expect(preparation.publicKnowledgeIncomplete).toBe(true);
     await expectHidden("processing");
     const publish = () => markGenerationDeliveryComplete({ ...delivery, deliveryAdmission: preparation.deliveryAdmission });
+    if (observation && revokeWebReceipt) {
+      if (withdrawal === "public knowledge and web receipt after preparation") await withdraw();
+      await prisma.toolExecution.delete({ where: { id: observation.reference.split(":")[0]! } });
+      await expect(publish()).rejects.toBeInstanceOf(GenerationMemoryDeliveryBlockedError);
+      await expectHidden("canceled");
+      return;
+    }
     if (withdrawal === "after preparation") await withdraw();
     if (withdrawal === "during publication") {
       await prisma.$executeRaw`
@@ -365,7 +501,7 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
         EXECUTE FUNCTION r009_pause_sent()
       `;
       try {
-        const result = await pauseOnAdvisoryLock(
+        const result = await pauseOnDatabaseLock(
           tx => tx.$executeRaw`SELECT pg_advisory_xact_lock(593009, 1)`, publish,
           async () => { await expectHidden("processing"); await withdraw(); },
         );
@@ -381,7 +517,7 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
     expect(await snapshot()).toMatchObject({ status: "completed", message: published });
     expect((await history()).messages).toContainEqual(expect.objectContaining(published));
     await expect(readSources()).resolves.toMatchObject(withdrawal === "none"
-      ? { status: "available", sources: [{ title: f.source.title }] }
+      ? { status: "available", sources: [{ title: source.title }] }
       : { status: "unavailable" });
     expect((await history()).freeRepliesUsed).toBe(1);
     await Promise.allSettled([publish()]);

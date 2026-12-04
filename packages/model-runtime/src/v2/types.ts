@@ -40,9 +40,15 @@ export type V2RunInput = {
    * A stable episode number is not itself an authorization grant.
    */
   citationSourceNumber?(source: PiSource, acquisition: Pick<PiCapabilityResult, "contextSourceRef" | "resultRef">): Promise<string>;
-  /** Recheck retained tool sources at model dispatch and return the usable subset. */
-  reviewPublicKnowledgeBatch?(itemIds: string[]): Promise<string[]>;
-  exposePublicKnowledge?(itemIds: string[]): Promise<string[]>;
+  /** Required together for live public knowledge. Offline fixtures can omit the group. */
+  publicKnowledgeDispatch?: {
+    reviewBatch(itemIds: string[]): Promise<string[]>;
+    /** Prepare the actual request from the final eligible IDs before committing them. The callback can run again on transaction retry. */
+    expose<T extends { accepted: boolean }>(input: {
+      itemIds: string[];
+      prepare(eligibleIds: string[]): T;
+    }): Promise<T>;
+  };
   /** Required host gate; rechecked before each model/tool/result/release boundary. */
   authorize(boundary: "model" | "tool" | "tool_result" | "release", tool?: V2Tool, args?: unknown): Promise<void>;
   /** Host-supplied task store. Save must succeed before exposing a clarification. */
@@ -72,7 +78,7 @@ export type V2RunResult = {
   events: PiRuntimeEvent[]; spans: PiSpan[]; calls: V2TraceCall[]; error?: string;
 };
 export class V2Error extends Error {
-  constructor(readonly code: "permission_denied" | "context_temporarily_unavailable" | "unavailable" | "invalid_result" | "empty_result" | "transient" | "timeout" | "cancelled" | "budget_exhausted" | "no_progress" | "unknown_effect" | "context_limit" | "session_scope_mismatch") { super(code); }
+  constructor(readonly code: "permission_denied" | "context_temporarily_unavailable" | "context_unavailable" | "unavailable" | "invalid_result" | "invalid_knowledge_source_pairing" | "empty_result" | "transient" | "timeout" | "cancelled" | "budget_exhausted" | "no_progress" | "unknown_effect" | "context_limit" | "session_scope_mismatch") { super(code); }
 }
 
 /** A trusted host has established that parameter correction is safe. */

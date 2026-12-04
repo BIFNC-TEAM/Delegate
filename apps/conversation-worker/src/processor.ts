@@ -38,7 +38,7 @@ import {
   revokeContactMemorySharingConsent
 } from "@delegate/web-data";
 
-import { AgentContextTemporaryError, agentContextBlockedMessage, agentContextTemporaryMessage, isAgentContextAuthorizationError } from "@delegate/runtime";
+import { AgentContextTemporaryError, AgentContextUnavailableError, agentContextBlockedMessage, agentContextTemporaryMessage, agentContextUnavailableMessage, isAgentContextAuthorizationError } from "@delegate/runtime";
 
 import type { ConversationWorkerConfig } from "./config";
 
@@ -378,13 +378,19 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
     ) {
       return { processed: true as const, runId: item.runId, status: "lease_lost" as const };
     }
-    if (!outputMessageId && (error instanceof AgentContextTemporaryError || isAgentContextAuthorizationError(error))) {
-      const temporary = error instanceof AgentContextTemporaryError;
+    const contextFailure = error instanceof AgentContextTemporaryError
+      ? { text: agentContextTemporaryMessage, intent: error.code, failureCode: error.code }
+      : error instanceof AgentContextUnavailableError
+      ? { text: agentContextUnavailableMessage, intent: error.code, failureCode: error.code }
+      : isAgentContextAuthorizationError(error)
+      ? { text: agentContextBlockedMessage, intent: "agent_context_blocked", failureCode: "agent_context_authorization_failed" }
+      : null;
+    if (!outputMessageId && contextFailure) {
       const completed = await completeInlineGenerationRun({
         conversationId: item.conversationId, runId: item.runId, ...workLease,
-        replyText: temporary ? agentContextTemporaryMessage : agentContextBlockedMessage, senderDisplayName: item.representativeName,
-        intent: temporary ? "agent_context_temporarily_unavailable" : "agent_context_blocked", countUsage: false,
-        evidenceIndependentSystemFailure: { failureCode: temporary ? error.code : "agent_context_authorization_failed" },
+        replyText: contextFailure.text, senderDisplayName: item.representativeName,
+        intent: contextFailure.intent, countUsage: false,
+        evidenceIndependentSystemFailure: { failureCode: contextFailure.failureCode },
       });
       localTraceEvent("worker.context_blocked_committed", { messageId: completed.message.id, text: completed.message.text });
       return { processed: true as const, runId: item.runId, status: "context_blocked" as const };

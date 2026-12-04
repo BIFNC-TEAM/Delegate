@@ -30,4 +30,5 @@ FIXTURE_PORT="$(docker port "$FIXTURE_CONTAINER" 5432/tcp | sed -E 's/.*:([0-9]+
 export DATABASE_URL="postgresql://postgres:${FIXTURE_PASSWORD}@127.0.0.1:${FIXTURE_PORT}/${FIXTURE_DATABASE}"
 export DELEGATE_R009_POSTGRES_E2E=1
 pnpm --dir "$REPO_ROOT" db:deploy
-pnpm --dir "$REPO_ROOT/packages/web-data" exec vitest run --no-file-parallelism tests/postgres-knowledge-recall-locks.integration.test.ts
+node "$REPO_ROOT/scripts/tests/postgres-test-gate.mjs" "Knowledge recall PostgreSQL" "$REPO_ROOT/packages/web-data" \
+  tests/postgres-knowledge-recall-locks.integration.test.ts

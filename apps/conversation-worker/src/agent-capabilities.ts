@@ -27,7 +27,7 @@ import {
   resolveServerOwnedMcpCapabilityPolicy
 } from "@delegate/web-data";
 
-import { AgentContextAuthorizationError, AgentContextTemporaryError } from "@delegate/runtime";
+import { AgentContextAuthorizationError, AgentContextTemporaryError, AgentContextUnavailableError } from "@delegate/runtime";
 
 import type { ConversationWorkerConfig } from "./config";
 
@@ -547,7 +547,8 @@ export function buildAgentCapabilities(input: {
             ...(input.admitPublicKnowledge ? { admitPublicKnowledge: input.admitPublicKnowledge } : {}),
           }).catch(error => {
             localTraceEvent("knowledge.recall_failed", { error });
-            if (error instanceof AgentContextTemporaryError || error instanceof AgentContextAuthorizationError) throw error;
+            if (error instanceof AgentContextTemporaryError || error instanceof AgentContextAuthorizationError
+              || error instanceof AgentContextUnavailableError) throw error;
             return { items: [], citations: [], memoryUseRunId: undefined, searchIncomplete: true };
           });
           localTraceEvent("knowledge.recall_result", recalled);
@@ -559,22 +560,25 @@ export function buildAgentCapabilities(input: {
             recalled.memoryUseRunId,
             recalled.memoryUseRunId && !input.admitPublicKnowledge ? recalled.items.map((entry) => entry.memoryUseItemId) : [],
           );
-          const sources = recalled.items.map((entry, index) => ({
-            id: entry.memoryUseItemId,
-            title: entry.internalSource.publicTitle
-              ?? recalled.citations[index]?.title
-              ?? `知识资料 ${index + 1}`,
-            channel: "knowledge" as const,
+          const matches = recalled.items.map((entry, index) => ({
+            source: {
+              id: entry.memoryUseItemId,
+              title: entry.internalSource.publicTitle
+                ?? recalled.citations[index]?.title
+                ?? `知识资料 ${index + 1}`,
+              channel: "knowledge" as const,
+            },
+            text: entry.content || entry.abstract,
           }));
           // Only live authorized ledger entries may supply evidence.
           return {
             status: recalled.items.length ? "found" : recalled.searchIncomplete || !recalled.memoryUseRunId ? "unavailable" : "not_found",
             text: recalled.items.length
-              ? `${recalled.searchIncomplete ? "部分知识搜索失败，以下结果可能不完整。\n\n" : ""}${recalled.items.map((entry, index) => `[S:${sources[index]!.id}] ${sources[index]!.title}\n${entry.content || entry.abstract}`).join("\n\n")}`
+              ? `${recalled.searchIncomplete ? "部分知识搜索失败，以下结果可能不完整。\n\n" : ""}${matches.map(({ source, text }) => `[S:${source.id}] ${source.title}\n${text}`).join("\n\n")}`
               : recalled.searchIncomplete || !recalled.memoryUseRunId ? "授权知识检索当前不可用。" : "授权知识库没有找到支持该问题的资料。",
-            details: { allowedCitationTitles: sources.map(source => source.title), ...(recalled.searchIncomplete ? { searchIncomplete: true } : {}) },
-            sourceContents: recalled.items.map((entry, index) => ({ sourceId: sources[index]!.id, text: entry.content || entry.abstract })),
-            sources,
+            details: { allowedCitationTitles: matches.map(({ source }) => source.title), ...(recalled.searchIncomplete ? { searchIncomplete: true } : {}) },
+            sourceContents: matches.map(({ source, text }) => ({ sourceId: source.id, text })),
+            sources: matches.map(({ source }) => source),
           };
         },
       }

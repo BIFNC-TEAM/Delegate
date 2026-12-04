@@ -83,7 +83,8 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     expect(result.session).toBeUndefined();
   });
   it("executes RAG once, maps real sources and stops without extra search/review", async () => {
-    const rag = vi.fn(async () => ({ text: "12 天", sources: [{ id: "internal-doc", title: "休假制度", channel: "knowledge" as const, version: "2026", dataTime: "2026-01-01" }] }));
+    const rag = vi.fn(async () => ({ text: "12 天", sources: [{ id: "internal-doc", title: "休假制度", channel: "knowledge" as const, version: "2026", dataTime: "2026-01-01" }],
+      sourceContents: [{ sourceId: "internal-doc", text: "12 天" }] }));
     const search = vi.fn(async () => ({ text: "not needed" }));
     const result = await new DelegateAgentV2().run(input([call("retrieve_authorized_knowledge", { query: "年假" }), citationAnswer], {
       tools: [tool("retrieve_authorized_knowledge", rag), tool("search_current_web", search)] }));
@@ -346,12 +347,12 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
   });
   it("enforces permissions before dispatch and stops alternative paths", async () => {
     const execute = vi.fn(async () => ({ text: "secret" }));
-    const result = await new DelegateAgentV2().run(input([call("lookup")], { tools: [tool("lookup", execute)], authorize: async boundary => { if (boundary === "tool") throw new Error("denied secret"); } }));
+    const result = await new DelegateAgentV2().run(input([call("lookup")], { tools: [tool("lookup", execute)], authorize: async boundary => { if (boundary === "tool") throw new V2Error("permission_denied"); } }));
     expect(execute).not.toHaveBeenCalled(); expect(result.status).toBe("failed"); expect(result.error).toBe("permission_denied");
     expect(JSON.stringify(result)).not.toContain("denied secret");
   });
   it("never releases content after authorization revocation", async () => {
-    const result = await new DelegateAgentV2().run(input([fauxAssistantMessage("SECRET")], { authorize: async boundary => { if (boundary === "release") throw new Error("revoked"); } }));
+    const result = await new DelegateAgentV2().run(input([fauxAssistantMessage("SECRET")], { authorize: async boundary => { if (boundary === "release") throw new V2Error("permission_denied"); } }));
     expect(result.text).not.toContain("SECRET"); expect(result.status).toBe("failed");
   });
   it("does not route around a broker policy rejection returned as data", async () => {

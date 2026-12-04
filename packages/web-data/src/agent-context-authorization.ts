@@ -1,8 +1,9 @@
 import { localTraceEvent } from "@delegate/runtime/local-trace";
 import { createHash } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { AgentContextAuthorizationError, AgentContextTemporaryError, agentContextProofSchema, type AgentContextAuthorization, type AgentContextProof } from "@delegate/runtime";
+import { AgentContextAuthorizationError, AgentContextTemporaryError, AgentContextUnavailableError, agentContextProofSchema, type AgentContextAuthorization, type AgentContextProof } from "@delegate/runtime";
 import { prisma } from "./prisma";
 import { fenceGenerationWorkLease, isGenerationWorkLeaseLostError } from "./conversation-platform";
 import {
@@ -164,7 +165,10 @@ async function validateRemote(tx: Tx, scope: State["scope"], reference: z.infer<
     || receiptToolName(receipt.access) !== reference.toolName) return fail();
   graph.visiting.add(key);
   await validate(tx, receipt.input, delivery, graph, historical, modelTime);
-  if (receipt.access.kind === "public_mcp" && fingerprint(await mcpAccess(tx, scope, receipt.access.bindingId, receipt.access.toolName)) !== fingerprint(receipt.access)) return fail();
+  if (receipt.access.kind === "public_mcp") {
+    const currentAccess = await mcpAccess(tx, scope, receipt.access.bindingId, receipt.access.toolName);
+    if (!currentAccess || fingerprint(currentAccess) !== fingerprint(receipt.access)) return fail();
+  }
   // External observations are snapshots, not live data. Bound model reuse;
   // historical reads retain their existing permissions and retention checks.
   if (!delivery && receipt.access.kind !== "derived_python" && modelTime - Date.parse(receipt.observedAt) > 60 * 60 * 1000) return fail();
@@ -208,14 +212,48 @@ function snapshotWithState(snapshot: Record<string, any>, previous: State, next:
   }
   return { ...snapshot, [key]: next };
 }
-async function safe<T>(call: () => Promise<T>, retryConflicts = false, additionalRetryableDatabaseCodes: readonly string[] = []): Promise<T> {
+const connectionRetryDelaysMs = [100, 200, 400] as const;
+const connectionErrorCodes = new Set(["P1001", "P1002", "P1017"]);
+
+function isDatabaseConnectionFailure(error: unknown) {
+  const code = error instanceof Prisma.PrismaClientInitializationError ? error.errorCode
+    : error instanceof Prisma.PrismaClientKnownRequestError ? error.code : undefined;
+  return code !== undefined && connectionErrorCodes.has(code);
+}
+
+async function retryAuthorizationConnection<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  for (let retries = 0; ; retries++) {
+    signal?.throwIfAborted();
+    try {
+      return await operation();
+    } catch (error) {
+      const delay = connectionRetryDelaysMs[retries];
+      if (delay === undefined || !isDatabaseConnectionFailure(error)) throw error;
+      localTraceEvent("authorization.connection_retry", { attempt: retries + 1, delay });
+      await wait(delay, undefined, signal ? { signal } : undefined);
+    }
+  }
+}
+
+async function safe<T>(call: () => Promise<T>, options: {
+  retryConflicts?: true;
+  additionalRetryableDatabaseCodes?: readonly string[];
+  retryConnection?: true;
+  signal?: AbortSignal | undefined;
+} = {}): Promise<T> {
+  const { retryConflicts, retryConnection, signal, additionalRetryableDatabaseCodes = [] } = options;
   try {
-    return await (retryConflicts ? runWithPrismaWriteConflictRetry(call, { additionalRetryableDatabaseCodes }) : call());
+    const operation = () => retryConflicts ? runWithPrismaWriteConflictRetry(call, { additionalRetryableDatabaseCodes }) : call();
+    return await (retryConnection ? retryAuthorizationConnection(operation, signal) : operation());
   } catch (error) {
     localTraceEvent("authorization.internal_error", { error });
+    signal?.throwIfAborted();
     if (isGenerationWorkLeaseLostError(error)) throw error;
     if (retryConflicts && isPrismaWriteConflict(error, additionalRetryableDatabaseCodes)) throw new AgentContextTemporaryError();
-    return fail();
+    if (error instanceof AgentContextAuthorizationError || error instanceof AgentContextUnavailableError) throw error;
+    if (error instanceof z.ZodError || (error instanceof MemoryUseExecutionError
+      && ["memory_use_source_rejected", "memory_use_scope_conflict"].includes(error.code))) return fail();
+    throw new AgentContextUnavailableError({ cause: error });
   }
 }
 
@@ -224,12 +262,14 @@ export async function createAgentContextAuthorization(input: {
   representativeId: string; representativeVersionId: string | null; conversationId: string;
   contactId: string | null; audienceIdentityId: string | null; sourceChannel: string;
   userText: string; history: Array<{ id: string; text: string }>;
-  checkpointProof?: unknown; restoring: boolean;
+  checkpointProof?: unknown; restoring: boolean; signal?: AbortSignal;
 }): Promise<AgentContextAuthorization & {
   registerKnowledge(useRunId: string, itemIds: string[]): Promise<void>;
   admitPublicKnowledge(batch: PublicKnowledgeBatchInput): Promise<RecordMemoryUseSearchHitsResult>;
   reviewPublicKnowledgeBatch(itemIds: string[]): Promise<string[]>;
   exposePublicKnowledge(itemIds: string[]): Promise<string[]>;
+  preparePublicKnowledgeDispatch<T extends { accepted: boolean }>(itemIds: string[], prepare: (eligibleIds: string[]) => T):
+    Promise<{ eligible: string[]; prepared: T }>;
   registerToolResult(executionId: string): Promise<string | undefined>;
   registerDerivedHistory(history: { messages: CitationHistoryMessage[]; proof: DerivedCitationHistoryProof }): Promise<void>;
   memorySources(): { useRunId?: string; itemIds: string[] };
@@ -277,10 +317,10 @@ export async function createAgentContextAuthorization(input: {
     }] });
   }
 
-  function checkPublicKnowledge(itemIds: string[], expose: boolean) {
+  function checkPublicKnowledge<T extends { accepted: boolean }>(itemIds: string[], expose: boolean, prepare: (eligibleIds: string[]) => T) {
     return serialize(async () => {
-      if (!itemIds.length) return [];
-      const { next, eligible } = await safe(() => prisma.$transaction(async tx => {
+      if (!itemIds.length) return { eligible: [], prepared: prepare([]) };
+      const { next, eligible, prepared } = await safe(() => prisma.$transaction(async tx => {
         await fenceGenerationWorkLease(tx, input);
         await tx.$queryRaw`SELECT "id" FROM "GenerationRun" WHERE "id" = ${input.runId} FOR UPDATE`;
         const current = await frame(tx, input.runId);
@@ -296,15 +336,18 @@ export async function createAgentContextAuthorization(input: {
           useRunId: candidates.useRunId,
           itemIds,
         }, { ...lock, skipWithdrawnPublicKnowledge: true });
-        if (!expose || !eligible.length) return { next: latest, eligible };
+        const prepared = prepare(eligible);
+        if (!expose || !prepared.accepted || !eligible.length) return { next: latest, eligible, prepared };
+        input.signal?.throwIfAborted();
         const updated = addKnowledgeToState(latest, candidates.useRunId, eligible);
         await tx.generationRun.update({ where: { id: input.runId }, data: {
           contextSnapshot: snapshotWithState(current.snapshot, latest, updated) as Prisma.InputJsonObject,
         } });
-        return { next: updated, eligible };
-      }), true, expose ? [POSTGRES_LOCK_NOT_AVAILABLE] : []);
+        return { next: updated, eligible, prepared };
+      }), { retryConflicts: true, signal: input.signal,
+        ...(expose ? { additionalRetryableDatabaseCodes: [POSTGRES_LOCK_NOT_AVAILABLE] } : { retryConnection: true }) });
       state = next;
-      return eligible;
+      return { eligible, prepared };
     });
   }
 
@@ -336,7 +379,7 @@ export async function createAgentContextAuthorization(input: {
         const current = await frame(tx, input.runId); const latest = stateSchema.parse(current.snapshot[key]);
         if (hash(latest) !== hash(state) || (expected && JSON.stringify(agentContextProofSchema.parse(expected)) !== JSON.stringify(proof(latest)))) return fail();
         await validate(tx, latest);
-      }), true);
+      }), { retryConflicts: true, retryConnection: true, signal: input.signal });
     }),
     registerKnowledge: (useRunId, itemIds) => serialize(async () => {
       state = await safe(() => prisma.$transaction(async tx => {
@@ -380,9 +423,10 @@ export async function createAgentContextAuthorization(input: {
         contextSnapshot: { ...current.snapshot, [candidateKey]: grant } as Prisma.InputJsonObject,
       } });
       return result;
-    }), true)),
-    reviewPublicKnowledgeBatch: itemIds => checkPublicKnowledge(itemIds, false),
-    exposePublicKnowledge: itemIds => checkPublicKnowledge(itemIds, true),
+    }), { retryConflicts: true })),
+    reviewPublicKnowledgeBatch: async itemIds => (await checkPublicKnowledge(itemIds, false, () => ({ accepted: true }))).eligible,
+    exposePublicKnowledge: async itemIds => (await checkPublicKnowledge(itemIds, true, () => ({ accepted: true }))).eligible,
+    preparePublicKnowledgeDispatch: (itemIds, prepare) => checkPublicKnowledge(itemIds, true, prepare),
     registerToolResult: (executionId) => serialize(async () => {
       let reference: string | undefined;
       state = await safe(() => prisma.$transaction(async tx => {

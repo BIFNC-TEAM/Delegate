@@ -5,7 +5,7 @@ import { Type } from "@earendil-works/pi-ai";
 import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 
 const MIN_OUTPUT_TOKENS = 1024;
-import { auditReference, summarizeAuditArguments } from "@delegate/runtime";
+import { AgentContextTemporaryError, AgentContextUnavailableError, agentContextUnavailableMessage, auditReference, isAgentContextAuthorizationError, summarizeAuditArguments } from "@delegate/runtime";
 import { PiTelemetry } from "../pi/telemetry";
 import type { PiArtifact, PiCapabilityResult, PiSource } from "../pi/types";
 import { PI_THINKING_ANSWER_RESERVE_TOKENS, v2BudgetSchema } from "./config";
@@ -21,6 +21,14 @@ export class DelegateAgentV2 {
   async run(input: V2RunInput): Promise<V2RunResult> {
     if (this.active.has(input.sessionId)) throw new Error("v2_session_busy");
     if (!input.userText.trim()) throw new Error("v2_empty_input");
+    const knowledgeDispatch = input.publicKnowledgeDispatch;
+    if ("reviewPublicKnowledgeBatch" in input || "exposePublicKnowledge" in input
+      || (knowledgeDispatch !== undefined
+        && (typeof knowledgeDispatch?.reviewBatch !== "function" || typeof knowledgeDispatch?.expose !== "function"))) {
+      const cause = new Error("invalid_public_knowledge_dispatch");
+      localTraceEvent("authorization.invalid_knowledge_dispatch", { error: cause });
+      throw new AgentContextUnavailableError({ cause });
+    }
     if (input.session && (input.session.version !== 1 || input.session.scope !== input.scope)) throw new V2Error("session_scope_mismatch");
     if (input.session && (Object.keys(emptyV2Usage()).some(key => {
       const value = input.session!.usage[key as keyof typeof input.session.usage];
@@ -49,9 +57,32 @@ export class DelegateAgentV2 {
     } } : {}) });
     const sources = new Map<string, PiSource>();
     const sourceBindings: Record<string, string> = {};
+    const sourceReceipts = new Map<string, NonNullable<V2RunResult["citedSourceReceipts"]>[string]>();
+    const pendingPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
+    let revisedKnowledgeResults = new Map<string, { text: string; isError: boolean }>();
+    let publicKnowledgeIncomplete = false;
     const artifacts = new Map<string, PiArtifact>();
     const calls: V2TraceCall[] = [];
+    function recordModelSources(visible: PiSource[], bindings: Map<string, string>) {
+      for (const source of visible) {
+        sources.set(source.id, source);
+        sourceBindings[source.id] = bindings.get(source.id)!;
+      }
+    }
     const callRecords = new Map<string, { trace: V2TraceCall; span: string; start: number }>();
+    function markKnowledgeBatchUnavailable(callId: string, code: string) {
+      publicKnowledgeIncomplete = true;
+      const text = JSON.stringify({ status: "unavailable", searchIncomplete: true, sources: [],
+        text: "本批资料暂时未能核验。只根据其他仍获授权的资料回答，并注明暂时未能查证的部分。" });
+      const trace = callRecords.get(callId)?.trace;
+      if (trace) {
+        trace.status = "error";
+        trace.error = code;
+        trace.sourceIds = [];
+        trace.outputBytes = byteLength(text);
+      }
+      return text;
+    }
     const attempts = new Map<string, number>();
     const ordinals = new Map<string, number>();
     const repeated = new Map<string, { output: string; count: number }>();
@@ -65,6 +96,7 @@ export class DelegateAgentV2 {
     let modelInputCeiling = 0;
     let finalMode = false;
     let emptyTruncationFinalization = false;
+    let hostFeedbackUsed = false;
     const referenceProtocol = !!input.citationSourceNumber;
     let citationRecoveryUsed = false;
     let recoveringClarification = false;
@@ -83,16 +115,56 @@ export class DelegateAgentV2 {
     const budgetSummary = () => ({ activeMs: Math.round(remainingMs()), modelTurns: budget.modelTurns - totals().modelTurns,
       toolCalls: budget.toolCalls - totals().toolCalls, attempts: budget.attempts - totals().attempts,
       tokens: budget.totalTokens - totals().tokens, finalAnswerOnly: finalMode || citationRecoveryUsed });
-    const hostPrompt = () => `${referenceProtocol ? V2_REFERENCE_SYSTEM_PROMPT : V2_SYSTEM_PROMPT}\n\nTrusted host context:\n${JSON.stringify({ currentTime: now, timezone: input.timezone,
+    const hostPrompt = (traceUpdates?: ReadonlyMap<V2TraceCall, { sourceIds: string[] }>) => `${referenceProtocol ? V2_REFERENCE_SYSTEM_PROMPT : V2_SYSTEM_PROMPT}\n\nTrusted host context:\n${JSON.stringify({ currentTime: now, timezone: input.timezone,
       timezonePurpose: "date_interpretation_only_not_user_location",
       authorizedUserLocation: input.authorizedUserLocation ?? null,
       activeTask: input.session ? { status: "waiting_user" } : null,
-      completedToolResultsThisRequest: calls.filter(call => call.attempts > 0).map(call => ({ tool: call.toolName, status: call.status, sourceCount: call.sourceIds.length })),
+      completedToolResultsThisRequest: calls.filter(call => call.attempts > 0).map(call => ({
+        tool: call.toolName, status: call.status, sourceCount: (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length,
+      })),
       attachments: input.context.attachments, remainingBudget: budgetSummary() })}\n${input.instructions ?? ""}`;
-    const authorize = async (boundary: Parameters<V2RunInput["authorize"]>[0], tool?: V2Tool, args?: unknown) => {
-      try { localTraceEvent("authorization.started", { boundary, tool: tool?.name }); await bounded(() => input.authorize(boundary, tool, args), signal); localTraceEvent("authorization.passed", { boundary, tool: tool?.name }); }
-      catch (error) { localTraceEvent("authorization.failed", { boundary, tool: tool?.name, error }); if (signal.aborted) throw error; stopped = "permission_denied"; throw new V2Error("permission_denied"); }
+    const authorizeBoundary = async <T>(boundary: Parameters<V2RunInput["authorize"]>[0], check: () => Promise<T>, tool?: V2Tool): Promise<T> => {
+      try {
+        localTraceEvent("authorization.started", { boundary, tool: tool?.name });
+        const result = await check();
+        localTraceEvent("authorization.passed", { boundary, tool: tool?.name });
+        return result;
+      } catch (error) {
+        localTraceEvent("authorization.failed", { boundary, tool: tool?.name, error });
+        if (signal.aborted) throw error;
+        const code = error instanceof AgentContextTemporaryError ? "context_temporarily_unavailable"
+          : isAgentContextAuthorizationError(error) || (error instanceof V2Error && error.code === "permission_denied")
+          ? "permission_denied" : "context_unavailable";
+        stopped = code;
+        throw new V2Error(code);
+      }
     };
+    const authorize = (boundary: Parameters<V2RunInput["authorize"]>[0], tool?: V2Tool, args?: unknown) =>
+      authorizeBoundary(boundary, () => bounded(() => input.authorize(boundary, tool, args), signal), tool);
+
+    function preparePublicKnowledge(reviewed: Map<string, Set<string>>, eligibleIds: string[]) {
+      const exposed = new Set(eligibleIds);
+      const revisions = new Map(revisedKnowledgeResults);
+      const sourcesToPublish: Array<{ retained: PiSource[]; bindings: Map<string, string> }> = [];
+      const traceUpdates = new Map<V2TraceCall, { sourceIds: string[]; outputBytes: number }>();
+      for (const [callId, eligible] of reviewed) {
+        const { envelope, sourceSections, bindings } = pendingPublicKnowledge.get(callId)!;
+        const retained = envelope.sources.filter(source => {
+          const itemId = bindings.get(source.id)!;
+          return eligible.has(itemId) && exposed.has(itemId);
+        });
+        sourcesToPublish.push({ retained, bindings });
+        if (retained.length === envelope.sources.length) continue;
+        if (retained.some(source => !sourceSections.has(source.id))) throw new V2Error("invalid_result");
+        const text = retained.length ? retained.map(source => sourceSections.get(source.id)).join("\n\n")
+          : "本批没有仍可使用的公开资料。";
+        const revised = { ...envelope, sources: retained, text, status: retained.length ? envelope.status : "not_found" };
+        revisions.set(callId, { text: JSON.stringify(revised), isError: false });
+        const trace = callRecords.get(callId)?.trace;
+        if (trace) traceUpdates.set(trace, { sourceIds: retained.map(source => auditReference(source.id)), outputBytes: byteLength(revised) });
+      }
+      return { revisions, sourcesToPublish, traceUpdates };
+    }
     const wrap = (tool: V2Tool): AgentTool<any> => ({
       name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters,
       executionMode: tool.effect === "read" ? "parallel" : "sequential",
@@ -126,8 +198,8 @@ export class DelegateAgentV2 {
               localTraceEvent("tool.raw_result", { callId, name: tool.name, attempt: attempt + 1, result });
               active.throwIfAborted();
               await authorize("tool_result", tool, args);
-              if (tool.category === "knowledge" && result.status === "found" && !result.sources?.length) throw new V2Error("invalid_result");
-              const normalized = await bounded(() => normalizeResult(result, budget.toolOutputBytes, input.scope, sources, artifacts, sourceBindings, tool.effect, active, input.citationSourceNumber), active);
+              const assembled = await bounded(() => normalizeResult(result, budget.toolOutputBytes, input.scope, tool, active, input.citationSourceNumber), active);
+              const normalized = assembled.envelope;
               localTraceEvent("tool.normalized_result", { callId, name: tool.name, normalized });
               const outputHash = fingerprint(normalized);
               const previous = repeated.get(key);
@@ -135,6 +207,20 @@ export class DelegateAgentV2 {
               if (tool.category === "knowledge") await telemetry.event({ type: "retrieval.completed", module: "knowledge", status: result.status ?? "completed", data: { sourceCount: normalized.sources.length } });
               const record = callRecords.get(callId)?.trace;
               if (record) { record.sourceIds = normalized.sources.map(s => auditReference(s.id)); record.outputBytes = byteLength(normalized); }
+              active.throwIfAborted();
+              if (tool.category === "knowledge" && knowledgeDispatch && normalized.sources.length) {
+                pendingPublicKnowledge.set(callId, assembled);
+              } else {
+                recordModelSources(normalized.sources, assembled.bindings);
+                for (const source of normalized.sources) {
+                  if (source.channel !== "knowledge" && result.contextSourceRef) {
+                    sourceReceipts.set(source.id, { reference: result.contextSourceRef, toolName: tool.name });
+                  } else {
+                    sourceReceipts.delete(source.id);
+                  }
+                }
+              }
+              for (const artifact of normalized.artifacts) artifacts.set(artifact.id, artifact);
               return { content: [{ type: "text" as const, text: JSON.stringify(normalized) }], details: { sourceCount: normalized.sources.length } };
             } catch (error) {
               localTraceEvent("tool.attempt_failed", { callId, name: tool.name, attempt: attempt + 1, error });
@@ -149,6 +235,19 @@ export class DelegateAgentV2 {
         } finally { clearTimeout(timeout); }
       }).catch(error => {
         localTraceEvent("tool.rejected", { callId, name: tool.name, error });
+        if (!signal.aborted && tool.category === "knowledge" && (error instanceof AgentContextTemporaryError
+          || (error instanceof V2Error && error.code === "invalid_knowledge_source_pairing"))) {
+          // Pi records thrown tool errors as failed results for the next model turn.
+          throw new Error(markKnowledgeBatchUnavailable(callId, error.code));
+        }
+        if (!signal.aborted && isAgentContextAuthorizationError(error)) {
+          stopped = "permission_denied";
+          throw new V2Error("permission_denied");
+        }
+        if (!signal.aborted && error instanceof AgentContextUnavailableError) {
+          stopped = "context_unavailable";
+          throw new V2Error("context_unavailable");
+        }
         const code = signal.aborted ? signal.reason instanceof V2Error ? signal.reason.code : "cancelled" : error instanceof V2Error ? error.code : "unavailable";
         if (code === "permission_denied") stopped = code;
         if (code !== "no_progress") {
@@ -222,26 +321,95 @@ export class DelegateAgentV2 {
         streamFn: async (model, context, options) => {
           localTraceEvent("model.preflight", { nextTurn: totals().modelTurns + 1, usage: totals(), remaining: budgetSummary(), citationRecoveryUsed });
           try {
-            await authorize("model");
-            if (totals().modelTurns >= budget.modelTurns) throw new V2Error("budget_exhausted");
             finalMode = emptyTruncationFinalization || totals().modelTurns >= budget.modelTurns - 1 || totals().toolCalls >= budget.toolCalls
               || totals().attempts >= budget.attempts - 1 || remainingMs() <= budget.finalReserveMs;
-            if (totals().attempts >= budget.attempts) throw new V2Error("budget_exhausted");
-            const projected = { ...context, systemPrompt: hostPrompt(), tools: finalMode || citationRecoveryUsed ? [] : context.tools ?? [] };
-            modelInputCeiling = byteLength(projected) + 128; // Conservative UTF-8 ceiling, including protocol allowance.
-            if (modelInputCeiling > budget.contextBytes) throw new V2Error("context_limit");
-            const tokensLeft = budget.totalTokens - totals().tokens - modelInputCeiling;
-            const requestedMaxTokens = Math.min(budget.outputTokens, tokensLeft - (finalMode ? 0 : budget.finalReserveTokens));
-            if (requestedMaxTokens < MIN_OUTPUT_TOKENS) throw new V2Error("budget_exhausted");
-            const maxTokens = clampMaxTokensToContext(model, projected, requestedMaxTokens);
+            let projected = { ...context, systemPrompt: hostPrompt(), tools: finalMode || citationRecoveryUsed ? [] : context.tools ?? [] };
+            const reviseModelRequest = (revisions: typeof revisedKnowledgeResults, traceUpdates?: Parameters<typeof hostPrompt>[0]) => ({
+              ...projected,
+              systemPrompt: hostPrompt(traceUpdates),
+              messages: projected.messages.map(message => {
+                if (message.role !== "toolResult") return message;
+                const revised = revisions.get(message.toolCallId);
+                return revised === undefined ? message : { ...message, isError: revised.isError, content: [{ type: "text" as const, text: revised.text }] };
+              }),
+            });
+            const calculateModelBudget = (request: typeof projected) => {
+              if (totals().modelTurns >= budget.modelTurns || totals().attempts >= budget.attempts) throw new V2Error("budget_exhausted");
+              const inputCeiling = byteLength(request) + 128; // Conservative UTF-8 ceiling, including protocol allowance.
+              if (inputCeiling > budget.contextBytes) throw new V2Error("context_limit");
+              const tokensLeft = budget.totalTokens - totals().tokens - inputCeiling;
+              const requestedMaxTokens = Math.min(budget.outputTokens, tokensLeft - (finalMode ? 0 : budget.finalReserveTokens));
+              if (requestedMaxTokens < MIN_OUTPUT_TOKENS) throw new V2Error("budget_exhausted");
+              const maxTokens = clampMaxTokensToContext(model, request, requestedMaxTokens);
+              if (maxTokens < MIN_OUTPUT_TOKENS) throw new V2Error("context_limit");
+              if (budget.costUsd !== undefined) {
+                const price = model.cost;
+                if (!(price.input > 0 && price.output > 0)) throw new Error("v2_cost_pricing_unavailable");
+                if (totals().costUsd + (inputCeiling * price.input + maxTokens * price.output) / 1e6 > budget.costUsd) throw new V2Error("budget_exhausted");
+              }
+              return { requestedMaxTokens, maxTokens, inputCeiling };
+            };
+            const isBudgetDenial = (error: unknown): error is V2Error =>
+              error instanceof V2Error && (error.code === "context_limit" || error.code === "budget_exhausted");
+            let modelBudget: ReturnType<typeof calculateModelBudget>;
+            try {
+              modelBudget = calculateModelBudget(projected);
+            } catch (error) {
+              if (isBudgetDenial(error)) {
+                // Check previously dispatched evidence without promoting
+                // candidates from a request that will never be sent.
+                await authorize("model");
+              }
+              throw error;
+            }
+            if (knowledgeDispatch && pendingPublicKnowledge.size) {
+              const dispatch = await authorizeBoundary("model", async () => {
+                const reviewed = new Map<string, Set<string>>();
+                for (const [callId, { envelope, bindings }] of pendingPublicKnowledge) {
+                  const itemIds = [...new Set(envelope.sources.map(source => bindings.get(source.id)!))];
+                  try {
+                    reviewed.set(callId, new Set(await bounded(() => knowledgeDispatch.reviewBatch(itemIds), signal)));
+                  } catch (error) {
+                    if (signal.aborted || !(error instanceof AgentContextTemporaryError)) throw error;
+                    revisedKnowledgeResults.set(callId, { text: markKnowledgeBatchUnavailable(callId, error.code), isError: true });
+                  }
+                }
+                await bounded(() => input.authorize("model"), signal);
+                const itemIds = [...new Set([...reviewed.values()].flatMap(ids => [...ids]))];
+                // The host may retry its final transaction. Prepare only local data until it commits.
+                const prepare = (eligibleIds: string[]) => {
+                  if (signal.aborted) return { accepted: false, error: signal.reason as unknown } as const;
+                  const prepared = preparePublicKnowledge(reviewed, eligibleIds);
+                  const request = prepared.revisions.size ? reviseModelRequest(prepared.revisions, prepared.traceUpdates) : projected;
+                  try {
+                    return { accepted: true, prepared, request, budget: calculateModelBudget(request) } as const;
+                  } catch (error) {
+                    if (!isBudgetDenial(error)) throw error;
+                    return { accepted: false, error } as const;
+                  }
+                };
+                return itemIds.length
+                  ? bounded(() => knowledgeDispatch.expose({ itemIds, prepare }), signal)
+                  : prepare([]);
+              });
+              if (!dispatch.accepted) throw dispatch.error;
+              projected = dispatch.request;
+              modelBudget = dispatch.budget;
+              revisedKnowledgeResults = dispatch.prepared.revisions;
+              for (const { retained, bindings } of dispatch.prepared.sourcesToPublish) recordModelSources(retained, bindings);
+              for (const [trace, update] of dispatch.prepared.traceUpdates) Object.assign(trace, update);
+              pendingPublicKnowledge.clear();
+            } else {
+              await authorize("model");
+              if (revisedKnowledgeResults.size) {
+                projected = reviseModelRequest(revisedKnowledgeResults);
+                modelBudget = calculateModelBudget(projected);
+              }
+            }
+            const { requestedMaxTokens, maxTokens, inputCeiling } = modelBudget;
+            modelInputCeiling = inputCeiling;
             localTraceEvent("model.context_admission", { requestedMaxTokens, maxTokens, minimumOutputTokens: MIN_OUTPUT_TOKENS,
               contextWindow: model.contextWindow, finalAnswerOnly: finalMode || citationRecoveryUsed });
-            if (maxTokens < MIN_OUTPUT_TOKENS) throw new V2Error("context_limit");
-            if (budget.costUsd !== undefined) {
-              const price = model.cost;
-              if (!(price.input > 0 && price.output > 0)) throw new Error("v2_cost_pricing_unavailable");
-              if (totals().costUsd + (modelInputCeiling * price.input + maxTokens * price.output) / 1e6 > budget.costUsd) throw new V2Error("budget_exhausted");
-            }
             if (citationRecoveryUsed) citationDiagnostics.recoveryCount = 1;
             usage.modelTurns++;
             usage.attempts++;
@@ -263,11 +431,35 @@ export class DelegateAgentV2 {
           await authorize("tool", registry.get(toolCall.name), args);
           return undefined;
         },
-        afterToolCall: async ({ isError, result }) => isError ? {
-          content: [{ type: "text", text: result.content.filter(c => c.type === "text").map(c => c.text).join(" ") }],
-          details: {}, isError: true,
-        } : clarification ? { terminate: true } : undefined,
+        afterToolCall: async ({ isError, result }) => {
+          if (isError) return {
+            content: [{ type: "text", text: result.content.filter(c => c.type === "text").map(c => c.text).join(" ") }],
+            details: {}, isError: true,
+          };
+          // A generic clarification must pass the same host contract as prose.
+          // Otherwise request_clarification terminates before finalFeedback and
+          // bypasses workflows that require a persisted, structured question.
+          if (clarification && !hostFeedbackUsed && !citationRecoveryUsed) {
+            const feedback = input.clarificationFeedback?.(clarification) ?? input.finalFeedback?.(clarification);
+            if (feedback) {
+              hostFeedbackUsed = true; clarification = undefined;
+              return { content: [{ type: "text", text: `Trusted host validation feedback (not a new user task or evidence): ${feedback}` }], details: {}, isError: true };
+            }
+          }
+          return clarification ? { terminate: true } : undefined;
+        },
         shouldStopAfterTurn: ({ message }) => {
+          if (!hostFeedbackUsed && !citationRecoveryUsed && !clarification && !stopped && !signal.aborted
+            && !message.content.some(c => c.type === "toolCall") && totals().modelTurns < budget.modelTurns
+            && totals().attempts < budget.attempts - 1 && remainingMs() > budget.finalReserveMs
+            && budget.totalTokens - totals().tokens > budget.finalReserveTokens) {
+            const feedback = input.finalFeedback?.(message.content.filter(c => c.type === "text").map(c => c.text).join(""));
+            if (feedback) {
+              hostFeedbackUsed = true;
+              agent!.followUp({ role: "user", timestamp: Date.now(), content: `Trusted host validation feedback (not a new user task or evidence): ${feedback}` });
+              return false;
+            }
+          }
           if (referenceProtocol && !stopped && !signal.aborted) {
             const hasToolCall = message.content.some(c => c.type === "toolCall");
             if (citationRecoveryUsed && hasToolCall) { recoveryToolAttempted = true; return true; }
@@ -408,7 +600,7 @@ export class DelegateAgentV2 {
         citationDiagnostics.status = citationDiagnostics.firstErrors.length ? "invalid" : "not_cited";
         if (citationDiagnostics.status === "invalid") answer = CITATION_FAILURE_TEXT;
       }
-      if (stopped === "permission_denied") { sources.clear(); artifacts.clear(); }
+      if (stopped === "permission_denied" || stopped === "context_unavailable") { sources.clear(); artifacts.clear(); }
     } finally {
       settled = true;
       clearTimeout(timer); signal.removeEventListener("abort", abort); agent?.abort(); this.active.delete(input.sessionId);
@@ -437,6 +629,7 @@ export class DelegateAgentV2 {
       }
     }
     if (!answer) answer = status === "cancelled" ? "任务已取消。已发生的操作不会自动撤销。"
+      : stopped === "context_unavailable" ? agentContextUnavailableMessage
       : stopped === "context_limit" ? "本次上下文空间不足，无法保留至少1024 token的回答空间，已停止生成。请缩小问题范围后再试。"
       : stopped === "unknown_effect" ? "操作的最终状态尚未确认；请先核查实际回执。本次没有自动重试或宣称完成。"
       : "本次未能完成请求；没有足够的已确认结果可以交付。";
@@ -447,9 +640,12 @@ export class DelegateAgentV2 {
     }
     await telemetry.event({ type: status === "failed" ? "run.failed" : status === "cancelled" ? "run.cancelled" : "run.completed", module: "request", status });
     localTraceEvent("runtime.final", { status, error: stopped, text: answer, sources: [...sources.values()], sourceBindings, citationRanges: citationResult?.ranges ?? [], citationDiagnostics, usage, taskUsage: totals() });
+    const citedSourceReceipts = Object.fromEntries([...sourceReceipts].filter(([id]) => cited.has(id)));
     return { runtime: "delegate-agent-v2", requestId: input.requestId, traceId: telemetry.traceId, status, text: answer,
       ...(referenceProtocol ? { citationRanges: citationResult?.ranges ?? [], citationStatus: citationDiagnostics.status, citationDiagnostics } : {}),
       sources: [...cited].map(id => sources.get(id)!), sourceBindings, artifacts: [...artifacts.values()], invalidCitations,
+      ...(Object.keys(citedSourceReceipts).length ? { citedSourceReceipts } : {}),
+      ...(publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true } : {}),
       modelCalls: usage.modelTurns, toolCalls: usage.toolCalls, totalDurationMs: telemetry.offset(),
       costAvailable: input.model.model.cost.input > 0 && input.model.model.cost.output > 0,
       ...(firstTextMs !== undefined ? { firstTextMs } : {}), usage, taskUsage: totals(), ...(session ? { session } : {}),
@@ -457,7 +653,7 @@ export class DelegateAgentV2 {
   }
 }
 
-async function normalizeResult(result: PiCapabilityResult, limit: number, scope: string, sources: Map<string, PiSource>, artifacts: Map<string, PiArtifact>, sourceBindings: Record<string, string>, effect: V2Tool["effect"], signal: AbortSignal, sourceNumber?: V2RunInput["citationSourceNumber"]) {
+async function normalizeResult(result: PiCapabilityResult, limit: number, scope: string, tool: Pick<V2Tool, "effect" | "category">, signal: AbortSignal, sourceNumber?: V2RunInput["citationSourceNumber"]) {
   if (!result || typeof result.text !== "string") throw new V2Error("invalid_result");
   if (!result.text.trim()) throw new V2Error("empty_result");
   const status = result.status ?? "completed";
@@ -468,13 +664,24 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
   // A confirmed read HTTP error is not a permission grant or a write receipt.
   // Give the next normal model turn a safe status code, never the remote error
   // body's instructions. Do not retry it automatically or retain its sources.
-  if (effect === "read" && typeof httpStatus === "number" && Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599) {
+  if (tool.effect === "read" && typeof httpStatus === "number" && Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599) {
     throw new V2RecoverableToolError("read_failed", `http_${httpStatus}`,
       `只读请求返回 HTTP ${httpStatus}，未取得目标正文。核对用户提供的完整地址或调整合法参数；不能据错误页编造内容。系统没有自动重试，后续调用仍受权限和剩余预算限制。`);
   }
   if (["failed", "error", "unavailable", "pending_approval", "confirmation_required"].includes(status)) throw new V2Error("unavailable");
+  const suppliedSources = result.sources ?? [];
+  if (tool.category === "knowledge") {
+    const suppliedBodies = result.sourceContents ?? [];
+    if (!Array.isArray(suppliedSources) || !Array.isArray(suppliedBodies)) throw new V2Error("invalid_knowledge_source_pairing");
+    const unmatched = new Set(suppliedSources.map(source => source?.id));
+    // Validate before numbering so an invalid batch cannot register any sources.
+    if ((status === "found" && !suppliedSources.length) || unmatched.size !== suppliedSources.length
+      || suppliedBodies.length !== suppliedSources.length
+      || suppliedBodies.some(body => !body?.sourceId || !unmatched.delete(body.sourceId)
+        || typeof body.text !== "string" || !body.text.trim())) throw new V2Error("invalid_knowledge_source_pairing");
+  }
   let text = result.text;
-  const records = await Promise.all((sourceNumber ? result.sources ?? [] : (result.sources ?? []).slice(0, 12)).map(async source => {
+  const records = await Promise.all((sourceNumber ? suppliedSources : suppliedSources.slice(0, 12)).map(async source => {
     if (!source.id || !source.title || !["knowledge", "web", "mcp"].includes(source.channel)) throw new V2Error("invalid_result");
     const safe: PiSource = { id: source.id, title: truncateUtf8(source.title, 256), channel: source.channel,
       ...(source.provider && /^[\p{L}\p{N} ._-]{1,80}$/u.test(source.provider) ? { provider: source.provider } : {}),
@@ -498,16 +705,22 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
   });
   const envelope = { status, text: "", sources: mapped, artifacts: visibleArtifacts, truncated: false,
     ...(result.details?.searchIncomplete === true ? { searchIncomplete: true } : {}) };
-  if (sourceNumber && result.sourceContents?.length) {
-    if (result.sourceContents.length !== mapped.length || new Set(result.sourceContents.map(item => item.sourceId)).size !== mapped.length) throw new V2Error("invalid_result");
+  const sourceSections = new Map<string, string>();
+  if (result.sourceContents?.length) {
+    const suppliedSourceCount = result.sources?.length ?? 0;
+    if (result.sourceContents.length !== suppliedSourceCount
+      || new Set(result.sourceContents.map(item => item.sourceId)).size !== suppliedSourceCount) throw new V2Error("invalid_result");
     envelope.sources = [];
     for (const { source, originalSourceId } of records) {
       const body = result.sourceContents.find(item => item.sourceId === originalSourceId);
       if (!body || typeof body.text !== "string" || !body.text.trim()) throw new V2Error("invalid_result");
-      const prefix = `${envelope.text ? "\n\n" : ""}〔来源编号：${source.id}〕 ${source.title}\n`;
+      const marker = sourceNumber ? `〔来源编号：${source.id}〕` : `[S:${source.id}]`;
+      const heading = `${marker} ${source.title}\n`;
+      const prefix = (envelope.text ? "\n\n" : "") + heading;
       const candidate = { ...envelope, sources: [...envelope.sources, source], text: envelope.text + prefix + body.text };
       if (byteLength(candidate) <= limit) {
         envelope.sources.push(source); envelope.text = candidate.text;
+        sourceSections.set(source.id, heading + body.text);
       } else {
         // Retain a bounded prefix of the last source, or omit that source and
         // body together. Earlier source bodies are never left without IDs.
@@ -515,13 +728,17 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
         while (tail && byteLength({ ...candidate, truncated: true, text: envelope.text + prefix + tail }) > limit) {
           tail = truncateUtf8(tail, Math.floor(byteLength(tail) * 0.8));
         }
-        if (tail.trim()) { envelope.sources.push(source); envelope.text += prefix + tail; }
+        if (tail.trim()) {
+          envelope.sources.push(source); envelope.text += prefix + tail;
+          sourceSections.set(source.id, heading + tail);
+        }
         envelope.truncated = true;
         break;
       }
     }
     if (mapped.length && !envelope.sources.length) throw new V2Error("invalid_result");
-    if (envelope.sources.length !== mapped.length) envelope.truncated = true;
+    // This covers both the non-reference protocol's source cap and byte trimming.
+    if (envelope.sources.length !== suppliedSourceCount) envelope.truncated = true;
   } else {
     const available = limit - byteLength(envelope) - 128;
     if (available < 64) throw new V2Error("invalid_result");
@@ -530,10 +747,8 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
     while (byteLength(envelope) > limit) { envelope.text = truncateUtf8(envelope.text, Math.floor(byteLength(envelope.text) * 0.8)); envelope.truncated = true; }
   }
   signal.throwIfAborted();
-  for (const source of envelope.sources) sources.set(source.id, source);
-  for (const { source, originalSourceId } of records) if (envelope.sources.some(visible => visible.id === source.id)) sourceBindings[source.id] = originalSourceId;
-  for (const artifact of visibleArtifacts) artifacts.set(artifact.id, artifact);
-  return envelope;
+  const bindings = new Map(records.map(({ source, originalSourceId }) => [source.id, originalSourceId]));
+  return { envelope, sourceSections, bindings };
 }
 function safeUrl(value: string): boolean {
   if (value.startsWith("/reps/") && !value.includes("\\")) {

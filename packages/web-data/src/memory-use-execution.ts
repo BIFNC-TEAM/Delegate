@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 
 import {
   ConversationEpisodeStatus,
@@ -206,6 +207,12 @@ export type RecordMemoryUseSearchHitsResult = {
   anonymousRejectedCount: number;
 };
 
+export type PublicKnowledgeBatchInput = {
+  hits: PublicKnowledgeSearchHit[];
+  observedUnmappedCandidateCount?: number;
+  degradationReason?: MemoryUseDegradationReasonCode;
+};
+
 export type FinalizeMemoryUseGenerationInput = {
   useRunId: string;
   outputMessageId: string;
@@ -219,6 +226,21 @@ export type FinalizeMemoryUseGenerationResult = {
     memoryUseItemId: string;
     sourceKind: MemoryUseSourceKind;
   }>;
+  webPublicKnowledge?: WebPublicKnowledgeGrant;
+};
+
+export const webPublicKnowledgeDeliveryProofSchema = z.object({
+  version: z.literal(1), generationRunId: z.string(), conversationId: z.string(), outputMessageId: z.string(), bodyHash: z.string(),
+  grant: z.object({
+    useRunId: z.string(),
+    items: z.array(z.object({ id: z.string(), projectionId: z.string(), assetId: z.string(), contentHash: z.string() })).min(1),
+  }),
+});
+export type WebPublicKnowledgeGrant = z.infer<typeof webPublicKnowledgeDeliveryProofSchema>["grant"];
+
+type PublicKnowledgeCheckOptions = {
+  lockPublicKnowledge?: true;
+  authorizedWebKnowledge?: WebPublicKnowledgeGrant | undefined;
 };
 
 export type MarkMemoryUseItemsDisplayedInput = {
@@ -247,6 +269,7 @@ export async function startOrReuseMemoryUseRunInTransaction(
   const sourceChannel = normalizeSourceChannel(input.sourceChannel);
 
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${generationRunId}))`;
+  await tx.$executeRaw`SELECT "id" FROM "GenerationRun" WHERE "id" = ${generationRunId} FOR SHARE`;
   const generation = await tx.generationRun.findUnique({
     where: { id: generationRunId },
     select: {
@@ -376,6 +399,7 @@ export async function recordMemoryUseSearchHitsInTransaction(
   tx: MemoryUseTransaction,
   input: RecordMemoryUseSearchHitsInput,
   occurredAt = new Date(),
+  options: { checkCurrentPublicAssets?: boolean } = {},
 ): Promise<RecordMemoryUseSearchHitsResult> {
   const useRunId = requiredOpaqueId(input.useRunId, "useRunId");
   const hits = validateSearchHits(input.hits);
@@ -385,6 +409,7 @@ export async function recordMemoryUseSearchHitsInTransaction(
     0,
     maximumUnmappedCandidates,
   );
+  await lockGenerationBeforeLedgerWrite(tx, useRunId);
   const run = await lockAndLoadRun(tx, useRunId);
   assertRunOpen(run);
   await assertRunStillCurrent(tx, run);
@@ -458,7 +483,8 @@ export async function recordMemoryUseSearchHitsInTransaction(
   for (const hit of hits) {
     if (hit.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE) {
       const source = publicById.get(hit.publicKnowledgeProjectionId);
-      if (!source || !publicSourceMatchesRun(source, run)) {
+      if (!source || !publicSourceMatchesRun(source, run)
+        || (options.checkCurrentPublicAssets && !await isCurrentPublicAsset(tx, run, source))) {
         anonymousRejectedCount += 1;
         continue;
       }
@@ -578,6 +604,7 @@ export async function finalizeMemoryUseGenerationInTransaction(
   tx: MemoryUseTransaction,
   input: FinalizeMemoryUseGenerationInput,
   occurredAt = new Date(),
+  options: { lockPublicKnowledge?: true } = {},
 ): Promise<FinalizeMemoryUseGenerationResult> {
   const useRunId = requiredOpaqueId(input.useRunId, "useRunId");
   const outputMessageId = requiredOpaqueId(input.outputMessageId, "outputMessageId");
@@ -588,6 +615,7 @@ export async function finalizeMemoryUseGenerationInTransaction(
     throw invalidInput("Every cited item must also be injected.");
   }
 
+  await lockGenerationBeforeLedgerWrite(tx, useRunId);
   const run = await lockAndLoadRun(tx, useRunId);
   if (run.status === MemoryUseRunStatus.COMPLETED) {
     return replayCompletedFinalization(tx, run, {
@@ -651,6 +679,7 @@ export async function finalizeMemoryUseGenerationInTransaction(
       item,
       occurredAt,
       sharedSourceEvidence,
+      options,
     );
   }
 
@@ -698,12 +727,19 @@ export async function finalizeMemoryUseGenerationInTransaction(
   });
 
   const sourceById = new Map(items.map((item) => [item.id, item.sourceKind]));
+  const webItems = options.lockPublicKnowledge ? items.flatMap(item => {
+    const assetId = item.publicKnowledgeProjection?.knowledgeAssetId;
+    return item.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE && item.publicKnowledgeProjectionId && item.contentHash && assetId
+      ? [{ id: item.id, projectionId: item.publicKnowledgeProjectionId, assetId, contentHash: item.contentHash }]
+      : [];
+  }) : [];
   return {
     run: await loadRunSnapshot(tx, run.id),
     deliveryReadyCitations: citedItemIds.map((memoryUseItemId) => ({
       memoryUseItemId,
       sourceKind: sourceById.get(memoryUseItemId)!,
     })),
+    ...(webItems.length ? { webPublicKnowledge: { useRunId: run.id, items: webItems } } : {}),
   };
 }
 
@@ -721,6 +757,7 @@ export async function revalidateMemoryUseDeliverySourcesInTransaction(
     outputMessageId: string;
   },
   occurredAt = new Date(),
+  authorizedWebKnowledge?: WebPublicKnowledgeGrant,
 ): Promise<MemoryUseDeliveryRevalidationResult> {
   const run = await tx.memoryUseRun.findUnique({
     where: {
@@ -792,6 +829,7 @@ export async function revalidateMemoryUseDeliverySourcesInTransaction(
         item,
         occurredAt,
         sharedSourceEvidence,
+        { authorizedWebKnowledge },
       );
     }
   } catch (error) {
@@ -812,7 +850,8 @@ export async function revalidateMemoryUseDeliverySourcesInTransaction(
 export async function revalidateMemoryUseContextSourcesInTransaction(
   tx: MemoryUseTransaction,
   input: { generationRunId: string; conversationId: string; useRunId: string; itemIds: string[] },
-): Promise<void> {
+  options: PublicKnowledgeCheckOptions & { skipWithdrawnPublicKnowledge?: true } = {},
+): Promise<string[]> {
   const run = await tx.memoryUseRun.findUnique({ where: { id: input.useRunId }, select: memoryUseRunSnapshotSelect });
   if (!run || run.generationRunId !== input.generationRunId || run.conversationId !== input.conversationId
     || run.status === "FAILED" || run.status === "CANCELED") throw rejectedSource();
@@ -822,9 +861,18 @@ export async function revalidateMemoryUseContextSourcesInTransaction(
   const ids = uniqueOpaqueIds(input.itemIds, "itemIds");
   const items = await loadItemsForFinalization(tx, run.id, ids);
   if (items.length !== ids.length || items.some(item => !item.safetyPassedAt || item.rejectionReasonCode)) throw rejectedSource();
+  const authorized: string[] = [];
   for (const item of items) {
-    await assertItemStillInjectable(tx, run, item, new Date(), evidence);
+    try {
+      await assertItemStillInjectable(tx, run, item, new Date(), evidence, options);
+      authorized.push(item.id);
+    } catch (error) {
+      if (options.skipWithdrawnPublicKnowledge && item.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE
+        && error instanceof MemoryUseExecutionError && error.code === "memory_use_source_rejected") continue;
+      throw error;
+    }
   }
+  return authorized;
 }
 
 export async function markMemoryUseItemsDisplayed(
@@ -950,6 +998,7 @@ export async function markMemoryUseRunDegradedInTransaction(
     reasonCodeInput,
     degradationReasonCodeSet,
   );
+  await lockGenerationBeforeLedgerWrite(tx, useRunId);
   const run = await lockAndLoadRun(tx, useRunId);
   assertRunOpen(run);
   if (run.reasonCode === reasonCode) return toRunSnapshot(run);
@@ -1048,6 +1097,7 @@ async function transitionMemoryUseRunInTransaction(
 ): Promise<MemoryUseRunSnapshot> {
   const useRunId = requiredOpaqueId(useRunIdInput, "useRunId");
   const reasonCode = validateReasonCode(reasonCodeInput, allowedReasonCodes);
+  await lockGenerationBeforeLedgerWrite(tx, useRunId);
   const run = await lockAndLoadRun(tx, useRunId);
   if (run.status === targetStatus && run.reasonCode === reasonCode) {
     return toRunSnapshot(run);
@@ -1091,6 +1141,20 @@ const memoryUseRunSnapshotSelect = {
 } as const;
 
 type RunSnapshotRecord = MemoryUseRunSnapshot;
+
+// Ledger triggers check the generation using FOR SHARE. Take that lock before
+// the ledger or channel lock to match generation completion and authorization.
+async function lockGenerationBeforeLedgerWrite(tx: MemoryUseTransaction, useRunId: string) {
+  await tx.$executeRaw`
+    SELECT generation."id"
+      FROM "GenerationRun" AS generation
+      JOIN "MemoryUseRun" AS ledger
+        ON ledger."generationRunId" = generation."id"
+       AND ledger."conversationId" = generation."conversationId"
+     WHERE ledger."id" = ${useRunId}
+       FOR SHARE OF generation
+  `;
+}
 
 async function lockAndLoadRun(tx: MemoryUseTransaction, useRunId: string) {
   await tx.$executeRaw`SELECT "id" FROM "MemoryUseRun" WHERE "id" = ${useRunId} FOR UPDATE`;
@@ -1655,12 +1719,53 @@ async function loadItemsForFinalization(
 
 type FinalizationItem = Awaited<ReturnType<typeof loadItemsForFinalization>>[number];
 
+async function isCurrentPublicAsset(
+  tx: MemoryUseTransaction,
+  run: RunSnapshotRecord,
+  source: PublicProjectionSource,
+  options: { lockForAdmission?: true; permitWithdrawal?: true } = {},
+) {
+  if (source.sourceKind !== "KNOWLEDGE_ASSET") return true;
+  const assetId = source.knowledgeAssetId;
+  if (!assetId) return false;
+  if (options.lockForAdmission) {
+    // Lock the rows that established permission. A concurrent change newer
+    // than the enclosing Serializable snapshot aborts that snapshot. NOWAIT
+    // avoids reversing lock order against either owner modification path.
+    const rows = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT asset."id"
+      FROM "KnowledgeAsset" asset
+      JOIN "KnowledgeAssetRepresentative" binding ON binding."assetId" = asset."id"
+      JOIN "Representative" rep ON rep."id" = binding."representativeId"
+      WHERE asset."id" = ${assetId} AND rep."id" = ${run.representativeId}
+        AND asset."ownerId" = rep."ownerId" AND asset."archivedAt" IS NULL AND asset."status" <> 'ARCHIVED'
+        AND binding."enabled" AND binding."reviewStatus" = 'APPROVED'
+      FOR SHARE OF asset, binding NOWAIT
+    `;
+    return rows.length === 1;
+  }
+  const [asset, binding] = await Promise.all([
+    tx.knowledgeAsset.findUnique({ where: { id: assetId }, select: { ownerId: true, status: true, archivedAt: true } }),
+    tx.knowledgeAssetRepresentative.findUnique({
+      where: { assetId_representativeId: { assetId, representativeId: run.representativeId } },
+      select: { enabled: true, reviewStatus: true },
+    }),
+  ]);
+  if (asset && options.permitWithdrawal) {
+    const representative = await tx.representative.findUnique({ where: { id: run.representativeId }, select: { ownerId: true } });
+    return representative?.ownerId === asset.ownerId;
+  }
+  return Boolean(asset && asset.status !== "ARCHIVED" && !asset.archivedAt
+    && binding?.enabled && binding.reviewStatus === "APPROVED");
+}
+
 async function assertItemStillInjectable(
   tx: MemoryUseTransaction,
   run: RunSnapshotRecord,
   item: FinalizationItem,
   occurredAt: Date,
   sharedSourceEvidence: ExactMessageIdentityEvidence | null,
+  options: PublicKnowledgeCheckOptions = {},
 ) {
   if (item.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE) {
     if (!item.publicKnowledgeProjectionId) throw rejectedSource();
@@ -1674,12 +1779,15 @@ async function assertItemStillInjectable(
       || !publicSourceMatchesRun(source, run)
       || source.contentHash !== item.contentHash
     ) throw rejectedSource();
-    if (source.sourceKind === "KNOWLEDGE_ASSET") {
-      if (!source.knowledgeAssetId) throw rejectedSource();
-      const asset = await tx.knowledgeAsset.findUnique({ where: { id: source.knowledgeAssetId }, select: { status: true, archivedAt: true } });
-      const binding = await tx.knowledgeAssetRepresentative.findUnique({ where: { assetId_representativeId: { assetId: source.knowledgeAssetId, representativeId: run.representativeId } }, select: { enabled: true, reviewStatus: true } });
-      if (!asset || asset.status === "ARCHIVED" || asset.archivedAt || !binding?.enabled || binding.reviewStatus !== "APPROVED") throw rejectedSource();
-    }
+    const grant = options.authorizedWebKnowledge;
+    const permitsWithdrawal = grant?.useRunId === run.id && grant.items.some(verified =>
+      verified.id === item.id && verified.projectionId === source.id
+      && verified.assetId === source.knowledgeAssetId && verified.contentHash === source.contentHash,
+    );
+    if (!await isCurrentPublicAsset(tx, run, source, {
+      ...(options.lockPublicKnowledge ? { lockForAdmission: true } : {}),
+      ...(permitsWithdrawal ? { permitWithdrawal: true } : {}),
+    })) throw rejectedSource();
     return;
   }
   if (!item.projectionItemId || !item.memoryVersionId) throw rejectedSource();

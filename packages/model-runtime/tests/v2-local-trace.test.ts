@@ -18,7 +18,10 @@ function rows() { return readFileSync(join(directory, readdirSync(directory)[0]!
 it("records actual model contexts, concurrent calls, raw and normalized tool results, recovery and final output", async () => {
  const { faux, input } = setup();
  faux.setResponses([fauxAssistantMessage([fauxToolCall("lookup", { query: "A" }), fauxToolCall("lookup", { query: "B" })], { stopReason: "toolUse" }), fauxAssistantMessage('<reference source="9">WRONG</reference>'), fauxAssistantMessage('<reference source="1">FIXED</reference>')]);
- input.tools = [{ name: "lookup", label: "lookup", description: "read", category: "knowledge", effect: "read", parameters: Type.Object({ query: Type.String() }), execute: async (_id, args) => ({ text: "BODY_" + args.query, sources: [{ id: "source", title: "Title", channel: "knowledge" }] }) }];
+ input.tools = [{ name: "lookup", label: "lookup", description: "read", category: "knowledge", effect: "read", parameters: Type.Object({ query: Type.String() }), execute: async (_id, args) => {
+  const text = "BODY_" + args.query;
+  return { text, sources: [{ id: "source", title: "Title", channel: "knowledge" }], sourceContents: [{ sourceId: "source", text }] };
+ } }];
  const result = await withLocalTrace("worker", { runId: input.requestId }, () => new DelegateAgentV2().run(input));
  expect(result.citationStatus).toBe("valid");
  const records = rows(); const inputs = records.filter(row => row.event === "model.input");
@@ -30,10 +33,10 @@ it("records actual model contexts, concurrent calls, raw and normalized tool res
  expect(records.find(row => row.event === "runtime.final").data).toMatchObject({ text: "FIXED", citationDiagnostics: { recoveryCount: 1 } });
  expect(records.at(-1).event).toBe("lifecycle.completed");
 });
-it("retains the original authorization error and the runtime failure even when turned into permission_denied", async () => {
+it("retains the original authorization error in the trace and reports an unclassified fault as unavailable", async () => {
  const { input } = setup(); input.authorize = async () => { throw Object.assign(new Error("synthetic DB conflict"), { code: "P2034" }); };
  const result = await withLocalTrace("worker", {}, () => new DelegateAgentV2().run(input));
- expect(result.error).toBe("permission_denied");
+ expect(result.error).toBe("context_unavailable");
  expect(rows().find(row => row.event === "authorization.failed").data.error.code).toBe("P2034");
  expect(rows().some(row => row.event === "runtime.failed")).toBe(true);
 });

@@ -35,7 +35,7 @@ const unavailable = (): PublicCitationSources => ({ status: "unavailable", sourc
 export async function getPublicCitationSources(input: { representativeSlug: string; audienceIdentityId: string; audienceId: string; messageId: string; rangeId: string }): Promise<PublicCitationSources> {
   for (const value of Object.values(input)) if (typeof value !== "string" || !value.trim() || value.length > 191) throw new PublicCitationSourceError(400);
   return prisma.$transaction(async tx => {
-    const message = await tx.message.findFirst({ where: { id: input.messageId, senderType: "REPRESENTATIVE", redactedAt: null,
+    const message = await tx.message.findFirst({ where: { id: input.messageId, senderType: "REPRESENTATIVE", deliveryStatus: "SENT", redactedAt: null,
       OR: [{ retentionExpiresAt: null }, { retentionExpiresAt: { gt: new Date() } }],
       conversation: { representative: { slug: input.representativeSlug }, audienceIdentityId: input.audienceIdentityId, sourceChannel: "web", channelThreadId: buildWebConversationThreadId(input.audienceId) } },
       select: { id: true, text: true, episodeId: true, outputForGenerationRuns: { where: { status: "COMPLETED" }, take: 1, orderBy: { completedAt: "desc" }, select: { id: true } } } });

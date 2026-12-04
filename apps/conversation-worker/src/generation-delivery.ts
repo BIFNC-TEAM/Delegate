@@ -15,6 +15,7 @@ import {
   withGenerationMessageProviderDeliveryFence,
   type GenerationMessageDeliveryAdmission
 } from "@delegate/web-data";
+import { publicKnowledgeIncompleteMessage } from "@delegate/runtime";
 
 import type { ConversationWorkerConfig } from "./config";
 
@@ -50,6 +51,9 @@ export async function deliverGenerationOutput(input: {
         outputMessageId: input.outputMessageId,
         text: input.text,
       });
+      if (preparation.publicKnowledgeIncomplete && deliveryText !== privateChannelSourceVerificationUnavailableStatement) {
+        deliveryText = `${publicKnowledgeIncompleteMessage}\n\n${deliveryText}`;
+      }
     } catch {
       deliveryText = privateChannelSourceVerificationUnavailableStatement;
     }

@@ -48,6 +48,8 @@ import {
   markMemoryUseRunDegraded,
   recordMemoryUseSearchHits,
   startOrReuseMemoryUseRun,
+  type PublicKnowledgeBatchInput,
+  type RecordMemoryUseSearchHitsResult,
 } from "./memory-use-execution";
 import {
   assertLegacyOpenVikingMemoryUriForRepresentative,
@@ -1291,6 +1293,7 @@ export async function recallRepresentativeContext(params: {
   generationRunId: string;
   queryText: string;
   allowedSourceKinds?: readonly RepresentativeRecallSourceKind[];
+  admitPublicKnowledge?: (batch: PublicKnowledgeBatchInput) => Promise<RecordMemoryUseSearchHitsResult>;
 }): Promise<RepresentativeRecallContext> {
   const recallQuery = prepareRecallQuery(params.queryText);
   if (recallQuery.kind === "empty" || !isRecallSourceChannel(params.sourceChannel)) {
@@ -1298,6 +1301,10 @@ export async function recallRepresentativeContext(params: {
   }
   const allowedSourceKinds = normalizeRecallSourceKinds(params.allowedSourceKinds);
   if (!allowedSourceKinds.size) return { items: [], citations: [] };
+  const admit = params.admitPublicKnowledge;
+  if (admit && (allowedSourceKinds.size !== 1 || !allowedSourceKinds.has("PUBLIC_KNOWLEDGE"))) {
+    throw new Error("Atomic knowledge admission requires the public knowledge lane");
+  }
 
   const conversation = await prisma.conversation.findFirst({
     where: {
@@ -1414,27 +1421,34 @@ export async function recallRepresentativeContext(params: {
     return { items: [], citations: [] };
   }
 
-  let memoryUseRunId: string;
-  try {
-    const started = await startOrReuseMemoryUseRun({
-      generationRunId: params.generationRunId,
-      sourceChannel: params.sourceChannel,
-    });
-    if (
-      started.run.representativeId !== representative.id
-      || started.run.conversationId !== conversation.id
-      || started.run.contactId !== params.contactId
-      || started.run.representativeVersionId !== pinnedVersion.id
-    ) {
-      await failMemoryUseRun(started.run.id, "memory_ledger_failed")
-        .catch(() => undefined);
+  let memoryUseRunId: string | undefined;
+  if (!admit) {
+    try {
+      const started = await startOrReuseMemoryUseRun({
+        generationRunId: params.generationRunId,
+        sourceChannel: params.sourceChannel,
+      });
+      if (
+        started.run.representativeId !== representative.id
+        || started.run.conversationId !== conversation.id
+        || started.run.contactId !== params.contactId
+        || started.run.representativeVersionId !== pinnedVersion.id
+      ) {
+        await failMemoryUseRun(started.run.id, "memory_ledger_failed")
+          .catch(() => undefined);
+        return { items: [], citations: [] };
+      }
+      memoryUseRunId = started.run.id;
+    } catch {
       return { items: [], citations: [] };
     }
-    memoryUseRunId = started.run.id;
-  } catch {
-    return { items: [], citations: [] };
   }
   if (recallQuery.kind === "blocked") {
+    if (admit) {
+      const committed = await admit({ hits: [], degradationReason: MEMORY_RECALL_QUERY_BLOCKED_REASON });
+      return { items: [], citations: [], memoryUseRunId: committed.run.id };
+    }
+    if (!memoryUseRunId) return { items: [], citations: [] };
     try {
       await markMemoryUseRunDegraded(
         memoryUseRunId,
@@ -1535,7 +1549,7 @@ export async function recallRepresentativeContext(params: {
     })));
   }
   if (!searchTargets.length) {
-    return { items: [], citations: [], memoryUseRunId };
+    return { items: [], citations: [], ...(memoryUseRunId ? { memoryUseRunId } : {}) };
   }
   const searchResults = await Promise.allSettled(
     searchTargets.map((target) => {
@@ -1558,7 +1572,7 @@ export async function recallRepresentativeContext(params: {
   const rejectedSearchCount = searchResults.filter(
     (result) => result.status === "rejected",
   ).length;
-  if (rejectedSearchCount > 0) {
+  if (rejectedSearchCount > 0 && memoryUseRunId) {
     try {
       await markMemoryUseRunDegraded(
         memoryUseRunId,
@@ -1599,6 +1613,54 @@ export async function recallRepresentativeContext(params: {
     0,
     auditedCandidates.length - boundedAuditedCandidates.length,
   );
+  if (admit) {
+    const current = await revalidateRepresentativeRecallAuthorization({
+      representativeSlug: params.representativeSlug,
+      conversationId: params.conversationId,
+      contactId: params.contactId,
+      activeEpisodeId: conversation.activeEpisodeId,
+      representativeVersionId: pinnedVersion.id,
+      sourceChannel: params.sourceChannel,
+      inputMessageId: inputMessageId ?? "web-request-bound-disclosure",
+      allowedSourceKinds,
+    });
+    if (!current) return { items: [], citations: [], searchIncomplete: true };
+    const selected = rankAuthorizedRecallCandidates(boundedAuditedCandidates.flatMap(candidate => {
+      const source = authorizeRecallUri(candidate.item.uri, current);
+      if (source?.sourceKind !== "PUBLIC_KNOWLEDGE"
+        || recallSourceCoordinateKey(source) !== recallSourceCoordinateKey(candidate.source)
+        || source.contentHash !== candidate.source.contentHash
+        || !authorizedRecallSourceHasSafeText(source)) return [];
+      return [{ item: candidate.item, source }];
+    }), publicSearchConfig);
+    const committed = await admit({
+      hits: selected.map(({ item, source }, index) => ({
+        sourceKind: "PUBLIC_KNOWLEDGE",
+        publicKnowledgeProjectionId: source.publicKnowledgeProjectionId,
+        searchRank: index + 1,
+        ...(typeof item.score === "number" ? { searchScore: item.score } : {}),
+      })),
+      observedUnmappedCandidateCount,
+      ...(rejectedSearchCount ? {
+        degradationReason: rejectedSearchCount === searchResults.length
+          ? "memory_recall_provider_unavailable"
+          : "memory_recall_partial",
+      } : {}),
+    });
+    const committedIds = new Map(committed.eligibleItems.flatMap(item => item.sourceKind === "PUBLIC_KNOWLEDGE"
+      ? [[item.publicKnowledgeProjectionId, item.memoryUseItemId] as const]
+      : []));
+    return {
+      items: selected.flatMap(({ item, source }) => {
+        const itemId = committedIds.get(source.publicKnowledgeProjectionId);
+        return itemId ? [hydratePublicKnowledgeRecall(item, source, itemId).item] : [];
+      }),
+      citations: [],
+      memoryUseRunId: committed.run.id,
+      ...(rejectedSearchCount ? { searchIncomplete: true } : {}),
+    };
+  }
+  if (!memoryUseRunId) return { items: [], citations: [] };
   let eligibleMemoryUseItems: Awaited<ReturnType<typeof recordMemoryUseSearchHits>>;
   try {
     eligibleMemoryUseItems = await recordMemoryUseSearchHits({

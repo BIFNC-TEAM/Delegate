@@ -4,6 +4,7 @@ import Link from "next/link";
 import { WorkbenchIcon } from "./representative-workbench";
 import { RepresentativeAvatar } from "./representative-avatar-editor";
 import { RepresentativeBasicFields } from "./representative-basic-fields";
+import { RepresentativePricing } from "./representative-pricing";
 import { RepresentativeKnowledgeRules } from "./representative-knowledge-rules";
 import { defaultKnowledgeSettings, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import "./representative-basic-info.css";
@@ -470,7 +471,7 @@ export function DashboardRepresentativeSetup({
     );
   }
 
-  if ((activeSection === "basics" || activeSection === "knowledge") && draft.id.startsWith("onboarding-")) {
+  if ((activeSection === "basics" || activeSection === "knowledge" || activeSection === "pricing") && draft.id.startsWith("onboarding-")) {
     return (
       <section className="d-basic-setup">
         <header className="d-workflow-header">
@@ -480,7 +481,11 @@ export function DashboardRepresentativeSetup({
         </header>
         {error ? <p className="status-banner status-error" role="alert">{error}</p> : null}
         {message ? <p className="status-banner status-success" role="status">{message}</p> : null}
-        <form onSubmit={event => {
+        {activeSection === "pricing" ? <RepresentativePricing key={representativeSlug} slug={representativeSlug} locale={locale} onBack={() => setActiveSection("knowledge")} onSaved={settings => {
+          const sync = (value: RepresentativeSetupSnapshot | null) => value && ({...value, humanInLoop: settings.humanInLoop, handoffAccessMode: settings.handoffAccessMode, contract: {...value.contract, freeReplyLimit: settings.freeReplyLimit}});
+          setDraft(sync);
+          setSnapshot(sync);
+        }}/> : <form onSubmit={event => {
           event.preventDefault();
           if (basicSaving || avatarBusy) return;
           setBasicSaving(true);
@@ -522,7 +527,7 @@ export function DashboardRepresentativeSetup({
               }}>确认并继续</button>
             </div>
           </footer>
-        </form>
+        </form>}
       </section>
     );
   }

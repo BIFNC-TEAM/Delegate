@@ -58,6 +58,12 @@ import { acquireRepresentativeKnowledgePackLock } from "./knowledge-pack-lock";
 import { isWorkspaceSkillReleaseRuntimeTrusted } from "./workspace-skills";
 import { buildBuiltinWorkspaceSkillReleaseData } from "./builtin-skill-releases";
 
+const workbenchPackages = [
+  { code: "service-pack-cny-500", name: "基础服务包", amountMinor: 500, entitlementUnits: 500 },
+  { code: "service-pack-cny-2000", name: "进阶服务包", amountMinor: 1900, entitlementUnits: 2000 },
+  { code: "service-pack-cny-5000", name: "专业服务包", amountMinor: 4900, entitlementUnits: 5000 },
+];
+
 const defaultCnyServicePackages = [
   {
     code: "service-pack-cny-500",
@@ -672,7 +678,8 @@ export async function createRepresentative(
           // by setup, publication, or conversation runtime code.
           freeScope: [],
           paywalledIntents: [],
-          freeReplyLimit: template.contract.freeReplyLimit,
+          freeReplyLimit: onboarding ? 4 : template.contract.freeReplyLimit,
+          ...(onboarding ? { handoffAccessMode: "PACKAGE_REQUIRED" as const } : {}),
           handoffWindowHours: template.contract.handoffWindowHours,
           freeMonthlyCredit: 100,
           handoffPrompt: template.handoffPrompt,
@@ -703,10 +710,11 @@ export async function createRepresentative(
             },
           },
           billingProducts: {
-            create: defaultCnyServicePackages.map((servicePackage) => ({
+            create: (onboarding ? workbenchPackages : defaultCnyServicePackages).map((servicePackage, index) => ({
               code: servicePackage.code,
               name: servicePackage.name,
-              description: defaultCnyServicePackageDescription,
+              description: onboarding ? null : defaultCnyServicePackageDescription,
+              ...(onboarding ? { sortOrder: index + 1, isRecommended: index === 1 } : {}),
               status: BillingProductStatus.ACTIVE,
               priceVersions: {
                 create: {
@@ -715,6 +723,7 @@ export async function createRepresentative(
                   currency: "CNY",
                   amountMinor: servicePackage.amountMinor,
                   unitName: "credit",
+                  ...(onboarding && index === 2 ? { handoffAllowance: "LIMITED" as const, handoffUnits: 2, handoffServiceLevel: "PRIORITY" as const, handoffValidityDays: 30 } : {}),
                   entitlementUnits: servicePackage.entitlementUnits,
                   creatorRevenueShareBps: 2_000,
                   platformRevenueShareBps: 8_000,

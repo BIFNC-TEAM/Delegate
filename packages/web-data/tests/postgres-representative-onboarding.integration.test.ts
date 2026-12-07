@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { createRepresentative, getRepresentativeSetupSnapshot, listRepresentativeDirectoryItems, updateRepresentativeSetup } from "../src/representative-setup";
+import {getOwnerRepresentativeBillingCatalog, archiveOwnerBillingProduct, restoreOwnerBillingProduct, publishOwnerBillingPriceVersion} from "../src/owner-billing-products";
 import { prisma } from "../src/prisma";
 import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import { publishRepresentativeVersion } from "../src/conversation-platform";
@@ -23,6 +24,22 @@ if (enabled) {
     expect(a.ownerName).toBe(owner.displayName); expect(a.languages).toEqual(["zh", "en"]);
     expect(a.tagline).toBe(onboarding.services); expect(a.knowledgePack.identitySummary).toContain(owner.displayName);
     expect(a.publicMode).toBe(false);
+    const scope={ownerId:owner.id,representativeSlug:a.slug};
+    const metadata=()=>({...scope,requestId:randomUUID(),idempotencyKey:randomUUID()});
+    const catalog=await getOwnerRepresentativeBillingCatalog(scope);
+    expect(catalog.representative).toMatchObject({freeReplyLimit:4,handoffAccessMode:"PACKAGE_REQUIRED"});
+    expect(catalog.products.map(p=>[p.name,p.activePriceVersion?.amountMinor,p.activePriceVersion?.entitlementUnits])).toEqual([
+      ["基础服务包",500,500],["进阶服务包",1900,2000],["专业服务包",4900,5000]
+    ]);
+    const pro=catalog.products[2]!;
+    expect(pro.activePriceVersion).toMatchObject({handoffUnits:2,handoffValidityDays:30,handoffServiceLevel:"PRIORITY"});
+    const changed=await publishOwnerBillingPriceVersion({...metadata(),productId:pro.id,priceVersion:{expectedRevision:pro.revision,expectedActivePriceVersionId:pro.activePriceVersion!.id,price:{amountMinor:5100,entitlementUnits:5000,handoffAllowance:"NONE"}}});
+    const archived=await archiveOwnerBillingProduct({...metadata(),productId:pro.id,archive:{expectedRevision:changed.revision}});
+    const restore={...metadata(),productId:pro.id,restore:{expectedRevision:archived.revision}};
+    const active=await restoreOwnerBillingProduct(restore);
+    expect(active.activePriceVersion).toMatchObject({version:2,amountMinor:5100});
+    expect(active.priceVersions[1]).toMatchObject({amountMinor:4900,status:"RETIRED",handoffUnits:2});
+    expect((await restoreOwnerBillingProduct(restore)).revision).toBe(active.revision);
     const row = await prisma.representative.findUniqueOrThrow({ where: { id: a.id } });
     expect(row.lifecycleState).toBe("DRAFT"); expect(row.activeVersionId).toBeNull();
     expect(await prisma.representative.count({ where: { ownerId: owner.id } })).toBe(1);

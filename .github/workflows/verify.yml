@@ -47,6 +47,9 @@ jobs:
       - name: Generate and validate Prisma Client
         run: pnpm db:generate && pnpm db:validate
 
+      - name: Validate staging deployment configuration
+        run: node --test deploy/staging/tests/*.test.mjs
+
       - name: Validate self-hosted Logto configuration
         run: pnpm test:logto:config && pnpm logto:local:config > /dev/null
 

@@ -155,19 +155,28 @@ describe("local Compose source synchronization contract", () => {
     );
   });
 
-  it("forwards MinerU only to the Dashboard knowledge-processing boundary", () => {
-    const dashboard = baseServices.get("dashboard") ?? "";
+  it("scopes MinerU to Dashboard and Workflow Runner", () => {
     const sharedEnvironment = baseComposeSource.slice(
       baseComposeSource.indexOf("x-app-environment:"),
       baseComposeSource.indexOf("x-app-service:"),
     );
-
-    expect(dashboard).toContain(
+    const minerUEnvironment = baseComposeSource.slice(
+      baseComposeSource.indexOf("x-mineru-environment:"),
+      baseComposeSource.indexOf("x-app-environment:"),
+    );
+    expect(sharedEnvironment).not.toMatch(/MINERU_|\*mineru-environment/u);
+    expect(minerUEnvironment).toContain(
       "MINERU_API_BASE_URL: ${MINERU_DOCKER_API_BASE_URL:-${MINERU_API_BASE_URL:-}}",
     );
-    expect(dashboard).toContain("MINERU_API_TOKEN: ${MINERU_API_TOKEN:-}");
-    expect(dashboard).toContain("MINERU_PARSE_METHOD: ${MINERU_PARSE_METHOD:-auto}");
-    expect(sharedEnvironment).not.toContain("MINERU_API_TOKEN");
+    expect(minerUEnvironment).toContain("MINERU_API_TOKEN: ${MINERU_API_TOKEN:-}");
+    expect(minerUEnvironment).toContain("MINERU_PARSE_METHOD: ${MINERU_PARSE_METHOD:-auto}");
+    expect(baseServices.get("dashboard")).toContain("*mineru-environment");
+    expect(baseServices.get("workflow-runner")).toContain("*mineru-environment");
+    for (const [name, block] of baseServices) {
+      if (name !== "dashboard" && name !== "workflow-runner") {
+        expect(block, name).not.toMatch(/MINERU_|\*mineru-environment/u);
+      }
+    }
   });
 
   it("derives the Compute host workspace mount from the current repository", () => {

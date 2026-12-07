@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import {
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -162,12 +163,14 @@ test("staging emits MinerU settings only from the private-network staging endpoi
   assert.match(dashboardEnvBlock, /\.\.\.minerUEnv/u);
 });
 
-test("staging gives Dashboard and Workflow Runner the same MinerU settings", () => {
+test("staging scopes MinerU settings to Dashboard and Workflow Runner", () => {
+  const consumers = ["dashboard", "workflow"];
   const withoutEndpoint = prepareStagingEnv({
     MINERU_API_BASE_URL: "http://localhost:8000",
+    MINERU_STAGING_API_TOKEN: "private-network-token",
   });
-  for (const service of ["dashboard", "workflow"]) {
-    assert.equal(withoutEndpoint[service].MINERU_API_BASE_URL, undefined);
+  for (const [name, env] of Object.entries(withoutEndpoint)) {
+    assert.deepEqual(minerUSettings(env), {}, name);
   }
 
   const withEndpoint = prepareStagingEnv({
@@ -179,19 +182,31 @@ test("staging gives Dashboard and Workflow Runner the same MinerU settings", () 
     MINERU_LANGUAGE: "en",
     MINERU_BACKEND: "pipeline",
   });
+  const expected = {
+    MINERU_API_BASE_URL: "http://10.77.0.2:8000",
+    MINERU_API_TOKEN: "private-network-token",
+    MINERU_API_TIMEOUT_MS: "700000",
+    MINERU_API_POLL_INTERVAL_MS: "1500",
+    MINERU_PARSE_METHOD: "ocr",
+    MINERU_LANGUAGE: "en",
+    MINERU_BACKEND: "pipeline",
+  };
+  for (const service of consumers) {
+    assert.deepEqual(minerUSettings(withEndpoint[service]), expected, service);
+  }
+  for (const [name, env] of Object.entries(withEndpoint)) {
+    if (!consumers.includes(name)) assert.deepEqual(minerUSettings(env), {}, name);
+  }
+});
+
+test("staging omits the MinerU token when no staging token is configured", () => {
+  const generated = prepareStagingEnv({
+    MINERU_STAGING_API_BASE_URL: "http://10.77.0.2:8000",
+    MINERU_API_TOKEN: "local-only-token",
+  });
   for (const service of ["dashboard", "workflow"]) {
-    const minerUSettings = Object.fromEntries(
-      Object.entries(withEndpoint[service]).filter(([name]) => name.startsWith("MINERU_")),
-    );
-    assert.deepEqual(minerUSettings, {
-      MINERU_API_BASE_URL: "http://10.77.0.2:8000",
-      MINERU_API_TOKEN: "private-network-token",
-      MINERU_API_TIMEOUT_MS: "700000",
-      MINERU_API_POLL_INTERVAL_MS: "1500",
-      MINERU_PARSE_METHOD: "ocr",
-      MINERU_LANGUAGE: "en",
-      MINERU_BACKEND: "pipeline",
-    });
+    assert.equal(generated[service].MINERU_API_BASE_URL, "http://10.77.0.2:8000");
+    assert.equal(Object.hasOwn(generated[service], "MINERU_API_TOKEN"), false);
   }
 });
 
@@ -363,8 +378,10 @@ test("legacy planner removal drains only inert drafts before enforcing guards", 
   );
 });
 
-function prepareDashboardEnv(extra = {}) {
-  return prepareStagingEnv(extra).dashboard;
+function minerUSettings(env) {
+  return Object.fromEntries(
+    Object.entries(env).filter(([name]) => name.startsWith("MINERU_")),
+  );
 }
 
 function prepareStagingEnv(extra = {}) {
@@ -387,10 +404,12 @@ function prepareStagingEnv(extra = {}) {
       outputPath,
     ]);
     return Object.fromEntries(
-      ["app", "dashboard", "workflow", "state"].map((name) => [
-        name,
-        parseEnv(readFileSync(join(outputPath, `${name}.env`), "utf8")),
-      ]),
+      readdirSync(outputPath)
+        .filter((name) => name.endsWith(".env"))
+        .map((name) => [
+          name.slice(0, -4),
+          parseEnv(readFileSync(join(outputPath, name), "utf8")),
+        ]),
     );
   } finally {
     rmSync(root, { force: true, recursive: true });

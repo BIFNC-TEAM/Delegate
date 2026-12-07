@@ -1,0 +1,64 @@
+.representative-workbench .d-pricing hr {
+  border: 0;
+  border-top: 1px solid var(--d-line);
+  margin: 16px 0;
+}
+.representative-workbench .d-pricing small {
+  font-size: 12px;
+  color: var(--d-muted);
+}
+.representative-workbench .d-price-table {
+  overflow-x: auto;
+  margin-bottom: 14px;
+}
+.representative-workbench .d-price-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.representative-workbench .d-price-table th,
+.representative-workbench .d-price-table td {
+  text-align: left;
+  border-bottom: 1px solid var(--d-line);
+  padding: 11px 10px;
+  vertical-align: middle;
+}
+.representative-workbench .d-price-table th {
+  font-size: 12px;
+  color: var(--d-muted);
+  font-weight: 600;
+}
+.representative-workbench .d-price-table small {
+  display: block;
+  margin-top: 3px;
+}
+.representative-workbench .d-price-link {
+  background: transparent;
+  border: 0;
+  padding: 2px 0;
+  color: var(--d-accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.representative-workbench .d-price-link:hover {
+  text-decoration: underline;
+}
+.representative-workbench .d-price-item {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--d-line);
+}
+.representative-workbench .d-pricing .d-modal-body {
+  display: grid;
+  gap: 12px;
+}
+.representative-workbench .d-pricing .d-modal-body label > span {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.representative-workbench .d-price-list { display: grid; gap: 14px; }
+.representative-workbench .d-price-list .d-price-link { padding: 5px 0; }
+.representative-workbench .d-price-notice { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; padding: 11px 13px; background: var(--d-soft); border-radius: 7px; color: var(--d-accent); margin-bottom: 14px; }
+.representative-workbench .d-price-notice svg { flex-shrink: 0; }

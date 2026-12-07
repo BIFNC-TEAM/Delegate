@@ -20,6 +20,16 @@ import {
 } from "../src/owner-billing-products";
 
 describe("owner billing products", () => {
+  it("keeps the last workbench package until free access has been saved", async () => {
+    const client = new MemoryOwnerBillingClient();
+    client.representatives[0]!.id = "onboarding-test";
+    const db = client.asPrisma();
+    const product = await createAndPublishOwnerBillingProduct({...metadata("create"), product: packageInput()}, db);
+    const archive = {...metadata("archive"), productId:product.id, archive:{expectedRevision:product.revision}};
+    await expect(archiveOwnerBillingProduct(archive, db)).rejects.toThrow("需保留至少一个在售套餐");
+    await updateOwnerRepresentativeCommerceSettings({...metadata("free"), settings:{accessMode:"FREE"}}, db);
+    await expect(archiveOwnerBillingProduct(archive, db)).resolves.toMatchObject({status:"ARCHIVED"});
+  });
   it("creates and publishes one immutable CNY package with an audit event", async () => {
     const client = new MemoryOwnerBillingClient();
 

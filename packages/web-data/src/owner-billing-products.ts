@@ -327,6 +327,20 @@ export async function getOwnerRepresentativeBillingCatalog(
   };
 }
 
+async function validateWorkbenchProductDetails(
+  tx: Prisma.TransactionClient, representativeId: string, kind: BillingProductKind,
+  details: { name?: string; description?: string | null }, excludeId?: string,
+) {
+  if (!representativeId.startsWith("onboarding-")) return;
+  if ((details.name?.length ?? 0) > 40 || (details.description?.length ?? 0) > 200) {
+    throw billingProductConflict("名称最多40字，公开说明最多200字。");
+  }
+  if (details.name && await tx.billingProduct.findFirst({
+    where: { representativeId, kind, name: details.name, status: "ACTIVE", ...(excludeId ? { id: { not: excludeId } } : {}) },
+    select: { id: true },
+  })) throw billingProductConflict("已有同名在售商品。");
+}
+
 export async function createAndPublishOwnerBillingProduct(
   input: OwnerBillingMutationMetadata & {
     product: unknown;
@@ -361,6 +375,7 @@ export async function createAndPublishOwnerBillingProduct(
       }
 
       const representative = await findScopedRepresentative(tx, metadata);
+      await validateWorkbenchProductDetails(tx, representative.id, product.kind, product);
       const commercialTerms = commercialPriceData(
         product.kind,
         product.price,
@@ -488,6 +503,7 @@ export async function updateOwnerBillingProduct(
         );
       }
 
+      await validateWorkbenchProductDetails(tx, representative.id, current.kind, product, productId);
       const nextSortOrder = product.sortOrder ?? current.sortOrder;
       const nextIsRecommended =
         product.isRecommended ?? current.isRecommended;
@@ -736,6 +752,13 @@ export async function archiveOwnerBillingProduct(
         productId,
       );
       assertExpectedRevision(current, archive.expectedRevision);
+      if (representative.id.startsWith("onboarding-") && representative.accessMode !== "FREE"
+        && current.kind === "SERVICE_PACKAGE" && current.status === "ACTIVE") {
+        const activePackages = await tx.billingProduct.count({
+          where: { representativeId: representative.id, kind: "SERVICE_PACKAGE", status: "ACTIVE" },
+        });
+        if (activePackages <= 1) throw billingProductConflict("当前为购买额度模式，需保留至少一个在售套餐。请先添加套餐，或将访问方式保存为免费使用。");
+      }
       if (current.status === BillingProductStatus.ARCHIVED) {
         throw billingProductConflict(
           "This commerce product is already archived.",
@@ -799,6 +822,45 @@ export async function archiveOwnerBillingProduct(
   });
 }
 
+export async function restoreOwnerBillingProduct(
+  input: OwnerBillingMutationMetadata & { productId: string; restore: unknown },
+  client: PrismaClient = prisma,
+): Promise<OwnerBillingProduct> {
+  const metadata = normalizeMutationMetadata(input);
+  const productId = requireRequestToken(input.productId, "productId");
+  const { expectedRevision } = parseMutation(archiveProductInputSchema, input.restore);
+  const requestHash = hashBillingRequest("restore_product", { representativeSlug: metadata.representativeSlug, productId, expectedRevision });
+  const type = EventType.BILLING_PRICE_VERSION_PUBLISHED;
+  return executeBillingMutation({ client, metadata, expectedType: type, requestHash, operation: async tx => {
+    const replay = await findBillingReplay(tx, metadata, type, requestHash);
+    if (replay) return loadScopedBillingProduct(tx, replay.representativeId, replay.productId);
+    const scoped = await findScopedRepresentative(tx, metadata);
+    await lockScopedRepresentative(tx, scoped.id);
+    await lockScopedBillingProduct(tx, scoped.id, productId);
+    const representative = await findScopedRepresentative(tx, metadata);
+    const product = await loadScopedBillingProductRecord(tx, scoped.id, productId);
+    assertExpectedRevision(product, expectedRevision);
+    const previous = product.priceVersions[0];
+    if (product.status !== "ARCHIVED" || previous?.status !== "RETIRED") {
+      throw billingProductConflict("套餐状态已改变，请刷新后重试。");
+    }
+    assertProductCanBePublished(representative, product.kind, previous.handoffAllowance);
+    const duplicate = await tx.billingProduct.findFirst({where:{ representativeId: scoped.id, kind:product.kind, name:product.name, status:"ACTIVE" }, select:{id:true}});
+    if (duplicate) throw billingProductConflict("已有同名在售商品。");
+    const price = await tx.billingPriceVersion.update({
+      where: { id: previous.id },
+      data: { status: "ACTIVE", retiredAt: null },
+      select: { id: true },
+    });
+    await tx.billingProduct.update({where:{id:productId},data:{status:"ACTIVE",revision:{increment:1}}});
+    await createBillingAudit(tx,{metadata,representativeId:scoped.id,type,requestHash,payload:{
+      operation:"restore_product",productId,priceVersionId:price.id,previousPriceVersionId:previous.id,
+      expectedRevision,resultingRevision:expectedRevision+1,
+    }});
+    return loadScopedBillingProduct(tx, scoped.id, productId);
+  }});
+}
+
 export async function updateOwnerRepresentativeCommerceSettings(
   input: OwnerBillingMutationMetadata & {
     settings: unknown;
@@ -858,8 +920,16 @@ export async function updateOwnerRepresentativeCommerceSettings(
       humanInLoop: settings.humanInLoop ?? current.humanInLoop,
     };
 
+    if (current.id.startsWith("onboarding-") && nextSettings.accessMode === "TRIAL_THEN_CREDITS" && nextSettings.freeReplyLimit < 1) {
+      throw billingProductConflict("免费回复次数请填写正整数。");
+    }
+    if (current.id.startsWith("onboarding-") && settings.accessMode && settings.accessMode !== "FREE") {
+      const count = await tx.billingProduct.count({where:{representativeId:current.id,kind:"SERVICE_PACKAGE",status:"ACTIVE"}});
+      if (!count) throw billingProductConflict("请先添加或重新启用一个服务套餐。");
+    }
     if (
-      settings.accessMode === RepresentativeAccessMode.FREE
+      !current.id.startsWith("onboarding-")
+      && settings.accessMode === RepresentativeAccessMode.FREE
       && current.accessMode !== RepresentativeAccessMode.FREE
     ) {
       const activeServicePackages = await tx.billingProduct.count({
@@ -1279,6 +1349,7 @@ async function lockScopedRepresentative(
 
 function assertProductCanBePublished(
   representative: {
+    id: string;
     accessMode: RepresentativeAccessMode;
     tipsEnabled: boolean;
     humanInLoop: boolean;
@@ -1290,6 +1361,7 @@ function assertProductCanBePublished(
   if (
     kind === BillingProductKind.SERVICE_PACKAGE
     && representative.accessMode === RepresentativeAccessMode.FREE
+    && !representative.id.startsWith("onboarding-")
   ) {
     throw billingProductConflict(
       "Free representatives cannot publish an active service package.",

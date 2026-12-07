@@ -317,6 +317,7 @@ writeEnv(`${values.output}/reps.env`, paymentEnv);
 
 writeEnv(`${values.output}/workflow.env`, {
   ...paymentEnv,
+  ...minerUEnv,
   OWNER_PROFILE_INTERNAL_TOKEN: state.OWNER_PROFILE_INTERNAL_TOKEN,
   WECHAT_PAY_RECONCILIATION_POLL_MS: "5000",
   WECHAT_PAY_RECONCILIATION_BATCH_SIZE: "10",

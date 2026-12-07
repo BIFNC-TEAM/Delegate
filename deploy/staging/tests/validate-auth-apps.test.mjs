@@ -162,11 +162,15 @@ test("staging emits MinerU settings only from the private-network staging endpoi
   assert.match(dashboardEnvBlock, /\.\.\.minerUEnv/u);
 });
 
-test("staging generates the Dashboard MinerU runtime contract", () => {
-  const withoutEndpoint = prepareDashboardEnv();
-  assert.equal(withoutEndpoint.MINERU_API_BASE_URL, undefined);
+test("staging gives Dashboard and Workflow Runner the same MinerU settings", () => {
+  const withoutEndpoint = prepareStagingEnv({
+    MINERU_API_BASE_URL: "http://localhost:8000",
+  });
+  for (const service of ["dashboard", "workflow"]) {
+    assert.equal(withoutEndpoint[service].MINERU_API_BASE_URL, undefined);
+  }
 
-  const withEndpoint = prepareDashboardEnv({
+  const withEndpoint = prepareStagingEnv({
     MINERU_STAGING_API_BASE_URL: "http://10.77.0.2:8000",
     MINERU_STAGING_API_TOKEN: "private-network-token",
     MINERU_API_TIMEOUT_MS: "700000",
@@ -175,11 +179,11 @@ test("staging generates the Dashboard MinerU runtime contract", () => {
     MINERU_LANGUAGE: "en",
     MINERU_BACKEND: "pipeline",
   });
-  assert.deepEqual(
-    Object.fromEntries(
-      Object.entries(withEndpoint).filter(([name]) => name.startsWith("MINERU_")),
-    ),
-    {
+  for (const service of ["dashboard", "workflow"]) {
+    const minerUSettings = Object.fromEntries(
+      Object.entries(withEndpoint[service]).filter(([name]) => name.startsWith("MINERU_")),
+    );
+    assert.deepEqual(minerUSettings, {
       MINERU_API_BASE_URL: "http://10.77.0.2:8000",
       MINERU_API_TOKEN: "private-network-token",
       MINERU_API_TIMEOUT_MS: "700000",
@@ -187,8 +191,8 @@ test("staging generates the Dashboard MinerU runtime contract", () => {
       MINERU_PARSE_METHOD: "ocr",
       MINERU_LANGUAGE: "en",
       MINERU_BACKEND: "pipeline",
-    },
-  );
+    });
+  }
 });
 
 test("staging scopes Notion and Obsidian credentials to Dashboard", () => {

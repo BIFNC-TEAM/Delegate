@@ -96,7 +96,7 @@ function Panel({
     </section>
   );
 }
-function Modal({
+export function Modal({
   title,
   children,
   footer,

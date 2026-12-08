@@ -48,6 +48,23 @@ export const openVikingLsEntrySchema = z.object({
   abstract: z.string().optional(),
 });
 
+const knowledgeDispatchSchema = z.object({
+  task_id: z.string().uuid(),
+  status: z.enum(["pending", "running", "cancelling", "completed", "failed", "cancelled"]),
+  stage: z.string().nullable(),
+  target_uri: z.string(),
+});
+
+export const openVikingKnowledgeIndexReceiptSchema = knowledgeDispatchSchema.extend({
+  content_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  index_verified: z.boolean(),
+});
+
+export const openVikingKnowledgeMemoryReceiptSchema = knowledgeDispatchSchema.extend({
+  archive_uri: z.string().nullable(),
+  association_verified: z.boolean(),
+});
+
 export type OpenVikingContextType = z.infer<typeof openVikingContextTypeSchema>;
 export type OpenVikingLayer = z.infer<typeof openVikingLayerSchema>;
 export type OpenVikingCaptureMode = z.infer<typeof openVikingCaptureModeSchema>;

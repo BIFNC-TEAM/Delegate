@@ -156,6 +156,7 @@ export * from "./agent-context-authorization";
 export * from "./public-agent-presentation";
 
 export { enqueueKnowledgeIngestion, runKnowledgeIngestionTick, getKnowledgeIngestionProgress } from "./knowledge-ingestion";
+export { runKnowledgeMemoryTick } from "./knowledge-memory-attempts";
 
 export * from "./citation-persistence";
 export * from "./citation-history";

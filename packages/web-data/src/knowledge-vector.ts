@@ -8,6 +8,7 @@ import {
   resolveOpenVikingEnv,
   sanitizeVikingSegment,
 } from "@delegate/openviking";
+import { knowledgeBindingKey, reconcileKnowledgeIndexScopes } from "./knowledge-scoped-index";
 
 export type KnowledgeVectorIndexResult = {
   backend: "openviking" | "memory";
@@ -63,6 +64,10 @@ export async function indexKnowledgeText(params: {
   checksum: string;
   representativeSlugs: string[];
   staleRepresentativeSlugs?: string[];
+  scoped?: {
+    version: number;
+    bindings: Array<{ id: string; representativeId: string; slug: string; updatedAt: Date }>;
+  };
 }): Promise<KnowledgeVectorIndexResult> {
   const chunks = splitKnowledgeText(params.text);
   if (!chunks.length) throw new Error("Knowledge content produced no indexable chunks.");
@@ -92,6 +97,40 @@ export async function indexKnowledgeText(params: {
   const env = resolveOpenVikingEnv();
   if (!env.enabled) throw new Error("OpenViking is disabled; knowledge cannot be marked ready without a vector index.");
   if (!env.hasModelCredentials) throw new Error("OpenViking embedding credentials are not configured.");
+  if (params.scoped) {
+    const { version, bindings } = params.scoped;
+    const versionedWorkspaceUri = workspaceUri.replace(/\.md$/, `-v${version}.md`);
+    await reconcileKnowledgeIndexScopes({
+      assetId: params.assetId,
+      version,
+      checksum: params.checksum,
+      filename: `${sanitizeVikingSegment(params.assetId)}.md`,
+      content: renderVectorDocument(params),
+      client: buildKnowledgeClient(params.ownerId, { scoped: true, timeoutMs: Math.min(env.timeoutMs, 15_000) }),
+      targets: [
+        { scopeKey: "workspace", bindingKey: "", targetUri: versionedWorkspaceUri },
+        ...bindings.map((binding) => {
+          const bindingKey = knowledgeBindingKey(binding.id, binding.updatedAt);
+          const bindingHash = createHash("sha256").update(bindingKey).digest("hex").slice(0, 20);
+          return {
+            scopeKey: `representative:${binding.representativeId}`,
+            bindingKey,
+            targetUri: buildRepresentativeKnowledgeUri(
+              binding.slug,
+              `${params.assetId}-v${version}-${bindingHash}`,
+            ),
+          };
+        }),
+      ],
+    });
+    return {
+      backend: "openviking",
+      uri: versionedWorkspaceUri,
+      chunkCount: chunks.length,
+      embeddingModel: env.embeddingModel,
+      indexedAt: new Date(),
+    };
+  }
   const client = buildKnowledgeClient(params.ownerId);
   const staleUris = new Set((params.staleRepresentativeSlugs ?? []).map((slug) => buildRepresentativeKnowledgeUri(slug, params.assetId)));
   const targetUris = [workspaceUri, ...params.representativeSlugs.map((slug) => buildRepresentativeKnowledgeUri(slug, params.assetId))];
@@ -203,12 +242,13 @@ function buildRepresentativeKnowledgeUri(representativeSlug: string, assetId: st
   return `${buildRepresentativeResourceRootUri(representativeSlug)}knowledge/${sanitizeVikingSegment(assetId)}.md`;
 }
 
-function buildKnowledgeClient(ownerId: string) {
+export function buildKnowledgeClient(ownerId: string, options: { scoped?: boolean; timeoutMs?: number } = {}) {
   const env = resolveOpenVikingEnv();
+  const apiKey = options.scoped ? env.rootApiKey ?? env.apiKey : env.apiKey;
   return new OpenVikingClient({
     baseUrl: env.baseUrl,
-    ...(env.apiKey ? { apiKey: env.apiKey } : {}),
-    timeoutMs: Math.max(env.timeoutMs, (KNOWLEDGE_INDEX_TIMEOUT_SECONDS + 15) * 1_000),
+    ...(apiKey ? { apiKey } : {}),
+    timeoutMs: options.timeoutMs ?? Math.max(env.timeoutMs, (KNOWLEDGE_INDEX_TIMEOUT_SECONDS + 15) * 1_000),
     accountId: "delegate",
     userId: `owner-${sanitizeVikingSegment(ownerId)}`,
     agentId: buildOpenVikingAgentId("knowledge-library", env),

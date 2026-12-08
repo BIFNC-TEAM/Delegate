@@ -12,6 +12,7 @@ import {
   preflightWeChatPayRuntime,
   prisma,
   runKnowledgeIngestionTick,
+  runKnowledgeMemoryTick,
   runLogtoIdentityReconciliation,
 } from "@delegate/web-data";
 
@@ -244,6 +245,7 @@ async function boot(): Promise<void> {
   }
 
   void knowledgeIngestionLoop();
+  void knowledgeMemoryLoop();
   void tickLoop();
   void openVikingMaintenanceLoop();
   if (workflowRunnerConfig.paymentReconciliation.enabled) {
@@ -441,4 +443,14 @@ async function knowledgeIngestionLoop(): Promise<void> {
   try { await runKnowledgeIngestionTick(); }
   catch (error) { console.error("Knowledge ingestion worker failed:", error instanceof Error ? error.message : "unknown"); }
   finally { setTimeout(() => void knowledgeIngestionLoop(), 2_000); }
+}
+
+async function knowledgeMemoryLoop(): Promise<void> {
+  try {
+    await runKnowledgeMemoryTick();
+  } catch {
+    console.error("Knowledge memory worker failed to advance its queue.");
+  } finally {
+    setTimeout(() => void knowledgeMemoryLoop(), 2_000);
+  }
 }

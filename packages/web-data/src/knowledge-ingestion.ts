@@ -2,7 +2,7 @@ import { readKnowledgeSource, deleteKnowledgeSource } from "./knowledge-storage"
 import { randomUUID } from "node:crypto";
 import { prisma } from "./prisma";
 import { getKnowledgeAsset, processKnowledgeAsset, extractKnowledgeFile, replaceKnowledgeAssetSource, KnowledgeLibraryError, type KnowledgeAssetSourceReplacementInput } from "./knowledge-library";
-import { knowledgeIngestionContext, KnowledgeProcessingPending, type IngestionCheckpoint } from "./knowledge-ingestion-context";
+import { knowledgeIngestionContext, KnowledgeProcessingPending, KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS, type IngestionCheckpoint } from "./knowledge-ingestion-context";
 
 /** Persist before acknowledging the upload; the runner owns all expensive processing. */
 export async function enqueueKnowledgeIngestion(ownerId: string | null | undefined, assetId: string, replacement?: KnowledgeAssetSourceReplacementInput) {
@@ -19,9 +19,11 @@ export async function enqueueKnowledgeIngestion(ownerId: string | null | undefin
   await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${assetId}))`;
     const existing = await tx.knowledgeIngestionJob.findUnique({ where: { assetId } });
-    if (existing && ["pending", "running"].includes(existing.status)) {
-      if (replacement) throw new KnowledgeLibraryError("该文件仍在处理中，请完成后再替换。", 409);
-      return;
+    if (existing && ["pending", "running", "reconciling"].includes(existing.status)) {
+      if (!replacement) return;
+      if (existing.status !== "reconciling" && existing.attempts < KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS) {
+        throw new KnowledgeLibraryError("该文件仍在处理中，请完成后再替换。", 409);
+      }
     }
     const checkpoint = replacement ? { replacement: JSON.stringify(replacement) } : {};
     await tx.knowledgeIngestionJob.upsert({
@@ -48,7 +50,7 @@ export async function runKnowledgeIngestionTick(assetId?: string): Promise<void>
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(72819411)`;
     if (await tx.knowledgeIngestionJob.count({ where: { status: "running", leaseExpiresAt: { gt: now } } })) return null;
     const next = await tx.knowledgeIngestionJob.findFirst({
-      where: { ...(assetId ? { assetId } : {}), OR: [{ status: "pending", availableAt: { lte: now } }, { status: "running", leaseExpiresAt: { lte: now } }] },
+      where: { ...(assetId ? { assetId } : {}), OR: [{ status: { in: ["pending", "reconciling"] }, availableAt: { lte: now } }, { status: "running", leaseExpiresAt: { lte: now } }] },
       orderBy: { availableAt: "asc" },
     });
     if (!next) return null;
@@ -87,9 +89,11 @@ export async function runKnowledgeIngestionTick(assetId?: string): Promise<void>
   } catch (error) {
     const message = error instanceof Error ? error.message : "知识处理暂时中断。";
     // Polls resume the saved provider task; they do not resubmit the document.
-    const pending = error instanceof KnowledgeProcessingPending && job.attempts < 360;
+    const pending = error instanceof KnowledgeProcessingPending;
+    const reconciling = pending && job.attempts >= KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS;
     await prisma.knowledgeIngestionJob.updateMany({ where: owned, data: {
-      status: pending ? "pending" : "failed", availableAt: new Date(Date.now() + 10_000),
+      status: pending ? (reconciling ? "reconciling" : "pending") : "failed",
+      availableAt: new Date(Date.now() + (reconciling ? 30_000 : 10_000)),
       error: message, leaseToken: null, leaseExpiresAt: null,
     } });
     if (!pending && checkpoint.replacement && !checkpoint.replacementApplied) {
@@ -108,7 +112,7 @@ export async function getKnowledgeIngestionProgress(ownerId: string | null | und
   if (!process.env.DATABASE_URL) return asset;
   const job = await prisma.knowledgeIngestionJob.findUnique({ where: { assetId } });
   if (!job) return asset;
-  if (["pending", "running"].includes(job.status)) return { ...asset, status: "processing" as const };
+  if (["pending", "running", "reconciling"].includes(job.status)) return { ...asset, status: "processing" as const };
   if (job.status === "failed") return { ...asset, status: "failed" as const, processingError: job.error ?? asset.processingError };
   return asset;
 }

@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import {
   openVikingFindResultSchema,
   openVikingHealthSchema,
+  openVikingKnowledgeIndexReceiptSchema,
+  openVikingKnowledgeMemoryReceiptSchema,
   openVikingStatusSchema,
   openVikingWaitResultSchema,
   type OpenVikingClientConfig,
@@ -289,6 +291,7 @@ export class OpenVikingClient {
     filename: string;
     content: string;
     contentType?: string;
+    uploadMode?: "local" | "shared";
   }): Promise<{ temp_path?: string; temp_file_id?: string }> {
     const formData = new FormData();
     const blob = new Blob([params.content], {
@@ -296,12 +299,56 @@ export class OpenVikingClient {
     });
     formData.set("file", blob, params.filename);
     formData.set("telemetry", "false");
+    if (params.uploadMode) formData.set("upload_mode", params.uploadMode);
 
     return this.request<{ temp_path?: string; temp_file_id?: string }>("/api/v1/resources/temp_upload", {
       method: "POST",
       body: formData,
       json: false,
     });
+  }
+
+  async submitKnowledgeIndex(params: {
+    dispatchId: string;
+    tempFileId: string;
+    targetUri: string;
+    contentHash: string;
+  }) {
+    assertCanonicalOpenVikingResourceUri(params.targetUri);
+    return openVikingKnowledgeIndexReceiptSchema.parse(await this.request("/api/v1/delegate/knowledge-index", {
+      method: "POST",
+      body: JSON.stringify({
+        dispatch_id: params.dispatchId,
+        temp_file_id: params.tempFileId,
+        target_uri: params.targetUri,
+        content_sha256: params.contentHash,
+      }),
+    }));
+  }
+
+  async getKnowledgeIndex(dispatchId: string) {
+    return openVikingKnowledgeIndexReceiptSchema.parse(await this.request(
+      `/api/v1/delegate/knowledge-index/${encodeURIComponent(dispatchId)}`,
+      { method: "GET" },
+    ));
+  }
+
+  async submitKnowledgeMemory(params: { dispatchId: string; indexDispatchId: string; reason: string }) {
+    return openVikingKnowledgeMemoryReceiptSchema.parse(await this.request("/api/v1/delegate/knowledge-memory", {
+      method: "POST",
+      body: JSON.stringify({
+        dispatch_id: params.dispatchId,
+        index_dispatch_id: params.indexDispatchId,
+        reason: params.reason,
+      }),
+    }));
+  }
+
+  async getKnowledgeMemory(dispatchId: string) {
+    return openVikingKnowledgeMemoryReceiptSchema.parse(await this.request(
+      `/api/v1/delegate/knowledge-memory/${encodeURIComponent(dispatchId)}`,
+      { method: "GET" },
+    ));
   }
 
   async getTask(taskId: string): Promise<{ status: string; error?: string; result?: { status?: string; errors?: string[]; queue_status?: Record<string, { error_count?: number }> } }> {

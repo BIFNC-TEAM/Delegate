@@ -1,0 +1,374 @@
+--- a/openviking/session/session.py
++++ b/openviking/session/session.py
+@@ -67,6 +67,7 @@
+ logger = get_logger(__name__)
+
+ _ARCHIVE_WAIT_POLL_SECONDS = 0.1
++DELEGATE_RESOURCE_REASON_SESSION_ID = "__delegate_knowledge_resource_reason__"
+ _PHASE2_QUEUE_WAIT_TIMEOUT_SECONDS = 1800.0
+ _MEMORY_EXTRACTION_MAX_RETRIES = 3
+ _MEMORY_EXTRACTION_RETRY_BASE_DELAY_SECONDS = 1.0
+@@ -2036,34 +2037,24 @@
+             error="session commit cancelled",
+         )
+
+-    async def resume_queued_commit(self, msg: "SessionCommitMsg") -> None:
+-        """Run one durable Phase 2 job from its archived messages."""
++    async def settle_queued_commit_if_terminal(self, msg: "SessionCommitMsg") -> bool:
++        """Restore a persisted archive outcome without loading live session metadata."""
+         from openviking.service.task_tracker import get_task_tracker
+
+         tracker = get_task_tracker()
+-        task = await tracker.create(
+-            "session_commit",
+-            resource_id=self.session_id,
+-            account_id=self.ctx.account_id,
+-            user_id=self.ctx.user.user_id,
+-            task_id=msg.task_id,
+-        )
+-
+         try:
+             await self._viking_fs.read_file(f"{msg.archive_uri}/.done", ctx=self.ctx)
+         except Exception as exc:
+             if not _is_storage_not_found(exc):
+                 raise
+         else:
+-            if task.status.value == "completed":
+-                return
+             await tracker.complete(
+                 msg.task_id,
+                 {"session_id": self.session_id, "archive_uri": msg.archive_uri},
+                 account_id=self.ctx.account_id,
+                 user_id=self.ctx.user.user_id,
+             )
+-            return
++            return True
+
+         try:
+             failed = json.loads(
+@@ -2079,7 +2070,26 @@
+                 account_id=self.ctx.account_id,
+                 user_id=self.ctx.user.user_id,
+             )
++            return True
++
++        return False
++
++    async def resume_queued_commit(self, msg: "SessionCommitMsg") -> None:
++        """Run one durable Phase 2 job from its archived messages."""
++        from openviking.service.task_tracker import get_task_tracker
++
++        tracker = get_task_tracker()
++        await tracker.create(
++            "session_commit",
++            resource_id=self.session_id,
++            account_id=self.ctx.account_id,
++            user_id=self.ctx.user.user_id,
++            task_id=msg.task_id,
++        )
++
++        if await self.settle_queued_commit_if_terminal(msg):
+             return
++        await self.load()
+
+         if not await self._ensure_phase1_ready(msg.archive_uri):
+             try:
+@@ -2735,6 +2745,8 @@
+         skipped: bool = True,
+         completed_memory_steps: Optional[Dict[str, List[str]]] = None,
+         lease_ref: Optional[Any] = None,
++        *,
++        allow_memory_replay: Optional[bool] = None,
+     ) -> None:
+         """Persist a terminal failure marker for the archive."""
+         if not self._viking_fs:
+@@ -2746,6 +2758,10 @@
+             "skipped": skipped,
+             "completed_memory_steps": dict(completed_memory_steps or {}),
+         }
++        if allow_memory_replay is None:
++            allow_memory_replay = self.session_id != DELEGATE_RESOURCE_REASON_SESSION_ID
++        if not allow_memory_replay:
++            payload["allow_memory_replay"] = False
+         if blocked_by:
+             payload["blocked_by"] = blocked_by
+         await self._viking_fs.write_file(
+@@ -3739,39 +3755,26 @@
+             raise ValueError(f"Invalid archive URI: {archive_uri}")
+         return int(match.group(1))
+
++    async def previous_archives_terminal(self, archive_index: int) -> bool:
++        """Resolve preceding Phase 1 intents without waiting on their workers."""
++        if archive_index <= 1 or not self._viking_fs:
++            return True
++
++        states = await self._scan_archive_states()
++        pending = [state for state in states if state.index < archive_index and state.state == "pending"]
++        for state in pending:
++            phase1 = await self._read_phase1_meta(state.archive_uri)
++            if not phase1 or phase1.get("status") == "ready":
++                return False
++            if await self._ensure_phase1_ready(state.archive_uri):
++                return False
++        return True
++
+     async def _wait_for_previous_archive_done(self, archive_index: int) -> bool:
+         """Wait until every earlier archive reaches a terminal state."""
+-        if archive_index <= 1 or not self._viking_fs:
+-            return True
+-
+-        while True:
+-            earlier_states = [
+-                state for state in await self._scan_archive_states() if state.index < archive_index
+-            ]
+-            pending_states = [state for state in earlier_states if state.state == "pending"]
+-            if not pending_states:
+-                non_completed = [state for state in earlier_states if state.state == "failed"]
+-                if non_completed:
+-                    logger.info(
+-                        "Earlier archives reached terminal non-completed states; "
+-                        "continuing with raw replay: %s",
+-                        [state.archive_id for state in non_completed],
+-                    )
+-                return True
+-
+-            # A new-format intent without ready status may be left by a
+-            # process interruption. Reconcile it under the session lock rather
+-            # than waiting forever for a queue item that may never have existed.
+-            reconciled = False
+-            for state in pending_states:
+-                phase1 = await self._read_phase1_meta(state.archive_uri)
+-                if not phase1 or phase1.get("status") == "ready":
+-                    continue
+-                await self._ensure_phase1_ready(state.archive_uri)
+-                reconciled = True
+-            if reconciled:
+-                continue
++        while not await self.previous_archives_terminal(archive_index):
+             await asyncio.sleep(_ARCHIVE_WAIT_POLL_SECONDS)
++        return True
+
+     async def _prepare_phase2_archive_messages(
+         self,
+@@ -3793,6 +3796,7 @@
+             if state.index < current_index
+             and state.archive_id not in covered
+             and state.state == "failed"
++            and state.failed.get("allow_memory_replay") is not False
+         ]
+
+         combined: List[Message] = []
+--- a/openviking/storage/queuefs/named_queue.py
++++ b/openviking/storage/queuefs/named_queue.py
+@@ -101,6 +101,10 @@
+         """Discard task work cancelled before its handler starts."""
+         self.report_success()
+         return None
++
++    async def can_start(self, data: Dict[str, Any]) -> bool:
++        """Return whether a claimed delivery can use an execution slot now."""
++        return True
+
+     @abc.abstractmethod
+     async def on_dequeue(self, data: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+@@ -136,6 +140,7 @@
+         # Status tracking
+         self._lock = threading.Lock()
+         self._in_progress = 0
++        self._deferred = 0
+         self._processed = 0
+         self._requeue_count = 0
+         self._error_count = 0
+@@ -184,12 +189,25 @@
+             if len(self._errors) > self.MAX_ERRORS:
+                 self._errors = self._errors[-self.MAX_ERRORS :]
+
++    async def can_start(self, data: Dict[str, Any]) -> bool:
++        if self._dequeue_handler is None:
++            return True
++        metadata = extract_task_metadata(data)
++        if metadata is not None and self._task_work_index is not None:
++            if self._task_work_index.cancellation_requested(metadata.task_id):
++                return True
++        return await self._dequeue_handler.can_start(data)
++
++    def set_deferred_count(self, count: int) -> None:
++        with self._lock:
++            self._deferred = count
++
+     async def get_status(self) -> QueueStatus:
+         """Get queue status."""
+         pending = await self.size()
+         with self._lock:
+             return QueueStatus(
+-                pending=pending,
++                pending=pending + self._deferred,
+                 in_progress=self._in_progress,
+                 processed=self._processed,
+                 requeue_count=self._requeue_count,
+--- a/openviking/storage/queuefs/queue_manager.py
++++ b/openviking/storage/queuefs/queue_manager.py
+@@ -10,6 +10,7 @@
+ import threading
+ import time
+ import traceback
++from collections import deque
+ from typing import Any, Dict, Optional, Set, Union
+
+ from openviking.service.task_work_index import TaskWorkIndex
+@@ -193,7 +194,7 @@
+         loop = asyncio.new_event_loop()
+         asyncio.set_event_loop(loop)
+         try:
+-            if max_concurrent > 1:
++            if max_concurrent > 1 or queue.name == self.SESSION_COMMIT:
+                 loop.run_until_complete(
+                     self._worker_async_concurrent(queue, stop_event, max_concurrent)
+                 )
+@@ -225,6 +226,8 @@
+         """
+         sem = asyncio.Semaphore(max_concurrent)
+         active_tasks: Set[asyncio.Task] = set()
++        deferred: deque[Dict[str, Any]] = deque()
++        defer_dependencies = queue.name == self.SESSION_COMMIT
+
+         async def process_one(data: Dict[str, Any]) -> None:
+             async with sem:
+@@ -239,12 +242,38 @@
+                     queue._on_process_error(str(e), data)
+                     logger.error(f"[QueueManager] Concurrent worker error for {queue.name}: {e}")
+
++        async def dispatch(data: Dict[str, Any]) -> None:
++            if defer_dependencies:
++                try:
++                    ready = await queue.can_start(data)
++                except Exception as exc:
++                    logger.warning(
++                        "[QueueManager] SessionCommit readiness check failed: %s",
++                        type(exc).__name__,
++                    )
++                    ready = False
++                if not ready:
++                    # The original delivery remains unacknowledged in SQLite.
++                    # Restart recovers the claim with the same queue identity.
++                    deferred.append(data)
++                    return
++            queue._on_dequeue_start()
++            active_tasks.add(asyncio.create_task(process_one(data)))
++
++        scan_budget = max_concurrent * 4
+         while not stop_event.is_set():
+             # Prune completed tasks
+             active_tasks = {t for t in active_tasks if not t.done()}
+
+-            # While capacity remains, keep draining the queue
+-            while len(active_tasks) < max_concurrent:
++            for _ in range(min(len(deferred), scan_budget)):
++                if len(active_tasks) >= max_concurrent:
++                    break
++                await dispatch(deferred.popleft())
++
++            # Check fresh deliveries even while earlier claims have dependencies.
++            for _ in range(scan_budget):
++                if len(active_tasks) >= max_concurrent:
++                    break
+                 try:
+                     queue_size = await queue.size()
+                 except Exception:
+@@ -254,16 +283,10 @@
+                 data = await queue.dequeue_raw()
+                 if data is None:
+                     break
+-                # Increment before task creation to close the race window where
+-                # size=0 and in_progress=0 between dequeue_raw() and task execution.
+-                queue._on_dequeue_start()
+-                task = asyncio.create_task(process_one(data))
+-                active_tasks.add(task)
+-                logger.debug(
+-                    f"[QueueManager] Dispatched concurrent task for {queue.name} "
+-                    f"(active={len(active_tasks)})"
+-                )
+-
++                await dispatch(data)
++
++            if defer_dependencies:
++                queue.set_deferred_count(len(deferred))
+             await asyncio.sleep(self._poll_interval)
+
+         # Drain remaining in-flight tasks on shutdown (with timeout)
+--- a/openviking/storage/queuefs/session_commit_processor.py
++++ b/openviking/storage/queuefs/session_commit_processor.py
+@@ -44,7 +44,21 @@
+         )
+         return msg, ctx
+
+-    async def _process(self, msg: SessionCommitMsg, ctx: RequestContext) -> None:
++    async def _ready(self, msg: SessionCommitMsg, ctx: RequestContext) -> bool:
++        session = self._session_service.session(ctx, msg.session_id, session_uri=msg.session_uri)
++        if await session._archive_terminal_state(msg.archive_uri) != "pending":
++            return True
++        return await session.previous_archives_terminal(session._archive_index_from_uri(msg.archive_uri))
++
++    async def can_start(self, data: Dict[str, Any]) -> bool:
++        try:
++            msg, ctx = self._parse_message(data)
++        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
++            return True
++        future = asyncio.run_coroutine_threadsafe(self._ready(msg, ctx), self._service_loop)
++        return await asyncio.wrap_future(future)
++
++    async def _process(self, msg: SessionCommitMsg, ctx: RequestContext) -> Optional[str]:
+         # Bind a root observability context so Phase-2 extraction VLM/embedding
+         # token events are attributed to the committing account/user rather than
+         # "__unknown__" (mirrors SemanticProcessor.on_dequeue). Must bind inside
+@@ -81,10 +95,27 @@
+                     account_id=ctx.account_id,
+                     user_id=ctx.user.user_id,
+                 )
+-                return
+-            await session.load()
++                return error
+             with bind_task_context(msg.task_id, ctx.account_id, ctx.user.user_id):
+-                await session.resume_queued_commit(msg)
++                try:
++                    await session.resume_queued_commit(msg)
++                except Exception as exc:
++                    # A failure after persisting an outcome must preserve it on redelivery.
++                    if await session.settle_queued_commit_if_terminal(msg):
++                        return None
++                    # Queue status and task diagnostics must not contain message content.
++                    error = "Session commit worker failed"
++                    if isinstance(exc, json.JSONDecodeError):
++                        error = f"Invalid session JSON at line {exc.lineno}, column {exc.colno}"
++                    await session._write_failed_marker(msg.archive_uri, stage="worker", error=error)
++                    await get_task_tracker().fail(
++                        msg.task_id,
++                        error,
++                        account_id=ctx.account_id,
++                        user_id=ctx.user.user_id,
++                    )
++                    return error
++            return None
+         finally:
+             reset_root_observability_context(root_context_token)
+
+@@ -128,13 +159,16 @@
+         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+             self.report_error(str(exc), data)
+             return None
+-        future: concurrent.futures.Future[None] = asyncio.run_coroutine_threadsafe(
++        future: concurrent.futures.Future[Optional[str]] = asyncio.run_coroutine_threadsafe(
+             self._process(msg, ctx),
+             self._service_loop,
+         )
+         try:
+-            await asyncio.wrap_future(future)
+-            self.report_success()
++            error = await asyncio.wrap_future(future)
++            if error is None:
++                self.report_success()
++            else:
++                self.report_error(error)
+         except asyncio.CancelledError:
+             future.cancel()
+             raise

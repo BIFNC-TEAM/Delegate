@@ -16,5 +16,8 @@ RUN pip install \
 
 COPY deploy/openviking /opt/delegate-openviking
 
+RUN cd /app/.venv/lib/python3.13/site-packages \
+  && git apply /opt/delegate-openviking/session-commit-recovery.patch
+
 RUN chmod 0555 /opt/delegate-openviking/entrypoint.sh \
   /opt/delegate-openviking/render-config.py

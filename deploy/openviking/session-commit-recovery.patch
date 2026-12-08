@@ -87,7 +87,7 @@
              "completed_memory_steps": dict(completed_memory_steps or {}),
          }
 +        if allow_memory_replay is None:
-+            allow_memory_replay = self.session_id != DELEGATE_RESOURCE_REASON_SESSION_ID
++            allow_memory_replay = not self.session_id.startswith(DELEGATE_RESOURCE_REASON_SESSION_ID)
 +        if not allow_memory_replay:
 +            payload["allow_memory_replay"] = False
          if blocked_by:

@@ -1,0 +1,232 @@
+"""Exercise the pinned Provider HTTP routes with only an in-container model substitute."""
+
+import asyncio
+import hashlib
+import socket
+import sys
+from contextlib import suppress
+from uuid import uuid4
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+
+class ModelStandIn(BaseHTTPRequestHandler):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.path == '/v1/embeddings':
+            content = request['input']
+            if isinstance(content, str):
+                content = [content]
+            body = {
+                'object': 'list', 'model': request['model'],
+                'data': [
+                    {'object': 'embedding', 'index': i, 'embedding': [1.0] + [0.0] * 31}
+                    for i in range(len(content))
+                ],
+                'usage': {'prompt_tokens': 1, 'total_tokens': 1},
+            }
+        else:
+            answer = 'Fixture abstract.'
+            if '## Resource Addition' in json.dumps(request.get('messages', [])):
+                answer = json.dumps({
+                    'preferences': [{
+                        'page_id': 700, 'user': 'owner-synthetic-c011', 'topic': 'fixture_citations',
+                        'content': '- Prefers the [synthetic release note](viking://resources/delegate/workspaces/synthetic-c011/knowledge/asset-v1.md) for fixture citations.',
+                    }],
+                    'entities': [], 'events': [], 'delete_ids': [],
+                })
+            body = {
+                'id': 'fixture', 'object': 'chat.completion', 'model': request['model'],
+                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': answer}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
+            }
+        encoded = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def log_message(self, *_):
+        pass
+
+async def probe(scratch, restart):
+    with ThreadingHTTPServer(('127.0.0.1', 0), ModelStandIn) as stand_in:
+        Thread(target=stand_in.serve_forever, daemon=True).start()
+        api_base = f'http://127.0.0.1:{stand_in.server_port}/v1'
+        common = {'provider': 'openai', 'api_key': 'synthetic-offline', 'api_base': api_base}
+        config = scratch / 'ov.conf'
+        config.write_text(json.dumps({
+            'storage': {
+                'workspace': str(scratch / 'data'),
+                'vectordb': {'name': 'context', 'backend': 'local', 'project': 'default'},
+                'agfs': {'backend': 'local'},
+            },
+            'embedding': {'dense': {**common, 'model': 'synthetic-embed', 'dimension': 32}},
+            'vlm': {**common, 'model': 'synthetic-vlm'},
+            'log': {'level': 'WARNING'},
+            'server': {'host': '127.0.0.1', 'auth_mode': 'trusted', 'root_api_key': 'synthetic-c011-provider-key'},
+        }))
+        os.environ['OPENVIKING_CONFIG_FILE'] = str(config)
+        import httpx
+        import uvicorn
+        from openviking.server.app import create_app
+        from openviking.server.temp_upload_store import TempUploadStore
+
+        response_blocked = asyncio.Event()
+        release_response = asyncio.Event()
+        original_consume = TempUploadStore.mark_consumed
+
+        async def block_first_response(self, resolved, ctx):
+            await original_consume(self, resolved, ctx)
+            response_blocked.set()
+            await release_response.wait()
+
+        TempUploadStore.mark_consumed = block_first_response
+
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            actual_port = sock.getsockname()[1]
+            server = uvicorn.Server(uvicorn.Config(create_app(), log_level='error'))
+            server_task = asyncio.create_task(server.serve(sockets=[sock]))
+            try:
+                async with asyncio.timeout(10):
+                    while not server.started:
+                        if server_task.done():
+                            server_task.result()
+                            raise RuntimeError('Provider server did not start')
+                        await asyncio.sleep(.02)
+                async with httpx.AsyncClient(base_url=f'http://127.0.0.1:{actual_port}', timeout=12) as client:
+                    headers = {
+                        'X-API-Key': 'synthetic-c011-provider-key',
+                        'X-OpenViking-Account': 'delegate',
+                        'X-OpenViking-User': 'owner-synthetic-c011',
+                    }
+                    if restart:
+                        previous = json.loads((scratch / 'dispatch-receipts.json').read_text())
+                        for kind, proof in [('index', 'index_verified'), ('memory', 'association_verified')]:
+                            dispatch_id, expected_task_id = previous[kind]
+                            response = await client.get(
+                                f'/api/v1/delegate/knowledge-{kind}/{dispatch_id}', headers=headers,
+                            )
+                            assert response.status_code == 200, response.text
+                            receipt = response.json()['result']
+                            assert receipt['task_id'] == expected_task_id and receipt[proof], receipt
+                        removed = await client.delete('/api/v1/fs', headers=headers, params={
+                            'uri': receipt['target_uri'], 'recursive': 'true',
+                        })
+                        assert removed.status_code == 200, removed.status_code
+                        missing_source = await client.post('/api/v1/delegate/knowledge-memory', headers=headers, json={
+                            'dispatch_id': str(uuid4()), 'index_dispatch_id': previous['index'][0],
+                            'reason': 'The source is absent and must not receive a new association.',
+                        })
+                        assert missing_source.status_code == 200, missing_source.text
+                        assert missing_source.json()['result']['status'] == 'failed'
+                        assert not missing_source.json()['result']['association_verified']
+                        print(json.dumps({'result': 'provider_dispatch_restart_verified'}), flush=True)
+                        return
+
+                    content = b'# Release note\n\nSynthetic project verification key C011-DISPATCH-V1.'
+                    upload = await client.post('/api/v1/resources/temp_upload', headers=headers,
+                                               data={'upload_mode': 'shared'},
+                                               files={'file': ('fixture.md', content, 'text/markdown')})
+                    assert upload.status_code == 200, upload.text
+                    dispatch = str(uuid4())
+                    uri = 'viking://resources/delegate/workspaces/synthetic-c011/knowledge/asset-v1.md'
+                    payload = {
+                        'dispatch_id': dispatch, 'temp_file_id': upload.json()['result']['temp_file_id'],
+                        'content_sha256': hashlib.sha256(content).hexdigest(), 'target_uri': uri,
+                    }
+                    endpoint = '/api/v1/delegate/knowledge-index'
+                    first = asyncio.create_task(client.post(endpoint, headers=headers, json=payload))
+                    try:
+                        async with asyncio.timeout(8):
+                            await response_blocked.wait()
+                        duplicate = await client.post(endpoint, headers=headers, json=payload)
+                        assert duplicate.status_code == 200, duplicate.status_code
+                        task_id = duplicate.json()['result']['task_id']
+                    finally:
+                        first.cancel()
+                        release_response.set()
+                        with suppress(asyncio.CancelledError):
+                            await first
+                    conflict = await client.post(endpoint, headers=headers,
+                                                 json={**payload, 'content_sha256': '0' * 64})
+                    assert conflict.status_code == 409, conflict.status_code
+                    for _ in range(100):
+                        check = await client.get(f'{endpoint}/{dispatch}', headers=headers)
+                        receipt = check.json()['result']
+                        if receipt['status'] in {'completed', 'failed'}:
+                            break
+                        await asyncio.sleep(.1)
+                    assert receipt['task_id'] == task_id and receipt['index_verified'], receipt
+                    assert receipt['target_uri'] == uri
+                    assert receipt['content_sha256'] == hashlib.sha256(content).hexdigest()
+                    index_tasks = await client.get('/api/v1/tasks', headers=headers, params={
+                        'task_type': 'add_resource', 'resource_id': uri,
+                    })
+                    assert [item['task_id'] for item in index_tasks.json()['result']] == [task_id]
+                    different_owner = {**headers, 'X-OpenViking-User': 'owner-other'}
+                    hidden = await client.get(f'{endpoint}/{dispatch}', headers=different_owner)
+                    assert hidden.status_code == 404, hidden.status_code
+                    wrong_owner = await client.post(endpoint, headers=different_owner, json=payload)
+                    assert wrong_owner.status_code == 403, wrong_owner.status_code
+                    forbidden = await client.get(f'{endpoint}/{dispatch}')
+                    assert forbidden.status_code in {401, 403}, forbidden.status_code
+                    session_tasks = await client.get('/api/v1/tasks?task_type=session_commit', headers=headers)
+                    assert session_tasks.json()['result'] == [], session_tasks.text
+                    print(json.dumps({'result': 'index_dispatch_verified', 'receipt': receipt}), flush=True)
+                    association = str(uuid4())
+                    memory_body = {'dispatch_id': association, 'index_dispatch_id': dispatch,
+                                   'reason': 'Use this synthetic release note for fixture citations.'}
+                    memory_endpoint = '/api/v1/delegate/knowledge-memory'
+                    no_grant = await client.post(memory_endpoint, headers=different_owner, json=memory_body)
+                    assert no_grant.status_code == 404, no_grant.status_code
+                    memory_result, memory_duplicate = await asyncio.gather(*(
+                        client.post(memory_endpoint, headers=headers, json=memory_body) for _ in range(2)
+                    ))
+                    assert memory_result.status_code == memory_duplicate.status_code == 200, (
+                        memory_result.status_code, memory_duplicate.status_code
+                    )
+                    memory_task_id = memory_result.json()['result']['task_id']
+                    assert memory_task_id != task_id
+                    assert memory_duplicate.json()['result']['task_id'] == memory_task_id
+                    for _ in range(100):
+                        check = await client.get(f'{memory_endpoint}/{association}', headers=headers)
+                        memory_receipt = check.json()['result']
+                        if memory_receipt['status'] in {'completed', 'failed'}:
+                            break
+                        await asyncio.sleep(.1)
+                    assert memory_receipt['status'] == 'completed', memory_receipt
+                    assert memory_receipt['archive_uri'], memory_receipt
+                    assert memory_receipt['association_verified'], memory_receipt
+                    preference = [p for p in (scratch / 'data').rglob('*.md') if 'preferences' in p.parts
+                                  and 'synthetic release note' in p.read_text()]
+                    assert len(preference) == 1, preference
+                    assert uri in preference[0].read_text()
+
+                    assert memory_receipt['target_uri'] == uri
+                    archives = list((scratch / 'data').rglob('archive_001/messages.jsonl'))
+                    assert len(archives) == 1, archives
+                    archived_text = archives[0].read_text()
+                    assert uri in archived_text and memory_body['reason'] in archived_text
+                    print(json.dumps({'result': 'memory_dispatch_verified', 'receipt': memory_receipt}), flush=True)
+                    (scratch / 'dispatch-receipts.json').write_text(json.dumps({
+                        'index': [dispatch, task_id],
+                        'memory': [association, memory_task_id],
+                    }))
+
+
+            finally:
+                server.should_exit = True
+                await server_task
+
+if __name__ == '__main__':
+    if len(sys.argv) > 1:
+        asyncio.run(asyncio.wait_for(probe(Path(sys.argv[1]), 'restart' in sys.argv[2:]), timeout=40))
+    else:
+        with TemporaryDirectory() as directory:
+            asyncio.run(asyncio.wait_for(probe(Path(directory), False), timeout=40))

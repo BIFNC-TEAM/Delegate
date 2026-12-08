@@ -70,6 +70,12 @@ const statusLabels: Record<string, string> = {
   failed: "解析失败",
   archived: "已归档",
 };
+function processingErrorText(message: string) {
+  return message.includes("Client network socket disconnected before secure TLS connection was established")
+    ? "处理文件时网络连接中断，请重试。"
+    : message;
+}
+
 function Panel({
   title,
   icon,
@@ -622,7 +628,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                           {a.status === "ready" ? "已保存到知识库" : ""}
                         </span>
                         {a.processingError && (
-                          <p className="d-error">{a.processingError}</p>
+                          <p className="d-error">{processingErrorText(a.processingError)}</p>
                         )}
                       </div>
                       <div className="d-kb-row-status" role="status">
@@ -1182,9 +1188,12 @@ export function RepresentativeKnowledgeRules(p: Props) {
                         {statusLabels[a.status] || a.status}
                       </span>
                     </label>
-                    {a.processingError && (
-                      <p className="d-error">{a.processingError}</p>
-                    )}
+                    {a.processingError && (<>
+                      <p className="d-error">{processingErrorText(a.processingError)}</p>
+                      {a.status === "failed" && !requiresKnowledgeSourceChange(a.processingError) && (
+                        <button type="button" className="d-button d-ghost" disabled={busy} onClick={() => void retry(a)}>重试</button>
+                      )}
+                    </>)}
                   </div>
                 ))
               )}

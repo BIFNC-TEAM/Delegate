@@ -1,4 +1,5 @@
 "use client";
+import { RepresentativeId } from "./representative-id";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -37,6 +38,8 @@ export function DashboardRepresentativeDirectory({
   const [draft, setDraft] = useState<OnboardingDraft | null>(null);
   const [open, setOpen] = useState(false);
   const [loaded, setLoaded] = useState(false);
+
+  const [copyResult, setCopyResult] = useState<{ id: string; ok: boolean } | null>(null);
   const [notice, setNotice] = useState("");
   useEffect(() => {
     try {
@@ -160,25 +163,7 @@ export function DashboardRepresentativeDirectory({
               <RepresentativeAvatar name={rep.name} url={rep.avatarUrl} />
               <div>
                 <h3>{rep.name}</h3>
-                <div className="d-agent-id">
-                  <span className="d-agent-id-label">ID</span>
-                  <code>{rep.slug}</code>
-                  <button
-                    className="d-button d-ghost d-id-copy"
-                    aria-label={`复制 ${rep.name} 的 ID`}
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard
-                        .writeText(rep.slug)
-                        .then(() => setNotice("已复制"))
-                        .catch(() =>
-                          setNotice(`复制失败，请手动复制：${rep.slug}`),
-                        );
-                    }}
-                  >
-                    <WorkbenchIcon name="copy" />
-                  </button>
-                </div>
+                <RepresentativeId slug={rep.slug} name={rep.name} result={copyResult?.id === rep.id ? copyResult.ok : null} onCopy={ok => setCopyResult({ id: rep.id, ok })} />
                 <p className="d-muted d-small">{rep.tagline}</p>
                 <span className="d-small">
                   {rep.activeVersion

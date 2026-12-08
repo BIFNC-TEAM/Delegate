@@ -1490,3 +1490,18 @@
   display: grid;
   place-items: center;
 }
+.representative-workbench .d-agent-id code {
+  background: #eaeaea;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.representative-workbench .d-id-feedback {
+  font-size: 10px;
+  color: var(--d-accent);
+  overflow-wrap: anywhere;
+}
+.representative-workbench .d-id-feedback:empty { display: none; }
+.representative-workbench .d-id-feedback.is-error {
+  flex-basis: 100%;
+  color: #9a5a25;
+}

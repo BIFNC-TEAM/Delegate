@@ -1250,11 +1250,12 @@ export async function deleteKnowledgeAsset(
     await tx.knowledgeIngestionJob.deleteMany({ where: { assetId } });
     await tx.knowledgeAsset.delete({ where: { id: assetId, status: KnowledgeAssetStatus.ARCHIVED } });
     if (asset.sourceObjectBucket && asset.sourceObjectKey) {
-      await deleteKnowledgeSource({
-        bucket: asset.sourceObjectBucket, objectKey: asset.sourceObjectKey, signal: AbortSignal.timeout(5_000),
+      await tx.knowledgeSourceCleanup.createMany({
+        data: [{ ownerId: scopedOwnerId, bucket: asset.sourceObjectBucket, objectKey: asset.sourceObjectKey }],
+        skipDuplicates: true,
       });
     }
-  }, { timeout: 12_000 });
+  });
 }
 
 async function queueAssetIndexCleanup(tx: Prisma.TransactionClient, ownerId: string, assetId: string) {

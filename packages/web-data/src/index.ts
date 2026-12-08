@@ -158,6 +158,7 @@ export * from "./public-agent-presentation";
 export { enqueueKnowledgeIngestion, enqueueKnowledgeIndexRecovery, runKnowledgeIndexReconciliationTick, runKnowledgeIngestionTick, getKnowledgeIngestionProgress } from "./knowledge-ingestion";
 export { getKnowledgeTaskDetails, retryKnowledgeMemory, runKnowledgeMemoryTick } from "./knowledge-memory-attempts";
 export { runKnowledgeIndexCleanupTick } from "./knowledge-index-cleanup";
+export { runKnowledgeSourceCleanupTick } from "./knowledge-source-cleanup";
 export { getKnowledgeMemoryDiagnostics, setKnowledgeMemoryDiagnostics } from "./knowledge-diagnostics";
 export { findAuthorizedKnowledgeIndex } from "./knowledge-index-search";
 

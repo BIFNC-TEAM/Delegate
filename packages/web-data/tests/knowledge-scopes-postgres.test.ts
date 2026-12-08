@@ -6,6 +6,7 @@ import { enqueueKnowledgeIngestion, enqueueKnowledgeIndexRecovery, runKnowledgeI
 import { deleteKnowledgeAsset, setRepresentativeKnowledgeAssetBindings, updateKnowledgeAsset } from "../src/knowledge-library";
 import { getKnowledgeTaskDetails, runKnowledgeMemoryTick } from "../src/knowledge-memory-attempts";
 import { knowledgeBindingKey } from "../src/knowledge-scoped-index";
+import { runKnowledgeSourceCleanupTick } from "../src/knowledge-source-cleanup";
 import { prisma } from "../src/prisma";
 
 const enabled = process.env.KNOWLEDGE_SCOPES_PG_TEST === "1";
@@ -592,6 +593,45 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
     } finally {
       await deletion?.catch(() => undefined);
       removeObject.mockRestore();
+      await prisma.knowledgeIndexCleanup.deleteMany({ where: { ownerId: owner.id } });
+      await prisma.knowledgeAsset.deleteMany({ where: { id: asset.id } });
+      await prisma.owner.delete({ where: { id: owner.id } });
+    }
+  });
+
+  it("commits permanent deletion and the source cleanup before calling object storage", async () => {
+    const owner = await prisma.owner.create({ data: { displayName: "Synthetic permanent deletion workspace" } });
+    const source = { bucket: "synthetic-test", objectKey: "synthetic/deletion-response-lost.pdf" };
+    const asset = await prisma.knowledgeAsset.create({ data: {
+      ownerId: owner.id, title: "Delete the archived source", kind: "PDF", status: "ARCHIVED", archivedAt: new Date(),
+      sourceObjectBucket: source.bucket, sourceObjectKey: source.objectKey,
+    } });
+    let objectExists = true;
+    const removeObject = vi.spyOn(S3Client.prototype, "send")
+      .mockImplementationOnce(() => {
+        objectExists = false;
+        throw new Error("Synthetic response lost after deleting the object");
+      })
+      .mockRejectedValueOnce(Object.assign(new Error("Object is absent"), { $metadata: { httpStatusCode: 404 } }));
+    try {
+      await deleteKnowledgeAsset(owner.id, asset.id);
+      expect(removeObject).not.toHaveBeenCalled();
+      expect(objectExists).toBe(true);
+      expect(await prisma.knowledgeAsset.findUnique({ where: { id: asset.id } })).toBeNull();
+      expect(await prisma.knowledgeSourceCleanup.findFirst({ where: source })).toMatchObject({ ownerId: owner.id });
+
+      await runKnowledgeSourceCleanupTick();
+      expect(objectExists).toBe(false);
+      expect(await prisma.knowledgeAsset.findUnique({ where: { id: asset.id } })).toBeNull();
+      const retry = await prisma.knowledgeSourceCleanup.findFirstOrThrow({ where: source });
+      expect(retry.leaseToken).toBeNull();
+      await prisma.knowledgeSourceCleanup.update({ where: { id: retry.id }, data: { availableAt: new Date(0) } });
+      await runKnowledgeSourceCleanupTick();
+      expect(removeObject).toHaveBeenCalledTimes(2);
+      expect(await prisma.knowledgeSourceCleanup.findFirst({ where: source })).toBeNull();
+    } finally {
+      removeObject.mockRestore();
+      await prisma.knowledgeSourceCleanup.deleteMany({ where: { ownerId: owner.id } });
       await prisma.knowledgeIndexCleanup.deleteMany({ where: { ownerId: owner.id } });
       await prisma.knowledgeAsset.deleteMany({ where: { id: asset.id } });
       await prisma.owner.delete({ where: { id: owner.id } });

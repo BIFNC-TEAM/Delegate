@@ -5347,3 +5347,16 @@ model KnowledgeIndexCleanup {
   @@unique([ownerId, targetUri])
   @@index([availableAt, leaseExpiresAt])
 }
+
+model KnowledgeSourceCleanup {
+  id             String    @id @default(cuid())
+  ownerId        String
+  bucket         String
+  objectKey      String
+  availableAt    DateTime  @default(now())
+  leaseToken     String?
+  leaseExpiresAt DateTime?
+
+  @@unique([bucket, objectKey])
+  @@index([availableAt, leaseExpiresAt])
+}

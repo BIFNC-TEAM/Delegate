@@ -15,6 +15,7 @@ import {
   runKnowledgeIndexReconciliationTick,
   runKnowledgeMemoryTick,
   runKnowledgeIndexCleanupTick,
+  runKnowledgeSourceCleanupTick,
   runLogtoIdentityReconciliation,
 } from "@delegate/web-data";
 
@@ -249,7 +250,7 @@ async function boot(): Promise<void> {
   void knowledgeIngestionLoop();
   void knowledgeIndexReconciliationLoop();
   void knowledgeMemoryLoop();
-  void knowledgeIndexCleanupLoop();
+  void knowledgeCleanupLoop();
   void tickLoop();
   void openVikingMaintenanceLoop();
   if (workflowRunnerConfig.paymentReconciliation.enabled) {
@@ -469,12 +470,14 @@ async function knowledgeIndexReconciliationLoop(): Promise<void> {
   }
 }
 
-async function knowledgeIndexCleanupLoop(): Promise<void> {
+async function knowledgeCleanupLoop(): Promise<void> {
   try {
-    await runKnowledgeIndexCleanupTick();
-  } catch {
-    console.error("Knowledge index cleanup worker failed to advance its queue.");
+    const [indexCleanup, sourceCleanup] = await Promise.allSettled([
+      runKnowledgeIndexCleanupTick(), runKnowledgeSourceCleanupTick(),
+    ]);
+    if (indexCleanup.status === "rejected") console.error("Knowledge index cleanup worker failed to advance its queue.");
+    if (sourceCleanup.status === "rejected") console.error("Knowledge source cleanup worker failed to advance its queue.");
   } finally {
-    setTimeout(() => void knowledgeIndexCleanupLoop(), 5_000);
+    setTimeout(() => void knowledgeCleanupLoop(), 5_000);
   }
 }

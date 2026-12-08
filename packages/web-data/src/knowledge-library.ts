@@ -1,4 +1,4 @@
-import { knowledgeIngestionContext, KnowledgeProcessingPending, KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS, type IngestionCheckpoint } from "./knowledge-ingestion-context";
+import { knowledgeIngestionContext, KnowledgeProcessingPending, KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS, lockKnowledgeAssetRows, type IngestionCheckpoint } from "./knowledge-ingestion-context";
 import { readKnowledgeResponse } from "./knowledge-response";
 import { KNOWLEDGE_FILE_BYTES, KNOWLEDGE_TEXT_CHARACTERS, knowledgeTextLimitMessage, requiresKnowledgeSourceChange } from "@delegate/domain/knowledge-limits";
 import { knowledgeTitleSchema, knowledgeOriginalFileNameSchema } from "./knowledge-filenames";
@@ -370,46 +370,43 @@ export async function setRepresentativeKnowledgeAssetBindings(
   });
   if (!representative) throw new KnowledgeLibraryError("Representative not found.", 404);
 
-  const [selectedAssets, existingLinks] = await Promise.all([
-    prisma.knowledgeAsset.findMany({
+  const changedAssetIds = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(72819413, hashtext(${representative.id}))`;
+    const priorLinks = await tx.knowledgeAssetRepresentative.findMany({
+      where: { representativeId: representative.id }, select: { assetId: true },
+    });
+    const affected = [...new Set([...selectedAssetIds, ...priorLinks.map(({ assetId }) => assetId)])];
+    await lockKnowledgeAssetRows(tx, scopedOwnerId, affected);
+    const selectedAssets = await tx.knowledgeAsset.findMany({
       where: {
         id: { in: selectedAssetIds },
         ownerId: scopedOwnerId,
         status: { not: KnowledgeAssetStatus.ARCHIVED },
       },
       select: { id: true, title: true, status: true, visibility: true },
-    }),
-    prisma.knowledgeAssetRepresentative.findMany({
-      where: { representativeId: representative.id },
+    });
+    if (selectedAssets.length !== selectedAssetIds.length) {
+      throw new KnowledgeLibraryError("Knowledge asset not found or archived.", 404);
+    }
+    const existingLinks = await tx.knowledgeAssetRepresentative.findMany({
+      where: { representativeId: representative.id, assetId: { in: affected } },
       select: { assetId: true, enabled: true, reviewStatus: true },
-    }),
-  ]);
-  if (selectedAssets.length !== selectedAssetIds.length) {
-    throw new KnowledgeLibraryError("Knowledge asset not found or archived.", 404);
-  }
-
-  const existingEnabledIds = new Set(
-    existingLinks.filter((link) => link.enabled).map((link) => link.assetId),
-  );
-  const approvedIds = new Set(existingLinks.filter((link) => link.enabled
-    && link.reviewStatus === KnowledgeAssetReviewStatus.APPROVED).map((link) => link.assetId));
-  const additions = selectedAssets.filter((asset) => !approvedIds.has(asset.id));
-  const unavailable = additions.find((asset) => asset.status !== KnowledgeAssetStatus.READY);
-  if (unavailable) {
-    throw new KnowledgeLibraryError(`知识“${unavailable.title}”尚未处理完成，暂时不能关联。`, 409);
-  }
-  const selectedSet = new Set(selectedAssetIds);
-  const removedAssetIds = [...existingEnabledIds].filter((assetId) => !selectedSet.has(assetId));
-  const changedAssetIds = [
-    ...additions.map((asset) => asset.id),
-    ...removedAssetIds,
-  ];
-
-  await prisma.$transaction(async (tx) => {
-    await tx.knowledgeAssetRepresentative.deleteMany({
+    });
+    const approvedIds = new Set(existingLinks.filter((link) => link.enabled
+      && link.reviewStatus === KnowledgeAssetReviewStatus.APPROVED).map((link) => link.assetId));
+    const additions = selectedAssets.filter((asset) => !approvedIds.has(asset.id));
+    const unavailable = additions.find((asset) => asset.status !== KnowledgeAssetStatus.READY);
+    if (unavailable) {
+      throw new KnowledgeLibraryError(`知识“${unavailable.title}”尚未处理完成，暂时不能关联。`, 409);
+    }
+    const selectedSet = new Set(selectedAssetIds);
+    const removedLinks = existingLinks.filter((link) => !selectedSet.has(link.assetId));
+    const removedAssetIds = removedLinks.filter((link) => link.enabled).map(({ assetId }) => assetId);
+    const changed = [...additions.map((asset) => asset.id), ...removedAssetIds];
+    if (removedLinks.length) await tx.knowledgeAssetRepresentative.deleteMany({
       where: {
         representativeId: representative.id,
-        ...(selectedAssetIds.length ? { assetId: { notIn: selectedAssetIds } } : {}),
+        assetId: { in: removedLinks.map(({ assetId }) => assetId) },
       },
     });
     for (const asset of additions) {
@@ -461,9 +458,9 @@ export async function setRepresentativeKnowledgeAssetBindings(
         });
       }
     }
-    if (changedAssetIds.length) {
+    if (changed.length) {
       await tx.knowledgeProcessingLog.createMany({
-        data: changedAssetIds.map((assetId) => ({
+        data: changed.map((assetId) => ({
           assetId,
           stage: "representative_binding",
           message: selectedSet.has(assetId)
@@ -471,8 +468,9 @@ export async function setRepresentativeKnowledgeAssetBindings(
             : "知识已从对外代理撤回，等待索引清理。",
         })),
       });
-      for (const assetId of changedAssetIds) await queueKnowledgeConfigurationRefresh(tx, scopedOwnerId, assetId, true);
+      for (const assetId of changed) await queueKnowledgeConfigurationRefresh(tx, scopedOwnerId, assetId, true);
     }
+    return changed;
   });
 
   return { changedAssetIds, selectedAssetIds };
@@ -674,6 +672,7 @@ export async function replaceKnowledgeAssetSource(
     ? { bucket: asset.sourceObjectBucket, objectKey: asset.sourceObjectKey }
     : null;
   await prisma.$transaction(async (tx) => {
+    await lockKnowledgeAssetRows(tx, scopedOwnerId, [assetId]);
     if (work) {
       const saved = await tx.knowledgeIngestionJob.updateMany({
         where: { assetId, ownerId: scopedOwnerId, status: "running", leaseToken: work.leaseToken },
@@ -929,6 +928,7 @@ export async function updateKnowledgeAsset(
   }
   await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${assetId}))`;
+    await lockKnowledgeAssetRows(tx, scopedOwnerId, [assetId]);
     await assertKnowledgeIngestionIdle(assetId, tx);
     await tx.knowledgeAsset.update({
       where: { id: assetId },
@@ -971,9 +971,8 @@ export async function updateKnowledgeAsset(
 async function queueKnowledgeConfigurationRefresh(
   tx: Prisma.TransactionClient, ownerId: string, assetId: string, reuseWorkspace: boolean,
 ) {
-  // A binding change must either enqueue a refresh or be visible to the
-  // in-flight worker's final authorization check.
-  await tx.$queryRaw`SELECT id FROM "KnowledgeAsset" WHERE id = ${assetId} FOR UPDATE`;
+  // The caller already holds the asset row so a binding change is visible to
+  // the in-flight worker's final check even when an index refresh is in progress.
   const asset = await tx.knowledgeAsset.findUniqueOrThrow({ where: { id: assetId, ownerId } });
   if (asset.archivedAt || (asset.status === KnowledgeAssetStatus.PROCESSING && reuseWorkspace)) return;
   const existing = asset.status === KnowledgeAssetStatus.PROCESSING
@@ -986,8 +985,11 @@ async function queueKnowledgeConfigurationRefresh(
   });
   const next = {
     status: "pending",
-    checkpoint: checkpoint?.replacement && !checkpoint.replacementApplied ? { replacement: checkpoint.replacement }
-      : workspace ? { extracted: "yes" } : {},
+    checkpoint: {
+      indexProtocol: "scoped",
+      ...(checkpoint?.replacement && !checkpoint.replacementApplied ? { replacement: checkpoint.replacement }
+        : workspace ? { extracted: "yes" } : {}),
+    },
     attempts: 0,
     availableAt: new Date(), leaseToken: null, leaseExpiresAt: null, error: null,
   };
@@ -1065,7 +1067,11 @@ export async function processKnowledgeAsset(
         },
       },
     });
-    await knowledgeIngestionContext.getStore()?.save("extracted", "yes");
+    const ingestion = knowledgeIngestionContext.getStore();
+    await ingestion?.save("extracted", "yes");
+    if (ingestion && checkpoint?.indexRecovery !== "yes" && checkpoint?.indexProtocol !== "scoped") {
+      await ingestion.save("indexProtocol", "scoped");
+    }
     const vector = await indexKnowledgeText({
       ownerId: scopedOwnerId,
       assetId,
@@ -1086,7 +1092,7 @@ export async function processKnowledgeAsset(
     });
     await knowledgeIngestionContext.getStore()?.save("finalizing", "yes");
     await prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM "KnowledgeAsset" WHERE id = ${assetId} FOR UPDATE`;
+      await lockKnowledgeAssetRows(tx, scopedOwnerId, [assetId]);
       const current = await tx.knowledgeAssetRepresentative.findMany({
         where: { assetId, enabled: true, reviewStatus: KnowledgeAssetReviewStatus.APPROVED },
         select: { id: true, updatedAt: true },
@@ -1231,19 +1237,24 @@ export async function deleteKnowledgeAsset(
     return;
   }
   const scopedOwnerId = requireOwnerId(ownerId);
-  const asset = await requireDatabaseAsset(scopedOwnerId, assetId);
-  await assertKnowledgeIngestionIdle(assetId);
-  if (asset.status !== KnowledgeAssetStatus.ARCHIVED) {
-    throw new KnowledgeLibraryError("Archive the knowledge asset before deleting it permanently.", 409);
-  }
-  if (asset.sourceObjectBucket && asset.sourceObjectKey) {
-    await deleteKnowledgeSource({ bucket: asset.sourceObjectBucket, objectKey: asset.sourceObjectKey });
-  }
   await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${assetId}))`;
+    await lockKnowledgeAssetRows(tx, scopedOwnerId, [assetId]);
+    const asset = await tx.knowledgeAsset.findUnique({ where: { id: assetId, ownerId: scopedOwnerId } });
+    if (!asset) throw new KnowledgeLibraryError("Knowledge asset not found.", 404);
+    await assertKnowledgeIngestionIdle(assetId, tx);
+    if (asset.status !== KnowledgeAssetStatus.ARCHIVED) {
+      throw new KnowledgeLibraryError("Archive the knowledge asset before deleting it permanently.", 409);
+    }
     await queueAssetIndexCleanup(tx, scopedOwnerId, assetId);
     await tx.knowledgeIngestionJob.deleteMany({ where: { assetId } });
     await tx.knowledgeAsset.delete({ where: { id: assetId, status: KnowledgeAssetStatus.ARCHIVED } });
-  });
+    if (asset.sourceObjectBucket && asset.sourceObjectKey) {
+      await deleteKnowledgeSource({
+        bucket: asset.sourceObjectBucket, objectKey: asset.sourceObjectKey, signal: AbortSignal.timeout(5_000),
+      });
+    }
+  }, { timeout: 12_000 });
 }
 
 async function queueAssetIndexCleanup(tx: Prisma.TransactionClient, ownerId: string, assetId: string) {

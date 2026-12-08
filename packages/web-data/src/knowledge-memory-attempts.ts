@@ -8,6 +8,7 @@ import { KnowledgeLibraryError } from "./knowledge-library";
 import { prisma } from "./prisma";
 
 const pollingStates = ["pending", "checking", "needs_verification"];
+const memoryTimeout = "记忆关联执行超时。";
 
 export async function getKnowledgeTaskDetails(ownerId: string | null | undefined, assetId: string) {
   if (!process.env.DATABASE_URL) return { indexes: [], memory: [], reconciling: false };
@@ -147,16 +148,17 @@ export async function runKnowledgeMemoryTick(): Promise<void> {
     if (receipt.target_uri !== scope.targetUri) return;
     const terminal = ["completed", "cancelled", "failed"].includes(receipt.status);
     const retrySafe = terminal && receipt.retry_safe;
+    const timedOut = receipt.timed_out || attempt.failure === memoryTimeout;
     await prisma.knowledgeMemoryAttempt.updateMany({
       where: currentAttempt,
       data: {
         status: receipt.association_verified ? "succeeded" : retrySafe ? "failed"
-          : terminal || receipt.timed_out ? "needs_verification" : "checking",
+          : terminal || timedOut ? "needs_verification" : "checking",
         providerTaskId: receipt.task_id,
         archiveUri: receipt.archive_uri,
         retrySafe,
         ...(attempt.detailedLogs && receipt.diagnostic ? { diagnostic: receipt.diagnostic } : {}),
-        failure: receipt.timed_out ? "记忆关联执行超时。"
+        failure: timedOut ? memoryTimeout
           : retrySafe ? "记忆关联失败，原执行已结束。"
             : terminal && !receipt.association_verified ? "记忆任务已结束，关联结果待核对。" : null,
       },
@@ -164,7 +166,7 @@ export async function runKnowledgeMemoryTick(): Promise<void> {
   } catch {
     await prisma.knowledgeMemoryAttempt.updateMany({
       where: currentAttempt,
-      data: { status: "needs_verification", failure: "暂时无法核对原记忆任务，后台将继续查询。" },
+      data: { status: "needs_verification", failure: attempt.failure ?? "暂时无法核对原记忆任务，后台将继续查询。" },
     });
   } finally {
     await prisma.knowledgeMemoryAttempt.updateMany({

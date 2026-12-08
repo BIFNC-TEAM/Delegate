@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import { S3Client } from "@aws-sdk/client-s3";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { enqueueKnowledgeIngestion, enqueueKnowledgeIndexRecovery, runKnowledgeIndexReconciliationTick, runKnowledgeIngestionTick } from "../src/knowledge-ingestion";
-import { setRepresentativeKnowledgeAssetBindings, updateKnowledgeAsset } from "../src/knowledge-library";
+import { deleteKnowledgeAsset, setRepresentativeKnowledgeAssetBindings, updateKnowledgeAsset } from "../src/knowledge-library";
 import { getKnowledgeTaskDetails, runKnowledgeMemoryTick } from "../src/knowledge-memory-attempts";
 import { knowledgeBindingKey } from "../src/knowledge-scoped-index";
 import { prisma } from "../src/prisma";
@@ -336,7 +337,9 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       // Hand recovery a regrant for which the foreground job ended before the
       // new grant had any Provider dispatch to inspect.
       await prisma.knowledgeAsset.update({ where: { id: asset.id }, data: { status: "FAILED" } });
-      await prisma.knowledgeIngestionJob.update({ where: { assetId: asset.id }, data: { status: "failed" } });
+      await prisma.knowledgeIngestionJob.update({ where: { assetId: asset.id }, data: {
+        status: "failed", checkpoint: { extracted: "yes" },
+      } });
       await Promise.all([
         enqueueKnowledgeIndexRecovery(owner.id, asset.id),
         enqueueKnowledgeIndexRecovery(owner.id, asset.id),
@@ -385,10 +388,60 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       await updateKnowledgeAsset(owner.id, asset.id, { title: "Second title" });
       const queued = await prisma.knowledgeIngestionJob.findUniqueOrThrow({ where: { assetId: asset.id } });
       expect(queued).toMatchObject({ status: "pending", attempts: 0 });
-      expect(queued.checkpoint).toEqual({});
+      expect(queued.checkpoint).toEqual({ indexProtocol: "scoped" });
     } finally {
       await prisma.knowledgeIngestionJob.deleteMany({ where: { assetId: asset.id } });
       await prisma.knowledgeAsset.delete({ where: { id: asset.id } });
+      await prisma.owner.delete({ where: { id: owner.id } });
+    }
+  });
+
+  it("locks the asset before changing its representative bindings", async () => {
+    const owner = await prisma.owner.create({ data: { displayName: "Synthetic binding lock workspace" } });
+    const representative = () => prisma.representative.create({ data: {
+      ownerId: owner.id, slug: `c011-lock-${randomUUID()}`, displayName: "Synthetic representative",
+      roleSummary: "Fixture", tone: "neutral", languages: ["zh"], freeScope: [], paywalledIntents: [],
+      handoffPrompt: "Fixture", allowedSkills: [], actionGate: {},
+    } });
+    const revoked = await representative();
+    const retained = await representative();
+    const asset = await prisma.knowledgeAsset.create({ data: {
+      ownerId: owner.id, title: "Concurrent binding fixture", kind: "TEXT", status: "PROCESSING",
+      visibility: "SELECTED_REPRESENTATIVES",
+      representativeLinks: { create: [{ representativeId: revoked.id }, { representativeId: retained.id }] },
+    } });
+    let revocation: ReturnType<typeof setRepresentativeKnowledgeAssetBindings> | undefined;
+    try {
+      await prisma.knowledgeIngestionJob.create({ data: {
+        assetId: asset.id, ownerId: owner.id, status: "reconciling", attempts: 360,
+      } });
+      await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "KnowledgeAsset" WHERE id = ${asset.id} FOR UPDATE`;
+        const [backend] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+        if (!backend) throw new Error("Missing PostgreSQL backend PID");
+        revocation = setRepresentativeKnowledgeAssetBindings(owner.id, revoked.slug, []);
+        void revocation.catch(() => undefined);
+        let waiting = false;
+        for (let i = 0; !waiting && i < 120; i += 1) {
+          const [observation] = await prisma.$queryRaw<Array<{ waiting: boolean }>>`
+            SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+              WHERE ${backend.pid}::integer = ANY(pg_blocking_pids(pid))) AS waiting`;
+          waiting = observation?.waiting ?? false;
+          if (!waiting) await new Promise<void>((resolve) => setTimeout(resolve, 25));
+        }
+        expect(waiting).toBe(true);
+        // A file edit takes the asset lock first, then rewrites its bindings.
+        await tx.knowledgeAssetRepresentative.deleteMany({ where: { assetId: asset.id, representativeId: revoked.id } });
+      }, { timeout: 10_000 });
+      await revocation;
+      expect(await prisma.knowledgeAssetRepresentative.findMany({ where: { assetId: asset.id }, select: { representativeId: true } }))
+        .toEqual([{ representativeId: retained.id }]);
+    } finally {
+      await revocation?.catch(() => undefined);
+      await prisma.knowledgeIndexCleanup.deleteMany({ where: { ownerId: owner.id } });
+      await prisma.knowledgeIngestionJob.delete({ where: { assetId: asset.id } });
+      await prisma.knowledgeAsset.delete({ where: { id: asset.id } });
+      await prisma.representative.deleteMany({ where: { ownerId: owner.id } });
       await prisma.owner.delete({ where: { id: owner.id } });
     }
   });
@@ -421,6 +474,126 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       expect((await getKnowledgeTaskDetails(owner.id, asset.id)).memory).toEqual([]);
     } finally {
       await prisma.knowledgeAsset.delete({ where: { id: asset.id } });
+      await prisma.owner.delete({ where: { id: owner.id } });
+    }
+  });
+
+  it("can recover a current ingestion that failed before dispatching an index", async () => {
+    vi.stubEnv("OPENVIKING_ENABLED", "false");
+    vi.stubEnv("OPENVIKING_MODEL_CREDENTIALS_CONFIGURED", "true");
+    vi.stubEnv("OPENVIKING_INTERNAL_BASE_URL", "http://provider.invalid");
+    const owner = await prisma.owner.create({ data: { displayName: "Synthetic pre-dispatch workspace" } });
+    const asset = await prisma.knowledgeAsset.create({ data: {
+      ownerId: owner.id, title: "Pre-dispatch failure", kind: "TEXT",
+      sourceText: "Synthetic source with enough text to reach the scoped index stage.",
+    } });
+    try {
+      await enqueueKnowledgeIngestion(owner.id, asset.id);
+      await runKnowledgeIngestionTick(asset.id);
+      expect(await prisma.knowledgeAsset.findUniqueOrThrow({ where: { id: asset.id } })).toMatchObject({
+        status: "FAILED", extractedText: asset.sourceText,
+      });
+      expect(await prisma.knowledgeIndexScope.count({ where: { assetId: asset.id } })).toBe(0);
+
+      vi.stubEnv("OPENVIKING_ENABLED", "true");
+      const submissions: Array<{ target_uri: string; retry_of_task_id?: string }> = [];
+      vi.stubGlobal("fetch", vi.fn(async (url: URL | string, options?: RequestInit) => {
+        const path = new URL(url).pathname;
+        const ok = (result: unknown) => Response.json({ status: "ok", result });
+        if (path.endsWith("/temp_upload")) return ok({ temp_file_id: "shared_fixture" });
+        if (path.endsWith("/knowledge-index")) {
+          const body = JSON.parse(String(options?.body));
+          submissions.push(body);
+          return ok({ ...body, task_id: randomUUID(), status: "completed", stage: null, index_verified: true });
+        }
+        return new Response(null, { status: 404 });
+      }));
+      await enqueueKnowledgeIndexRecovery(owner.id, asset.id);
+      for (let i = 0; i < 2; i++) {
+        await prisma.knowledgeIngestionJob.update({ where: { assetId: asset.id }, data: { availableAt: new Date(0) } });
+        await runKnowledgeIndexReconciliationTick(asset.id);
+      }
+      expect(submissions).toHaveLength(1);
+      expect(submissions[0]?.target_uri).toMatch(/-v\d+\.md$/);
+      expect(submissions[0]?.retry_of_task_id).toBeUndefined();
+      expect(await prisma.knowledgeAsset.findUniqueOrThrow({ where: { id: asset.id } })).toMatchObject({ status: "READY" });
+    } finally {
+      await prisma.knowledgeIngestionJob.delete({ where: { assetId: asset.id } });
+      await prisma.knowledgeAsset.delete({ where: { id: asset.id } });
+      await prisma.owner.delete({ where: { id: owner.id } });
+    }
+  });
+
+  it("keeps the confirmed memory timeout during subsequent inconclusive polls", async () => {
+    vi.stubEnv("OPENVIKING_INTERNAL_BASE_URL", "http://provider.invalid");
+    const owner = await prisma.owner.create({ data: { displayName: "Synthetic timeout evidence workspace" } });
+    const asset = await prisma.knowledgeAsset.create({ data: {
+      ownerId: owner.id, title: "Retain the observed timeout", kind: "TEXT", processingVersion: 1, checksum: "v1",
+    } });
+    try {
+      const scope = await prisma.knowledgeIndexScope.create({ data: {
+        assetId: asset.id, version: 1, checksum: "v1", scopeKey: "workspace", bindingKey: "",
+        targetUri: "viking://resources/delegate/workspaces/fixture/knowledge/timeout.md",
+        contentHash: "timeout", dispatchId: randomUUID(), status: "succeeded",
+      } });
+      const attempt = await prisma.knowledgeMemoryAttempt.create({ data: {
+        indexScopeId: scope.id, attempt: 1, dispatchId: randomUUID(), reason: "Synthetic timeout", detailedLogs: false,
+      } });
+      const taskId = randomUUID();
+      const receipt = (timedOut: boolean) => Response.json({ status: "ok", result: {
+        target_uri: scope.targetUri, task_id: taskId, status: "pending", stage: null, archive_uri: null,
+        association_verified: false, retry_safe: false, timed_out: timedOut,
+      } });
+      const fetchMock = vi.fn().mockResolvedValueOnce(receipt(true))
+        .mockRejectedValueOnce(new Error("Synthetic network failure")).mockResolvedValueOnce(receipt(false));
+      vi.stubGlobal("fetch", fetchMock);
+      for (let i = 0; i < 3; i++) {
+        await prisma.knowledgeMemoryAttempt.update({ where: { id: attempt.id }, data: { availableAt: new Date(0) } });
+        await runKnowledgeMemoryTick();
+        expect(await prisma.knowledgeMemoryAttempt.findUniqueOrThrow({ where: { id: attempt.id } })).toMatchObject({
+          status: "needs_verification", failure: "记忆关联执行超时。", retrySafe: false,
+        });
+      }
+    } finally {
+      await prisma.knowledgeAsset.delete({ where: { id: asset.id } });
+      await prisma.owner.delete({ where: { id: owner.id } });
+    }
+  });
+
+  it("preserves the source when restore wins against permanent deletion", async () => {
+    const owner = await prisma.owner.create({ data: { displayName: "Synthetic restore workspace" } });
+    const asset = await prisma.knowledgeAsset.create({ data: {
+      ownerId: owner.id, title: "Restored source fixture", kind: "PDF", status: "ARCHIVED", archivedAt: new Date(),
+      sourceObjectBucket: "synthetic-test", sourceObjectKey: "synthetic/restored.pdf",
+    } });
+    const removeObject = vi.spyOn(S3Client.prototype, "send").mockResolvedValue(undefined);
+    let deletion: Promise<void> | undefined;
+    try {
+      await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "KnowledgeAsset" WHERE id = ${asset.id} FOR UPDATE`;
+        const [backend] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+        if (!backend) throw new Error("Missing PostgreSQL backend PID");
+        deletion = deleteKnowledgeAsset(owner.id, asset.id);
+        void deletion.catch(() => undefined);
+        let observed = false;
+        for (let i = 0; !observed && i < 120; i += 1) {
+          const [observation] = await prisma.$queryRaw<Array<{ waiting: boolean }>>`
+            SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+              WHERE ${backend.pid}::integer = ANY(pg_blocking_pids(pid))) AS waiting`;
+          observed = observation?.waiting === true || removeObject.mock.calls.length > 0;
+          if (!observed) await new Promise<void>((resolve) => setTimeout(resolve, 25));
+        }
+        expect(observed).toBe(true);
+        await tx.knowledgeAsset.update({ where: { id: asset.id }, data: { status: "PROCESSING", archivedAt: null } });
+      }, { timeout: 10_000 });
+      await deletion?.catch(() => undefined);
+      expect(removeObject).not.toHaveBeenCalled();
+      await expect(deletion).rejects.toMatchObject({ statusCode: 409 });
+    } finally {
+      await deletion?.catch(() => undefined);
+      removeObject.mockRestore();
+      await prisma.knowledgeIndexCleanup.deleteMany({ where: { ownerId: owner.id } });
+      await prisma.knowledgeAsset.deleteMany({ where: { id: asset.id } });
       await prisma.owner.delete({ where: { id: owner.id } });
     }
   });

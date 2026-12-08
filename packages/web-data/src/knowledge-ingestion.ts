@@ -2,7 +2,7 @@ import { readKnowledgeSource, deleteKnowledgeSource } from "./knowledge-storage"
 import { randomUUID } from "node:crypto";
 import { prisma } from "./prisma";
 import { getKnowledgeAsset, processKnowledgeAsset, extractKnowledgeFile, replaceKnowledgeAssetSource, KnowledgeLibraryError, type KnowledgeAssetSourceReplacementInput } from "./knowledge-library";
-import { knowledgeIngestionContext, KnowledgeProcessingPending, KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS, type IngestionCheckpoint } from "./knowledge-ingestion-context";
+import { knowledgeIngestionContext, KnowledgeProcessingPending, KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS, lockKnowledgeAssetRows, type IngestionCheckpoint } from "./knowledge-ingestion-context";
 import { hasCurrentKnowledgeBinding } from "./knowledge-scoped-index";
 
 /** Persist before acknowledging the upload; the runner owns all expensive processing. */
@@ -164,6 +164,7 @@ async function advanceKnowledgeIngestion(lane: "running" | "reconciling", assetI
       || (checkpoint.extracted === "yes" && job.attempts >= KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS));
     const pending = mayWait && (reconciling || job.attempts < KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS);
     const settled = await prisma.$transaction(async (tx) => {
+      if (!pending) await lockKnowledgeAssetRows(tx, job.ownerId, [job.assetId]);
       const updated = await tx.knowledgeIngestionJob.updateMany({ where: owned, data: {
         status: pending ? (reconciling ? "reconciling" : "pending") : "failed",
         availableAt: new Date(Date.now() + (reconciling ? 30_000 : 10_000)),

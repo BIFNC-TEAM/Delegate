@@ -100,7 +100,7 @@ export async function indexKnowledgeText(params: {
   if (params.scoped) {
     const { version, bindings } = params.scoped;
     const recovery = knowledgeIngestionContext.getStore()?.checkpoint;
-    const legacy = (targetUri: string) => recovery?.indexRecovery === "yes"
+    const legacy = (targetUri: string) => recovery?.indexRecovery === "yes" && recovery.indexProtocol !== "scoped"
       ? { targetUri, providerTaskId: recovery[`index:${targetUri}`] ?? null }
       : undefined;
     const versionedWorkspaceUri = workspaceUri.replace(/\.md$/, `-v${version}.md`);

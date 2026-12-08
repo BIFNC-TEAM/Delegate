@@ -132,7 +132,7 @@ export function Modal({
       }}
     >
       <header className="d-modal-head">
-        <h3>{title}</h3>
+        <h2>{title}</h2>
         <button
           type="button"
           className="d-button d-ghost"
@@ -1025,9 +1025,9 @@ export function RepresentativeKnowledgeRules(p: Props) {
                 disabled={busy}
                 onClick={close}
               >
-                取消
+                {modal === "library" ? "关闭" : "取消"}
               </button>
-              {modal === "library" && (
+              {modal === "library" && assets.length > 0 && (
                 <button
                   type="button"
                   className="d-button d-primary"
@@ -1102,24 +1102,27 @@ export function RepresentativeKnowledgeRules(p: Props) {
         >
           {errorNode}
           {modal === "library" && (
-            <>
+            <div onDragOver={e => e.preventDefault()} onDrop={e => {
+              e.preventDefault();
+              void upload(Array.from(e.dataTransfer.files));
+            }}>
               <div className="d-kb-picker-toolbar">
                 <p className="d-help">
                   选择已有文件，或上传新文件。
                   <br />
-                  新文件自动保存到知识库，并加入当前对外代理的草稿。
+                  新文件自动保存到知识库，并关联当前对外代理。
                 </p>
                 <button
                   type="button"
-                  className="d-button"
+                  className="d-button d-primary"
                   disabled={busy}
                   onClick={() => fileInput.current?.click()}
                 >
-                  上传新文件
+                  <Icon name="upload" /> 上传新文件
                 </button>
               </div>
               <p className="d-kb-picker-upload-hint">
-                PDF、DOCX、TXT、Markdown · 单个文件最大150MB
+                PDF、DOCX、TXT、Markdown · 单个文件最大 150 MB
               </p>
               <input
                 hidden
@@ -1139,28 +1142,6 @@ export function RepresentativeKnowledgeRules(p: Props) {
               )}
               {loading ? (
                 <p>正在读取知识库…</p>
-              ) : !assets.length ? (
-                <div
-                  className="d-kb-picker-empty"
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    void upload(Array.from(e.dataTransfer.files));
-                  }}
-                >
-                  <Icon name="folder" />
-                  <h3>知识库里还没有文件</h3>
-                  <p>上传后自动保存到知识库，并关联当前对外代理草稿。</p>
-                  <button
-                    type="button"
-                    className="d-button d-primary"
-                    disabled={busy}
-                    onClick={() => fileInput.current?.click()}
-                  >
-                    上传新文件
-                  </button>
-                  <p>支持拖拽上传 · 单个文件最大150MB</p>
-                </div>
               ) : (
                 assets.map((a) => (
                   <div key={a.id} className="d-kb-picker-item">
@@ -1197,7 +1178,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                   </div>
                 ))
               )}
-            </>
+            </div>
           )}
           {modal === "sources" && (
             <>

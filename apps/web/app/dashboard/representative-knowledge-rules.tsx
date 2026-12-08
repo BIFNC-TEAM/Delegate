@@ -134,7 +134,7 @@ export function Modal({
           disabled={busy}
           onClick={onClose}
         >
-          ×
+          <Icon name="close" />
         </button>
       </header>
       <div className="d-modal-body">{children}</div>
@@ -713,7 +713,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                   基本信息
                 </span>
                 <span>
-                  <Icon name="file" />
+                  <Icon name="files" />
                   已关联 {ready.length} 份就绪资料
                 </span>
                 {linked.length > ready.length && (

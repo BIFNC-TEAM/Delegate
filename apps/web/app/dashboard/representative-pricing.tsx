@@ -22,6 +22,7 @@ import {
   type ProductKind,
   type PriceTerms,
 } from "./dashboard-representative-billing-products-logic";
+import { WorkbenchIcon } from "./representative-workbench";
 import { Modal } from "./representative-knowledge-rules";
 
 type Settings = OwnerBillingCatalog["representative"];
@@ -46,7 +47,7 @@ function rights(price: PriceTerms) {
   ].join(" · ");
 }
 function PriceNotice({ children }: { children: ReactNode }) {
-  return <div className="d-price-notice"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v2"/></svg><span>{children}</span></div>;
+  return <div className="d-price-notice"><WorkbenchIcon name="info" /><span>{children}</span></div>;
 }
 
 function Field({ name, children }: { name: string; children: ReactNode }) {

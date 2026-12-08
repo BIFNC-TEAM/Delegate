@@ -83,11 +83,13 @@ function Panel({
   );
 }
 export function RepresentativePricing({
+  visible,
   slug,
   locale,
   onSaved,
   onBack,
 }: {
+  visible: boolean;
   slug: string;
   locale: Locale;
   onSaved: (s: Settings) => void;
@@ -106,6 +108,13 @@ export function RepresentativePricing({
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
   const inFlight = useRef(false);
+  const previousVisible = useRef(visible);
+  useEffect(() => {
+    if (visible && !previousVisible.current && error && !catalog) {
+      setReload((n) => n + 1);
+    }
+    previousVisible.current = visible;
+  }, [visible, error, catalog]);
   useEffect(() => {
     const abort = new AbortController();
     setError("");

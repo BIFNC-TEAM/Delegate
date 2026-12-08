@@ -489,11 +489,12 @@ export function DashboardRepresentativeSetup({
         </header>
         {error ? <p className="status-banner status-error" role="alert">{error}</p> : null}
         {message ? <p className="status-banner status-success" role="status">{message}</p> : null}
-        {activeSection === "pricing" ? <RepresentativePricing key={representativeSlug} slug={representativeSlug} locale={locale} onBack={() => setActiveSection("knowledge")} onSaved={settings => {
-          const sync = (value: RepresentativeSetupSnapshot | null) => value && ({...value, humanInLoop: settings.humanInLoop, handoffAccessMode: settings.handoffAccessMode, contract: {...value.contract, freeReplyLimit: settings.freeReplyLimit}});
+        <div hidden={activeSection !== "pricing"}><RepresentativePricing visible={activeSection === "pricing"} key={representativeSlug} slug={representativeSlug} locale={locale} onBack={() => setActiveSection("knowledge")} onSaved={settings => {
+          const sync = (value: RepresentativeSetupSnapshot | null) => value && ({...value, accessMode: settings.accessMode, humanInLoop: settings.humanInLoop, handoffAccessMode: settings.handoffAccessMode, contract: {...value.contract, freeReplyLimit: settings.freeReplyLimit}});
           setDraft(sync);
           setSnapshot(sync);
-        }}/> : <form onSubmit={event => {
+        }}/></div>
+        {activeSection !== "pricing" && <form onSubmit={event => {
           event.preventDefault();
           if (basicSaving || avatarBusy) return;
           setBasicSaving(true);

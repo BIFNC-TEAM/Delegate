@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { RepresentativeId } from "./representative-id";
 import { WorkbenchIcon } from "./representative-workbench";
 import { RepresentativeAvatar } from "./representative-avatar-editor";
 import { RepresentativeBasicFields } from "./representative-basic-fields";
@@ -63,6 +64,7 @@ type RepresentativeSetupSnapshot = {
   groupActivation: GroupActivation;
   publicMode: boolean;
   humanInLoop: boolean;
+  accessMode?: "FREE" | "TRIAL_THEN_CREDITS" | "CREDITS_ONLY";
   handoffAccessMode: "FREE" | "PACKAGE_REQUIRED";
   contract: {
     freeReplyLimit: number;
@@ -336,6 +338,7 @@ export function DashboardRepresentativeSetup({
     useState<RepresentativeSetupSectionId>(initialSection);
   const [isPending, startTransition] = useTransition();
   const [avatarBusy, setAvatarBusy] = useState(false);
+  const [copiedId, setCopiedId] = useState<{ slug: string; ok: boolean } | null>(null);
   const [basicSaving, setBasicSaving] = useState(false);
   const localizedSetupSections = locale === "zh" ? setupSections : setupSectionsEn;
 
@@ -480,8 +483,8 @@ export function DashboardRepresentativeSetup({
     return (
       <section className="d-basic-setup">
         <header className="d-workflow-header">
-          <div className="d-workflow-toolbar"><Link className="d-back-link" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&lang=${locale}`}><WorkbenchIcon name="back"/>对外代理列表</Link><div className="d-workflow-tools"><button type="button" className="d-button d-ghost" onClick={() => setActiveSection("compute")}><WorkbenchIcon name="settings"/>高级配置</button><Link className="d-button d-ghost" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&create=1&lang=${locale}`}><WorkbenchIcon name="plus"/>创建对外代理</Link></div></div>
-          <div className="d-agent-heading"><RepresentativeAvatar url={draft.avatarUrl} name={draft.name} className="d-agent-portrait"/><div className="d-agent-heading-body"><div className="d-agent-title-line"><h1>{draft.name}</h1><span className={`d-badge${activeVersion ? " teal" : ""}`}>{activeVersion ? `已发布 v${activeVersion}` : "未发布"}</span></div><div className="d-agent-id"><span className="d-agent-id-label">ID</span><code>{representativeSlug}</code></div><p className="d-agent-description">{draft.tagline}</p><div className="d-agent-metadata"><span><WorkbenchIcon name="knowledge"/>知识文件 {draft.knowledgeSettings?.files.length ?? knowledgeAssetIds.length} 份</span></div></div><div className="d-agent-heading-action"><Link className="d-button" href={`/dashboard?rep=${representativeSlug}&view=channels&lang=${locale}`}>发布与渠道 ↗</Link></div></div>
+          <div className="d-workflow-toolbar"><Link className="d-back-link" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&lang=${locale}`}><WorkbenchIcon name="back"/>对外代理列表</Link><div className="d-workflow-tools"><button type="button" className="d-button d-ghost" onClick={() => setActiveSection("compute")}><WorkbenchIcon name="advanced"/>高级设置</button><Link className="d-button d-ghost" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&create=1&lang=${locale}`}><WorkbenchIcon name="plus"/>创建对外代理</Link></div></div>
+          <div className="d-agent-heading"><RepresentativeAvatar url={draft.avatarUrl} name={draft.name} className="d-agent-portrait"/><div className="d-agent-heading-body"><div className="d-agent-title-line"><h1>{draft.name}</h1><span className={`d-badge${activeVersion ? " teal" : ""}`}>{activeVersion ? `已发布 v${activeVersion}` : "未发布"}</span></div><RepresentativeId slug={representativeSlug} name={draft.name} result={copiedId?.slug === representativeSlug ? copiedId.ok : null} onCopy={ok => setCopiedId({slug: representativeSlug, ok})}/><p className="d-agent-description">{draft.tagline}</p><div className="d-agent-metadata"><span><WorkbenchIcon name="files"/>知识文件 {draft.knowledgeSettings?.files.length ?? knowledgeAssetIds.length} 份</span>{draft.accessMode && <span><WorkbenchIcon name="wallet"/>{{FREE:"免费使用",TRIAL_THEN_CREDITS:"免费试用后购买额度",CREDITS_ONLY:"购买额度后使用"}[draft.accessMode]}</span>}</div></div><div className="d-agent-heading-action"><Link className="d-button" href={`/dashboard?rep=${representativeSlug}&view=channels&lang=${locale}`}>发布与渠道 <WorkbenchIcon name="external"/></Link></div></div>
           <nav className="d-workflow-steps" aria-label="配置步骤">{([{id:"basics",label:"基本信息"},{id:"knowledge",label:"知识与规则"},{id:"pricing",label:"价格"}] as const).map((step,index) => <button className={step.id === activeSection ? "active" : ""} type="button" disabled={basicSaving || avatarBusy} key={step.id} aria-current={step.id === activeSection ? "step" : undefined} onClick={() => setActiveSection(step.id)}><span className="d-workflow-number">0{index+1}</span>{step.label}</button>)}</nav>
         </header>
         {error ? <p className="status-banner status-error" role="alert">{error}</p> : null}

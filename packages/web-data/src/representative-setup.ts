@@ -224,6 +224,7 @@ export type RepresentativeSetupSnapshot = Pick<
   knowledgePackRevision: number;
   publicMode: boolean;
   humanInLoop: boolean;
+  accessMode?: "FREE" | "TRIAL_THEN_CREDITS" | "CREDITS_ONLY";
   handoffAccessMode: "FREE" | "PACKAGE_REQUIRED";
   compute: {
     enabled: boolean;
@@ -1496,6 +1497,7 @@ function serializeRepresentativeSetup(
     groupActivation: mapGroupActivationFromDb(representative.groupActivation),
     publicMode: representative.publicMode,
     humanInLoop: representative.humanInLoop,
+    accessMode: representative.accessMode,
     handoffAccessMode: representative.handoffAccessMode,
     skills: parseRepresentativeSkills(representative.allowedSkills),
     skillPacks: representative.skillPackLinks.flatMap((link) => {

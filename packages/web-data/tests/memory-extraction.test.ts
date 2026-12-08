@@ -1738,9 +1738,11 @@ describe("memory extraction production wiring", () => {
       path.join(process.cwd(), "src/conversation-platform.ts"),
       "utf8",
     );
-    const messagePersist = source.indexOf("const message = await tx.message.upsert");
+    const inbound = source.indexOf("export async function acceptInboundConversationMessage(");
+    expect(inbound).toBeGreaterThan(-1);
+    const messagePersist = source.indexOf("await tx.message.upsert(", inbound);
     const enqueue = source.indexOf("await enqueueInboundMessageMemoryExtraction", messagePersist);
-    const generation = source.indexOf("let run = shouldQueueAi", messagePersist);
+    const generation = source.indexOf("let run = shouldQueueAi", inbound);
     expect(messagePersist).toBeGreaterThan(-1);
     expect(enqueue).toBeGreaterThan(messagePersist);
     expect(enqueue).toBeLessThan(generation);

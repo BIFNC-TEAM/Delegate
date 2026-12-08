@@ -47,6 +47,7 @@ Delegate 现在包含这些可运行的页面和服务：
 - **可选 Matrix Application Service** 位于 `apps/matrix-bridge`，负责认证 Matrix transaction、映射渠道事件和管理虚拟用户。原生 Matrix 是独立的可选渠道，不是 Telegram 的必需中转层。
 - **AMN wallet control plane** 覆盖不可变服务商品与价格、本地 mock、默认关闭的微信支付 API v3 Native 收款与恢复、服务权益、usage charging、Creator 暂定 20% 收益策略、退款/冲正、提现冻结、provider adapters，以及 owner/public wallet views。
 - **Compute broker** 位于 `apps/compute-broker`，在 approval 和 policy gate 后提供受治理的 `exec`、`read`、`write`、`process` 和 `browser` 请求。
+- **Web 服务申请** 支持对话澄清、草稿编辑确认、独立表单、Owner 补问及双向申请链，按参与方授权查询真实结果；见[接口与状态说明](./docs/conversation-service-requests.md)。
 - **Agent V2** 基于 PI 0.85.1 原生循环，统一处理所有新请求，提供 RAG 默认优先、自主工具选择和真实执行追踪。见 [运行说明](./docs/agent-v2.md)及[清理与切换](./docs/agent-v2-cleanup.md)。
 - **Workflow runner** 位于 `apps/workflow-runner`，支持 local runner 和 Temporal-backed durable workflow dispatch。
 - **Prisma/Postgres 数据模型** 覆盖 representatives、contacts、conversations、delegation tasks、handoffs、approvals、invoices、compute、artifacts、deliverables、workflows 和 audit trails。

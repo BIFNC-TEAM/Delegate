@@ -184,14 +184,13 @@ describePostgres("OpenViking durable PostgreSQL operations", () => {
         trigger: "publish",
         aggregateUpdated: false,
       });
-      expect(projectedResources).toHaveLength(6);
+      expect(projectedResources).toHaveLength(5);
       expect(projectedResources.map((item) => item.resourceKey)).toEqual([
         "faq/index.md",
         "identity/profile.md",
         `knowledge/${fixture.knowledgeAssetId}.md`,
         "materials/index.md",
         "policies/index.md",
-        "pricing/index.md",
       ]);
       expect(projectedResources.every((item) =>
         item.remoteUri.includes(`/versions/${versionTwo.id}/`)

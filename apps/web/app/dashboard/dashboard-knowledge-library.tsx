@@ -6,6 +6,7 @@ import { KNOWLEDGE_FILE_BYTES, KNOWLEDGE_TEXT_CHARACTERS, requiresKnowledgeSourc
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import type {
+  getKnowledgeTaskDetails,
   KnowledgeAssetRecord,
   KnowledgeRepresentativeOption,
 } from "@delegate/web-data";
@@ -65,7 +66,11 @@ const visibilityOptions: Array<{ value: Visibility; zh: string; en: string; deta
   { value: "public_material", zh: "公开资料", en: "Public material", detailZh: "可用于公开回答和资料交付", detailEn: "Safe for public answers and delivery" },
 ];
 
-export function DashboardKnowledgeLibrary({ activeSlug, locale }: { activeSlug: string; locale: Locale }) {
+export function DashboardKnowledgeLibrary({ activeSlug, locale, canManageKnowledgeTasks }: {
+  activeSlug: string;
+  locale: Locale;
+  canManageKnowledgeTasks: boolean;
+}) {
   const zh = locale === "zh";
   const [assets, setAssets] = useState<KnowledgeAssetRecord[]>([]);
   const [representatives, setRepresentatives] = useState<KnowledgeRepresentativeOption[]>([]);
@@ -241,7 +246,24 @@ export function DashboardKnowledgeLibrary({ activeSlug, locale }: { activeSlug: 
 
       </div>
       {importOpen ? <KnowledgeImportDialog repairAsset={captureAsset ?? undefined} activeSlug={activeSlug} locale={locale} onClose={() => { setImportOpen(false); setCaptureAsset(null); }} onCreated={(asset) => { setAssets((current) => sortKnowledgeAssets(current.some((item) => item.id === asset.id) ? current.map((item) => item.id === asset.id ? asset : item) : [...current, asset])); }} representatives={representatives} /> : null}
-      {selected ? <KnowledgeDetailDrawer onBrowserCapture={() => { setCaptureAsset(selected); setSelectedId(null); setImportOpen(true); }} activeSlug={activeSlug} asset={selected} locale={locale} onAction={runAssetAction} onClose={() => setSelectedId(null)} onDelete={permanentlyDelete} onUpdated={(asset) => setAssets((current) => current.map((item) => item.id === asset.id ? asset : item))} representatives={representatives} /> : null}
+      {selected ? (
+        <KnowledgeDetailDrawer
+          activeSlug={activeSlug}
+          asset={selected}
+          canManageKnowledgeTasks={canManageKnowledgeTasks}
+          locale={locale}
+          onAction={runAssetAction}
+          onBrowserCapture={() => {
+            setCaptureAsset(selected);
+            setSelectedId(null);
+            setImportOpen(true);
+          }}
+          onClose={() => setSelectedId(null)}
+          onDelete={permanentlyDelete}
+          onUpdated={(asset) => setAssets((current) => current.map((item) => item.id === asset.id ? asset : item))}
+          representatives={representatives}
+        />
+      ) : null}
     </>
   );
 }
@@ -565,7 +587,7 @@ function KnowledgeImportDialog({ activeSlug, locale, representatives, onClose, o
   </div>;
 }
 
-function KnowledgeDetailDrawer({ activeSlug, asset, locale, representatives, onClose, onUpdated, onAction, onDelete, onBrowserCapture }: { onBrowserCapture: () => void; activeSlug: string; asset: KnowledgeAssetRecord; locale: Locale; representatives: KnowledgeRepresentativeOption[]; onClose: () => void; onUpdated: (asset: KnowledgeAssetRecord) => void; onAction: (id: string, action: "reprocess" | "archive" | "restore") => Promise<void>; onDelete: (id: string) => Promise<void> }) {
+function KnowledgeDetailDrawer({ activeSlug, asset, canManageKnowledgeTasks, locale, representatives, onClose, onUpdated, onAction, onDelete, onBrowserCapture }: { onBrowserCapture: () => void; activeSlug: string; asset: KnowledgeAssetRecord; canManageKnowledgeTasks: boolean; locale: Locale; representatives: KnowledgeRepresentativeOption[]; onClose: () => void; onUpdated: (asset: KnowledgeAssetRecord) => void; onAction: (id: string, action: "reprocess" | "archive" | "restore") => Promise<void>; onDelete: (id: string) => Promise<void> }) {
   useModalBehavior(onClose, ".knowledge-detail-drawer");
   const zh = locale === "zh";
   const [tab, setTab] = useState<"overview" | "content" | "access" | "logs">("overview");
@@ -591,13 +613,139 @@ function KnowledgeDetailDrawer({ activeSlug, asset, locale, representatives, onC
     <header><div className={`knowledge-detail-icon is-${asset.kind}`}>{fileMark(asset.kind)}</div><div><span>{kindLabel(asset.kind)} · {asset.originalFileName ?? (asset.kind === "url" ? "URL" : (zh ? "手工文本" : "Manual text"))}</span><h2>{asset.title}</h2><StatusBadge status={asset.status} zh={zh} /></div><button aria-label={zh ? "关闭" : "Close"} onClick={onClose} type="button">×</button></header>
     <nav>{(["overview", "content", "access", "logs"] as const).map((item) => <button className={tab === item ? "is-active" : undefined} key={item} onClick={() => setTab(item)} type="button">{item === "overview" ? (zh ? "概览" : "Overview") : item === "content" ? (zh ? "提取正文" : "Extracted text") : item === "access" ? (zh ? "权限与代表" : "Access & reps") : (zh ? "处理日志" : "Processing logs")}{item === "logs" ? <span>{asset.processingLogs.length}</span> : null}</button>)}</nav>
     <div className="knowledge-detail-body">
-      {tab === "overview" ? <><section className="knowledge-summary-card"><span>{zh ? "自动摘要" : "Generated summary"}</span><p>{asset.summary ?? (zh ? "处理完成后会在这里生成摘要。" : "A summary will appear after processing.")}</p></section>{asset.processingError ? <div className="knowledge-processing-error"><strong>{zh ? "处理失败" : "Processing failed"}</strong><p>{asset.processingError}</p>{!requiresKnowledgeSourceChange(asset.processingError) ? <button onClick={() => void onAction(asset.id, "reprocess")} type="button">↻ {zh ? "重新处理" : "Reprocess"}</button> : null}{asset.kind === "url" && asset.status === "failed" ? <button onClick={onBrowserCapture} type="button">{zh ? "浏览器采集" : "Capture in browser"} ↗</button> : null}</div> : null}<DetailFacts asset={asset} locale={locale} /><section className="knowledge-tag-section"><div><span>{zh ? "手工标签" : "Manual tags"}</span>{asset.tags.length ? asset.tags.map((tag) => <em key={tag}>{tag}</em>) : <small>{zh ? "暂无" : "None"}</small>}</div><div><span>{zh ? "自动标签" : "Generated tags"}</span>{asset.autoTags.length ? asset.autoTags.map((tag) => <em className="is-auto" key={tag}>✦ {tag}</em>) : <small>{zh ? "暂无" : "None"}</small>}</div></section><section className="knowledge-linked-summary"><div><span>{zh ? "正在使用这条知识" : "Representatives using this"}</span><strong>{asset.representativeLinks.filter((link) => link.enabled).length}</strong></div><RepresentativeStack links={asset.representativeLinks} zh={zh} /><button onClick={() => setTab("access")} type="button">{zh ? "管理权限" : "Manage access"} →</button></section></> : null}
+      {tab === "overview" ? <><section className="knowledge-summary-card"><span>{zh ? "自动摘要" : "Generated summary"}</span><p>{asset.summary ?? (zh ? "处理完成后会在这里生成摘要。" : "A summary will appear after processing.")}</p></section>{asset.processingError ? <div className="knowledge-processing-error"><strong>{zh ? "处理失败" : "Processing failed"}</strong><p>{asset.processingError}</p>{!asset.extractedText && !requiresKnowledgeSourceChange(asset.processingError) ? <button onClick={() => void onAction(asset.id, "reprocess")} type="button">↻ {zh ? "重新处理" : "Reprocess"}</button> : null}{asset.kind === "url" && asset.status === "failed" ? <button onClick={onBrowserCapture} type="button">{zh ? "浏览器采集" : "Capture in browser"} ↗</button> : null}</div> : null}<DetailFacts asset={asset} locale={locale} /><section className="knowledge-tag-section"><div><span>{zh ? "手工标签" : "Manual tags"}</span>{asset.tags.length ? asset.tags.map((tag) => <em key={tag}>{tag}</em>) : <small>{zh ? "暂无" : "None"}</small>}</div><div><span>{zh ? "自动标签" : "Generated tags"}</span>{asset.autoTags.length ? asset.autoTags.map((tag) => <em className="is-auto" key={tag}>✦ {tag}</em>) : <small>{zh ? "暂无" : "None"}</small>}</div></section><section className="knowledge-linked-summary"><div><span>{zh ? "正在使用这条知识" : "Representatives using this"}</span><strong>{asset.representativeLinks.filter((link) => link.enabled).length}</strong></div><RepresentativeStack links={asset.representativeLinks} zh={zh} /><button onClick={() => setTab("access")} type="button">{zh ? "管理权限" : "Manage access"} →</button></section></> : null}
+      {canManageKnowledgeTasks && tab === "overview" ? (
+        <KnowledgeTaskPanel key={asset.id} activeSlug={activeSlug} asset={asset} zh={zh} onUpdated={onUpdated} />
+      ) : null}
       {tab === "content" ? <section className="knowledge-extracted"><header><div><span>{zh ? "规范化正文" : "Normalized content"}</span><small>{(asset.extractedText?.length ?? 0).toLocaleString()} {zh ? "字符" : "characters"}</small></div>{asset.sourceUrl ? <a href={asset.sourceUrl} rel="noreferrer" target="_blank">{zh ? "打开来源" : "Open source"} ↗</a> : null}</header><pre>{asset.extractedText ?? (zh ? "暂无可显示的正文。" : "No extracted content available.")}</pre><footer><span>SHA-256</span><code>{asset.checksum ?? "—"}</code></footer></section> : null}
       {tab === "access" ? <div className="knowledge-access-editor"><label className="knowledge-form-field"><span>{zh ? "知识标题" : "Title"}</span><input maxLength={180} onChange={(event) => setTitle(event.target.value)} value={title} /></label><label className="knowledge-form-field"><span>{zh ? "手工标签" : "Manual tags"}</span><input onChange={(event) => setTags(event.target.value)} value={tags} /></label><fieldset className="knowledge-visibility-options is-compact"><legend>{zh ? "可见范围" : "Visibility"}</legend>{visibilityOptions.map((option) => <label className={visibility === option.value ? "is-selected" : undefined} key={option.value}><input checked={visibility === option.value} name="detail-visibility" onChange={() => setVisibility(option.value)} type="radio" /><span>{visibilityIcon(option.value)}</span><div><strong>{zh ? option.zh : option.en}</strong><small>{zh ? option.detailZh : option.detailEn}</small></div><i /></label>)}</fieldset><fieldset className="knowledge-representative-picker"><legend>{zh ? "关联代表" : "Linked representatives"}</legend>{representatives.map((representative) => <label key={representative.id}><input checked={linkedIds.includes(representative.id)} onChange={(event) => setLinkedIds((current) => event.target.checked ? [...current, representative.id] : current.filter((id) => id !== representative.id))} type="checkbox" /><span>{representative.name.slice(0, 1)}</span><div><strong>{representative.name}</strong><small>/{representative.slug}</small></div></label>)}</fieldset>{error ? <div className="knowledge-form-error">! {error}</div> : null}<button className="knowledge-save-button" disabled={saving || (visibility === "selected_representatives" && !linkedIds.length)} onClick={() => void saveAccess()} type="button">{saving ? (zh ? "正在保存…" : "Saving…") : (zh ? "保存配置" : "Save configuration")}</button></div> : null}
       {tab === "logs" ? <section className="knowledge-log-list">{asset.processingLogs.length ? asset.processingLogs.map((log) => <article className={`is-${log.level}`} key={log.id}><i /><div><header><strong>{log.stage}</strong><time>{formatDateTime(log.createdAt, locale)}</time></header><p>{log.message}</p></div></article>) : <p>{zh ? "暂无处理日志。" : "No processing logs."}</p>}</section> : null}
     </div>
     <footer className="knowledge-detail-actions"><div>{asset.status === "archived" ? <><button onClick={() => void onAction(asset.id, "restore")} type="button">↻ {zh ? "恢复" : "Restore"}</button><button className="is-danger" onClick={() => void onDelete(asset.id)} type="button">{zh ? "永久删除" : "Delete forever"}</button></> : <button onClick={() => void onAction(asset.id, "archive")} type="button">⌑ {zh ? "归档" : "Archive"}</button>}</div>{!asset.processingError ? <button onClick={() => void onAction(asset.id, "reprocess")} type="button">↻ {zh ? "重新处理" : "Reprocess"}</button> : null}</footer>
   </aside></div>;
+}
+
+type KnowledgeTaskDetails = Awaited<ReturnType<typeof getKnowledgeTaskDetails>>;
+
+function KnowledgeTaskPanel({ activeSlug, asset, zh, onUpdated }: {
+  activeSlug: string;
+  asset: KnowledgeAssetRecord;
+  zh: boolean;
+  onUpdated: (asset: KnowledgeAssetRecord) => void;
+}) {
+  const [tasks, setTasks] = useState<KnowledgeTaskDetails | null>(null);
+  const [retrying, setRetrying] = useState<string | null>(null);
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const endpoint = `/api/dashboard/knowledge-assets/${asset.id}`;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let poll: ReturnType<typeof setTimeout> | undefined;
+    async function refresh() {
+      try {
+        const response = await knowledgeFetch(activeSlug, `${endpoint}?tasks=true`, { signal: controller.signal });
+        const result = await readResponse<{ tasks: KnowledgeTaskDetails }>(response);
+        if (!controller.signal.aborted) {
+          setTasks(result.tasks);
+          setPollError(null);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) setPollError(messageOf(error, zh ? "无法加载任务进度。" : "Unable to load task progress."));
+      } finally {
+        if (!controller.signal.aborted) poll = setTimeout(() => void refresh(), 5_000);
+      }
+    }
+    void refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(poll);
+    };
+  }, [activeSlug, endpoint, zh]);
+
+  async function submit(payload: { action: "retry_index" } | { action: "retry_memory"; attemptId: string; reason: string }) {
+    setBusy(true);
+    setError(null);
+    try {
+      const response = await knowledgeFetch(activeSlug, `${endpoint}/actions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const result = await readResponse<{ tasks?: KnowledgeTaskDetails; asset?: KnowledgeAssetRecord }>(response);
+      if (result.asset) onUpdated(result.asset);
+      if (result.tasks) setTasks(result.tasks);
+      setRetrying(null);
+      setReason("");
+    } catch (error) {
+      setError(messageOf(error, zh ? "无法提交重试。" : "Unable to submit the retry."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function scopeLabel(scopeKey: string) {
+    if (scopeKey === "workspace") return zh ? "工作区" : "Workspace";
+    const representativeId = scopeKey.replace(/^representative:/, "");
+    return asset.representativeLinks.find((link) => link.representativeId === representativeId)?.representativeName
+      ?? (zh ? "代表" : "Representative");
+  }
+
+  function statusLabel(status: string) {
+    if (status === "succeeded") return zh ? "已完成" : "Complete";
+    if (status === "failed") return zh ? "失败" : "Failed";
+    if (["needs_verification", "legacy_checking"].includes(status)) return zh ? "待核对" : "Needs verification";
+    return zh ? "处理中" : "Processing";
+  }
+
+  const canRetryIndex = Boolean(asset.extractedText) &&
+    (asset.status === "failed" || Boolean(tasks?.indexes.some((index) => index.status === "failed")));
+  return <>
+    {tasks?.indexes.length || tasks?.reconciling || canRetryIndex ? (
+      <section className="knowledge-summary-card">
+        <span>{zh ? "检索索引" : "Search indexes"}</span>
+        {tasks?.reconciling ? <p>{zh ? "后台正在核对原索引。" : "Checking the original index in the background."}</p> : null}
+        {tasks?.indexes.length ? <ul>{tasks.indexes.map((index) =>
+          <li key={index.id}>{scopeLabel(index.scopeKey)} · {statusLabel(index.status)}{index.failure ? <p>{index.failure}</p> : null}</li>,
+        )}</ul> : null}
+        {canRetryIndex && !tasks?.reconciling ? <button className="knowledge-save-button" disabled={busy} onClick={() => void submit({ action: "retry_index" })} type="button">
+          {zh ? "核对并重试索引" : "Check and retry indexes"}
+        </button> : null}
+      </section>
+    ) : null}
+    {tasks?.memory.length ? <section className="knowledge-summary-card">
+      <span>{zh ? "记忆关联" : "Memory association"}</span>
+      <ul>{tasks.memory.map((task) => <li key={task.id}>
+        {scopeLabel(task.scopeKey)} · {statusLabel(task.status)}
+        {!task.current ? (zh ? ` · 历史版本 ${task.version}` : ` · Previous version ${task.version}`) : null}
+        {task.failure ? <p>{task.failure}</p> : null}
+        {task.failure && task.providerTaskId ? <code>{task.providerTaskId}</code> : null}
+        {task.diagnostic && typeof task.diagnostic === "object" && !Array.isArray(task.diagnostic) ? (
+          <p>{task.diagnostic.stage === "execution_deadline"
+            ? (zh ? "诊断阶段：执行截止时间" : "Diagnostic stage: execution deadline")
+            : (zh ? "诊断阶段：记忆提取" : "Diagnostic stage: memory extraction")}</p>
+        ) : null}
+        {task.retrySafe ? <button onClick={() => { setRetrying(task.id); setReason(""); }} type="button">
+          {zh ? "补跑记忆关联" : "Retry memory association"}
+        </button> : null}
+      </li>)}</ul>
+      {retrying ? <form onSubmit={(event) => {
+        event.preventDefault();
+        void submit({ action: "retry_memory", attemptId: retrying, reason });
+      }}>
+        <label className="knowledge-form-field">
+          <span>{zh ? "当次补跑说明" : "Instructions for this retry"}</span>
+          <textarea maxLength={2_000} onChange={(event) => setReason(event.target.value)} value={reason}
+            placeholder={zh ? "留空使用系统默认说明" : "Leave blank to use the default"} />
+        </label>
+        <button className="knowledge-save-button" disabled={busy} type="submit">{zh ? "开始补跑" : "Start retry"}</button>
+        <button onClick={() => { setRetrying(null); setReason(""); }} type="button">{zh ? "取消" : "Cancel"}</button>
+      </form> : null}
+    </section> : null}
+    {error || pollError ? <p className="knowledge-form-error" role="alert">{error ?? pollError}</p> : null}
+  </>;
 }
 
 function DetailFacts({ asset, locale }: { asset: KnowledgeAssetRecord; locale: Locale }) {

@@ -141,15 +141,20 @@ export async function readKnowledgeSource(params: {
 export async function deleteKnowledgeSource(params: {
   bucket: string;
   objectKey: string;
+  signal?: AbortSignal;
 }): Promise<void> {
   if (useMemoryStore()) {
     memoryObjects.delete(memoryKey(params.bucket, params.objectKey));
     return;
   }
-  await getClient(getKnowledgeObjectStoreConfig()).send(new DeleteObjectCommand({
-    Bucket: params.bucket,
-    Key: params.objectKey,
-  }));
+  try {
+    await getClient(getKnowledgeObjectStoreConfig()).send(new DeleteObjectCommand({
+      Bucket: params.bucket,
+      Key: params.objectKey,
+    }), params.signal ? { abortSignal: params.signal } : undefined);
+  } catch (error) {
+    if (!isObjectNotFoundError(error)) throw error;
+  }
 }
 
 function getClient(config: KnowledgeObjectStoreConfig): S3Client {

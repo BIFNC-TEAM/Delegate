@@ -5,7 +5,10 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./styles.css": "./styles/globals.css"
+    "./styles.css": "./styles/globals.css",
+    "./service-request-workbench": "./src/service-request-workbench.tsx",
+    "./service-request-controls": "./src/service-request-controls.tsx",
+    "./service-request-errors": "./src/service-request-errors.ts"
   },
   "dependencies": {
     "react": "^19.2.0"

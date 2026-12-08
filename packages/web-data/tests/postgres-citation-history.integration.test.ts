@@ -100,7 +100,7 @@ suite("safe citation conversation history on real PostgreSQL", () => {
     expect(cropped.proof.pairs).toHaveLength(2);
     expect((await loadSafeCitationHistory({ ...input, byteBudget: 0 })).messages).toEqual([]);
   });
-  it("keeps authorized Web observations usable after one hour and rejects corrupted receipts", async () => {
+  it("enforces the strict one-hour model boundary while retaining historical file access", async () => {
     const f = await fixture(); const guard = await createAgentContextAuthorization(f.input);
     const web = await webObservation(f, guard);
     await allocateEpisodeCitationSource({ ...f.input, source: web.source, receiptReference: web.reference });
@@ -122,15 +122,20 @@ suite("safe citation conversation history on real PostgreSQL", () => {
       kind: "JSON", bucket: "synthetic", objectKey: randomUUID(), mimeType: "application/json", sizeBytes: 2, sha256: digest("{}") } });
     await prisma.$transaction(tx => persistAgentExecutionSourceReceipt(tx, execution.id, captured!));
     now.mockReturnValue(time + 3600_001);
-    await expect(nextGuard.check("model")).resolves.toBeUndefined();
+    await expect(nextGuard.check("model")).rejects.toThrow("authorization_failed");
     expect(await isAgentContextArtifactAuthorized({ runId: current.runId, representativeId: f.repId, conversationId: f.conversationId,
       audienceIdentityId: f.audienceId, toolExecutionId: execution.id, artifactId: artifact.id })).toBe(true);
-    expect((await loadSafeCitationHistory({ ...current.input, byteBudget: 20_000 })).messages[1]!.text).toBe("网页事实；其他文字");
+    await expect(loadSafeCitationHistory({ ...current.input, byteBudget: 20_000 })).rejects.toThrow("authorization_failed");
     const later = await nextRun(f);
     const expired = await loadSafeCitationHistory({ ...later.input, byteBudget: 20_000 });
-    expect(expired.messages[1]!.text).toBe("网页事实；其他文字");
+    expect(expired.messages[1]!.text).toBe(`${CITATION_HISTORY_UNAVAILABLE}；其他文字`);
+  });
+  it("rejects corrupted Web observations even while they remain inside the model window", async () => {
+    const f = await fixture(); const guard = await createAgentContextAuthorization(f.input);
+    const web = await webObservation(f, guard);
+    await expect(guard.check("model")).resolves.toBeUndefined();
     await prisma.artifact.update({ where: { id: web.source.id }, data: { sha256: digest("changed") } });
-    await expect(nextGuard.check("model")).rejects.toThrow();
+    await expect(guard.check("model")).rejects.toThrow("authorization_failed");
   });
   it("rejects copied proofs across identities or episodes", async () => {
     const a = await prepared(); await allocateEpisodeCitationSource({ ...a.input, source: a.source });

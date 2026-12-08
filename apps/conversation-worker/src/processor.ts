@@ -38,7 +38,7 @@ import {
   revokeContactMemorySharingConsent
 } from "@delegate/web-data";
 
-import { agentContextBlockedMessage, isAgentContextAuthorizationError } from "@delegate/runtime";
+import { AgentContextTemporaryError, AgentContextUnavailableError, agentContextBlockedMessage, agentContextTemporaryMessage, agentContextUnavailableMessage, isAgentContextAuthorizationError } from "@delegate/runtime";
 
 import type { ConversationWorkerConfig } from "./config";
 
@@ -255,6 +255,7 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
       if(!item.outputMessageId || !item.outputText) {
         throw new Error("Completed generation is missing its persisted delivery output.");
       }
+      outputMessageId = item.outputMessageId;
       await deliverGenerationOutput({
         config,
         item,
@@ -354,7 +355,10 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
       return { processed: true as const, runId: item.runId, status: "completed" as const };
     }
 
-    return await processV2ConversationTurn({ config, item, setup, leaseGuard, workLease });
+    return await processV2ConversationTurn({
+      config, item, setup, leaseGuard, workLease,
+      onOutputCommitted: messageId => { outputMessageId = messageId; },
+    });
   } catch(error) {
     localTraceEvent("worker.processing_error", { error });
     if(isGenerationMemoryDeliveryBlockedError(error) || isGenerationPlanDeliverySupersededError(error)) {
@@ -374,11 +378,19 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
     ) {
       return { processed: true as const, runId: item.runId, status: "lease_lost" as const };
     }
-    if(isAgentContextAuthorizationError(error)) {
+    const contextFailure = error instanceof AgentContextTemporaryError
+      ? { text: agentContextTemporaryMessage, intent: error.code, failureCode: error.code }
+      : error instanceof AgentContextUnavailableError
+      ? { text: agentContextUnavailableMessage, intent: error.code, failureCode: error.code }
+      : isAgentContextAuthorizationError(error)
+      ? { text: agentContextBlockedMessage, intent: "agent_context_blocked", failureCode: "agent_context_authorization_failed" }
+      : null;
+    if (!outputMessageId && contextFailure) {
       const completed = await completeInlineGenerationRun({
         conversationId: item.conversationId, runId: item.runId, ...workLease,
-        replyText: agentContextBlockedMessage, senderDisplayName: item.representativeName, intent: "agent_context_blocked", countUsage: false,
-        evidenceIndependentSystemFailure: { failureCode: "agent_context_authorization_failed" }
+        replyText: contextFailure.text, senderDisplayName: item.representativeName,
+        intent: contextFailure.intent, countUsage: false,
+        evidenceIndependentSystemFailure: { failureCode: contextFailure.failureCode },
       });
       localTraceEvent("worker.context_blocked_committed", { messageId: completed.message.id, text: completed.message.text });
       return { processed: true as const, runId: item.runId, status: "context_blocked" as const };

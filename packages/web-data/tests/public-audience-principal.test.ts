@@ -1,7 +1,7 @@
 import {
   IdentityAssuranceLevel,
 } from "@prisma/client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { DelegateAuthSession } from "../src/auth-session";
 import {
@@ -14,7 +14,7 @@ import {
 const LOGTO_ISSUER = "https://auth.example.com/oidc";
 
 describe("public audience principal", () => {
-  it("revalidates the Logto link while preserving the signed device Web thread", async () => {
+  it.each([false, true])("revalidates the Logto link and signed device Web thread (read only: %s)", async readOnly => {
     const client = new FakePublicAudiencePrincipalClient({
       identities: [
         {
@@ -40,10 +40,12 @@ describe("public audience principal", () => {
       },
     });
 
+    const upsert = vi.spyOn(client.audienceIdentity, "upsert");
     await expect(
       resolvePublicAudiencePrincipal(
         {
           audienceId: "device-session",
+          ...(readOnly ? { recordActivity: false as const } : {}),
           verifiedAuthSession: audienceSession({
             audienceId: "device-session",
             audienceIdentityId: "identity-account",
@@ -63,6 +65,7 @@ describe("public audience principal", () => {
         connectionId: "logto-identity-link:identity-link-test",
       },
     });
+    expect(upsert).toHaveBeenCalledTimes(readOnly ? 0 : 1);
   });
 
   it.each([
@@ -385,8 +388,10 @@ implements PublicAudiencePrincipalClient {
       return identity;
     },
     findUnique: async (args: unknown) => {
-      const input = args as { where: { id: string } };
-      return this.identitiesById.get(input.where.id) ?? null;
+      const input = args as { where: { id?: string; audienceKey?: string } };
+      return input.where.id
+        ? this.identitiesById.get(input.where.id) ?? null
+        : [...this.identitiesById.values()].find(identity => identity.audienceKey === input.where.audienceKey) ?? null;
     },
   };
 

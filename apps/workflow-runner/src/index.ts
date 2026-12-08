@@ -12,6 +12,10 @@ import {
   preflightWeChatPayRuntime,
   prisma,
   runKnowledgeIngestionTick,
+  runKnowledgeIndexReconciliationTick,
+  runKnowledgeMemoryTick,
+  runKnowledgeIndexCleanupTick,
+  runKnowledgeSourceCleanupTick,
   runLogtoIdentityReconciliation,
 } from "@delegate/web-data";
 
@@ -244,6 +248,9 @@ async function boot(): Promise<void> {
   }
 
   void knowledgeIngestionLoop();
+  void knowledgeIndexReconciliationLoop();
+  void knowledgeMemoryLoop();
+  void knowledgeCleanupLoop();
   void tickLoop();
   void openVikingMaintenanceLoop();
   if (workflowRunnerConfig.paymentReconciliation.enabled) {
@@ -441,4 +448,36 @@ async function knowledgeIngestionLoop(): Promise<void> {
   try { await runKnowledgeIngestionTick(); }
   catch (error) { console.error("Knowledge ingestion worker failed:", error instanceof Error ? error.message : "unknown"); }
   finally { setTimeout(() => void knowledgeIngestionLoop(), 2_000); }
+}
+
+async function knowledgeMemoryLoop(): Promise<void> {
+  try {
+    await runKnowledgeMemoryTick();
+  } catch {
+    console.error("Knowledge memory worker failed to advance its queue.");
+  } finally {
+    setTimeout(() => void knowledgeMemoryLoop(), 2_000);
+  }
+}
+
+async function knowledgeIndexReconciliationLoop(): Promise<void> {
+  try {
+    await runKnowledgeIndexReconciliationTick();
+  } catch {
+    console.error("Knowledge index reconciliation worker failed to advance its queue.");
+  } finally {
+    setTimeout(() => void knowledgeIndexReconciliationLoop(), 2_000);
+  }
+}
+
+async function knowledgeCleanupLoop(): Promise<void> {
+  try {
+    const [indexCleanup, sourceCleanup] = await Promise.allSettled([
+      runKnowledgeIndexCleanupTick(), runKnowledgeSourceCleanupTick(),
+    ]);
+    if (indexCleanup.status === "rejected") console.error("Knowledge index cleanup worker failed to advance its queue.");
+    if (sourceCleanup.status === "rejected") console.error("Knowledge source cleanup worker failed to advance its queue.");
+  } finally {
+    setTimeout(() => void knowledgeCleanupLoop(), 5_000);
+  }
 }

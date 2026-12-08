@@ -278,6 +278,31 @@ suite("Agent source authorization on real isolated PostgreSQL", () => {
     const receipt = (await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.execution.id } })).sourceReceipt;
     expect(JSON.stringify(receipt)).not.toContain(canary); expect(JSON.stringify(receipt)).not.toContain("SYNTHETIC_PRIVATE_REQUEST_ARGUMENT");
   });
+  it("accepts an MCP observation at exactly one hour and rejects the next millisecond", async () => {
+    const f = await remoteFixture();
+    const receipt = (await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.execution.id } })).sourceReceipt as { observedAt: string };
+    const observedAt = Date.parse(receipt.observedAt);
+    const now = vi.spyOn(Date, "now").mockReturnValue(observedAt + 3_600_000);
+    await expect(f.guard.registerToolResult(f.execution.id)).resolves.toEqual(expect.any(String));
+    await expect(f.guard.check("model")).resolves.toBeUndefined();
+    now.mockReturnValue(observedAt + 3_600_001);
+    await expect(f.guard.check("model")).rejects.toThrow("authorization_failed");
+    await expect(f.guard.check("resume")).rejects.toThrow("authorization_failed");
+    expect(await isAgentContextArtifactAuthorized({ runId: f.runId, representativeId: f.repId, conversationId: f.conversationId,
+      audienceIdentityId: f.audienceId, toolExecutionId: f.execution.id, artifactId: f.artifact.id })).toBe(true);
+  });
+  it("does not impose the external observation window on independent computation results", async () => {
+    const f = await remoteFixture();
+    const captured = await captureAgentExecutionSources({ runId: f.runId, kind: "derived_python" });
+    const execution = await prisma.toolExecution.create({ data: { sessionId: f.session.id, capability: "EXEC", status: "SUCCEEDED",
+      finishedAt: new Date(Date.now() - 61 * 60 * 1000), requestedCommand: "isolated_python" } });
+    await prisma.artifact.create({ data: { representativeId: f.repId, conversationId: f.conversationId, contactId: f.contactId,
+      sessionId: f.session.id, toolExecutionId: execution.id, kind: "FILE", bucket: "synthetic", objectKey: randomUUID(),
+      mimeType: "text/plain", sha256: digest(canary), sizeBytes: Buffer.byteLength(canary) } });
+    await prisma.$transaction(tx => persistAgentExecutionSourceReceipt(tx, execution.id, captured!));
+    await expect(f.guard.registerToolResult(execution.id)).resolves.toEqual(expect.any(String));
+    await expect(f.guard.check("model")).resolves.toBeUndefined();
+  });
   it("withholds a V2 tool result revoked between execution and model reuse", async () => {
     const f = await remoteFixture(); const provider = fauxProvider({ tokensPerSecond: 100000 });
     provider.setResponses([fauxAssistantMessage(fauxToolCall("read_reference", {}), { stopReason: "toolUse" })]);

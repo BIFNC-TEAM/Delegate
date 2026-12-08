@@ -155,9 +155,24 @@ export * from "./agent-context-authorization";
 
 export * from "./public-agent-presentation";
 
-export { enqueueKnowledgeIngestion, runKnowledgeIngestionTick, getKnowledgeIngestionProgress } from "./knowledge-ingestion";
+export { enqueueKnowledgeIngestion, enqueueKnowledgeIndexRecovery, runKnowledgeIndexReconciliationTick, runKnowledgeIngestionTick, getKnowledgeIngestionProgress } from "./knowledge-ingestion";
+export { getKnowledgeTaskDetails, retryKnowledgeMemory, runKnowledgeMemoryTick } from "./knowledge-memory-attempts";
+export { runKnowledgeIndexCleanupTick } from "./knowledge-index-cleanup";
+export { runKnowledgeSourceCleanupTick } from "./knowledge-source-cleanup";
+export { getKnowledgeMemoryDiagnostics, setKnowledgeMemoryDiagnostics } from "./knowledge-diagnostics";
+export { findAuthorizedKnowledgeIndex } from "./knowledge-index-search";
 
 export * from "./citation-persistence";
 export * from "./citation-history";
 export * from "./citation-history-types";
 export * from "./public-citation-sources";
+export * from "./service-request-contract";
+export * from "./service-requests";
+export * from "./service-request-api";
+export * from "./service-request-notifications";
+export * from "./conversation-service-request-contract";
+export * from "./service-request-preparations";
+export * from "./conversation-service-request-api";
+export { parseRequestWorkflowJson } from "./request-workflow-body";
+
+export { withServiceRequestPartyNames } from "./service-request-visitor-names";

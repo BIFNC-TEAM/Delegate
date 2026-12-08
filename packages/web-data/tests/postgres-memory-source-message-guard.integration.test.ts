@@ -294,6 +294,15 @@ describePostgres("Memory System source-message PostgreSQL guards", () => {
       }));
     expect(queued.enqueued).toBe(true);
     if (!queued.enqueued) throw new Error("Expected representative evidence extraction.");
+    // Confirm eligibility with the claim's database clock before testing invalidation.
+    await expect.poll(async () => {
+      const [run] = await prisma.$queryRaw<Array<{ ready: boolean }>>`
+        SELECT "availableAt" <= CURRENT_TIMESTAMP AS "ready"
+          FROM "MemoryExtractionRun"
+         WHERE "id" = ${queued.runId}
+      `;
+      return run?.ready;
+    }, { timeout: 1_000, interval: 10 }).toBe(true);
     await expect(processMemoryExtractionRun({ runId: queued.runId })).resolves.toMatchObject({
       processed: true,
       status: "completed",

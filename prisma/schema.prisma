@@ -1272,6 +1272,7 @@ model Owner {
   timezone                     String                     @default("UTC")
   preferredLocale              String?                    @db.VarChar(16)
   settingsVersion              Int                        @default(0)
+  knowledgeMemoryDiagnostics   Boolean?
   creatorVerificationStatus    CreatorVerificationStatus  @default(UNVERIFIED)
   createdAt                    DateTime                   @default(now())
   updatedAt                    DateTime                   @updatedAt
@@ -3615,6 +3616,7 @@ model KnowledgeAsset {
   owner                Owner                          @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   representativeLinks  KnowledgeAssetRepresentative[]
   processingLogs       KnowledgeProcessingLog[]
+  indexScopes          KnowledgeIndexScope[]
 
   @@index([ownerId, status, updatedAt])
   @@index([ownerId, kind, createdAt])
@@ -5281,4 +5283,67 @@ model ServiceRequestBatch {
   messageId      String @unique
   payloadHash    String
   createdAt      DateTime @default(now())
+}
+
+model KnowledgeIndexScope {
+  id               String                    @id @default(cuid())
+  assetId          String
+  version          Int
+  checksum         String
+  scopeKey         String
+  bindingKey       String
+  targetUri        String
+  contentHash      String
+  dispatchId       String                    @unique
+  providerTaskId   String?
+  retryOfTaskId    String?
+  status           String                    @default("pending")
+  failure          String?
+  availableAt      DateTime                  @default(now())
+  leaseToken       String?
+  leaseExpiresAt   DateTime?
+  createdAt        DateTime                  @default(now())
+  updatedAt        DateTime                  @updatedAt
+  asset            KnowledgeAsset           @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  memoryAttempts   KnowledgeMemoryAttempt[]
+
+  @@unique([assetId, version, scopeKey, bindingKey])
+  @@index([status, availableAt, leaseExpiresAt])
+}
+
+model KnowledgeMemoryAttempt {
+  id               String              @id @default(cuid())
+  indexScopeId     String
+  attempt          Int
+  dispatchId       String              @unique
+  reason           String
+  detailedLogs     Boolean
+  diagnostic      Json?
+  providerTaskId   String?
+  archiveUri       String?
+  status           String              @default("pending")
+  failure          String?
+  retrySafe        Boolean             @default(false)
+  availableAt      DateTime            @default(now())
+  leaseToken       String?
+  leaseExpiresAt   DateTime?
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+  indexScope       KnowledgeIndexScope @relation(fields: [indexScopeId], references: [id], onDelete: Cascade)
+
+  @@unique([indexScopeId, attempt])
+  @@index([status, availableAt, leaseExpiresAt])
+}
+
+model KnowledgeIndexCleanup {
+  id             String   @id @default(cuid())
+  ownerId        String
+  targetUri      String
+  dispatchId     String?
+  availableAt    DateTime @default(now())
+  leaseToken     String?
+  leaseExpiresAt DateTime?
+
+  @@unique([ownerId, targetUri])
+  @@index([availableAt, leaseExpiresAt])
 }

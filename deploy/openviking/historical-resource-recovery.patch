@@ -1,0 +1,33 @@
+--- a/openviking/service/core.py
++++ b/openviking/service/core.py
+@@ -277,8 +277,8 @@
+         """Get DebugService instance."""
+         return self._debug_service
+
+-    async def initialize(self) -> None:
+-        """Initialize OpenViking storage and indexes."""
++    async def initialize(self, *, start_workers: bool = True) -> None:
++        """Initialize storage, optionally leaving consumers stopped for maintenance."""
+         if self._initialized:
+             logger.debug("Already initialized")
+             return
+@@ -431,12 +431,13 @@
+
+         # Do not let watches produce queue work while task ownership is being
+         # rebuilt from QueueFS. Consumers start only after the scheduler is ready.
+-        await self._watch_scheduler.start()
+-        logger.info("WatchScheduler started")
+-
+-        if self._queue_manager:
+-            self._queue_manager.start()
+-            logger.info("QueueManager workers started")
++        if start_workers:
++            await self._watch_scheduler.start()
++            logger.info("WatchScheduler started")
++
++            if self._queue_manager:
++                self._queue_manager.start()
++                logger.info("QueueManager workers started")
+
+         # Register as the process-wide service so flows that resolve the
+         # service via the dependency global (e.g. background reindex tasks

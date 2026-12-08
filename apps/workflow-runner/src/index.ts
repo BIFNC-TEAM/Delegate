@@ -12,6 +12,9 @@ import {
   preflightWeChatPayRuntime,
   prisma,
   runKnowledgeIngestionTick,
+  runKnowledgeIndexReconciliationTick,
+  runKnowledgeMemoryTick,
+  runKnowledgeIndexCleanupTick,
   runLogtoIdentityReconciliation,
 } from "@delegate/web-data";
 
@@ -244,6 +247,9 @@ async function boot(): Promise<void> {
   }
 
   void knowledgeIngestionLoop();
+  void knowledgeIndexReconciliationLoop();
+  void knowledgeMemoryLoop();
+  void knowledgeIndexCleanupLoop();
   void tickLoop();
   void openVikingMaintenanceLoop();
   if (workflowRunnerConfig.paymentReconciliation.enabled) {
@@ -441,4 +447,34 @@ async function knowledgeIngestionLoop(): Promise<void> {
   try { await runKnowledgeIngestionTick(); }
   catch (error) { console.error("Knowledge ingestion worker failed:", error instanceof Error ? error.message : "unknown"); }
   finally { setTimeout(() => void knowledgeIngestionLoop(), 2_000); }
+}
+
+async function knowledgeMemoryLoop(): Promise<void> {
+  try {
+    await runKnowledgeMemoryTick();
+  } catch {
+    console.error("Knowledge memory worker failed to advance its queue.");
+  } finally {
+    setTimeout(() => void knowledgeMemoryLoop(), 2_000);
+  }
+}
+
+async function knowledgeIndexReconciliationLoop(): Promise<void> {
+  try {
+    await runKnowledgeIndexReconciliationTick();
+  } catch {
+    console.error("Knowledge index reconciliation worker failed to advance its queue.");
+  } finally {
+    setTimeout(() => void knowledgeIndexReconciliationLoop(), 2_000);
+  }
+}
+
+async function knowledgeIndexCleanupLoop(): Promise<void> {
+  try {
+    await runKnowledgeIndexCleanupTick();
+  } catch {
+    console.error("Knowledge index cleanup worker failed to advance its queue.");
+  } finally {
+    setTimeout(() => void knowledgeIndexCleanupLoop(), 5_000);
+  }
 }

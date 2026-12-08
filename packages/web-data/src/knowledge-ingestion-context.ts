@@ -5,3 +5,4 @@ export const knowledgeIngestionContext = new AsyncLocalStorage<{
   save: (key: string, value: string) => Promise<void>;
 }>();
 export class KnowledgeProcessingPending extends Error {}
+export const KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS = 360;

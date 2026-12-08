@@ -1,0 +1,149 @@
+--- a/openviking/server/app.py
++++ b/openviking/server/app.py
+@@ -573,6 +573,9 @@
+     app.include_router(system_router)
+     app.include_router(admin_router)
+     app.include_router(resources_router)
++    from openviking.server.delegate_knowledge_ingestion import router as delegate_knowledge_router
++
++    app.include_router(delegate_knowledge_router)
+     app.include_router(filesystem_router)
+     app.include_router(content_router)
+     app.include_router(console_router)
+--- a/openviking/service/resource_memory_link_service.py
++++ b/openviking/service/resource_memory_link_service.py
+@@ -33,6 +33,7 @@
+     resource_ref_matches,
+     unlink_resource_references_from_memory,
+ )
++from openviking.session.session import DELEGATE_RESOURCE_REASON_SESSION_ID
+ from openviking.storage.viking_fs import VikingFS, get_viking_fs
+ from openviking.storage.vikingdb_manager import VikingDBManager
+ from openviking_cli.exceptions import NotFoundError
+@@ -152,6 +153,7 @@
+         reason: str,
+         source_name: Optional[str] = None,
+         timeout: Optional[float] = None,
++        delegate_task_id: Optional[str] = None,
+     ) -> Dict[str, Any]:
+         """Bridge add-resource reason extraction through normal session commit."""
+         reason = (reason or "").strip()
+@@ -164,7 +166,10 @@
+
+         added_at = datetime.now(timezone.utc).isoformat()
+         resource_abstract = await self._read_resource_directory_abstract(resource_uri, ctx)
+-        session_id = _RESOURCE_REASON_SESSION_ID
++        session_id = (
++            f"{DELEGATE_RESOURCE_REASON_SESSION_ID}-{delegate_task_id}"
++            if delegate_task_id else _RESOURCE_REASON_SESSION_ID
++        )
+         target_peer_id = _resource_reason_peer_id(ctx, resource_uri)
+         commit_result: Dict[str, Any] = {}
+         task_result: Optional[Dict[str, Any]] = None
+@@ -198,14 +203,21 @@
+                 await add_many_async([message_spec])
+             else:
+                 session.add_messages([message_spec])
+-            commit_result = await self._session_service.commit_async(
+-                session_id,
+-                ctx,
+-                keep_recent_count=0,
+-            )
++            if delegate_task_id:
++                commit_result = await session.commit_async(
++                    keep_recent_count=0,
++                    memory_policy=_resource_reason_memory_policy(target_peer_id),
++                    delegate_task_id=delegate_task_id,
++                )
++            else:
++                commit_result = await self._session_service.commit_async(
++                    session_id,
++                    ctx,
++                    keep_recent_count=0,
++                )
+
+         task_id = commit_result.get("task_id")
+-        if task_id:
++        if task_id and not delegate_task_id:
+             task_result = await self._wait_for_commit_task(
+                 task_id=str(task_id),
+                 ctx=ctx,
+--- a/openviking/service/resource_service.py
++++ b/openviking/service/resource_service.py
+@@ -798,6 +798,7 @@
+         enforce_public_remote_targets: bool = False,
+         add_type: Optional[str] = None,
+         args: Optional[Dict[str, Any]] = None,
++        delegate_task_id: Optional[str] = None,
+         **kwargs,
+     ) -> Dict[str, Any]:
+         """Accept and route a new resource-add request."""
+@@ -829,6 +830,7 @@
+             allow_local_path_resolution=allow_local_path_resolution,
+             enforce_public_remote_targets=enforce_public_remote_targets,
+             args=args,
++            delegate_task_id=delegate_task_id,
+             **kwargs,
+         )
+
+@@ -891,6 +893,7 @@
+         allow_local_path_resolution: bool = True,
+         enforce_public_remote_targets: bool = False,
+         args: Optional[Dict[str, Any]] = None,
++        delegate_task_id: Optional[str] = None,
+         **kwargs,
+     ) -> Dict[str, Any]:
+         """Validate and route one resource ingestion request.
+@@ -1033,6 +1036,7 @@
+                 enforce_public_remote_targets=enforce_public_remote_targets,
+                 watch_auth_state=normalized_args.watch_auth_state,
+                 parser_args=normalized_args.processor_kwargs,
++                delegate_task_id=delegate_task_id,
+                 **kwargs,
+             )
+         get_current_telemetry().set("resource.flags.wait", wait)
+@@ -1085,6 +1089,7 @@
+         parser_args: Optional[Dict[str, Any]] = None,
+         resource_lock: Optional[Dict[str, Any]] = None,
+         stage_callback: Optional[Callable[[str], Any]] = None,
++        delegate_task_id: Optional[str] = None,
+         **kwargs,
+     ) -> Dict[str, Any]:
+         """Execute an already-routed resource ingestion."""
+@@ -1247,7 +1252,7 @@
+
+                     lock_handoff = await self._lock_to_handoff_payload(lock_lease)
+                     msg = AddResourceMsg(
+-                        task_id=str(uuid4()),
++                        task_id=delegate_task_id or str(uuid4()),
+                         telemetry_id=telemetry_id or None,
+                         path=path,
+                         source_path=(source_name or "") if kwargs.get("temp_file_id") else path,
+@@ -1354,7 +1359,7 @@
+                     raise InternalError("Deferred resource processing payload is missing")
+                 lock_handoff = await self._lock_to_handoff_payload(deferred_lock)
+                 msg = AddResourceMsg(
+-                    task_id=str(uuid4()),
++                    task_id=delegate_task_id or str(uuid4()),
+                     root_uri=root_uri,
+                     prepared=prepared,
+                     source_path=str(
+--- a/openviking/session/session.py
++++ b/openviking/session/session.py
+@@ -1682,6 +1682,7 @@
+         keep_recent_turn_count: Optional[int] = None,
+         retained_message_token_budget: Optional[int] = None,
+         min_raw_tail_steps: Optional[int] = None,
++        delegate_task_id: Optional[str] = None,
+     ) -> Dict[str, Any]:
+         """Archive immediately and enqueue restart-safe Phase 2 processing.
+
+@@ -1890,7 +1891,7 @@
+             )
+             original_messages = list(self._messages)
+             usage_snapshot = self._usage_records.copy()
+-            task_id = str(uuid4())
++            task_id = delegate_task_id or str(uuid4())
+             queue_msg = SessionCommitMsg(
+                 task_id=task_id,
+                 session_id=self.session_id,

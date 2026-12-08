@@ -53,7 +53,7 @@ class ModelStandIn(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-async def probe(scratch, restart):
+async def probe(scratch, mode):
     with ThreadingHTTPServer(('127.0.0.1', 0), ModelStandIn) as stand_in:
         Thread(target=stand_in.serve_forever, daemon=True).start()
         api_base = f'http://127.0.0.1:{stand_in.server_port}/v1'
@@ -79,13 +79,22 @@ async def probe(scratch, restart):
         response_blocked = asyncio.Event()
         release_response = asyncio.Event()
         original_consume = TempUploadStore.mark_consumed
+        original_resolve = TempUploadStore.resolve_for_consume
 
         async def block_first_response(self, resolved, ctx):
+            if mode == 'after-enqueue':
+                os._exit(92)
             await original_consume(self, resolved, ctx)
             response_blocked.set()
             await release_response.wait()
 
+        async def stop_before_enqueue(self, temp_file_id, ctx):
+            if mode == 'before-enqueue':
+                os._exit(91)
+            return await original_resolve(self, temp_file_id, ctx)
+
         TempUploadStore.mark_consumed = block_first_response
+        TempUploadStore.resolve_for_consume = stop_before_enqueue
 
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
@@ -105,7 +114,28 @@ async def probe(scratch, restart):
                         'X-OpenViking-Account': 'delegate',
                         'X-OpenViking-User': 'owner-synthetic-c011',
                     }
-                    if restart:
+                    if mode in {'verify-before', 'verify-after'}:
+                        payload = json.loads((scratch / 'interrupted-index-dispatch.json').read_text())
+                        endpoint = '/api/v1/delegate/knowledge-index'
+                        response = await client.post(endpoint, headers=headers, json=payload)
+                        assert response.status_code == 200, response.text
+                        task_id = response.json()['result']['task_id']
+                        for _ in range(100):
+                            check = await client.get(f'{endpoint}/{payload["dispatch_id"]}', headers=headers)
+                            receipt = check.json()['result']
+                            assert receipt['task_id'] == task_id
+                            if mode == 'verify-before' or receipt['status'] in {'completed', 'failed'}:
+                                break
+                            await asyncio.sleep(.1)
+                        if mode == 'verify-before':
+                            assert receipt['status'] == 'pending' and receipt['stage'] == 'dispatching'
+                            assert not receipt['index_verified']
+                        else:
+                            assert receipt['index_verified'], receipt
+                        print(json.dumps({'result': 'provider_dispatch_interruption_verified', 'mode': mode}), flush=True)
+                        return
+
+                    if mode == 'restart':
                         previous = json.loads((scratch / 'dispatch-receipts.json').read_text())
                         for kind, proof in [('index', 'index_verified'), ('memory', 'association_verified')]:
                             dispatch_id, expected_task_id = previous[kind]
@@ -123,9 +153,7 @@ async def probe(scratch, restart):
                             'dispatch_id': str(uuid4()), 'index_dispatch_id': previous['index'][0],
                             'reason': 'The source is absent and must not receive a new association.',
                         })
-                        assert missing_source.status_code == 200, missing_source.text
-                        assert missing_source.json()['result']['status'] == 'failed'
-                        assert not missing_source.json()['result']['association_verified']
+                        assert missing_source.status_code == 409, missing_source.text
                         print(json.dumps({'result': 'provider_dispatch_restart_verified'}), flush=True)
                         return
 
@@ -141,6 +169,10 @@ async def probe(scratch, restart):
                         'content_sha256': hashlib.sha256(content).hexdigest(), 'target_uri': uri,
                     }
                     endpoint = '/api/v1/delegate/knowledge-index'
+                    if mode in {'before-enqueue', 'after-enqueue'}:
+                        (scratch / 'interrupted-index-dispatch.json').write_text(json.dumps(payload))
+                        await client.post(endpoint, headers=headers, json=payload)
+                        raise AssertionError('The process should stop at the requested dispatch boundary')
                     first = asyncio.create_task(client.post(endpoint, headers=headers, json=payload))
                     try:
                         async with asyncio.timeout(8):
@@ -226,7 +258,8 @@ async def probe(scratch, restart):
 
 if __name__ == '__main__':
     if len(sys.argv) > 1:
-        asyncio.run(asyncio.wait_for(probe(Path(sys.argv[1]), 'restart' in sys.argv[2:]), timeout=40))
+        run_mode = sys.argv[2] if len(sys.argv) == 3 else 'submit'
+        asyncio.run(asyncio.wait_for(probe(Path(sys.argv[1]), run_mode), timeout=40))
     else:
         with TemporaryDirectory() as directory:
-            asyncio.run(asyncio.wait_for(probe(Path(directory), False), timeout=40))
+            asyncio.run(asyncio.wait_for(probe(Path(directory), 'submit'), timeout=40))

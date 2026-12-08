@@ -18,6 +18,8 @@ from openviking.server.telemetry import run_operation
 from openviking.server.temp_upload_store import TempUploadStore
 from openviking.service.task_tracker import TaskRecord, get_task_tracker
 from openviking.session.session import DELEGATE_RESOURCE_REASON_SESSION_ID
+from openviking.storage.vikingdb_manager import VikingDBManagerProxy
+from openviking_cli.exceptions import NotFoundError
 
 
 router = APIRouter(prefix="/api/v1/delegate", tags=["Delegate knowledge ingestion"])
@@ -71,26 +73,49 @@ def _identity(ctx: RequestContext) -> dict[str, str]:
     return {"account_id": ctx.account_id, "user_id": ctx.user.user_id}
 
 
-def _index_verified(task: TaskRecord) -> bool:
+async def _index_verified(task: TaskRecord, ctx: RequestContext) -> bool:
     result = task.result or {}
+    target = task.meta["target_uri"]
     queues = result.get("queue_status") or {}
-    embedding = queues.get("Embedding") or {}
-    return (
-        task.status.value == "completed" and result.get("status") == "success"
-        and result.get("root_uri") == task.meta["target_uri"] and embedding.get("processed", 0) > 0
-        and not result.get("errors")
-        and all(not queue.get("error_count") for queue in queues.values())
+    if (
+        task.status.value != "completed" or result.get("status") != "success"
+        or result.get("root_uri") != target or result.get("errors")
+        or any(queue.get("error_count") for queue in queues.values())
+    ):
+        return False
+
+    # Queue counters are process-local. Verify the attributed single Markdown
+    # document and its persisted vector even when processing resumed after a crash.
+    service = get_service()
+    fs = service.viking_fs
+    try:
+        children = await fs.ls(target, ctx=ctx)
+        leaves = [entry for entry in children if not entry.get("isDir") and not entry["name"].startswith(".")]
+        if len(leaves) != 1 or not leaves[0]["name"].endswith(".md"):
+            return False
+        leaf_uri = f"{target}/{leaves[0]['name']}"
+        content = await fs.read_file(leaf_uri, ctx=ctx)
+    except (NotFoundError, FileNotFoundError):
+        return False
+    if hashlib.sha256(content.encode()).hexdigest() != task.meta["content_sha256"]:
+        return False
+    vectors = VikingDBManagerProxy(service.vikingdb_manager, ctx)
+    rows = await vectors.filter(
+        filter={"op": "must", "field": "uri", "conds": [leaf_uri]},
+        limit=1,
+        output_fields=["uri", "vector"],
     )
+    return bool(rows and rows[0].get("uri") == leaf_uri and rows[0].get("vector"))
 
 
-def _index_receipt(task: TaskRecord) -> Response:
+async def _index_receipt(task: TaskRecord, ctx: RequestContext) -> Response:
     return Response(status="ok", result={
         "task_id": task.task_id,
         "status": task.status.value,
         "stage": task.stage,
         "target_uri": task.meta["target_uri"],
         "content_sha256": task.meta["content_sha256"],
-        "index_verified": _index_verified(task),
+        "index_verified": await _index_verified(task, ctx),
     })
 
 
@@ -127,7 +152,7 @@ async def get_index(
     task = await get_task_tracker().get(_task_id(ctx, "knowledge-index", dispatch_id), **_identity(ctx))
     if task is None or task.meta.get("delegate_kind") != "knowledge-index":
         raise HTTPException(status_code=404, detail="Index dispatch not found")
-    return _index_receipt(task)
+    return await _index_receipt(task, ctx)
 
 
 @router.get("/knowledge-memory/{dispatch_id}")
@@ -158,7 +183,7 @@ async def submit_memory(
     )
     if index_task is None or index_task.meta.get("delegate_kind") != "knowledge-index":
         raise HTTPException(status_code=404, detail="Index dispatch not found")
-    if not _index_verified(index_task):
+    if not await _index_verified(index_task, ctx):
         raise HTTPException(status_code=409, detail="The source index is not verified")
     resource_uri = index_task.meta["target_uri"]
     _require_index_scope(ctx, resource_uri)
@@ -217,20 +242,23 @@ async def submit_index(
     }
     async with _DISPATCH_LOCK:
         previous = await tracker.get(task_id, **identity)
-        if previous is not None:
-            if previous.meta != metadata:
-                raise HTTPException(status_code=409, detail="Dispatch ID already bound to another input")
-            return _index_receipt(previous)
-        await tracker.create(
-            "add_resource", resource_id=submission.target_uri, task_id=task_id, meta=metadata, **identity,
-        )
-        await tracker.update_stage(task_id, "dispatching", **identity)
+        if previous is None:
+            await tracker.create(
+                "add_resource", resource_id=submission.target_uri, task_id=task_id, meta=metadata, **identity,
+            )
+            await tracker.update_stage(task_id, "dispatching", **identity)
+    if previous is not None:
+        if previous.meta != metadata:
+            raise HTTPException(status_code=409, detail="Dispatch ID already bound to another input")
+        return await _index_receipt(previous, ctx)
 
     store = TempUploadStore.build(request.app.state.config)
     resolved = None
     dispatch_started = False
     try:
         resolved = await store.resolve_for_consume(submission.temp_file_id, ctx)
+        if Path(resolved.original_filename).suffix.lower() != ".md":
+            raise ValueError("Delegate knowledge ingestion expects a normalized Markdown upload")
         if await asyncio.to_thread(_file_hash, resolved.local_path) != submission.content_sha256:
             raise ValueError("Upload hash does not match the dispatched content")
         dispatch_started = True
@@ -264,4 +292,4 @@ async def submit_index(
     task = await tracker.get(task_id, **identity)
     if task is None:
         raise HTTPException(status_code=503, detail="Index dispatch result temporarily unavailable")
-    return _index_receipt(task)
+    return await _index_receipt(task, ctx)

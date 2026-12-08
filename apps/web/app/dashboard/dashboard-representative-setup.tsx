@@ -341,7 +341,9 @@ export function DashboardRepresentativeSetup({
 
   useEffect(() => {
     void Promise.all([
-      refreshSetup(representativeSlug, setSnapshot, setDraft, setError),
+      refreshSetup(representativeSlug, setSnapshot, setDraft, setError).catch(() =>
+        setError("配置请求未能完成，请刷新页面重试。"),
+      ),
       refreshRepresentativeKnowledgeAssets(
         representativeSlug,
         setKnowledgeAssets,
@@ -465,7 +467,10 @@ export function DashboardRepresentativeSetup({
           <div>
             <p className="eyebrow">Representative Setup</p>
           </div>
-          <p className="section-copy">{t.loadingCopy}</p>
+          <p className="section-copy" role={error ? "alert" : "status"}>
+            {error || t.loadingCopy}
+            {error && <button type="button" onClick={() => window.location.reload()}>{locale === "zh" ? "重新加载" : "Reload"}</button>}
+          </p>
         </div>
       </section>
     );

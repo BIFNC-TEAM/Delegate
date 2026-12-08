@@ -63,6 +63,13 @@ export const openVikingKnowledgeIndexReceiptSchema = knowledgeDispatchSchema.ext
 export const openVikingKnowledgeMemoryReceiptSchema = knowledgeDispatchSchema.extend({
   archive_uri: z.string().nullable(),
   association_verified: z.boolean(),
+  retry_safe: z.boolean().default(false),
+  timed_out: z.boolean().default(false),
+  diagnostic: z.object({
+    stage: z.enum(["execution_deadline", "memory_extraction"]),
+    providerStatus: knowledgeDispatchSchema.shape.status,
+    retrySafe: z.boolean(),
+  }).nullable().default(null),
 });
 
 export type OpenVikingContextType = z.infer<typeof openVikingContextTypeSchema>;

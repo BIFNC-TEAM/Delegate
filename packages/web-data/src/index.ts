@@ -155,8 +155,11 @@ export * from "./agent-context-authorization";
 
 export * from "./public-agent-presentation";
 
-export { enqueueKnowledgeIngestion, runKnowledgeIngestionTick, getKnowledgeIngestionProgress } from "./knowledge-ingestion";
-export { runKnowledgeMemoryTick } from "./knowledge-memory-attempts";
+export { enqueueKnowledgeIngestion, enqueueKnowledgeIndexRecovery, runKnowledgeIndexReconciliationTick, runKnowledgeIngestionTick, getKnowledgeIngestionProgress } from "./knowledge-ingestion";
+export { getKnowledgeTaskDetails, retryKnowledgeMemory, runKnowledgeMemoryTick } from "./knowledge-memory-attempts";
+export { runKnowledgeIndexCleanupTick } from "./knowledge-index-cleanup";
+export { getKnowledgeMemoryDiagnostics, setKnowledgeMemoryDiagnostics } from "./knowledge-diagnostics";
+export { findAuthorizedKnowledgeIndex } from "./knowledge-index-search";
 
 export * from "./citation-persistence";
 export * from "./citation-history";

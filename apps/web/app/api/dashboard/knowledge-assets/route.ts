@@ -239,7 +239,7 @@ function readJsonArray<T>(form: FormData, key: string): T[] {
   }
 }
 
-export function knowledgeErrorResponse(error: unknown, fallback: string) {
+export function knowledgeErrorResponse(error: unknown, fallback: string, exposeUnexpectedError = true) {
   const authResponse = dashboardAuthErrorResponse(error);
   if (authResponse) return authResponse;
   if (error instanceof KnowledgeLibraryError) {
@@ -248,5 +248,5 @@ export function knowledgeErrorResponse(error: unknown, fallback: string) {
   if (error instanceof ZodError) {
     return NextResponse.json({ error: error.issues[0]?.message ?? "提交内容无效。", issues: error.issues }, { status: 422 });
   }
-  return NextResponse.json({ error: error instanceof Error ? error.message : fallback }, { status: 500 });
+  return NextResponse.json({ error: exposeUnexpectedError && error instanceof Error ? error.message : fallback }, { status: 500 });
 }

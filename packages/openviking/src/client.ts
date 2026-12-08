@@ -313,6 +313,7 @@ export class OpenVikingClient {
     tempFileId: string;
     targetUri: string;
     contentHash: string;
+    retryOfTaskId?: string;
   }) {
     assertCanonicalOpenVikingResourceUri(params.targetUri);
     return openVikingKnowledgeIndexReceiptSchema.parse(await this.request("/api/v1/delegate/knowledge-index", {
@@ -322,6 +323,7 @@ export class OpenVikingClient {
         temp_file_id: params.tempFileId,
         target_uri: params.targetUri,
         content_sha256: params.contentHash,
+        ...(params.retryOfTaskId ? { retry_of_task_id: params.retryOfTaskId } : {}),
       }),
     }));
   }
@@ -333,13 +335,29 @@ export class OpenVikingClient {
     ));
   }
 
-  async submitKnowledgeMemory(params: { dispatchId: string; indexDispatchId: string; reason: string }) {
+  async verifyLegacyKnowledgeIndex(params: { taskId: string; targetUri: string; contentHash: string }) {
+    assertCanonicalOpenVikingResourceUri(params.targetUri);
+    return openVikingKnowledgeIndexReceiptSchema.parse(await this.request(
+      "/api/v1/delegate/knowledge-index/legacy-proof",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          task_id: params.taskId,
+          target_uri: params.targetUri,
+          content_sha256: params.contentHash,
+        }),
+      },
+    ));
+  }
+
+  async submitKnowledgeMemory(params: { dispatchId: string; indexDispatchId: string; reason: string; detailedLogs: boolean }) {
     return openVikingKnowledgeMemoryReceiptSchema.parse(await this.request("/api/v1/delegate/knowledge-memory", {
       method: "POST",
       body: JSON.stringify({
         dispatch_id: params.dispatchId,
         index_dispatch_id: params.indexDispatchId,
         reason: params.reason,
+        detailed_logs: params.detailedLogs,
       }),
     }));
   }

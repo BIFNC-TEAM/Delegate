@@ -99,8 +99,14 @@ export async function indexKnowledgeText(params: {
   if (!env.hasModelCredentials) throw new Error("OpenViking embedding credentials are not configured.");
   if (params.scoped) {
     const { version, bindings } = params.scoped;
+    const recovery = knowledgeIngestionContext.getStore()?.checkpoint;
+    const legacy = (targetUri: string) => recovery?.indexRecovery === "yes"
+      ? { targetUri, providerTaskId: recovery[`index:${targetUri}`] ?? null }
+      : undefined;
     const versionedWorkspaceUri = workspaceUri.replace(/\.md$/, `-v${version}.md`);
-    await reconcileKnowledgeIndexScopes({
+    const oldWorkspaceTarget = legacy(workspaceUri);
+    const workspaceTarget = await reconcileKnowledgeIndexScopes({
+      ownerId: params.ownerId,
       assetId: params.assetId,
       version,
       checksum: params.checksum,
@@ -108,10 +114,14 @@ export async function indexKnowledgeText(params: {
       content: renderVectorDocument(params),
       client: buildKnowledgeClient(params.ownerId, { scoped: true, timeoutMs: Math.min(env.timeoutMs, 15_000) }),
       targets: [
-        { scopeKey: "workspace", bindingKey: "", targetUri: versionedWorkspaceUri },
+        {
+          scopeKey: "workspace", bindingKey: "", targetUri: versionedWorkspaceUri,
+          ...(oldWorkspaceTarget ? { legacy: oldWorkspaceTarget } : {}),
+        },
         ...bindings.map((binding) => {
           const bindingKey = knowledgeBindingKey(binding.id, binding.updatedAt);
           const bindingHash = createHash("sha256").update(bindingKey).digest("hex").slice(0, 20);
+          const oldTarget = legacy(buildRepresentativeKnowledgeUri(binding.slug, params.assetId));
           return {
             scopeKey: `representative:${binding.representativeId}`,
             bindingKey,
@@ -119,13 +129,14 @@ export async function indexKnowledgeText(params: {
               binding.slug,
               `${params.assetId}-v${version}-${bindingHash}`,
             ),
+            ...(oldTarget ? { legacy: oldTarget } : {}),
           };
         }),
       ],
     });
     return {
       backend: "openviking",
-      uri: versionedWorkspaceUri,
+      uri: workspaceTarget,
       chunkCount: chunks.length,
       embeddingModel: env.embeddingModel,
       indexedAt: new Date(),
@@ -238,7 +249,7 @@ export function buildWorkspaceKnowledgeUri(ownerId: string, assetId: string) {
   return `viking://resources/delegate/workspaces/${sanitizeVikingSegment(ownerId)}/knowledge/${sanitizeVikingSegment(assetId)}.md`;
 }
 
-function buildRepresentativeKnowledgeUri(representativeSlug: string, assetId: string) {
+export function buildRepresentativeKnowledgeUri(representativeSlug: string, assetId: string) {
   return `${buildRepresentativeResourceRootUri(representativeSlug)}knowledge/${sanitizeVikingSegment(assetId)}.md`;
 }
 

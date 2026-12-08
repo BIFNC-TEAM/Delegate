@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { prisma } from "./prisma";
 import { getKnowledgeAsset, processKnowledgeAsset, extractKnowledgeFile, replaceKnowledgeAssetSource, KnowledgeLibraryError, type KnowledgeAssetSourceReplacementInput } from "./knowledge-library";
 import { knowledgeIngestionContext, KnowledgeProcessingPending, KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS, type IngestionCheckpoint } from "./knowledge-ingestion-context";
+import { hasCurrentKnowledgeBinding } from "./knowledge-scoped-index";
 
 /** Persist before acknowledging the upload; the runner owns all expensive processing. */
 export async function enqueueKnowledgeIngestion(ownerId: string | null | undefined, assetId: string, replacement?: KnowledgeAssetSourceReplacementInput) {
@@ -35,6 +36,57 @@ export async function enqueueKnowledgeIngestion(ownerId: string | null | undefin
   return replacement ? { ...asset, status: "processing" as const, processingError: null } : asset;
 }
 
+export async function enqueueKnowledgeIndexRecovery(ownerId: string | null | undefined, assetId: string) {
+  const visible = await getKnowledgeAsset(ownerId, assetId);
+  if (!process.env.DATABASE_URL) return visible;
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${assetId}))`;
+    const asset = await tx.knowledgeAsset.findFirst({
+      where: { id: assetId, ownerId: ownerId ?? "", archivedAt: null },
+    });
+    if (!asset) throw new KnowledgeLibraryError("找不到可恢复的知识文件。", 404);
+    const job = await tx.knowledgeIngestionJob.findUnique({ where: { assetId } });
+    if (job && ["pending", "running", "reconciling"].includes(job.status)) return;
+    if (asset.status !== "FAILED" && job?.status !== "failed") return;
+
+    const failed = await tx.knowledgeIndexScope.findMany({
+      where: { assetId, version: asset.processingVersion, checksum: asset.checksum ?? "", status: "failed" },
+    });
+    for (const scope of failed) {
+      if (!scope.providerTaskId || !await hasCurrentKnowledgeBinding(scope, tx)) continue;
+      await tx.knowledgeProcessingLog.create({
+        data: {
+          assetId, stage: "index_retry", message: "已确认原索引任务结束，等待重试该范围。",
+          metadata: { providerTaskId: scope.providerTaskId, targetUri: scope.targetUri },
+        },
+      });
+      await tx.knowledgeIndexScope.update({
+        where: { id: scope.id },
+        data: {
+          dispatchId: randomUUID(), retryOfTaskId: scope.providerTaskId, providerTaskId: null,
+          status: "pending", availableAt: new Date(), leaseToken: null, leaseExpiresAt: null,
+        },
+      });
+    }
+
+    const checkpoint = {
+      ...((job?.checkpoint ?? {}) as IngestionCheckpoint),
+      indexRecovery: "yes",
+      ...(asset.extractedText ? { extracted: "yes" } : {}),
+    };
+    const next = {
+      status: "reconciling", checkpoint, availableAt: new Date(), error: null,
+      attempts: KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS, leaseToken: null, leaseExpiresAt: null,
+    };
+    await tx.knowledgeIngestionJob.upsert({
+      where: { assetId },
+      create: { assetId, ownerId: asset.ownerId, ...next },
+      update: next,
+    });
+  });
+  return getKnowledgeIngestionProgress(ownerId, assetId);
+}
+
 export async function runKnowledgeIngestionTick(assetId?: string): Promise<void> {
   // Recover the narrow crash window between saving an upload and enqueuing it.
   await prisma.$executeRaw`
@@ -43,23 +95,36 @@ export async function runKnowledgeIngestionTick(assetId?: string): Promise<void>
     WHERE (${assetId ?? null}::text IS NULL OR a.id = ${assetId ?? null}) AND a.status = 'PROCESSING' AND a."updatedAt" < NOW() - INTERVAL '1 minute'
       AND NOT EXISTS (SELECT 1 FROM "KnowledgeIngestionJob" j WHERE j."assetId" = a.id)
     ON CONFLICT ("assetId") DO NOTHING`;
+  await advanceKnowledgeIngestion("running", assetId);
+}
+
+export async function runKnowledgeIndexReconciliationTick(assetId?: string): Promise<void> {
+  await advanceKnowledgeIngestion("reconciling", assetId);
+}
+
+async function advanceKnowledgeIngestion(lane: "running" | "reconciling", assetId?: string) {
   const token = randomUUID();
   const now = new Date();
   const job = await prisma.$transaction(async (tx) => {
-    // One parsing slot across runner replicas, not just one browser tab.
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(72819411)`;
-    if (await tx.knowledgeIngestionJob.count({ where: { status: "running", leaseExpiresAt: { gt: now } } })) return null;
+    // Index reconciliation owns a different slot across runner replicas.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${lane === "running" ? 72819411 : 72819412}::bigint)`;
+    if (await tx.knowledgeIngestionJob.count({ where: { status: lane, leaseExpiresAt: { gt: now } } })) return null;
     const next = await tx.knowledgeIngestionJob.findFirst({
-      where: { ...(assetId ? { assetId } : {}), OR: [{ status: { in: ["pending", "reconciling"] }, availableAt: { lte: now } }, { status: "running", leaseExpiresAt: { lte: now } }] },
+      where: {
+        ...(assetId ? { assetId } : {}),
+        status: { in: lane === "running" ? ["pending", "running"] : ["reconciling"] },
+        availableAt: { lte: now },
+        OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: now } }],
+      },
       orderBy: { availableAt: "asc" },
     });
     if (!next) return null;
     return tx.knowledgeIngestionJob.update({ where: { assetId: next.assetId }, data: {
-      status: "running", leaseToken: token, leaseExpiresAt: new Date(Date.now() + 600_000), attempts: { increment: 1 },
+      status: lane, leaseToken: token, leaseExpiresAt: new Date(Date.now() + 600_000), attempts: { increment: 1 },
     } });
   });
   if (!job) return;
-  const owned = { assetId: job.assetId, leaseToken: token, status: "running" };
+  const owned = { assetId: job.assetId, leaseToken: token, status: lane };
   const heartbeat = setInterval(() => {
     void prisma.knowledgeIngestionJob.updateMany({ where: owned, data: { leaseExpiresAt: new Date(Date.now() + 600_000) } }).catch(() => undefined);
   }, 30_000);
@@ -70,15 +135,14 @@ export async function runKnowledgeIngestionTick(assetId?: string): Promise<void>
       const saved = await prisma.knowledgeIngestionJob.updateMany({ where: owned, data: { checkpoint } });
       if (!saved.count) throw new KnowledgeProcessingPending("处理任务已交接，等待继续。");
     } }, async () => {
-      if (checkpoint.replacement && !checkpoint.replacementApplied) {
+      if (checkpoint.indexRecovery !== "yes" && checkpoint.replacement && !checkpoint.replacementApplied) {
         const replacement = JSON.parse(checkpoint.replacement) as KnowledgeAssetSourceReplacementInput;
         const source = await readKnowledgeSource({ bucket: replacement.sourceObjectBucket, objectKey: replacement.sourceObjectKey });
         // Old source and index stay usable until the candidate has passed extraction and size checks.
         const extracted = await extractKnowledgeFile({ bytes: source.bytes, fileName: replacement.originalFileName, mimeType: replacement.mimeType });
-        await replaceKnowledgeAssetSource(job.ownerId, job.assetId, replacement);
-        await prisma.knowledgeAsset.update({ where: { id: job.assetId }, data: { extractedText: extracted.text } });
-        await knowledgeIngestionContext.getStore()!.save("extracted", "yes");
-        await knowledgeIngestionContext.getStore()!.save("replacementApplied", "yes");
+        await replaceKnowledgeAssetSource(job.ownerId, job.assetId, replacement, {
+          leaseToken: token, checkpoint, extractedText: extracted.text,
+        });
       }
       const result = await processKnowledgeAsset(job.ownerId, job.assetId);
       await prisma.knowledgeIngestionJob.updateMany({ where: owned, data: {
@@ -89,20 +153,26 @@ export async function runKnowledgeIngestionTick(assetId?: string): Promise<void>
   } catch (error) {
     const message = error instanceof Error ? error.message : "知识处理暂时中断。";
     // Polls resume the saved provider task; they do not resubmit the document.
-    const pending = error instanceof KnowledgeProcessingPending;
-    const reconciling = pending && job.attempts >= KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS;
-    await prisma.knowledgeIngestionJob.updateMany({ where: owned, data: {
-      status: pending ? (reconciling ? "reconciling" : "pending") : "failed",
-      availableAt: new Date(Date.now() + (reconciling ? 30_000 : 10_000)),
-      error: message, leaseToken: null, leaseExpiresAt: null,
-    } });
+    const mayWait = error instanceof KnowledgeProcessingPending;
+    const reconciling = mayWait && (lane === "reconciling"
+      || (checkpoint.extracted === "yes" && job.attempts >= KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS));
+    const pending = mayWait && (reconciling || job.attempts < KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS);
+    const settled = await prisma.$transaction(async (tx) => {
+      const updated = await tx.knowledgeIngestionJob.updateMany({ where: owned, data: {
+        status: pending ? (reconciling ? "reconciling" : "pending") : "failed",
+        availableAt: new Date(Date.now() + (reconciling ? 30_000 : 10_000)),
+        error: message, leaseToken: null, leaseExpiresAt: null,
+      } });
+      if (updated.count && !pending) await tx.knowledgeAsset.updateMany({
+        where: { id: job.assetId, status: "PROCESSING" }, data: { status: "FAILED", processingError: message },
+      });
+      return updated.count > 0;
+    });
+    if (!settled) return;
     if (!pending && checkpoint.replacement && !checkpoint.replacementApplied) {
       const candidate = JSON.parse(checkpoint.replacement) as KnowledgeAssetSourceReplacementInput;
       await deleteKnowledgeSource({ bucket: candidate.sourceObjectBucket, objectKey: candidate.sourceObjectKey }).catch(() => undefined);
     }
-    if (!pending) await prisma.knowledgeAsset.updateMany({ where: { id: job.assetId, status: "PROCESSING" }, data: {
-      status: "FAILED", processingError: message,
-    } });
   } finally { clearInterval(heartbeat); }
 }
 

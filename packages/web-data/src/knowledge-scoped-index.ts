@@ -49,8 +49,35 @@ const MEMORY_REASON = "Delegate workspace knowledge asset ingestion";
 export async function reconcileKnowledgeIndexScopes(input: ScopedIndexInput): Promise<string> {
   const contentHash = createHash("sha256").update(input.content).digest("hex");
   const coordinates = { assetId: input.assetId, version: input.version };
+  const legacyGrants = input.targets.filter((target) => target.legacy && target.bindingKey);
+  const earlierGrants = legacyGrants.length ? await prisma.knowledgeIndexScope.findMany({
+    where: {
+      ...coordinates,
+      checksum: input.checksum,
+      OR: legacyGrants.map(({ scopeKey, bindingKey }) => ({ scopeKey, bindingKey: { not: bindingKey } })),
+    },
+    select: { scopeKey: true },
+  }) : [];
+  const renewedScopeKeys = new Set(earlierGrants.map(({ scopeKey }) => scopeKey));
+  const targets = input.targets.map((target) => renewedScopeKeys.has(target.scopeKey)
+    ? { ...target, legacy: undefined }
+    : target);
+
+  // A prior grant cannot supply receipts for this binding generation. Repair an
+  // unsubmitted legacy placeholder if recovery already created one for it.
+  for (const { scopeKey, bindingKey, targetUri } of targets) {
+    if (!renewedScopeKeys.has(scopeKey)) continue;
+    await prisma.knowledgeIndexScope.updateMany({
+      where: {
+        ...coordinates, scopeKey, bindingKey, checksum: input.checksum, contentHash,
+        status: "legacy_checking", providerTaskId: null, targetUri: { not: targetUri },
+        OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: new Date() } }],
+      },
+      data: { status: "pending", targetUri, availableAt: new Date(), leaseToken: null, leaseExpiresAt: null },
+    });
+  }
   await prisma.knowledgeIndexScope.createMany({
-    data: input.targets.map(({ scopeKey, bindingKey, targetUri, legacy }) => ({
+    data: targets.map(({ scopeKey, bindingKey, targetUri, legacy }) => ({
       ...coordinates, scopeKey, bindingKey, checksum: input.checksum, contentHash, dispatchId: randomUUID(),
       targetUri: legacy?.targetUri ?? targetUri,
       ...(legacy ? { status: "legacy_checking", providerTaskId: legacy.providerTaskId } : {}),
@@ -63,10 +90,10 @@ export async function reconcileKnowledgeIndexScopes(input: ScopedIndexInput): Pr
     const scopes = await prisma.knowledgeIndexScope.findMany({
       where: {
         ...coordinates,
-        OR: input.targets.map(({ scopeKey, bindingKey }) => ({ scopeKey, bindingKey })),
+        OR: targets.map(({ scopeKey, bindingKey }) => ({ scopeKey, bindingKey })),
       },
     });
-    if (scopes.length !== input.targets.length || scopes.some((scope) =>
+    if (scopes.length !== targets.length || scopes.some((scope) =>
       scope.checksum !== input.checksum || scope.contentHash !== contentHash
     )) {
       throw new KnowledgeProcessingPending("资料版本或授权范围已变化，等待重新核对。");

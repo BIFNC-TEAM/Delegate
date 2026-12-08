@@ -2,7 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { enqueueKnowledgeIngestion, enqueueKnowledgeIndexRecovery, runKnowledgeIndexReconciliationTick, runKnowledgeIngestionTick } from "../src/knowledge-ingestion";
-import { runKnowledgeMemoryTick } from "../src/knowledge-memory-attempts";
+import { setRepresentativeKnowledgeAssetBindings, updateKnowledgeAsset } from "../src/knowledge-library";
+import { getKnowledgeTaskDetails, runKnowledgeMemoryTick } from "../src/knowledge-memory-attempts";
+import { knowledgeBindingKey } from "../src/knowledge-scoped-index";
 import { prisma } from "../src/prisma";
 
 const enabled = process.env.KNOWLEDGE_SCOPES_PG_TEST === "1";
@@ -275,6 +277,149 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       });
     } finally {
       await prisma.knowledgeIngestionJob.deleteMany({ where: { ownerId: owner.id } });
+      await prisma.knowledgeAsset.delete({ where: { id: asset.id } });
+      await prisma.owner.delete({ where: { id: owner.id } });
+    }
+  });
+
+  it.each([false, true])("recovers a new grant independently (legacy placeholder: %s)", async (legacyPlaceholder) => {
+    vi.stubEnv("OPENVIKING_ENABLED", "true");
+    vi.stubEnv("OPENVIKING_MODEL_CREDENTIALS_CONFIGURED", "true");
+    vi.stubEnv("OPENVIKING_INTERNAL_BASE_URL", "http://provider.invalid");
+    vi.stubEnv("KNOWLEDGE_VECTOR_BACKEND", "openviking");
+    const submissions: Array<{ target_uri: string; retry_of_task_id?: string }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: URL | string, options?: RequestInit) => {
+      const path = new URL(url).pathname;
+      const ok = (result: unknown) => Response.json({ status: "ok", result });
+      if (path.endsWith("/temp_upload")) return ok({ temp_file_id: "shared_fixture" });
+      if (path.endsWith("/knowledge-index")) {
+        const body = JSON.parse(String(options?.body));
+        submissions.push(body);
+        return ok({ ...body, task_id: randomUUID(), status: "completed", stage: null, index_verified: true });
+      }
+      if (path.includes("/knowledge-index/")) return new Response(null, { status: 404 });
+      throw new Error(`Unexpected Provider fixture request: ${path}`);
+    }));
+    const owner = await prisma.owner.create({ data: { displayName: "Synthetic grant recovery workspace" } });
+    const representative = await prisma.representative.create({
+      data: {
+        ownerId: owner.id, slug: `c011-grant-${randomUUID()}`, displayName: "Synthetic representative",
+        roleSummary: "Fixture", tone: "neutral", languages: ["zh"], freeScope: [], paywalledIntents: [],
+        handoffPrompt: "Fixture", allowedSkills: [], actionGate: {},
+      },
+    });
+    try {
+      const asset = await prisma.knowledgeAsset.create({
+        data: {
+          ownerId: owner.id, title: "Grant test", kind: "TEXT",
+          sourceText: "Synthetic document to verify a revoked grant cannot be reused on recovery.",
+          visibility: "SELECTED_REPRESENTATIVES",
+          representativeLinks: { create: { representativeId: representative.id } },
+        },
+      });
+      const tick = async () => {
+        await prisma.knowledgeIngestionJob.updateMany({ where: { assetId: asset.id }, data: { availableAt: new Date(0) } });
+        await runKnowledgeIngestionTick(asset.id);
+        await runKnowledgeIndexReconciliationTick(asset.id);
+      };
+      const representativeScope = { assetId: asset.id, scopeKey: `representative:${representative.id}` };
+      const workspaceScope = { assetId: asset.id, scopeKey: "workspace" };
+      await enqueueKnowledgeIngestion(owner.id, asset.id);
+      await tick();
+      await tick();
+      const old = await prisma.knowledgeIndexScope.findFirstOrThrow({ where: representativeScope });
+      const workspace = await prisma.knowledgeIndexScope.findFirstOrThrow({ where: workspaceScope });
+      await setRepresentativeKnowledgeAssetBindings(owner.id, representative.slug, []);
+      await tick();
+      await setRepresentativeKnowledgeAssetBindings(owner.id, representative.slug, [asset.id]);
+
+      // Hand recovery a regrant for which the foreground job ended before the
+      // new grant had any Provider dispatch to inspect.
+      await prisma.knowledgeAsset.update({ where: { id: asset.id }, data: { status: "FAILED" } });
+      await prisma.knowledgeIngestionJob.update({ where: { assetId: asset.id }, data: { status: "failed" } });
+      await Promise.all([
+        enqueueKnowledgeIndexRecovery(owner.id, asset.id),
+        enqueueKnowledgeIndexRecovery(owner.id, asset.id),
+      ]);
+      if (legacyPlaceholder) {
+        const binding = await prisma.knowledgeAssetRepresentative.findFirstOrThrow({
+          where: { assetId: asset.id, representativeId: representative.id },
+        });
+        await prisma.knowledgeIndexScope.create({ data: {
+          ...representativeScope, version: old.version, bindingKey: knowledgeBindingKey(binding.id, binding.updatedAt),
+          checksum: old.checksum, contentHash: old.contentHash, dispatchId: randomUUID(), status: "legacy_checking",
+          targetUri: `viking://resources/delegate/reps/${representative.slug}/knowledge/${asset.id}.md`,
+        } });
+      }
+      await tick();
+      await tick();
+      const current = await prisma.knowledgeIndexScope.findFirstOrThrow({
+        where: { ...representativeScope, bindingKey: { not: old.bindingKey } },
+      });
+      expect(current).toMatchObject({ status: "succeeded", retryOfTaskId: null });
+      expect(current.targetUri).not.toBe(old.targetUri);
+      expect(submissions.slice(2)).toEqual([expect.objectContaining({ target_uri: current.targetUri })]);
+      expect(await prisma.knowledgeIndexScope.findFirstOrThrow({ where: workspaceScope })).toMatchObject({
+        id: workspace.id, providerTaskId: workspace.providerTaskId, targetUri: workspace.targetUri,
+      });
+      expect(await prisma.knowledgeAsset.findUniqueOrThrow({ where: { id: asset.id } })).toMatchObject({ status: "READY" });
+      expect(await getKnowledgeTaskDetails(owner.id, asset.id)).toMatchObject({ reconciling: false });
+    } finally {
+      await prisma.knowledgeIndexCleanup.deleteMany({ where: { ownerId: owner.id } });
+      await prisma.knowledgeIngestionJob.deleteMany({ where: { ownerId: owner.id } });
+      await prisma.knowledgeAsset.deleteMany({ where: { ownerId: owner.id } });
+      await prisma.representative.delete({ where: { id: representative.id } });
+      await prisma.owner.delete({ where: { id: owner.id } });
+    }
+  });
+
+  it("requeues a title edit when the previous configuration is being reconciled", async () => {
+    const owner = await prisma.owner.create({ data: { displayName: "Synthetic configuration workspace" } });
+    const asset = await prisma.knowledgeAsset.create({
+      data: { ownerId: owner.id, title: "First title", kind: "TEXT", status: "PROCESSING" },
+    });
+    try {
+      await prisma.knowledgeIngestionJob.create({
+        data: { assetId: asset.id, ownerId: owner.id, status: "reconciling", attempts: 360, checkpoint: { extracted: "yes" } },
+      });
+      await updateKnowledgeAsset(owner.id, asset.id, { title: "Second title" });
+      const queued = await prisma.knowledgeIngestionJob.findUniqueOrThrow({ where: { assetId: asset.id } });
+      expect(queued).toMatchObject({ status: "pending", attempts: 0 });
+      expect(queued.checkpoint).toEqual({});
+    } finally {
+      await prisma.knowledgeIngestionJob.deleteMany({ where: { assetId: asset.id } });
+      await prisma.knowledgeAsset.delete({ where: { id: asset.id } });
+      await prisma.owner.delete({ where: { id: owner.id } });
+    }
+  });
+
+  it("does not log an old memory query failure after its asset is replaced", async () => {
+    vi.stubEnv("OPENVIKING_INTERNAL_BASE_URL", "http://provider.invalid");
+    const owner = await prisma.owner.create({ data: { displayName: "Synthetic memory polling workspace" } });
+    const asset = await prisma.knowledgeAsset.create({
+      data: { ownerId: owner.id, title: "Polling race", kind: "TEXT", processingVersion: 1, checksum: "v1" },
+    });
+    try {
+      const scope = await prisma.knowledgeIndexScope.create({ data: {
+        assetId: asset.id, version: 1, checksum: "v1", scopeKey: "workspace", bindingKey: "",
+        targetUri: "viking://resources/delegate/workspaces/fixture/knowledge/old.md",
+        contentHash: "old", dispatchId: randomUUID(), status: "succeeded",
+      } });
+      const attempt = await prisma.knowledgeMemoryAttempt.create({
+        data: { indexScopeId: scope.id, attempt: 1, dispatchId: randomUUID(), reason: "Synthetic query", detailedLogs: false },
+      });
+      const fetchMock = vi.fn(async () => {
+        await prisma.knowledgeAsset.update({ where: { id: asset.id }, data: { processingVersion: 2, checksum: "v2" } });
+        throw new Error("Synthetic transport failure");
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      await runKnowledgeMemoryTick();
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(await prisma.knowledgeMemoryAttempt.findUniqueOrThrow({ where: { id: attempt.id } })).toMatchObject({
+        failure: null, leaseToken: null,
+      });
+      expect((await getKnowledgeTaskDetails(owner.id, asset.id)).memory).toEqual([]);
+    } finally {
       await prisma.knowledgeAsset.delete({ where: { id: asset.id } });
       await prisma.owner.delete({ where: { id: owner.id } });
     }

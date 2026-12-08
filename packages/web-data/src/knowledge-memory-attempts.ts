@@ -118,6 +118,10 @@ export async function runKnowledgeMemoryTick(): Promise<void> {
 
   const owned = { id: attempt.id, leaseToken };
   const scope = attempt.indexScope;
+  const currentAttempt = {
+    ...owned,
+    indexScope: { asset: { processingVersion: scope.version, checksum: scope.checksum, archivedAt: null } },
+  };
   try {
     if (
       scope.asset.archivedAt || scope.asset.processingVersion !== scope.version
@@ -144,10 +148,7 @@ export async function runKnowledgeMemoryTick(): Promise<void> {
     const terminal = ["completed", "cancelled", "failed"].includes(receipt.status);
     const retrySafe = terminal && receipt.retry_safe;
     await prisma.knowledgeMemoryAttempt.updateMany({
-      where: {
-        ...owned,
-        indexScope: { asset: { processingVersion: scope.version, checksum: scope.checksum, archivedAt: null } },
-      },
+      where: currentAttempt,
       data: {
         status: receipt.association_verified ? "succeeded" : retrySafe ? "failed"
           : terminal || receipt.timed_out ? "needs_verification" : "checking",
@@ -162,7 +163,7 @@ export async function runKnowledgeMemoryTick(): Promise<void> {
     });
   } catch {
     await prisma.knowledgeMemoryAttempt.updateMany({
-      where: owned,
+      where: currentAttempt,
       data: { status: "needs_verification", failure: "暂时无法核对原记忆任务，后台将继续查询。" },
     });
   } finally {

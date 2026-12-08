@@ -909,7 +909,6 @@ export async function updateKnowledgeAsset(
   }
   const scopedOwnerId = requireOwnerId(ownerId);
   const existingAsset = await requireDatabaseAsset(scopedOwnerId, assetId);
-  await assertKnowledgeIngestionIdle(assetId);
   const previousLinks = parsed.representativeLinks
     ? await prisma.knowledgeAssetRepresentative.findMany({
         where: { assetId, enabled: true },
@@ -929,6 +928,8 @@ export async function updateKnowledgeAsset(
     await assertRepresentativeLinksBelongToOwner(scopedOwnerId, parsed.representativeLinks);
   }
   await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${assetId}))`;
+    await assertKnowledgeIngestionIdle(assetId, tx);
     await tx.knowledgeAsset.update({
       where: { id: assetId },
       data: {
@@ -970,14 +971,24 @@ export async function updateKnowledgeAsset(
 async function queueKnowledgeConfigurationRefresh(
   tx: Prisma.TransactionClient, ownerId: string, assetId: string, reuseWorkspace: boolean,
 ) {
+  // A binding change must either enqueue a refresh or be visible to the
+  // in-flight worker's final authorization check.
+  await tx.$queryRaw`SELECT id FROM "KnowledgeAsset" WHERE id = ${assetId} FOR UPDATE`;
   const asset = await tx.knowledgeAsset.findUniqueOrThrow({ where: { id: assetId, ownerId } });
-  if (asset.archivedAt || asset.status === KnowledgeAssetStatus.PROCESSING) return;
+  if (asset.archivedAt || (asset.status === KnowledgeAssetStatus.PROCESSING && reuseWorkspace)) return;
+  const existing = asset.status === KnowledgeAssetStatus.PROCESSING
+    ? await tx.knowledgeIngestionJob.findUnique({ where: { assetId }, select: { checkpoint: true } })
+    : null;
+  const checkpoint = existing?.checkpoint as IngestionCheckpoint | undefined;
   const workspace = reuseWorkspace && asset.extractedText && asset.checksum && await tx.knowledgeIndexScope.findFirst({
     where: { assetId, version: asset.processingVersion, checksum: asset.checksum, scopeKey: "workspace", status: "succeeded" },
     select: { id: true },
   });
   const next = {
-    status: "pending", checkpoint: workspace ? { extracted: "yes" } : {}, attempts: 0,
+    status: "pending",
+    checkpoint: checkpoint?.replacement && !checkpoint.replacementApplied ? { replacement: checkpoint.replacement }
+      : workspace ? { extracted: "yes" } : {},
+    attempts: 0,
     availableAt: new Date(), leaseToken: null, leaseExpiresAt: null, error: null,
   };
   await tx.knowledgeIngestionJob.upsert({ where: { assetId }, create: { assetId, ownerId, ...next }, update: next });
@@ -1075,6 +1086,7 @@ export async function processKnowledgeAsset(
     });
     await knowledgeIngestionContext.getStore()?.save("finalizing", "yes");
     await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "KnowledgeAsset" WHERE id = ${assetId} FOR UPDATE`;
       const current = await tx.knowledgeAssetRepresentative.findMany({
         where: { assetId, enabled: true, reviewStatus: KnowledgeAssetReviewStatus.APPROVED },
         select: { id: true, updatedAt: true },
@@ -1084,7 +1096,7 @@ export async function processKnowledgeAsset(
         !expected.has(knowledgeBindingKey(link.id, link.updatedAt))
       )) throw new KnowledgeProcessingPending("代表授权范围已变化，等待重新核对。");
       const completed = await tx.knowledgeAsset.updateMany({
-        where: { id: assetId, processingVersion: version, checksum, archivedAt: null },
+        where: { id: assetId, processingVersion: version, title: asset.title, checksum, archivedAt: null },
         data: {
           status: KnowledgeAssetStatus.READY,
           extractedText: normalized,
@@ -1113,7 +1125,7 @@ export async function processKnowledgeAsset(
     const message = error instanceof Error ? error.message : "知识内容处理失败。";
     await prisma.$transaction(async (tx) => {
       const failed = await tx.knowledgeAsset.updateMany({
-        where: { id: assetId, processingVersion: version, archivedAt: null },
+        where: { id: assetId, processingVersion: version, title: asset.title, archivedAt: null },
         data: {
           status: KnowledgeAssetStatus.FAILED,
           processingError: message,

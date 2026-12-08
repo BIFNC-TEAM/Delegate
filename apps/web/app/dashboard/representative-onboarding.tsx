@@ -274,7 +274,7 @@ export function RepresentativeOnboarding({
                   </label>
                   <button
                     type="button"
-                    className="d-button"
+                    className="d-button d-ghost"
                     disabled={suggesting}
                     onClick={() => void suggest()}
                   >
@@ -392,7 +392,7 @@ export function RepresentativeOnboarding({
             >
               {draft.step ? "上一步" : "返回列表"}
             </button>
-            <span>答案可随时返回修改</span>
+            <span>{draft.step === 3 ? "完成后可检查并修改" : "答案可随时返回修改"}</span>
             <button
               className="d-button d-primary"
               disabled={busy || avatarBusy}

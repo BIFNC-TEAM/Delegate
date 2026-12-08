@@ -119,9 +119,15 @@ async function advanceKnowledgeIngestion(lane: "running" | "reconciling", assetI
       orderBy: { availableAt: "asc" },
     });
     if (!next) return null;
-    return tx.knowledgeIngestionJob.update({ where: { assetId: next.assetId }, data: {
-      status: lane, leaseToken: token, leaseExpiresAt: new Date(Date.now() + 600_000), attempts: { increment: 1 },
-    } });
+    const claimed = await tx.knowledgeIngestionJob.updateMany({
+      where: {
+        assetId: next.assetId, status: next.status, attempts: next.attempts,
+        availableAt: next.availableAt, leaseToken: next.leaseToken,
+      },
+      data: { status: lane, leaseToken: token, leaseExpiresAt: new Date(Date.now() + 600_000), attempts: { increment: 1 } },
+    });
+    if (!claimed.count) return null;
+    return tx.knowledgeIngestionJob.findUniqueOrThrow({ where: { assetId: next.assetId } });
   });
   if (!job) return;
   const owned = { assetId: job.assetId, leaseToken: token, status: lane };

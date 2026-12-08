@@ -240,4 +240,43 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       await prisma.owner.delete({ where: { id: owner.id } });
     }
   });
+
+  it("leaves a replacement queued when a stale reconciliation loses its claim", async () => {
+    const owner = await prisma.owner.create({ data: { displayName: "Synthetic claim race workspace" } });
+    const asset = await prisma.knowledgeAsset.create({
+      data: { ownerId: owner.id, title: "Concurrent replacement", kind: "TEXT", status: "PROCESSING" },
+    });
+    try {
+      await prisma.knowledgeIngestionJob.create({
+        data: { assetId: asset.id, ownerId: owner.id, status: "reconciling", attempts: 360, checkpoint: { extracted: "yes" } },
+      });
+      const replacement = { replacement: "synthetic replacement must be read by the ingestion slot" };
+      let reconciliation: Promise<void> | undefined;
+      await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT "assetId" FROM "KnowledgeIngestionJob" WHERE "assetId" = ${asset.id} FOR UPDATE`;
+        reconciliation = runKnowledgeIndexReconciliationTick(asset.id);
+        void reconciliation.catch(() => undefined);
+        let claimWaiting: boolean | undefined;
+        for (let i = 0; !claimWaiting && i < 120; i += 1) {
+          const [observation] = await prisma.$queryRaw<Array<{ waiting: boolean }>>`
+            SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+              WHERE wait_event_type = 'Lock' AND query LIKE '%UPDATE%KnowledgeIngestionJob%') AS waiting`;
+          claimWaiting = observation?.waiting;
+          if (!claimWaiting) await new Promise<void>((resolve) => setTimeout(resolve, 25));
+        }
+        expect(claimWaiting).toBe(true);
+        await tx.knowledgeIngestionJob.update({
+          where: { assetId: asset.id }, data: { status: "pending", attempts: 0, checkpoint: replacement },
+        });
+      });
+      await reconciliation;
+      expect(await prisma.knowledgeIngestionJob.findUniqueOrThrow({ where: { assetId: asset.id } })).toMatchObject({
+        status: "pending", attempts: 0, checkpoint: replacement, leaseToken: null,
+      });
+    } finally {
+      await prisma.knowledgeIngestionJob.deleteMany({ where: { ownerId: owner.id } });
+      await prisma.knowledgeAsset.delete({ where: { id: asset.id } });
+      await prisma.owner.delete({ where: { id: owner.id } });
+    }
+  });
 });

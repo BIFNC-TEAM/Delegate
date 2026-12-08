@@ -46,15 +46,20 @@ async def verify_recovery(scratch: Path, mode: str) -> None:
         failing_archives.add("archive_003")
     if mode == "defer":
         failing_archives.clear()
+    if mode in {"deadline", "deadline-after-write"}:
+        failing_archives.clear()
+        os.environ["OPENVIKING_DELEGATE_MEMORY_DEADLINE_SECONDS"] = "0.35"
     active_archive = ContextVar("active_archive", default=None)
     submissions_saved = asyncio.Event()
     predecessor_started = asyncio.Event()
     release_predecessor = asyncio.Event()
+    cancellation_requested = asyncio.Event()
     faults = set()
     replayed_archives = []
     original_process = SessionCommitProcessor._process
     original_read = VikingFS.read_file
     original_prepare = Session._prepare_phase2_archive_messages
+    original_resume = Session.resume_queued_commit
 
     async def track_archive(self, message, ctx):
         token = active_archive.set((message.session_id, message.archive_uri.rsplit("/", 1)[-1]))
@@ -96,6 +101,24 @@ async def verify_recovery(scratch: Path, mode: str) -> None:
     VikingFS.read_file = inject_empty_json
     Session._prepare_phase2_archive_messages = track_extraction_input
 
+    if mode in {"deadline", "deadline-after-write"}:
+        async def hang_in_extraction(self, message):
+            if self.session_id != session_id or not message.archive_uri.endswith("/archive_002"):
+                await original_resume(self, message)
+                return
+            if mode == "deadline-after-write":
+                from openviking.delegate_memory_execution import record_resource_memory_write
+                await record_resource_memory_write.get()()
+            predecessor_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancellation_requested.set()
+                await release_predecessor.wait()
+                raise
+
+        Session.resume_queued_commit = hang_in_extraction
+
     user = UserIdentifier("queue-recovery-test", "synthetic-owner")
     ctx = RequestContext(user=user, role=Role.USER)
     service = OpenVikingService(user=user)
@@ -115,6 +138,37 @@ async def verify_recovery(scratch: Path, mode: str) -> None:
         })
         assert result["status"] == "accepted", result
         return result
+
+    if mode in {"deadline", "deadline-after-write"}:
+        control = await submit(session_id, "Healthy predecessor.")
+        assert (await tracker.wait(control["task_id"], **identity, timeout=5)).status.value == "completed"
+        blocked = await submit(session_id, "Synthetic model request with no response.")
+        try:
+            async with asyncio.timeout(4):
+                await predecessor_started.wait()
+                await cancellation_requested.wait()
+        except TimeoutError:
+            release_predecessor.set()
+            raise AssertionError("The provider did not request cancellation at the deadline") from None
+        unresolved = await tracker.get(blocked["task_id"], **identity)
+        assert unresolved.stage == "delegate_memory_stopping" and unresolved.status.value in {"pending", "running"}
+        followers = [await submit(session_id, f"Sibling archive {i}.") for i in range(4)]
+        independent = await submit("deadline-independent", "This independent session can finish.")
+        try:
+            separate = await tracker.wait(independent["task_id"], **identity, timeout=5)
+            assert separate.status.value == "completed"
+            unresolved = await tracker.get(blocked["task_id"], **identity)
+            assert unresolved.stage == "delegate_memory_stopping"
+        finally:
+            release_predecessor.set()
+        terminal = await tracker.wait(blocked["task_id"], **identity, timeout=7)
+        assert terminal.status.value == "failed" and "timed out" in terminal.error
+        failed_archive = next(workspace.rglob("archive_002"))
+        assert (failed_archive / ".delegate-memory-write-started").is_file() == (mode == "deadline-after-write")
+        for follower in followers:
+            assert (await tracker.wait(follower["task_id"], **identity, timeout=5)).status.value == "completed"
+        print(json.dumps({"result": "Session commit recovery passed", "mode": mode, "timeoutTask": terminal.task_id}), flush=True)
+        return
 
     if mode == "defer":
         await submit(session_id, "Healthy predecessor.")
@@ -192,6 +246,6 @@ if __name__ == "__main__":
         asyncio.run(asyncio.wait_for(verify_recovery(Path(directory), run_mode), timeout=30))
     else:
         run_mode = sys.argv[1] if len(sys.argv) == 2 else "regular"
-        assert run_mode in {"regular", "repeat", "generic", "defer"}
+        assert run_mode in {"regular", "repeat", "generic", "defer", "deadline", "deadline-after-write"}
         with TemporaryDirectory(prefix="openviking-session-commit-test-") as temporary:
             asyncio.run(asyncio.wait_for(verify_recovery(Path(temporary), run_mode), timeout=30))

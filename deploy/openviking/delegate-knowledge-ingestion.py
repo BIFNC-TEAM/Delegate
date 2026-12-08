@@ -16,6 +16,7 @@ from openviking.server.identity import RequestContext
 from openviking.server.models import Response
 from openviking.server.telemetry import run_operation
 from openviking.server.temp_upload_store import TempUploadStore
+from openviking.delegate_memory_execution import STOPPING_STAGE, TIMEOUT_ERROR, WRITE_INTENT_FILE
 from openviking.service.task_tracker import TaskRecord, get_task_tracker
 from openviking.session.session import DELEGATE_RESOURCE_REASON_SESSION_ID
 from openviking.storage.vikingdb_manager import VikingDBManagerProxy
@@ -36,6 +37,7 @@ class IndexSubmission(BaseModel):
     temp_file_id: str = Field(pattern=r"^shared_[a-zA-Z0-9_-]+$")
     target_uri: str
     content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    retry_of_task_id: UUID | None = None
 
 
 class MemorySubmission(BaseModel):
@@ -44,6 +46,15 @@ class MemorySubmission(BaseModel):
     dispatch_id: UUID
     index_dispatch_id: UUID
     reason: str = Field(min_length=1, max_length=2000)
+    detailed_logs: bool = False
+
+
+class LegacyIndexProof(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: UUID
+    target_uri: str
+    content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 def _require_delegate(request: Request, ctx: RequestContext) -> None:
@@ -74,8 +85,14 @@ def _identity(ctx: RequestContext) -> dict[str, str]:
 
 
 async def _index_verified(task: TaskRecord, ctx: RequestContext) -> bool:
-    result = task.result or {}
     target = task.meta["target_uri"]
+    return await _index_has_expected_vector(task, ctx, target, task.meta["content_sha256"])
+
+
+async def _index_has_expected_vector(
+    task: TaskRecord, ctx: RequestContext, target: str, content_hash: str,
+) -> bool:
+    result = task.result or {}
     queues = result.get("queue_status") or {}
     if (
         task.status.value != "completed" or result.get("status") != "success"
@@ -97,7 +114,7 @@ async def _index_verified(task: TaskRecord, ctx: RequestContext) -> bool:
         content = await fs.read_file(leaf_uri, ctx=ctx)
     except (NotFoundError, FileNotFoundError):
         return False
-    if hashlib.sha256(content.encode()).hexdigest() != task.meta["content_sha256"]:
+    if hashlib.sha256(content.encode()).hexdigest() != content_hash:
         return False
     vectors = VikingDBManagerProxy(service.vikingdb_manager, ctx)
     rows = await vectors.filter(
@@ -122,20 +139,36 @@ async def _index_receipt(task: TaskRecord, ctx: RequestContext) -> Response:
 async def _memory_receipt(task: TaskRecord, ctx: RequestContext) -> Response:
     result = task.result or {}
     uri = task.meta["target_uri"]
+    service = get_service()
     association_verified = False
+    retry_safe = False
+    timed_out = task.stage == STOPPING_STAGE or task.error == TIMEOUT_ERROR
+    archive_uri = result.get("archive_uri")
     if task.status.value == "completed":
-        service = get_service()
         if await service.viking_fs.exists(uri, ctx=ctx):
             association_verified = bool(await service._resource_memory_link_service._find_referencing_memories(
                 ctx=ctx, resource_uri=uri, recursive=False,
             ))
+    elif task.status.value in {"failed", "cancelled"} and task.resource_id:
+        session = service.sessions.session(ctx, task.resource_id)
+        candidate = f"{session._session_uri}/history/archive_001"
+        if await service.viking_fs.exists(f"{candidate}/.failed.json", ctx=ctx):
+            archive_uri = candidate
+            retry_safe = not await service.viking_fs.exists(f"{candidate}/{WRITE_INTENT_FILE}", ctx=ctx)
     return Response(status="ok", result={
         "task_id": task.task_id,
         "status": task.status.value,
         "stage": task.stage,
         "target_uri": uri,
-        "archive_uri": result.get("archive_uri"),
+        "archive_uri": archive_uri,
         "association_verified": association_verified,
+        "retry_safe": retry_safe,
+        "timed_out": timed_out,
+        "diagnostic": ({
+            "stage": "execution_deadline" if timed_out else "memory_extraction",
+            "providerStatus": task.status.value,
+            "retrySafe": retry_safe,
+        } if task.meta.get("detailed_logs") and (timed_out or task.status.value in {"failed", "cancelled"}) else None),
     })
 
 
@@ -153,6 +186,28 @@ async def get_index(
     if task is None or task.meta.get("delegate_kind") != "knowledge-index":
         raise HTTPException(status_code=404, detail="Index dispatch not found")
     return await _index_receipt(task, ctx)
+
+
+@router.post("/knowledge-index/legacy-proof")
+async def verify_legacy_index(
+    proof: LegacyIndexProof, request: Request, ctx: RequestContext = Depends(get_request_context),
+):
+    _require_delegate(request, ctx)
+    _require_index_scope(ctx, proof.target_uri)
+    task = await get_task_tracker().get(str(proof.task_id), **_identity(ctx))
+    if (
+        task is None or task.task_type != "add_resource"
+        or task.resource_id != proof.target_uri
+    ):
+        raise HTTPException(status_code=404, detail="Original index task does not match the selected resource")
+    return Response(status="ok", result={
+        "task_id": task.task_id,
+        "target_uri": proof.target_uri,
+        "content_sha256": proof.content_sha256,
+        "status": task.status.value,
+        "stage": task.stage,
+        "index_verified": await _index_has_expected_vector(task, ctx, proof.target_uri, proof.content_sha256),
+    })
 
 
 @router.get("/knowledge-memory/{dispatch_id}")
@@ -194,6 +249,7 @@ async def submit_memory(
         "target_uri": resource_uri,
         "index_task_id": index_task.task_id,
         "reason_sha256": hashlib.sha256(reason.encode()).hexdigest(),
+        "detailed_logs": submission.detailed_logs,
     }
     async with _DISPATCH_LOCK:
         previous = await tracker.get(task_id, **identity)
@@ -240,6 +296,16 @@ async def submit_index(
         "target_uri": submission.target_uri,
         "content_sha256": submission.content_sha256,
     }
+    retry_task_id = str(submission.retry_of_task_id) if submission.retry_of_task_id else None
+    if retry_task_id:
+        metadata["retry_of_task_id"] = retry_task_id
+        original = await tracker.get(retry_task_id, **identity)
+        if (
+            original is None or original.task_type != "add_resource"
+            or original.resource_id != submission.target_uri
+            or original.status.value not in {"failed", "cancelled"}
+        ):
+            raise HTTPException(status_code=409, detail="Cannot confirm the original index has failed")
     async with _DISPATCH_LOCK:
         previous = await tracker.get(task_id, **identity)
         if previous is None:
@@ -262,8 +328,12 @@ async def submit_index(
         if await asyncio.to_thread(_file_hash, resolved.local_path) != submission.content_sha256:
             raise ValueError("Upload hash does not match the dispatched content")
         dispatch_started = True
+        service = get_service()
+        if retry_task_id and await service.viking_fs.exists(submission.target_uri, ctx=ctx):
+            await service.viking_fs.rm(submission.target_uri, recursive=True, ctx=ctx)
+
         async def add_resource():
-            return await get_service().resources.add_resource(
+            return await service.resources.add_resource(
                 path=resolved.local_path, ctx=ctx, to=submission.target_uri,
                 source_name=resolved.original_filename, temp_file_id=submission.temp_file_id,
                 wait=False, reason="", delegate_task_id=task_id,

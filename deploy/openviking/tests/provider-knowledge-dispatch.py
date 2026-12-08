@@ -16,6 +16,14 @@ from threading import Thread
 class ModelStandIn(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if 'C011_DIAGNOSTIC_SYNTHETIC_BODY' in json.dumps(request.get('messages', [])):
+            encoded = json.dumps({'error': {'message': 'sk-c011-synthetic-diagnostic-secret'}}).encode()
+            self.send_response(400)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+            return
         if self.path == '/v1/embeddings':
             content = request['input']
             if isinstance(content, str):
@@ -246,6 +254,44 @@ async def probe(scratch, mode):
                     archived_text = archives[0].read_text()
                     assert uri in archived_text and memory_body['reason'] in archived_text
                     print(json.dumps({'result': 'memory_dispatch_verified', 'receipt': memory_receipt}), flush=True)
+                    if mode == 'diagnostics':
+                        other_content = b'# Other workspace\n\nIsolated diagnostics fixture.'
+                        other_headers = {**headers, 'X-OpenViking-User': 'owner-other'}
+                        other_upload = await client.post('/api/v1/resources/temp_upload', headers=other_headers,
+                                                         data={'upload_mode': 'shared'},
+                                                         files={'file': ('other.md', other_content, 'text/markdown')})
+                        other_dispatch = str(uuid4())
+                        other_index = await client.post(endpoint, headers=other_headers, json={
+                            'dispatch_id': other_dispatch, 'temp_file_id': other_upload.json()['result']['temp_file_id'],
+                            'content_sha256': hashlib.sha256(other_content).hexdigest(),
+                            'target_uri': 'viking://resources/delegate/workspaces/other/knowledge/asset-v1.md',
+                        })
+                        assert other_index.status_code == 200
+                        async with asyncio.timeout(10):
+                            while True:
+                                other_receipt = await client.get(f'{endpoint}/{other_dispatch}', headers=other_headers)
+                                if other_receipt.json()['result']['index_verified']:
+                                    break
+                                await asyncio.sleep(.1)
+                        for enabled, memory_headers, indexed in [(True, headers, dispatch), (False, other_headers, other_dispatch)]:
+                            failing_dispatch = str(uuid4())
+                            response = await client.post(memory_endpoint, headers=memory_headers, json={
+                                'dispatch_id': failing_dispatch, 'index_dispatch_id': indexed,
+                                'reason': 'C011_DIAGNOSTIC_SYNTHETIC_BODY', 'detailed_logs': enabled,
+                            })
+                            assert response.status_code == 200, response.status_code
+                            async with asyncio.timeout(10):
+                                while True:
+                                    failed_response = await client.get(f'{memory_endpoint}/{failing_dispatch}', headers=memory_headers)
+                                    failed = failed_response.json()['result']
+                                    if failed['status'] == 'failed':
+                                        break
+                                    await asyncio.sleep(.1)
+                            assert failed['retry_safe']
+                            assert bool(failed['diagnostic']) == enabled
+                            assert 'sk-c011-synthetic-diagnostic-secret' not in failed_response.text
+                            assert 'C011_DIAGNOSTIC_SYNTHETIC_BODY' not in failed_response.text
+                        print(json.dumps({'result': 'provider_diagnostic_isolation_verified'}), flush=True)
                     (scratch / 'dispatch-receipts.json').write_text(json.dumps({
                         'index': [dispatch, task_id],
                         'memory': [association, memory_task_id],

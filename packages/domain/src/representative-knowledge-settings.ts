@@ -42,9 +42,15 @@ export const boundaryLabels = {
   handoff: "需要我接手",
   decline: "不提供此类服务",
 };
+export const channelDraftSchema = z.object({
+  publicMode: z.boolean(),
+  groupActivation: z.enum(["mention_only", "reply_or_mention", "always"]),
+});
+
 export const knowledgeSettingsSchema = z
   .object({
     version: z.literal(1),
+    channels: channelDraftSchema.optional(),
     files: z
       .array(
         z.object({

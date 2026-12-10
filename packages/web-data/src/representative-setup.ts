@@ -1,5 +1,5 @@
 import { randomInt } from "node:crypto";
-import { knowledgeSettingsSchema, normalizeFaqQuestion, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
+import { defaultKnowledgeSettings, knowledgeSettingsSchema, normalizeFaqQuestion, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import { onboardingCreateSchema, generateRepresentativeBasics } from "@delegate/domain/representative-onboarding";
 import { managedAvatarObjectKey } from "./owner-avatar-storage";
 import { createHash } from "node:crypto";
@@ -1222,6 +1222,31 @@ export async function getPublicRepresentativeRuntime(
   };
 }
 
+export async function saveRepresentativeChannelDraft(slug: string, revision: number, channels: NonNullable<KnowledgeSettings["channels"]>) {
+  return prisma.$transaction(async tx => {
+    const representative = await tx.representative.findUniqueOrThrow({
+      where: {slug}, select: {id: true},
+    });
+    if (!representative.id.startsWith("onboarding-")) throw new Error("此代表使用旧版渠道配置。");
+    await acquireRepresentativeKnowledgePackLock(tx, representative.id, {required: true});
+    const pack = await tx.knowledgePack.findUniqueOrThrow({where: {representativeId: representative.id}});
+    if (pack.revision !== revision) throw new RepresentativeSetupConflictError();
+    const settings = pack.workbenchSettings
+      ? knowledgeSettingsSchema.parse(pack.workbenchSettings)
+      : defaultKnowledgeSettings((await tx.knowledgeAssetRepresentative.findMany({
+          where: {representativeId: representative.id, enabled: true, asset: {archivedAt: null}},
+          select: {assetId: true},
+        })).map(link => link.assetId));
+    await tx.knowledgePack.update({
+      where: {id: pack.id},
+      data: {workbenchSettings: {...settings, channels}, revision: {increment: 1}},
+    });
+    return serializeRepresentativeSetup(await tx.representative.findUniqueOrThrow({
+      where: {id: representative.id}, include: representativeSetupInclude,
+    }));
+  });
+}
+
 export async function updateRepresentativeSetup(
   params: {
     representativeSlug: string;
@@ -1288,8 +1313,11 @@ export async function updateRepresentativeSetup(
           roleSummary: input.tagline,
           tone: input.tone,
           ...(input.agentBehavior !== undefined ? { agentBehavior: input.agentBehavior } : {}),
-          publicMode: input.publicMode,
-          groupActivation: mapGroupActivationToDb(input.groupActivation),
+          // New workbench representatives apply channel changes only when a version goes live.
+          ...(!representative.id.startsWith("onboarding-") ? {
+            publicMode: input.publicMode,
+            groupActivation: mapGroupActivationToDb(input.groupActivation),
+          } : {}),
           languages: input.languages,
           // humanInLoop and freeReplyLimit are live commerce settings. The
           // legacy setup payload still carries compatibility snapshots, but
@@ -1307,7 +1335,7 @@ export async function updateRepresentativeSetup(
           computeNetworkAllowlist: sanitizeNetworkAllowlist(input.compute.networkAllowlist),
           computeFilesystemMode: mapComputeFilesystemModeToDb(input.compute.filesystemMode),
         },
-        select: { humanInLoop: true },
+        select: { humanInLoop: true, publicMode: true, lifecycleState: true },
       });
 
       await upsertDefaultCapabilityPolicyProfile(tx, representative.id, input.compute);
@@ -1359,11 +1387,11 @@ export async function updateRepresentativeSetup(
       const isPublishReady =
         (linkedKnowledgeCount > 0 || knowledgeItemCount > 0) &&
         (!liveRepresentative.humanInLoop || Boolean(input.handoffPrompt.trim())) &&
-        (channelCount > 0 || input.publicMode);
+        (channelCount > 0 || liveRepresentative.publicMode);
       if (
-        representative.lifecycleState === RepresentativeLifecycleState.DRAFT ||
-        representative.lifecycleState === RepresentativeLifecycleState.CONFIGURING ||
-        representative.lifecycleState === RepresentativeLifecycleState.READY
+        liveRepresentative.lifecycleState === RepresentativeLifecycleState.DRAFT ||
+        liveRepresentative.lifecycleState === RepresentativeLifecycleState.CONFIGURING ||
+        liveRepresentative.lifecycleState === RepresentativeLifecycleState.READY
       ) {
         await tx.representative.update({
           where: { id: representative.id },

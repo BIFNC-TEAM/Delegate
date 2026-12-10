@@ -1,6 +1,6 @@
 import { after, NextResponse } from "next/server";
 import { agentBehaviorSchema } from "@delegate/domain";
-import { knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
+import { channelDraftSchema, knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
 import { z } from "zod";
 
 import {
@@ -8,6 +8,7 @@ import {
   getRepresentativeSetupSnapshot,
   maybeSyncRepresentativeOpenVikingResources,
   RepresentativeSetupConflictError,
+  saveRepresentativeChannelDraft,
   updateRepresentativeSetup,
 } from "@delegate/web-data";
 
@@ -60,6 +61,10 @@ export async function PATCH(
     const session = await requireDashboardRepresentativeAccess(slug);
     if (session?.ownerId) await assertOwnerCanManageSkills(session.ownerId);
     const body = (await request.json()) as Record<string, unknown>;
+    if (body.section === "publication") {
+      const revision = z.number().int().nonnegative().parse(body.knowledgePackRevision);
+      return NextResponse.json(await saveRepresentativeChannelDraft(slug, revision, channelDraftSchema.parse(body.channels)));
+    }
     const snapshot = await updateRepresentativeSetup({
       representativeSlug: slug,
       syncOpenViking: false,

@@ -1,10 +1,13 @@
+import * as publication from "../src/workbench-publication";
+import { listPublicWorkbenchRepresentatives } from "../src/public-representative-directory";
+import { getPublicRepresentativeRuntime } from "../src/representative-setup";
 import { randomUUID } from "node:crypto";
-import { afterAll, describe, expect, it } from "vitest";
-import { createRepresentative, getRepresentativeSetupSnapshot, listRepresentativeDirectoryItems, updateRepresentativeSetup } from "../src/representative-setup";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { createRepresentative, getRepresentativeSetupSnapshot, listRepresentativeDirectoryItems, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
 import {getOwnerRepresentativeBillingCatalog, archiveOwnerBillingProduct, restoreOwnerBillingProduct, publishOwnerBillingPriceVersion} from "../src/owner-billing-products";
 import { prisma } from "../src/prisma";
 import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
-import { publishRepresentativeVersion } from "../src/conversation-platform";
+import {activateRepresentativeVersion, publishRepresentativeVersion, getRepresentativeOperationsSnapshot } from "../src/conversation-platform";
 import {prepareWorkbenchPublication,syncWorkbenchPublishedLinks} from "../src/workbench-publication";
 
 const enabled = process.env.DELEGATE_ONBOARDING_E2E === "1";
@@ -60,6 +63,14 @@ if (enabled) {
     await expect(updateRepresentativeSetup({representativeSlug:a.slug,input:{...staged,knowledgeSettings:{...settings,files:[{id:"foreign-or-missing",allowDownload:true}]}},syncOpenViking:false})).rejects.toThrow("不可用");
     await expect(updateRepresentativeSetup({representativeSlug:a.slug,input:{...staged,knowledgeSettings:{...settings,featuredFaqIds:["missing-faq"]}},syncOpenViking:false})).rejects.toThrow("展示项");
     await expect(publishRepresentativeVersion({representativeSlug:a.slug,publishedBy:owner.id,ownerId:owner.id})).rejects.toThrow("尚未接通");
+    const channels = {publicMode: true, groupActivation: "always" as const};
+    const beforeChannels = await prisma.representative.findUniqueOrThrow({where: {id: a.id}});
+    const channelDraft = await saveRepresentativeChannelDraft(a.slug, staged.knowledgePackRevision, channels);
+    expect(channelDraft.knowledgeSettings).toEqual({...settings, channels});
+    expect((await getRepresentativeSetupSnapshot(a.slug))?.knowledgeSettings?.channels).toEqual(channels);
+    expect(await prisma.representative.findUniqueOrThrow({where: {id: a.id}})).toEqual(beforeChannels);
+    await expect(saveRepresentativeChannelDraft(a.slug, staged.knowledgePackRevision, {...channels, publicMode: false})).rejects.toMatchObject({code: "KNOWLEDGE_PACK_CONFLICT"});
+    expect((await getRepresentativeSetupSnapshot(a.slug))?.knowledgeSettings?.channels).toEqual(channels);
     // Exercise the future publication transaction without bypassing the runtime release gate.
     await expect(prisma.$transaction(async tx=>{
       const prepared=await prepareWorkbenchPublication(tx,{ownerId:owner.id,settings,faq:staged.knowledgePack.faq});
@@ -69,5 +80,62 @@ if (enabled) {
       throw new Error("test rollback");
     })).rejects.toThrow("test rollback");
     expect(await prisma.knowledgeAssetRepresentative.count({where:{representativeId:a.id}})).toBe(0);
+  });
+  it("applies channels only on release, removes private links and restores the selected version", async () => {
+    const owner = await prisma.owner.create({ data: { displayName: "发布测试创建者" } });
+    const onboarding = {version:1 as const, requestId:randomUUID(), step:3, fields:["产品" as const], customField:"",
+      name:"产品顾问",services:"协助产品评审",tone:2,avatarUrl:""};
+    const rep = await createRepresentative({ownerName:owner.displayName, representativeName:onboarding.name,onboarding}, {ownerId:owner.id});
+    const scope = {ownerId:owner.id, representativeSlug:rep.slug};
+    const args = { ...scope, publishedBy:owner.id };
+    const visible = async () => (await listPublicWorkbenchRepresentatives()).find(card => card.slug === rep.slug);
+    const publicState = async () => (await getPublicRepresentativeRuntime(rep.slug)).status;
+    const draft = await saveRepresentativeChannelDraft(rep.slug,rep.knowledgePackRevision,{publicMode:true,groupActivation:"always"});
+    const first = {...args,expectedRevision:draft.knowledgePackRevision,expectedLatestVersion:0};
+    await expect(publishRepresentativeVersion(first)).rejects.toThrow("尚未接通");
+    expect(await visible()).toBeUndefined();
+    // Exercise the post-signoff transaction only inside this isolated test.
+    const gate = vi.spyOn(publication, "workbenchPublicationRestriction").mockReturnValue(null);
+    try {
+      const concurrent = await Promise.allSettled([publishRepresentativeVersion(first),publishRepresentativeVersion(first)]);
+      const v1 = concurrent.find(result=>result.status==="fulfilled");
+      if(!v1 || v1.status!=="fulfilled") throw concurrent[0].status==="rejected"?concurrent[0].reason:new Error("missing release");
+      expect(concurrent.filter(result=>result.status==="fulfilled")).toHaveLength(1);
+      expect(await visible()).toMatchObject({name:onboarding.name,creator:owner.displayName,offers:expect.any(Array)});
+      expect(await publicState()).toBe("available");
+      const publishedCard = await visible();
+      expect(publishedCard?.offers).toHaveLength(3);
+      expect(publishedCard?.offers[0]?.amountCents).toBe(500);
+      await expect(publishRepresentativeVersion({...first, expectedLatestVersion:1})).rejects.toThrow("已经发布");
+      expect(v1.value.snapshot).toMatchObject({publicMode:true,groupActivation:"always"});
+      const edited = await updateRepresentativeSetup({representativeSlug:rep.slug,input:{...draft,tagline:"只在草稿中修改的说明"},syncOpenViking:false});
+      expect((await visible())?.intro).toBe(onboarding.services);
+      const privateDraft = await saveRepresentativeChannelDraft(rep.slug,edited.knowledgePackRevision,{publicMode:false,groupActivation:"mention_only"});
+      expect(await visible()).toBeDefined();
+      expect(await publicState()).toBe("available");
+      await expect(publishRepresentativeVersion({...first,expectedLatestVersion:1})).rejects.toThrow("草稿已更新");
+      const v2 = await publishRepresentativeVersion({...args,expectedRevision:privateDraft.knowledgePackRevision,expectedLatestVersion:1});
+      expect(v2.versionNumber).toBe(2);
+      expect(await visible()).toBeUndefined();
+      expect(await publicState()).toBe("private");
+      expect((await prisma.representative.findUniqueOrThrow({where:{id:rep.id}})).groupActivation).toBe("MENTION_ONLY");
+      const activate = {...scope,versionId:v1.value.id,activatedBy:owner.id};
+      gate.mockRestore();
+      await expect(activateRepresentativeVersion(activate)).rejects.toThrow("尚未接通");
+      expect(await publicState()).toBe("private");
+      vi.spyOn(publication,"workbenchPublicationRestriction").mockReturnValue(null);
+      await activateRepresentativeVersion(activate);
+      expect(await publicState()).toBe("available");
+      expect(await visible()).toBeDefined();
+      expect((await prisma.representative.findUniqueOrThrow({where:{id:rep.id}})).groupActivation).toBe("ALWAYS");
+      await prisma.representativeChannelBinding.update({where:{representativeId_kind:{representativeId:rep.id,kind:"WEB"}},data:{desiredState:"PAUSED"}});
+      expect(await visible()).toBeUndefined();
+      expect(await publicState()).toBe("paused");
+      await activateRepresentativeVersion(activate);
+      expect(await publicState()).toBe("paused");
+      expect((await getRepresentativeOperationsSnapshot({...scope,includePublicationPreview:true}))?.publicWebAvailable).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

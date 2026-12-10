@@ -299,3 +299,10 @@ For the representative directory, four-step onboarding and new representative ba
 
 ### Knowledge and rules — November 2026, Batch 2
 The approved prototype also governs the new representative knowledge/rules tabs, library picker, FAQ review and service-boundary dialog. Retain exact prototype geometry and styles. The confirmed upload limit is 150 MiB. Draft-only settings must not be advertised as active visitor capabilities before runtime integration.
+
+### Acceptance for each redesigned representative workbench module
+
+- Open the approved `delegate-workbench.html` at the matching screen before implementation. Follow its interactions to identify what appears, where it appears, and under which conditions. Apply this to each module as it enters the redesign, including pricing and publication/preview.
+- Before delivery, open the prototype and the running application at the same viewport and in comparable states. Compare sections, wording, icons, controls, spacing and alignment. Exercise applicable states such as empty/populated, expanded/collapsed and draft/published. Recheck affected screens when changing shared styles or components.
+- Use real application data for content. For states that need a test fixture, distinguish visual verification from live integration testing. Report any unverified state or outstanding difference explicitly.
+- Keep approved exceptions specific. In preview, `.d-preview-boundaries` and `.d-preview-settings` need inner and outer spacing even though the prototype lacks sufficient spacing. If another prototype detail conflicts with required behavior, raise it before changing the design.

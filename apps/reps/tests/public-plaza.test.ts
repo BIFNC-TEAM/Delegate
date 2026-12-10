@@ -1,0 +1,72 @@
+import { describe, it, expect } from "vitest";
+import type { PublicDirectoryCard } from "@delegate/web-data";
+import { matchTask, searchCards } from "../app/plaza/search";
+
+const designer: PublicDirectoryCard = {
+  slug: "1234567",
+  creator: "林",
+  name: "视觉设计",
+  intro: "设计品牌 Logo",
+  avatar: null,
+  mode: "FREE",
+  freeReplies: 0,
+  publicQuestions: [],
+  offers: [],
+};
+const consultant: PublicDirectoryCard = {
+  ...designer,
+  slug: "2345678",
+  creator: "赵",
+  name: "产品顾问",
+  intro: "梳理产品需求",
+  mode: "CREDITS_ONLY",
+  offers: [
+    {
+      productId: "offer",
+      priceVersionId: "v1",
+      name: "咨询",
+      kind: "SERVICE_PACKAGE",
+      sortOrder: 0,
+      isRecommended: false,
+      amountCents: 1999,
+      currency: "CNY",
+      description: null,
+      entitlementUnits: 50,
+      unitName: "credit",
+      refundPolicy: "FULL_WHEN_UNUSED",
+      expiryPolicy: "NEVER_EXPIRES",
+      entitlementValidityDays: null,
+      handoffAllowance: "NONE",
+      handoffUnits: null,
+      handoffValidityDays: null,
+      handoffServiceLevel: null,
+    },
+  ],
+};
+const origin = "https://visitor.example";
+const cards = [designer, consultant];
+describe("public plaza discovery", () => {
+  it("matches full IDs, same-site links, creators and service text", () => {
+    for (const query of [
+      "１２３４５６７",
+      origin + "/reps/1234567?lang=zh",
+      "/reps/1234567",
+      "林 Logo",
+    ]) {
+      expect(searchCards(cards, query, origin)).toEqual([designer]);
+    }
+    expect(searchCards(cards, "123", origin)).toEqual([]);
+    expect(
+      searchCards(cards, "https://another.example/reps/1234567", origin),
+    ).toEqual([]);
+  });
+  it("compares public topics and whole-package starting prices including free service", () => {
+    expect(
+      matchTask(cards, "产品设计，预算 19.99 元", origin).map((m) => m.card),
+    ).toHaveLength(2);
+    const result = matchTask(cards, "产品设计，预算 19.98 元", origin);
+    expect(result.map((m) => m.card)).toEqual([designer]);
+    expect(result[0]?.missing).toEqual(["产品规划与评审"]);
+    expect(matchTask(cards, "随便看看", origin)).toEqual([]);
+  });
+});

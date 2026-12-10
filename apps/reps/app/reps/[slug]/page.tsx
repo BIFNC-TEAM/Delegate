@@ -62,7 +62,7 @@ export default async function RepresentativePage({
   searchParams,
 }: {
   params: Promise<{ slug: string }>;
-  searchParams?: Promise<{ lang?: string; source?: string }>;
+  searchParams?: Promise<{ lang?: string; source?: string; offer?: string }>;
 }) {
   const { slug } = await params;
   const query = searchParams ? await searchParams : undefined;
@@ -146,6 +146,9 @@ export default async function RepresentativePage({
         : "collection_paused" as const;
   const collectionEnabled = paymentAvailability === "ready";
   const visibleCommerceProducts = commercePresentation.products;
+  const plazaOffer = query?.source === "plaza" ? visibleCommerceProducts.find(product =>
+    product.kind === "SERVICE_PACKAGE" && product.priceVersionId === query.offer) : undefined;
+  const openServices = telegramRechargeSource || query?.source === "plaza";
   const visibleTipProducts = visibleCommerceProducts.filter(
     (product) => product.kind === "TIP",
   );
@@ -264,7 +267,7 @@ export default async function RepresentativePage({
           hasPublicCommerce={hasPublicCommerce}
           hasServicePackages={hasServicePackages}
           humanInLoop={representative.humanInLoop}
-          {...(telegramRechargeSource
+          {...(openServices
             ? { initialProfileSection: "services" as const }
             : {})}
           locale={locale}
@@ -297,7 +300,7 @@ export default async function RepresentativePage({
                   locale={locale}
                   loginHref={audienceLoginHref}
                   paymentAvailability={paymentAvailability}
-                  initialCommerceProducts={visibleCommerceProducts}
+                  initialCommerceProducts={plazaOffer ? [plazaOffer] : visibleCommerceProducts}
                   representativeSlug={representative.slug}
                 />
               ) : undefined}
@@ -313,7 +316,7 @@ export default async function RepresentativePage({
                   representativeSlug={representative.slug}
                 />
               ) : undefined}
-              {...(telegramRechargeSource
+              {...(openServices
                 ? { initialSection: "services" as const }
                 : {})}
               locale={locale}

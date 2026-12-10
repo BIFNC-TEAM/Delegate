@@ -222,6 +222,9 @@ importers:
       '@delegate/web-ui':
         specifier: workspace:*
         version: link:../../packages/web-ui
+      lucide-react:
+        specifier: 1.17.0
+        version: 1.17.0(react@19.2.4)
       next:
         specifier: ^16.2.11
         version: 16.2.11(@opentelemetry/api@1.9.1)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)

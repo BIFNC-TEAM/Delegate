@@ -100,6 +100,7 @@ export * from "./prisma";
 export * from "./agent-v2-session";
 export * from "./representative-setup";
 export { WorkbenchPublicationConflict } from "./workbench-publication";
+export * from "./public-representative-directory";
 export * from "./compute-policy-view";
 export * from "./representative-skill-packs";
 export {

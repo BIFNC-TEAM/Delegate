@@ -160,6 +160,13 @@ export async function listPublicCommerceProducts(
     ],
   });
 
+  return publicProductsFromVersions(versions, settings);
+}
+
+// The visitor page and plaza present the same fulfillable prices and public fields.
+export function publicProductsFromVersions(
+  versions: BillingPriceVersionRecord[], settings: PublicCommerceSettings,
+): PublicCommerceProduct[] {
   return versions
     .flatMap((version) => {
       try {

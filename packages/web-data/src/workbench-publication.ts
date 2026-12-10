@@ -63,3 +63,12 @@ export async function syncWorkbenchPublishedLinks(
       },
     });
 }
+
+// Release remains gated until the live agent can execute all configured service boundaries.
+export function workbenchPublicationRestriction(): string | null {
+  return "新版服务边界执行尚未接通，暂不能发布或启用此版本。";
+}
+
+export class WorkbenchPublicationConflict extends Error {
+  constructor(message: string) { super(message); }
+}

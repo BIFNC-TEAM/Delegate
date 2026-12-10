@@ -4,6 +4,7 @@ import {
   assertOwnerCanManageSkills,
   getRepresentativeOperationsSnapshot,
   publishRepresentativeVersion,
+  WorkbenchPublicationConflict,
 } from "@delegate/web-data";
 
 import {
@@ -12,7 +13,7 @@ import {
 } from "../../../auth";
 
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ slug: string }> },
 ) {
   const { slug } = await params;
@@ -20,6 +21,7 @@ export async function GET(
     const session = await requireDashboardRepresentativeAccess(slug);
     const snapshot = await getRepresentativeOperationsSnapshot({
       representativeSlug: slug,
+      includePublicationPreview: new URL(request.url).searchParams.get("preview") === "1",
       ...(session?.ownerId ? { ownerId: session.ownerId } : {}),
     });
     if (!snapshot) return NextResponse.json({ error: "Representative not found." }, { status: 404 });
@@ -44,6 +46,8 @@ export async function POST(
     if (session?.ownerId) await assertOwnerCanManageSkills(session.ownerId);
     const body = (await request.json().catch(() => ({}))) as {
       changeSummary?: unknown;
+      expectedRevision?: unknown;
+      expectedLatestVersion?: unknown;
     };
     if (
       body.changeSummary !== undefined
@@ -66,11 +70,14 @@ export async function POST(
     const version = await publishRepresentativeVersion({
       representativeSlug: slug,
       publishedBy: session?.ownerId || "Owner",
+      ...(Number.isSafeInteger(body.expectedRevision) ? {expectedRevision: Number(body.expectedRevision)} : {}),
+      ...(Number.isSafeInteger(body.expectedLatestVersion) ? {expectedLatestVersion: Number(body.expectedLatestVersion)} : {}),
       ...(session?.ownerId ? { ownerId: session.ownerId } : {}),
       ...(changeSummary ? { changeSummary } : {}),
     });
     return NextResponse.json({ version }, { status: 201 });
   } catch (error) {
+    if (error instanceof WorkbenchPublicationConflict) return NextResponse.json({error:error.message},{status:409});
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
     return NextResponse.json(

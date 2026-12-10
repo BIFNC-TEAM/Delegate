@@ -267,7 +267,7 @@ export async function getOwnerRepresentativeBillingCatalog(
     ownerId: string;
     representativeSlug: string;
   },
-  client: PrismaClient = prisma,
+  client: Pick<PrismaClient, "representative"> = prisma,
 ): Promise<OwnerBillingCatalog> {
   const ownerId = requireRequestToken(input.ownerId, "ownerId");
   const representativeSlug = requireRequestToken(

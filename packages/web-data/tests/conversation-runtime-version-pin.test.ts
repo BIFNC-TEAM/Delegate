@@ -2389,17 +2389,11 @@ describe("conversation runtime version pin", () => {
       new URL("../src/conversation-platform.ts", import.meta.url),
       "utf8",
     );
-    const publishStart = source.indexOf("export async function publishRepresentativeVersion");
-    const publishEnd = source.indexOf(
-      "export async function activateRepresentativeVersion",
-      publishStart,
-    );
-    const publishSource = source.slice(publishStart, publishEnd);
-    const upsertStart = publishSource.indexOf(
-      "await tx.representativeChannelBinding.upsert",
-    );
-    const upsertEnd = publishSource.indexOf("await tx.eventAudit.create", upsertStart);
-    const upsertSource = publishSource.slice(upsertStart, upsertEnd);
+    const bindingStart = source.indexOf("async function ensurePublishedWebBinding");
+    const publishStart = source.indexOf("export async function publishRepresentativeVersion", bindingStart);
+    const publishEnd = source.indexOf("export async function activateRepresentativeVersion", publishStart);
+    expect(source.slice(publishStart, publishEnd)).toContain("await ensurePublishedWebBinding(tx, representative)");
+    const upsertSource = source.slice(bindingStart, publishStart);
     const updateSource = upsertSource.slice(upsertSource.lastIndexOf("update: {"));
 
     expect(updateSource).toContain('status: "CONNECTED"');

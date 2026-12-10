@@ -1,6 +1,10 @@
+import { defaultKnowledgeSettings, knowledgeSettingsSchema, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import { readPublicAgentProgress, readPublicAnswerSources, readPublicExecution, type PublicExecutionCall, type PublicAnswerSource, type PublicAgentStage } from "./public-agent-presentation";
 import { createHash, randomUUID } from "node:crypto";
-import { prepareWorkbenchPublication, syncWorkbenchPublishedLinks } from "./workbench-publication";
+import { acquireRepresentativeKnowledgePackLock } from "./knowledge-pack-lock";
+import { getOwnerRepresentativeBillingCatalog } from "./owner-billing-products";
+import { pricingIssue } from "./workbench-price-check";
+import { prepareWorkbenchPublication, syncWorkbenchPublishedLinks, workbenchPublicationRestriction, WorkbenchPublicationConflict } from "./workbench-publication";
 
 import {
   isAgentBehaviorSupportedByV2,
@@ -680,6 +684,29 @@ export type ConversationDetailSnapshot = {
 };
 
 export type RepresentativeOperationsSnapshot = {
+  publicationRestriction?: string | null;
+  publishedDraftRevision?: number;
+  publicWebAvailable?: boolean;
+  publishedPreview?: {
+    name: string;
+    tagline: string;
+    tone: string;
+    publicMode: boolean;
+    avatarUrl: string | null;
+    handoffPrompt: string;
+    handoffWindowHours?: number;
+    fileIds?: string[];
+    knowledgePack: {
+      identitySummary: string;
+      faq: Array<{id:string;title:string;summary:string}>;
+      materials?: Array<{title:string;summary:string;url?:string}>;
+      policies?: Array<{title:string;summary:string;url?:string}>;
+    };
+    knowledgeSettings?: KnowledgeSettings;
+    languages?: string[];
+    groupActivation?: string;
+    compute?: {enabled:boolean; rows: [string,string][]};
+  };
   representative: {
     id: string;
     slug: string;
@@ -709,6 +736,7 @@ export type RepresentativeOperationsSnapshot = {
     changeSummary?: string;
     publishedBy?: string;
     publishedAt: string;
+    configuration?: { name: string; description: string; publicMode: boolean; groupActivation: string };
     active: boolean;
   }>;
   metrics: {
@@ -1534,10 +1562,55 @@ function sanitizeDownloadFileName(value: string) {
     || "attachment";
 }
 
+function publishedConfigurationSummary(snapshot: unknown) {
+  if (!isJsonRecord(snapshot) || !isJsonRecord(snapshot.identity)) return {};
+  const { displayName, roleSummary } = snapshot.identity;
+  if (typeof displayName !== "string" || typeof roleSummary !== "string" ||
+      typeof snapshot.publicMode !== "boolean" || typeof snapshot.groupActivation !== "string") return {};
+  return { configuration: { name: displayName, description: roleSummary, publicMode: snapshot.publicMode, groupActivation: snapshot.groupActivation } };
+}
+
+function publishedPreview(snapshot: unknown): RepresentativeOperationsSnapshot["publishedPreview"] {
+  if (!isJsonRecord(snapshot) || !isJsonRecord(snapshot.identity)) return undefined;
+  const {displayName, roleSummary, tone, avatarUrl} = snapshot.identity;
+  if (typeof displayName !== "string" || typeof roleSummary !== "string" || typeof snapshot.publicMode !== "boolean") return undefined;
+  const knowledge = isJsonRecord(snapshot.knowledge) ? snapshot.knowledge : {};
+  const conversation = isJsonRecord(snapshot.conversation) ? snapshot.conversation : {};
+  const settings = knowledgeSettingsSchema.safeParse(snapshot.knowledgeSettings);
+  const documents = (items: unknown) => Array.isArray(items) ? items.flatMap(item =>
+    isJsonRecord(item) && typeof item.title === "string" && typeof item.summary === "string"
+      ? [{title:item.title, summary:item.summary, ...(typeof item.url === "string" ? {url:item.url} : {})}] : []) : [];
+  return {
+    name: displayName, tagline: roleSummary, publicMode: snapshot.publicMode,
+    tone: typeof tone === "string" ? tone : "", avatarUrl: typeof avatarUrl === "string" ? avatarUrl : null,
+    handoffPrompt: typeof conversation.handoffPrompt === "string" ? conversation.handoffPrompt : "",
+    knowledgePack: {
+      identitySummary: typeof knowledge.identitySummary === "string" ? knowledge.identitySummary : "",
+      materials: documents(knowledge.materials),
+      policies: documents(knowledge.policies),
+      faq: Array.isArray(knowledge.faq) ? knowledge.faq.flatMap(f =>
+        isJsonRecord(f) && typeof f.id === "string" && typeof f.title === "string" && typeof f.summary === "string"
+          ? [{id:f.id,title:f.title,summary:f.summary}] : []) : [],
+    },
+    ...(typeof conversation.handoffWindowHours === "number" ? {handoffWindowHours:conversation.handoffWindowHours} : {}),
+    ...(Array.isArray(snapshot.knowledgeAssets) ? {fileIds:snapshot.knowledgeAssets.flatMap(item=>isJsonRecord(item)&&typeof item.assetId==="string"?[item.assetId]:[])} : {}),
+    ...(settings.success ? {knowledgeSettings: settings.data} : {}),
+    ...(Array.isArray(snapshot.identity.languages) ? {languages:snapshot.identity.languages.filter((v): v is string=>typeof v==="string")} : {}),
+    ...(typeof snapshot.groupActivation==="string"?{groupActivation:snapshot.groupActivation}:{}),
+    ...(isJsonRecord(snapshot.compute) && typeof snapshot.compute.enabled==="boolean"?{compute:{
+      enabled:snapshot.compute.enabled,
+      rows:Object.entries({...snapshot.compute,...(isJsonRecord(snapshot.compute.capabilityModes)?snapshot.compute.capabilityModes:{})})
+        .filter(([k])=>["defaultPolicyMode","exec","read","write","process","browser","mcp","networkMode","networkAllowlist","filesystemMode","maxSessionMinutes","artifactRetentionDays"].includes(k))
+        .map(([k,v]):[string,string]=>[k,Array.isArray(v)?v.filter(x=>typeof x==="string").join("、"):String(v??"")])
+    }}:{}),
+  };
+}
+
 export async function getRepresentativeOperationsSnapshot(
   input: {
     representativeSlug: string;
     ownerId?: string | null;
+    includePublicationPreview?: boolean;
   },
 ): Promise<RepresentativeOperationsSnapshot | null> {
   const representativeSlug = input.representativeSlug.trim();
@@ -1558,7 +1631,8 @@ export async function getRepresentativeOperationsSnapshot(
         ...(ownerId ? { ownerId } : {}),
       },
       include: {
-        activeVersion: { select: { id: true, versionNumber: true } },
+        activeVersion: { select: { id: true, versionNumber: true, snapshot: Boolean(input.includePublicationPreview) } },
+        runtimePolicyOverlays: { where: { enabled: true }, select: { enabled: true, priority: true, startsAt: true, expiresAt: true, payload: true } },
         owner: { select: { timezone: true } },
         versions: { orderBy: { versionNumber: "desc" }, take: 20 },
         channelBindings: { orderBy: { kind: "asc" } },
@@ -1599,7 +1673,22 @@ export async function getRepresentativeOperationsSnapshot(
       skillIssueCount: countRepresentativeSkillIssues(representative.skillPackLinks),
     });
 
+    const web = representative.channelBindings.find(binding => binding.kind === "WEB");
+    const publicWebAvailable = resolveChannelAvailability({
+      channel: "web",
+      lifecycleState: representative.lifecycleState,
+      activeVersionId: representative.activeVersionId,
+      publicMode: representative.publicMode,
+      binding: web ? {...web, legacyStatus: web.status} : null,
+      overlays: representative.runtimePolicyOverlays.map(overlay => ({
+        ...overlay, payload: isJsonRecord(overlay.payload) ? overlay.payload : {},
+      })),
+    }).available;
+    const preview = input.includePublicationPreview && publishedPreview(representative.activeVersion?.snapshot);
     return {
+      ...(representative.id.startsWith("onboarding-") ? {publicationRestriction: workbenchPublicationRestriction(), publicWebAvailable} : {}),
+      ...(isJsonRecord(representative.activeVersion?.snapshot) && typeof representative.activeVersion.snapshot.workbenchDraftRevision === "number" ? {publishedDraftRevision: representative.activeVersion.snapshot.workbenchDraftRevision} : {}),
+      ...(preview ? {publishedPreview: preview} : {}),
       representative: {
         id: representative.id,
         slug: representative.slug,
@@ -1621,6 +1710,7 @@ export async function getRepresentativeOperationsSnapshot(
         ...(binding.lastError ? { lastError: binding.lastError } : {}),
       })),
       versions: representative.versions.map((version) => ({
+        ...publishedConfigurationSummary(version.snapshot),
         id: version.id,
         versionNumber: version.versionNumber,
         ...(version.changeSummary ? { changeSummary: version.changeSummary } : {}),
@@ -11670,16 +11760,70 @@ async function cancelAudienceHandoffWorkflowsInTransaction(
   }
 }
 
+const workbenchGroupActivation = {
+  mention_only: "MENTION_ONLY",
+  reply_or_mention: "REPLY_OR_MENTION",
+  always: "ALWAYS",
+} as const;
+function isWorkbenchGroup(
+  value: unknown,
+): value is keyof typeof workbenchGroupActivation {
+  return (
+    typeof value === "string" && Object.hasOwn(workbenchGroupActivation, value)
+  );
+}
+
+async function ensurePublishedWebBinding(
+  tx: Prisma.TransactionClient,
+  rep: { id: string; slug: string; displayName: string },
+) {
+  await tx.representativeChannelBinding.upsert({
+    where: {
+      representativeId_kind: {
+        representativeId: rep.id,
+        kind: RepresentativeChannelKind.WEB,
+      },
+    },
+    create: {
+      representativeId: rep.id,
+      kind: RepresentativeChannelKind.WEB,
+      transport: ChannelTransport.WEB,
+      sourceProvider: ChannelSourceProvider.WEB,
+      desiredState: ChannelDesiredState.ACTIVE,
+      healthStatus: ChannelHealthStatus.HEALTHY,
+      externalUserId: `/reps/${rep.slug}`,
+      status: "CONNECTED",
+      displayName: rep.displayName,
+      configuration: { publicMode: true, source: "publish" },
+    },
+    update: {
+      externalUserId: `/reps/${rep.slug}`,
+      status: "CONNECTED",
+      transport: ChannelTransport.WEB,
+      sourceProvider: ChannelSourceProvider.WEB,
+      displayName: rep.displayName,
+    },
+  });
+}
+
 export async function publishRepresentativeVersion(input: {
   representativeSlug: string;
   publishedBy: string;
   ownerId?: string;
   changeSummary?: string;
+  expectedRevision?: number;
+  expectedLatestVersion?: number;
 }) {
   const version = await prisma.$transaction(async (tx) => {
+    const target = await tx.representative.findFirstOrThrow({
+      where: {slug: input.representativeSlug, ...(input.ownerId ? {ownerId:input.ownerId} : {})}, select: {id:true},
+    });
+    const isWorkbench = target.id.startsWith("onboarding-");
+    if (isWorkbench) await acquireRepresentativeKnowledgePackLock(tx, target.id, {required:true});
     const representative = await tx.representative.findUnique({
       where: { slug: input.representativeSlug },
       include: {
+        activeVersion: isWorkbench ? {select:{snapshot:true}} : false,
         knowledgePack: true,
         knowledgeAssetLinks: {
           where: {
@@ -11730,30 +11874,73 @@ export async function publishRepresentativeVersion(input: {
       },
     });
     if (!representative) throw new Error("Representative not found.");
-    const workbench = representative.knowledgePack?.workbenchSettings
-      ? await prepareWorkbenchPublication(tx, {ownerId:representative.ownerId, settings:representative.knowledgePack.workbenchSettings, faq:representative.knowledgePack.faq}) : null;
-    // The workbench draft is intentionally isolated from live links. Never
-    // publish a version that silently ignores its configured access/boundaries.
-    if (representative.knowledgePack?.workbenchSettings) {
-      throw new Error("新版知识与规则已保存为草稿；服务边界执行尚未接通，暂不能发布此草稿。");
+    const hasWorkbenchSettings =
+      !!representative.knowledgePack?.workbenchSettings || isWorkbench;
+    if (hasWorkbenchSettings) {
+      const restriction = workbenchPublicationRestriction();
+      if (restriction) throw new WorkbenchPublicationConflict(restriction);
+      if (input.expectedRevision !== representative.knowledgePack?.revision)
+        throw new WorkbenchPublicationConflict(
+          "草稿已更新，请重新检查后发布。",
+        );
+      const catalog = await getOwnerRepresentativeBillingCatalog(
+        {
+          ownerId: representative.ownerId,
+          representativeSlug: representative.slug,
+        },
+        tx,
+      );
+      const issue = pricingIssue(catalog);
+      if (issue) throw new WorkbenchPublicationConflict(issue);
     }
-
+    const workbench = hasWorkbenchSettings
+      ? await prepareWorkbenchPublication(tx, {
+          ownerId: representative.ownerId,
+          settings:
+            representative.knowledgePack?.workbenchSettings ??
+            defaultKnowledgeSettings(
+              representative.knowledgeAssetLinks.map((link) => link.assetId),
+            ),
+          faq: representative.knowledgePack?.faq,
+        })
+      : null;
+    const channels = workbench?.settings.channels;
+    const publicMode = channels?.publicMode ?? representative.publicMode;
+    const groupActivation = channels
+      ? workbenchGroupActivation[channels.groupActivation]
+      : representative.groupActivation;
     const readiness = buildRepresentativeReadiness({
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
       tone: representative.tone,
-      publicMode: representative.publicMode,
+      publicMode,
       humanInLoop: representative.humanInLoop,
-      handoffPrompt: normalizeRepresentativeHandoffPrompt(representative.handoffPrompt),
-      knowledgeCount: workbench?.links.length ?? representative.knowledgeAssetLinks.length,
-      knowledgePackItemCount: countKnowledgePackItems(representative.knowledgePack),
+      handoffPrompt: normalizeRepresentativeHandoffPrompt(
+        representative.handoffPrompt,
+      ),
+      knowledgeCount:
+        workbench?.links.length ?? representative.knowledgeAssetLinks.length,
+      knowledgePackItemCount: countKnowledgePackItems(
+        representative.knowledgePack,
+      ),
       channelCount: representative.channelBindings.length,
-      enabledSkillCount: representative.skillPackLinks.filter((link) => link.enabled).length,
-      skillIssueCount: countRepresentativeSkillIssues(representative.skillPackLinks.filter((link) => link.enabled)),
+      enabledSkillCount: representative.skillPackLinks.filter(
+        (link) => link.enabled,
+      ).length,
+      skillIssueCount: countRepresentativeSkillIssues(
+        representative.skillPackLinks.filter((link) => link.enabled),
+      ),
     });
-    const incomplete = readiness.filter((item) => !item.complete);
+    // The workbench supports both a private release and a representative with no linked files.
+    const incomplete = readiness.filter(
+      (item) =>
+        !item.complete &&
+        !(isWorkbench && (item.id === "channel" || item.id === "knowledge")),
+    );
     if (incomplete.length) {
-      throw new Error(`Representative is not publish-ready: ${incomplete.map((item) => item.label).join(", ")}.`);
+      throw new Error(
+        `Representative is not publish-ready: ${incomplete.map((item) => item.label).join(", ")}.`,
+      );
     }
     if (!isAgentBehaviorSupportedByV2(readAgentBehavior(representative.agentBehavior))) {
       throw new Error("Representative answer policy is not supported by the current V2 runtime.");
@@ -11764,9 +11951,41 @@ export async function publishRepresentativeVersion(input: {
       orderBy: { versionNumber: "desc" },
       select: { versionNumber: true },
     });
-    const snapshot = {...buildRepresentativeSnapshot(workbench ? {...representative, knowledgeAssetLinks:workbench.links} : representative), ...(workbench ? {knowledgeSettings:workbench.settings} : {})};
-    if(workbench) {
-      await syncWorkbenchPublishedLinks(tx, representative.id, workbench.settings.files.map(f=>f.id));
+    if (
+      isWorkbench &&
+      input.expectedLatestVersion !== (lastVersion?.versionNumber ?? 0)
+    )
+      throw new WorkbenchPublicationConflict(
+        "发布记录已更新，请重新检查版本。",
+      );
+    if (
+      isWorkbench &&
+      isJsonRecord(representative.activeVersion?.snapshot) &&
+      representative.activeVersion.snapshot.workbenchDraftRevision ===
+        input.expectedRevision
+    )
+      throw new WorkbenchPublicationConflict("当前草稿已经发布。");
+    const snapshot = {
+      ...buildRepresentativeSnapshot({
+        ...representative,
+        publicMode,
+        groupActivation,
+        knowledgeAssetLinks:
+          workbench?.links ?? representative.knowledgeAssetLinks,
+      }),
+      ...(workbench
+        ? {
+            knowledgeSettings: workbench.settings,
+            workbenchDraftRevision: representative.knowledgePack!.revision,
+          }
+        : {}),
+    };
+    if (workbench) {
+      await syncWorkbenchPublishedLinks(
+        tx,
+        representative.id,
+        workbench.settings.files.map((f) => f.id),
+      );
     }
     const version = await tx.representativeVersion.create({
       data: {
@@ -11797,6 +12016,7 @@ export async function publishRepresentativeVersion(input: {
     await tx.representative.update({
       where: { id: representative.id },
       data: {
+        ...(workbench ? {publicMode, groupActivation} : {}),
         activeVersionId: version.id,
         lifecycleState: RepresentativeLifecycleState.PUBLISHED,
         openvikingLastSyncJobId: syncJob.id,
@@ -11804,34 +12024,8 @@ export async function publishRepresentativeVersion(input: {
         openvikingLastSyncError: null,
       },
     });
-    if (representative.publicMode) {
-      await tx.representativeChannelBinding.upsert({
-        where: {
-          representativeId_kind: {
-            representativeId: representative.id,
-            kind: RepresentativeChannelKind.WEB,
-          },
-        },
-        create: {
-          representativeId: representative.id,
-          kind: RepresentativeChannelKind.WEB,
-          transport: ChannelTransport.WEB,
-          sourceProvider: ChannelSourceProvider.WEB,
-          desiredState: ChannelDesiredState.ACTIVE,
-          healthStatus: ChannelHealthStatus.HEALTHY,
-          externalUserId: `/reps/${representative.slug}`,
-          status: "CONNECTED",
-          displayName: representative.displayName,
-          configuration: { publicMode: true, source: "publish" },
-        },
-        update: {
-          externalUserId: `/reps/${representative.slug}`,
-          status: "CONNECTED",
-          transport: ChannelTransport.WEB,
-          sourceProvider: ChannelSourceProvider.WEB,
-          displayName: representative.displayName,
-        },
-      });
+    if (publicMode) {
+      await ensurePublishedWebBinding(tx, representative);
     }
     await tx.eventAudit.create({
       data: {
@@ -11860,6 +12054,11 @@ export async function activateRepresentativeVersion(input: {
   ownerId?: string;
 }) {
   const version = await prisma.$transaction(async (tx) => {
+    const target = await tx.representative.findFirstOrThrow({
+      where: { slug: input.representativeSlug, ...(input.ownerId ? {ownerId: input.ownerId} : {}) }, select: {id:true},
+    });
+    const isWorkbench = target.id.startsWith("onboarding-");
+    if (isWorkbench) await acquireRepresentativeKnowledgePackLock(tx, target.id, {required:true});
     const version = await tx.representativeVersion.findFirst({
       where: {
         id: input.versionId,
@@ -11910,8 +12109,63 @@ export async function activateRepresentativeVersion(input: {
       },
     });
     if (!version) throw new Error("Representative version not found.");
-    if (version.snapshot && typeof version.snapshot === "object" && !Array.isArray(version.snapshot) && version.snapshot.knowledgeSettings) {
-      throw new Error("新版服务边界执行尚未接通，暂不能启用此版本。");
+    const pinned = isJsonRecord(version.snapshot) ? version.snapshot : {};
+    if (isWorkbench || pinned.knowledgeSettings) {
+      const restriction = workbenchPublicationRestriction();
+      if (restriction) throw new WorkbenchPublicationConflict(restriction);
+      if (
+        !pinned.knowledgeSettings ||
+        typeof pinned.publicMode !== "boolean" ||
+        !isWorkbenchGroup(pinned.groupActivation)
+      )
+        throw new WorkbenchPublicationConflict("此版本缺少有效的渠道配置。");
+      const settings = knowledgeSettingsSchema.parse(pinned.knowledgeSettings);
+      // A restored file must still match the checksum originally approved for this version.
+      const checked = await prepareWorkbenchPublication(tx, {
+        ownerId: version.representative.ownerId,
+        settings,
+        faq: isJsonRecord(pinned.knowledge) ? pinned.knowledge.faq : [],
+      });
+      if (
+        !Array.isArray(pinned.knowledgeAssets) ||
+        checked.links.some(
+          (link) =>
+            !(pinned.knowledgeAssets as unknown[]).some(
+              (pin) =>
+                isJsonRecord(pin) &&
+                pin.assetId === link.assetId &&
+                pin.checksum === link.asset.checksum &&
+                pin.processingVersion === link.asset.processingVersion,
+            ),
+        )
+      )
+        throw new WorkbenchPublicationConflict(
+          "版本中的知识文件已变化，请重新发布。",
+        );
+      if (pinned.publicMode) {
+        const name = isJsonRecord(pinned.identity)
+          ? pinned.identity.displayName
+          : null;
+        if (typeof name !== "string")
+          throw new WorkbenchPublicationConflict("此版本缺少代表名称。");
+        await ensurePublishedWebBinding(tx, {
+          id: target.id,
+          slug: input.representativeSlug,
+          displayName: name,
+        });
+      }
+      await syncWorkbenchPublishedLinks(
+        tx,
+        target.id,
+        settings.files.map((f) => f.id),
+      );
+      await tx.representative.update({
+        where: { id: target.id },
+        data: {
+          publicMode: pinned.publicMode,
+          groupActivation: workbenchGroupActivation[pinned.groupActivation],
+        },
+      });
     }
     const runtimeFilteredSkillIds = [
       ...new Set(

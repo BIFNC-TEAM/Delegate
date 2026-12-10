@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import {
   activateRepresentativeVersion,
+  WorkbenchPublicationConflict,
   assertOwnerCanManageSkills,
 } from "@delegate/web-data";
 
@@ -26,6 +27,7 @@ export async function POST(
     });
     return NextResponse.json({ version });
   } catch (error) {
+    if (error instanceof WorkbenchPublicationConflict) return NextResponse.json({ error: error.message }, { status: 409 });
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
     return NextResponse.json(

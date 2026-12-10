@@ -49,7 +49,7 @@ type ComputePolicyMode = "allow" | "ask" | "deny";
 type ComputeNetworkMode = "no_network" | "allowlist" | "full";
 type ComputeFilesystemMode = "workspace_only" | "read_only_workspace" | "ephemeral_full";
 type ComputeCapability = "exec" | "read" | "write" | "process" | "browser" | "mcp";
-type RepresentativeSetupSnapshot = {
+export type RepresentativeSetupSnapshot = {
   knowledgeSettings?: KnowledgeSettings;
   id: string;
   slug: string;

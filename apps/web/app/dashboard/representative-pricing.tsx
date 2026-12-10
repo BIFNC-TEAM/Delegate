@@ -576,7 +576,7 @@ export function RepresentativePricing({
         <Link
           className="d-button d-primary"
           href={
-            "/dashboard?view=representatives&repSection=operations&rep=" +
+            "/dashboard?view=representatives&repSection=setup&setupSection=publication&rep=" +
             encodeURIComponent(slug) +
             "&lang=" +
             locale

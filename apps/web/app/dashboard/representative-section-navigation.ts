@@ -1,6 +1,7 @@
 export type RepresentativeSection = "directory" | "operations" | "setup";
 
 export type RepresentativeSetupSection =
+  | "publication"
   | "basics"
   | "compute"
   | "knowledge"

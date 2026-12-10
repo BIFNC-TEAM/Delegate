@@ -1,10 +1,13 @@
+"use client";
+
+import { useSearchParams } from "next/navigation";
 import type { ReactNode } from "react";
 import Link from "next/link";
 import { dashboardNavigation, localize } from "./dashboard-ui-data";
 import type { Locale } from "@delegate/web-ui";
 import "./representative-basic-info.css";
 
-import { FolderOpen, FileText, Files, ShieldCheck, LockKeyhole, Sparkles, Upload, Bot, UserRound, ArrowLeft, Plus, Copy, LayoutDashboard, BookOpen, MessagesSquare, CircleCheck, Blocks, Wallet, Send, ScrollText, Settings, Settings2, ChartNoAxesCombined, ArrowUpRight, Info, X } from "lucide-react";
+import { Compass, FolderOpen, FileText, Files, ShieldCheck, LockKeyhole, Sparkles, Upload, Bot, UserRound, ArrowLeft, Plus, Copy, LayoutDashboard, BookOpen, MessagesSquare, CircleCheck, Blocks, Wallet, Send, ScrollText, Settings, Settings2, ChartNoAxesCombined, ArrowUpRight, Info, X } from "lucide-react";
 
 const icons = {
   folder: FolderOpen,
@@ -67,6 +70,8 @@ export function RepresentativeWorkbench({
   children,
   accountLabel,
   representativeName,
+  workbenchChannels,
+  representativeBaseUrl,
   count,
   activeSlug,
   locale,
@@ -75,6 +80,8 @@ export function RepresentativeWorkbench({
   children: ReactNode;
   accountLabel: string;
   representativeName: string;
+  workbenchChannels: boolean;
+  representativeBaseUrl: string;
   count: number;
   activeSlug: string;
   locale: Locale;
@@ -82,6 +89,9 @@ export function RepresentativeWorkbench({
 }) {
   const href = (view: string) =>
     `/dashboard?rep=${encodeURIComponent(activeSlug)}&view=${view}&lang=${locale}`;
+  const search = useSearchParams();
+  const inPublication = workbenchChannels && search.get("repSection") === "setup" && search.get("setupSection") === "publication";
+  const currentItem = inPublication ? "channels" : "representatives";
   return (
     <main
       className="representative-workbench"
@@ -100,22 +110,23 @@ export function RepresentativeWorkbench({
             <strong>Delegate Studio</strong>
             <span className="d-muted">{count} 个对外代理</span>
           </div>
-          {dashboardNavigation.map((group) => (
+          {dashboardNavigation.map((group, index) => (
             <div key={group.label.en}>
               <div className="d-nav-label">{localize(locale, group.label)}</div>
               {group.items.map((item) => (
                 <Link
                   key={item.id}
-                  className={`d-side-item${item.id === "representatives" ? " active" : ""}`}
-                  href={href(item.id)}
+                  className={`d-side-item${item.id === currentItem ? " active" : ""}`}
+                  href={workbenchChannels && item.id === "channels" ? href("representatives") + "&repSection=setup&setupSection=publication" : href(item.id)}
                   aria-current={
-                    item.id === "representatives" ? "page" : undefined
+                    item.id === currentItem ? "page" : undefined
                   }
                 >
                   <WorkbenchIcon name={item.id} />
-                  {localize(locale, item.label)}
+                  {workbenchChannels && item.id === "channels" && locale === "zh" ? "发布与渠道" : localize(locale, item.label)}
                 </Link>
               ))}
+              {index === 0 && <a className="d-side-item" href={representativeBaseUrl+"/plaza"}><Compass size={16} strokeWidth={1.6}/>对外代理广场</a>}
             </div>
           ))}
           <a

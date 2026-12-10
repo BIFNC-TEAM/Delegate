@@ -5,6 +5,7 @@ import { RepresentativeId } from "./representative-id";
 import { WorkbenchIcon } from "./representative-workbench";
 import { RepresentativeAvatar } from "./representative-avatar-editor";
 import { RepresentativeBasicFields } from "./representative-basic-fields";
+import { RepresentativePublication } from "./representative-publication";
 import { RepresentativePricing } from "./representative-pricing";
 import { RepresentativeKnowledgeRules } from "./representative-knowledge-rules";
 import { defaultKnowledgeSettings, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
@@ -224,6 +225,7 @@ function getComputeFilesystemModeLabels(locale: Locale): Record<ComputeFilesyste
 }
 
 export type RepresentativeSetupSectionId =
+  | "publication"
   | "basics"
   | "pricing"
   | "knowledge"
@@ -307,11 +309,13 @@ const setupSectionsEn: Array<{
 ];
 
 export function DashboardRepresentativeSetup({
+  representativeBaseUrl,
   initialSection = "basics",
   activeVersion,
   representativeSlug,
   locale,
 }: {
+  representativeBaseUrl: string;
   initialSection?: RepresentativeSetupSectionId;
   activeVersion?: number | null | undefined;
   representativeSlug: string;
@@ -331,6 +335,7 @@ export function DashboardRepresentativeSetup({
   const [knowledgeAssets, setKnowledgeAssets] = useState<RepresentativeKnowledgeAsset[]>([]);
   const [knowledgeAssetIds, setKnowledgeAssetIds] = useState<string[]>([]);
   const [savedKnowledgeAssetIds, setSavedKnowledgeAssetIds] = useState<string[]>([]);
+  const [assetReadError, setAssetReadError] = useState<string | null>(null);
   const [knowledgeAssetsLoading, setKnowledgeAssetsLoading] = useState(true);
   const [knowledgePickerOpen, setKnowledgePickerOpen] = useState(false);
   const [knowledgeQuery, setKnowledgeQuery] = useState("");
@@ -343,6 +348,7 @@ export function DashboardRepresentativeSetup({
   const localizedSetupSections = locale === "zh" ? setupSections : setupSectionsEn;
 
   useEffect(() => {
+    setAssetReadError(null);
     void Promise.all([
       refreshSetup(representativeSlug, setSnapshot, setDraft, setError).catch(() =>
         setError("配置请求未能完成，请刷新页面重试。"),
@@ -353,7 +359,7 @@ export function DashboardRepresentativeSetup({
         setKnowledgeAssetIds,
         setSavedKnowledgeAssetIds,
         setKnowledgeAssetsLoading,
-        setError,
+        failure => { setAssetReadError(failure); setError(failure); },
       ),
     ]);
   }, [representativeSlug]);
@@ -387,11 +393,16 @@ export function DashboardRepresentativeSetup({
     setError(null);
     try {
       const settings = draft.knowledgeSettings ?? (draft.id.startsWith("onboarding-") && activeSection === "knowledge" ? defaultKnowledgeSettings(knowledgeAssetIds) : undefined);
+      const channelEditOnly = activeSection === "publication" && snapshot && settings?.channels &&
+        JSON.stringify(draft) === JSON.stringify({
+          ...snapshot,
+          knowledgeSettings: {...(snapshot.knowledgeSettings ?? defaultKnowledgeSettings(savedKnowledgeAssetIds)), channels: settings.channels},
+        });
       const bindingChanged = !settings && !sameStringSet(knowledgeAssetIds, savedKnowledgeAssetIds);
       const { setupResponse: response, bindingResponse, bindingError } =
         await saveRepresentativeSetupRequests({
           representativeSlug,
-          setup: settings ? {...draft, knowledgeSettings:settings} : draft,
+          setup: channelEditOnly ? {section: "publication", knowledgePackRevision: draft.knowledgePackRevision, channels: settings.channels} : settings ? {...draft, knowledgeSettings:settings} : draft,
           knowledgeAssetIds,
           bindingChanged,
         });
@@ -479,13 +490,13 @@ export function DashboardRepresentativeSetup({
     );
   }
 
-  if ((activeSection === "basics" || activeSection === "knowledge" || activeSection === "pricing") && draft.id.startsWith("onboarding-")) {
+  if ((activeSection === "basics" || activeSection === "knowledge" || activeSection === "pricing" || activeSection === "publication") && draft.id.startsWith("onboarding-")) {
     return (
       <section className="d-basic-setup">
         <header className="d-workflow-header">
           <div className="d-workflow-toolbar"><Link className="d-back-link" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&lang=${locale}`}><WorkbenchIcon name="back"/>对外代理列表</Link><div className="d-workflow-tools"><button type="button" className="d-button d-ghost" onClick={() => setActiveSection("compute")}><WorkbenchIcon name="advanced"/>高级设置</button><Link className="d-button d-ghost" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&create=1&lang=${locale}`}><WorkbenchIcon name="plus"/>创建对外代理</Link></div></div>
-          <div className="d-agent-heading"><RepresentativeAvatar url={draft.avatarUrl} name={draft.name} className="d-agent-portrait"/><div className="d-agent-heading-body"><div className="d-agent-title-line"><h1>{draft.name}</h1><span className={`d-badge${activeVersion ? " teal" : ""}`}>{activeVersion ? `已发布 v${activeVersion}` : "未发布"}</span></div><RepresentativeId slug={representativeSlug} name={draft.name} result={copiedId?.slug === representativeSlug ? copiedId.ok : null} onCopy={ok => setCopiedId({slug: representativeSlug, ok})}/><p className="d-agent-description">{draft.tagline}</p><div className="d-agent-metadata"><span><WorkbenchIcon name="files"/>知识文件 {draft.knowledgeSettings?.files.length ?? knowledgeAssetIds.length} 份</span>{draft.accessMode && <span><WorkbenchIcon name="wallet"/>{{FREE:"免费使用",TRIAL_THEN_CREDITS:"免费试用后购买额度",CREDITS_ONLY:"购买额度后使用"}[draft.accessMode]}</span>}</div></div><div className="d-agent-heading-action"><Link className="d-button" href={`/dashboard?rep=${representativeSlug}&view=channels&lang=${locale}`}>发布与渠道 <WorkbenchIcon name="external"/></Link></div></div>
-          <nav className="d-workflow-steps" aria-label="配置步骤">{([{id:"basics",label:"基本信息"},{id:"knowledge",label:"知识与规则"},{id:"pricing",label:"价格"}] as const).map((step,index) => <button className={step.id === activeSection ? "active" : ""} type="button" disabled={basicSaving || avatarBusy} key={step.id} aria-current={step.id === activeSection ? "step" : undefined} onClick={() => setActiveSection(step.id)}><span className="d-workflow-number">0{index+1}</span>{step.label}</button>)}</nav>
+          <div className="d-agent-heading"><RepresentativeAvatar url={draft.avatarUrl} name={draft.name} className="d-agent-portrait"/><div className="d-agent-heading-body"><div className="d-agent-title-line"><h1>{draft.name}</h1><span className={`d-badge${activeVersion ? " teal" : ""}`}>{activeVersion ? `已发布 v${activeVersion}` : "未发布"}</span></div><RepresentativeId slug={representativeSlug} name={draft.name} result={copiedId?.slug === representativeSlug ? copiedId.ok : null} onCopy={ok => setCopiedId({slug: representativeSlug, ok})}/><p className="d-agent-description">{draft.tagline}</p><div className="d-agent-metadata"><span><WorkbenchIcon name="files"/>知识文件 {draft.knowledgeSettings?.files.length ?? knowledgeAssetIds.length} 份</span>{draft.accessMode && <span><WorkbenchIcon name="wallet"/>{{FREE:"免费使用",TRIAL_THEN_CREDITS:"免费试用后购买额度",CREDITS_ONLY:"购买额度后使用"}[draft.accessMode]}</span>}</div></div><div className="d-agent-heading-action"><Link className="d-button" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=setup&setupSection=${activeSection === "publication" ? "basics" : "publication"}&lang=${locale}`}>{activeSection === "publication" ? <><WorkbenchIcon name="back"/> 返回配置</> : <>发布与渠道 <WorkbenchIcon name="external"/></>}</Link></div></div>
+          {activeSection === "publication" ? <div className="d-workflow-location">发布与渠道</div> : <nav className="d-workflow-steps" aria-label="配置步骤">{([{id:"basics",label:"基本信息"},{id:"knowledge",label:"知识与规则"},{id:"pricing",label:"价格"}] as const).map((step,index) => <button className={step.id === activeSection ? "active" : ""} type="button" disabled={basicSaving || avatarBusy} key={step.id} aria-current={step.id === activeSection ? "step" : undefined} onClick={() => setActiveSection(step.id)}><span className="d-workflow-number">0{index+1}</span>{step.label}</button>)}</nav>}
         </header>
         {error ? <p className="status-banner status-error" role="alert">{error}</p> : null}
         {message ? <p className="status-banner status-success" role="status">{message}</p> : null}
@@ -494,7 +505,48 @@ export function DashboardRepresentativeSetup({
           setDraft(sync);
           setSnapshot(sync);
         }}/></div>
-        {activeSection !== "pricing" && <form onSubmit={event => {
+        {activeSection === "publication" && snapshot && <RepresentativePublication
+          representativeBaseUrl={representativeBaseUrl}
+          key={representativeSlug}
+          slug={representativeSlug}
+          saved={snapshot}
+          draft={draft}
+          linkedIds={savedKnowledgeAssetIds}
+          assets={knowledgeAssets}
+          loadingAssets={knowledgeAssetsLoading}
+          assetReadError={assetReadError}
+          saving={basicSaving}
+          dirty={JSON.stringify(draft) !== JSON.stringify(snapshot)}
+          onNavigate={section => {
+            const url = new URL(window.location.href);
+            url.searchParams.set("setupSection", section);
+            window.history.pushState(null, "", url);
+            setActiveSection(section);
+          }}
+          onAdoptFaq={(question, answer) => {
+            const id = crypto.randomUUID();
+            updateDraft(value => {
+              if (value.knowledgePack.faq.some(item => item.title.trim() === question.trim())) return value;
+              const settings = value.knowledgeSettings ?? defaultKnowledgeSettings(savedKnowledgeAssetIds);
+              return {
+                ...value,
+                knowledgePack: {
+                  ...value.knowledgePack,
+                  faq: [...value.knowledgePack.faq, { id, kind: "faq", title: question, summary: answer }],
+                },
+                knowledgeSettings: {
+                  ...settings,
+                  faqSources: { ...settings.faqSources, [id]: "试聊整理" },
+                },
+              };
+            });
+          }}
+          onChange={channels => updateDraft(current => ({
+            ...current, knowledgeSettings: {...(current.knowledgeSettings ?? defaultKnowledgeSettings(savedKnowledgeAssetIds)), channels},
+          }))}
+          onSave={() => { setBasicSaving(true); void persistRepresentativeSetup().finally(() => setBasicSaving(false)); }}
+        />}
+        {activeSection !== "pricing" && activeSection !== "publication" && <form onSubmit={event => {
           event.preventDefault();
           if (basicSaving || avatarBusy) return;
           setBasicSaving(true);
@@ -1548,6 +1600,7 @@ function buildSetupStepCards(
   tone?: "default" | "safe" | "accent";
 }> {
   switch (currentSection.id) {
+    case "publication": return [];
     case "basics":
       if (locale === "en") {
         return [

@@ -235,8 +235,9 @@ export function DashboardRepresentativeOperations({
         <>
           <div className="representative-section-panel" hidden={activeSection !== "setup"}>
             <DashboardRepresentativeSetup
+              representativeBaseUrl={representativeBaseUrl}
               activeVersion={snapshot.representative.activeVersion}
-              initialSection={requestedSetupSection}
+              initialSection={requestedSetupSection === "publication" && !snapshot.representative.id.startsWith("onboarding-") ? "basics" : requestedSetupSection}
               locale={locale}
               representativeSlug={activeSlug}
             />
@@ -346,7 +347,7 @@ function parseRepresentativeSection(value: string | null): RepresentativeSection
 
 function parseSetupSection(value: string | null): RepresentativeSetupSectionId {
   if (value === "contract") return "pricing";
-  return value === "pricing" || value === "knowledge" || value === "compute" || value === "memory"
+  return value === "publication" || value === "pricing" || value === "knowledge" || value === "compute" || value === "memory"
     ? value
     : "basics";
 }

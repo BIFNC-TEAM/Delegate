@@ -566,6 +566,36 @@ describe("conversation generation work leases", () => {
     });
   });
 
+  it.each([
+    ["PROCESSING", "CALL_STARTED", false, "DEAD_LETTER"],
+    ["PROCESSING", "RESPONSE_RECEIVED", false, "DEAD_LETTER"],
+    ["PROCESSING", "RESPONSE_RECEIVED", true, "FAILED"],
+    ["PROCESSING", "CALL_PREPARED", false, "FAILED"],
+    ["PROVIDER_ACCEPTED", "PROVIDER_ACCEPTED", false, null],
+  ] as const)("uses a durable %s/%s attempt to decide whether a retry might duplicate delivery", async (
+    status,
+    attemptPhase,
+    providerRejected,
+    expectedOutboxStatus,
+  ) => {
+    mocks.tx.messageDeliveryAttempt.findUnique.mockResolvedValueOnce({ status, attemptPhase });
+    await retryGenerationDelivery({
+      runId: "run-stale",
+      outboxId: "outbox-stale",
+      leaseAttempt: 1,
+      outputMessageId: "message-attempt-b",
+      errorMessage: "delivery interrupted",
+      providerRejected,
+    });
+    if (expectedOutboxStatus === null) {
+      expect(mocks.tx.messageDeliveryAttempt.updateMany).not.toHaveBeenCalled();
+      return;
+    }
+    expect(mocks.tx.outboxEvent.updateMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: expectedOutboxStatus }),
+    }));
+  });
+
   it("renews only the attempt that still owns the lease", async () => {
     mocks.prisma.outboxEvent.updateMany.mockResolvedValue({ count: 1 });
 

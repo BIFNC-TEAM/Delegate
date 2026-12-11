@@ -135,7 +135,11 @@ export async function sendMatrixRepresentativeMessage(input: {
     payload = {};
   }
   if (!response.ok) {
-    throw new Error(payload.error || `Matrix delivery failed with HTTP ${response.status}.`);
+    const error = new Error(payload.error || `Matrix delivery failed with HTTP ${response.status}.`);
+    if (response.status < 500 && response.status !== 408 && typeof payload.error === "string" && payload.error) {
+      throw new MatrixProviderConfirmedRejectionError(error);
+    }
+    throw new MatrixProviderOutcomeUnknownError(error);
   }
   if (!payload.event_id) {
     throw new MatrixProviderOutcomeUnknownError(
@@ -154,6 +158,13 @@ export class MatrixProviderOutcomeUnknownError extends Error {
       { cause },
     );
     this.name = "MatrixProviderOutcomeUnknownError";
+  }
+}
+
+class MatrixProviderConfirmedRejectionError extends Error {
+  readonly code = "matrix_provider_confirmed_rejection";
+  constructor(cause: Error) {
+    super(cause.message, { cause });
   }
 }
 

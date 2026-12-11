@@ -113,7 +113,7 @@ describe.skipIf(!enabled)("PostgreSQL service requests", () => {
   it("persists UI actions separately while projecting only text to subsequent model history", async () => {
     const f = await historyFixture();
     await createAgentContextAuthorization(f.input);
-    const output = await completeInlineGenerationRun({ ...f.input, conversationId: f.conversationId, replyText: "请登录后确认提交", senderDisplayName: "Synthetic", countUsage: false, completeOutbox: false, suggestedActions: [{ type: "login" }] });
+    const output = await completeInlineGenerationRun({ ...f.input, conversationId: f.conversationId, replyText: "请登录后确认提交", senderDisplayName: "Synthetic", countUsage: false, completeOutbox: true, suggestedActions: [{ type: "login" }] });
     const stored = await prisma.message.findUniqueOrThrow({ where: { id: output.message.id } });
     expect(stored.content).toMatchObject({ suggestedActions: [{ type: "login" }] });
     const current = await nextRun(f);

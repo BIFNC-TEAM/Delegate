@@ -1,8 +1,11 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { prisma } from "../src/prisma";
-import { createAgentContextAuthorization, captureAgentExecutionSources, persistAgentExecutionSourceReceipt, isAgentContextArtifactAuthorized } from "../src/agent-context-authorization";
-import { completeInlineGenerationRun } from "../src/conversation-platform";
+import { createAgentContextAuthorization, captureAgentExecutionSources, persistAgentExecutionSourceReceipt, isAgentContextArtifactAuthorized, readInterruptedV2Generation } from "../src/agent-context-authorization";
+import {
+  admitGenerationMessageProviderDelivery, completeInlineGenerationRun, editConversationMessage, markGenerationDeliveryComplete,
+  prepareGenerationMessageChannelDelivery, recordGenerationMessageProviderAcceptance,
+} from "../src/conversation-platform";
 import { allocateEpisodeCitationSource } from "../src/citation-persistence";
 import { loadSafeCitationHistory } from "../src/citation-history";
 import { CITATION_HISTORY_UNAVAILABLE } from "../src/citation-history-types";
@@ -17,6 +20,160 @@ const suite = enabled ? describe : describe.skip;
 suite("safe citation conversation history on real PostgreSQL", () => {
   afterEach(() => { vi.restoreAllMocks(); });
   afterAll(async () => { await prisma.$disconnect(); });
+  it.each([0, 1, 2])("registers and rechecks empty history with a %i byte budget", async (byteBudget) => {
+    const { input } = await fixture();
+    const guard = await createAgentContextAuthorization(input);
+    const history = await loadSafeCitationHistory({ ...input, byteBudget });
+    expect(history.messages).toEqual([]);
+    await guard.registerDerivedHistory(history);
+    await expect(loadSafeCitationHistory({ ...input, byteBudget })).resolves.toEqual(history);
+    await guard.check("model");
+    await guard.check("release");
+    await expect(guard.registerDerivedHistory({
+      ...history,
+      proof: { ...history.proof, transcriptHash: "0".repeat(64) },
+    })).rejects.toThrow("authorization_failed");
+  });
+  it.each(["web", "telegram", "matrix"])("projects only complete delivered pairs on %s", async sourceChannel => {
+    const f = await fixture();
+    await prisma.conversation.update({ where: { id: f.conversationId }, data: { sourceChannel } });
+    await prisma.contact.update({ where: { id: f.contactId }, data: { sourceChannel } });
+    const first = { ...f, input: { ...f.input, sourceChannel } };
+    await createAgentContextAuthorization(first.input);
+    const complete = (input: typeof first.input, replyText: string) => completeInlineGenerationRun({
+      ...input,
+      replyText,
+      senderDisplayName: "Synthetic",
+      countUsage: false,
+      completeOutbox: false,
+    });
+    const delivered = await complete(first.input, "Visible second option");
+    await prisma.message.update({ where: { id: delivered.message.id }, data: { deliveryStatus: "SENT" } });
+    const queued = await nextRun(first);
+    await createAgentContextAuthorization(queued.input);
+    await complete(queued.input, "Unsent internal answer");
+
+    const followUp = await nextRun(first);
+    const guard = await createAgentContextAuthorization(followUp.input);
+    const history = await loadSafeCitationHistory({ ...followUp.input, byteBudget: 20_000 });
+    expect(history.messages.map(message => [message.role, message.text])).toEqual([
+      ["user", first.input.userText],
+      ["assistant", "Visible second option"],
+    ]);
+    await guard.registerDerivedHistory(history);
+    await guard.check("model");
+  });
+  it.each([0, 1])("rechecks revoked history after dispatching %i pairs", async historyPairCount => {
+    const f = await prepared(true);
+    await allocateEpisodeCitationSource({ ...f.input, source: f.source });
+    await finish(f, "原事实", [{ start: 0, end: 3, sourceIds: ["1"] }]);
+    const current = await nextRun(f);
+    const guard = await createAgentContextAuthorization(current.input);
+    const history = await loadSafeCitationHistory({ ...current.input, byteBudget: 20_000 });
+    expect(history.proof.pairs).toHaveLength(1);
+    await guard.registerDerivedHistory(history, { trackDispatch: true });
+    await guard.preparePublicKnowledgeDispatch([], () => ({ accepted: true, historyPairCount }));
+    // Even if the next request drops this history, the first dispatch still counts.
+    await guard.preparePublicKnowledgeDispatch([], () => ({ accepted: true, historyPairCount: 0 }));
+    await prisma.knowledgeAssetRepresentative.updateMany({ where: { assetId: f.assetId, representativeId: f.repId }, data: { enabled: false } });
+    if (historyPairCount === 0) {
+      await expect(guard.check("release")).resolves.toBeUndefined();
+    } else {
+      await expect(guard.check("release")).rejects.toThrow("authorization_failed");
+      await prisma.outboxEvent.update({ where: { id: current.input.outboxId }, data: { attemptCount: 2 } });
+      await expect(readInterruptedV2Generation({ ...current.input, leaseAttempt: 2 })).resolves.toEqual({
+        preparation: null, canUseRunEvidence: false,
+      });
+    }
+  });
+  it("does not admit a historical answer while its only source is being withdrawn", async () => {
+    const first = await prepared(true);
+    await allocateEpisodeCitationSource({ ...first.input, source: first.source });
+    await finish(first, "原事实", [{ start: 0, end: 3, sourceIds: ["1"] }]);
+    const current = await nextRun(first);
+    const guard = await createAgentContextAuthorization(current.input);
+    const history = await loadSafeCitationHistory({ ...current.input, byteBudget: 20_000 });
+    expect(history.proof.pairs).toHaveLength(1);
+    await guard.registerDerivedHistory(history, { trackDispatch: true });
+    const dispatch = () => guard.preparePublicKnowledgeDispatch([], () => ({ accepted: true, historyPairCount: 1 }));
+
+    await prisma.$transaction(async tx => {
+      await tx.knowledgeAssetRepresentative.updateMany({
+        where: { assetId: first.assetId, representativeId: first.repId }, data: { enabled: false },
+      });
+      await expect(dispatch()).rejects.toThrow("agent_context_temporarily_unavailable");
+    });
+    await expect(dispatch()).rejects.toThrow("authorization_failed");
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: current.runId } });
+    expect(run.contextSnapshot).not.toHaveProperty("v2ModelDispatch");
+  });
+  it.each(["input", "output"] as const)("projects a decorated private delivery and then omits the pair when its original %s changes", async change => {
+    const fixtureData = await fixture();
+    const sourceChannel = "telegram";
+    await prisma.conversation.update({ where: { id: fixtureData.conversationId }, data: { sourceChannel } });
+    await prisma.contact.update({ where: { id: fixtureData.contactId }, data: { sourceChannel } });
+    const first = { ...fixtureData, input: { ...fixtureData.input, sourceChannel } };
+    await createAgentContextAuthorization(first.input);
+    const replyText = "Visible answer";
+    const deliveryText = `${replyText}\n\nChannel footer`;
+    const reply = await completeInlineGenerationRun({
+      ...first.input, replyText, senderDisplayName: "Synthetic", countUsage: false, completeOutbox: false,
+    });
+    const delivery = { ...first.input, outputMessageId: reply.message.id };
+    const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(delivery);
+    const admitted = { ...delivery, deliveryAdmission, externalMessageId: "111" };
+    await admitGenerationMessageProviderDelivery({ ...admitted, deliveryText });
+    await recordGenerationMessageProviderAcceptance(admitted);
+    await markGenerationDeliveryComplete(admitted);
+    const stored = await prisma.message.findUniqueOrThrow({ where: { id: reply.message.id } });
+    expect(stored.content).toMatchObject({ generationDeliveryResult: { bodyHash: digest(deliveryText), originalBodyHash: digest(replyText) } });
+
+    const beforeEdit = await nextRun(first);
+    const history = await loadSafeCitationHistory({ ...beforeEdit.input, byteBudget: 20_000 });
+    expect(history.messages.map(message => message.text)).toEqual([first.input.userText, replyText]);
+    if (change === "input") {
+      await editConversationMessage({ representativeSlug: first.slug, conversationId: first.conversationId,
+        messageId: first.messageId, text: "Changed question", editedBy: "visitor" });
+    } else {
+      await prisma.message.update({ where: { id: reply.message.id }, data: { text: "Changed stored answer" } });
+    }
+    const afterEdit = await nextRun(first);
+    expect((await loadSafeCitationHistory({ ...afterEdit.input, byteBudget: 20_000 })).messages).toEqual([]);
+  });
+  it("preserves acknowledged usage and refuses a second dispatch after the worker lease changes", async () => {
+    const { input, outboxId, runId } = await fixture();
+    const guard = await createAgentContextAuthorization(input);
+    const history = await loadSafeCitationHistory({ ...input, byteBudget: 20_000 });
+    await guard.registerDerivedHistory(history, { trackDispatch: true });
+    await guard.preparePublicKnowledgeDispatch([], () => ({ accepted: true, historyPairCount: 0 }));
+    await guard.recordModelUsage({ inputTokens: 50, outputTokens: 10, costUsd: 0.025 });
+    await prisma.outboxEvent.update({ where: { id: outboxId }, data: { attemptCount: 2 } });
+    const resumed = { ...input, leaseAttempt: 2 };
+    expect(await readInterruptedV2Generation(resumed)).toEqual({ preparation: null, canUseRunEvidence: true });
+    await expect(guard.recordModelUsage({ inputTokens: 0, outputTokens: 0, costUsd: 0 })).rejects.toThrow();
+    await expect(createAgentContextAuthorization(resumed).then(next => next.preparePublicKnowledgeDispatch([], () => ({
+      accepted: true, historyPairCount: 0,
+    })))).rejects.toThrow("authorization_failed");
+    const persisted = await prisma.generationRun.findUniqueOrThrow({ where: { id: runId } });
+    expect(persisted).toMatchObject({ inputTokens: 50, outputTokens: 10, costCents: 3 });
+  });
+  it.each(["draft", "published"])("recovers an existing %s by its original business ID after the lease expires", async status => {
+    const f = await fixture();
+    const scope = await prisma.representative.findUniqueOrThrow({ where: { id: f.repId }, select: { ownerId: true } });
+    const guard = await createAgentContextAuthorization(f.input);
+    const history = await loadSafeCitationHistory({ ...f.input, byteBudget: 0 });
+    await guard.registerDerivedHistory(history, { trackDispatch: true });
+    await guard.preparePublicKnowledgeDispatch([], () => ({ accepted: true, historyPairCount: 0 }));
+    const saved = await prisma.serviceRequestPreparation.create({ data: {
+      ownerId: scope.ownerId, representativeId: f.repId, representativeVersionId: f.versionId, conversationId: f.conversationId,
+      contactId: f.contactId, audienceIdentityId: f.audienceId, sourceMessageId: f.messageId, actorRole: "visitor", mode: "initial",
+      idempotencyKey: `recovery-${f.messageId}`, payloadHash: digest("synthetic"), payload: {}, revision: 3, status,
+    } });
+    await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { attemptCount: 2 } });
+    const recovery = await readInterruptedV2Generation({ ...f.input, leaseAttempt: 2 });
+    expect(recovery).toEqual({ preparation: { id: saved.id, revision: 3, status }, canUseRunEvidence: true });
+    expect(await prisma.serviceRequestPreparation.count({ where: { conversationId: f.conversationId } })).toBe(1);
+  });
   it("keeps paired roles, masks only a revoked explicit range and proves the actual model input", async () => {
     const f = await prepared(true);
     await allocateEpisodeCitationSource({ ...f.input, source: f.source });
@@ -78,17 +235,31 @@ suite("safe citation conversation history on real PostgreSQL", () => {
   });
   it("keeps source-free legacy answers and masks known dependencies that cannot be verified", async () => {
     const f = await fixture(); await createAgentContextAuthorization(f.input);
-    const old = await completeInlineGenerationRun({ ...f.input, conversationId: f.conversationId, replyText: "旧通用回答", senderDisplayName: "Synthetic", countUsage: false, completeOutbox: false });
+    const old = await completeInlineGenerationRun({ ...f.input, conversationId: f.conversationId, replyText: "旧通用回答", senderDisplayName: "Synthetic", countUsage: false, completeOutbox: true });
     const current = await nextRun(f);
     expect((await loadSafeCitationHistory({ ...current.input, byteBudget: 20_000 })).messages[1]!.text).toBe("旧通用回答");
     await prisma.message.update({ where: { id: old.message.id }, data: { content: { publicSources: [{ title: "unverifiable legacy source", channel: "knowledge" }] } } });
     expect((await loadSafeCitationHistory({ ...current.input, byteBudget: 20_000 })).messages[1]!.text).toBe(CITATION_HISTORY_UNAVAILABLE);
   });
+  it("preserves legacy history when the account merged another Web thread", async () => {
+    const f = await fixture();
+    const thread = `web:${randomUUID()}`;
+    await prisma.conversation.update({ where: { id: f.conversationId }, data: { channelThreadId: thread } });
+    await completeInlineGenerationRun({ ...f.input, replyText: "届时请选择第二个方案。", senderDisplayName: "Synthetic", countUsage: false });
+    await prisma.audienceIdentity.create({ data: {
+      audienceKey: `web:${randomUUID()}`, status: "MERGED", mergedIntoId: f.audienceId,
+    } });
+    const current = await nextRun(f);
+    expect((await loadSafeCitationHistory({ ...current.input, byteBudget: 20_000 })).messages[1]?.text).toBe("届时请选择第二个方案。");
+
+    await prisma.audienceIdentity.create({ data: { audienceKey: thread, status: "MERGED", mergedIntoId: f.audienceId } });
+    expect((await loadSafeCitationHistory({ ...current.input, byteBudget: 20_000 })).messages).toEqual([]);
+  });
   it("loads at most eight recent complete pairs and removes oldest whole pairs for bytes", async () => {
     const f = await fixture(); let input = f.input;
     for (let index = 0; index < 10; index++) {
       await createAgentContextAuthorization(input);
-      await completeInlineGenerationRun({ ...input, conversationId: f.conversationId, replyText: `answer-${index}`, senderDisplayName: "Synthetic", countUsage: false, completeOutbox: false, citationRanges: [] });
+      await completeInlineGenerationRun({ ...input, conversationId: f.conversationId, replyText: `answer-${index}`, senderDisplayName: "Synthetic", countUsage: false, completeOutbox: true, citationRanges: [] });
       input = (await nextRun(f)).input;
     }
     const full = await loadSafeCitationHistory({ ...input, byteBudget: 20_000 });
@@ -104,7 +275,7 @@ suite("safe citation conversation history on real PostgreSQL", () => {
     const f = await fixture(); const guard = await createAgentContextAuthorization(f.input);
     const web = await webObservation(f, guard);
     await allocateEpisodeCitationSource({ ...f.input, source: web.source, receiptReference: web.reference });
-    await completeInlineGenerationRun({ ...f.input, conversationId: f.conversationId, replyText: "网页事实；其他文字", senderDisplayName: "Synthetic", countUsage: false, completeOutbox: false,
+    await completeInlineGenerationRun({ ...f.input, conversationId: f.conversationId, replyText: "网页事实；其他文字", senderDisplayName: "Synthetic", countUsage: false, completeOutbox: true,
       citationRanges: [{ start: 0, end: 4, sourceIds: ["1"] }] });
     const current = await nextRun(f); const nextGuard = await createAgentContextAuthorization(current.input);
     const source = await prisma.episodeCitationSource.findFirstOrThrow({ where: { episodeId: f.episodeId } });
@@ -166,6 +337,6 @@ suite("safe citation conversation history on real PostgreSQL", () => {
 });
 
 function finish(f: Awaited<ReturnType<typeof prepared>>, text: string, ranges?: Array<{ start: number; end: number; sourceIds: string[] }>, items = [f.source.id]) {
-  return completeInlineGenerationRun({ ...f.input, conversationId: f.conversationId, replyText: text, senderDisplayName: "Synthetic", countUsage: false, completeOutbox: false,
+  return completeInlineGenerationRun({ ...f.input, conversationId: f.conversationId, replyText: text, senderDisplayName: "Synthetic", countUsage: false, completeOutbox: true,
     ...(ranges ? { citationRanges: ranges } : {}), memoryUse: { runId: f.knowledge.runId, outcome: "completed", injectedItemIds: items, citedItemIds: items } });
 }

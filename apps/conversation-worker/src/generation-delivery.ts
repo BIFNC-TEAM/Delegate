@@ -66,16 +66,19 @@ export async function deliverGenerationOutput(input: {
     outputMessageId: input.outputMessageId,
     deliveryAdmission: preparation.deliveryAdmission,
   };
-  if(input.item.channel === "matrix" || input.item.channel === "telegram") {
-    await admitGenerationMessageProviderDelivery({
-      conversationId: input.item.conversationId,
-      ...providerDeliveryFence,
-    });
-  }
+  const admitProviderDelivery = () => admitGenerationMessageProviderDelivery({
+    conversationId: input.item.conversationId,
+    ...providerDeliveryFence,
+    deliveryText,
+    ...(deliveryText === privateChannelSourceVerificationUnavailableStatement
+      ? { sourceVerificationNotice: true }
+      : {}),
+  });
   if(input.item.channel === "matrix") {
     if(!input.item.externalConversationId || !input.item.matrixSenderUserId || !input.item.matrixEndpointLifecycleRevision) {
       throw new Error("Matrix generation delivery is missing its room, sender, or lifecycle fence.");
     }
+    await admitProviderDelivery();
     externalMessageId = await sendMatrixRepresentativeMessage({
       config: input.config,
       conversationId: input.item.conversationId,
@@ -90,6 +93,7 @@ export async function deliverGenerationOutput(input: {
     });
   } else if(input.item.channel === "telegram") {
     if(!input.item.externalConversationId) throw new Error("Telegram chat binding is missing.");
+    await admitProviderDelivery();
     externalMessageId = await sendTelegramMessage({
       config: input.config,
       conversationId: input.item.conversationId,
@@ -99,17 +103,13 @@ export async function deliverGenerationOutput(input: {
       text: deliveryText,
     });
   }
-  if(externalMessageId) {
-    await recordGenerationMessageProviderAcceptance({
-      runId: input.item.runId,
-      outboxId: input.item.outboxId,
-      leaseAttempt: input.item.leaseAttempt,
-      outputMessageId: input.outputMessageId,
-      externalMessageId,
-      deliveryAdmission: preparation.deliveryAdmission,
-    });
-  }
   try {
+    if(externalMessageId) {
+      await recordGenerationMessageProviderAcceptance({
+        ...providerDeliveryFence,
+        externalMessageId,
+      });
+    }
     await markGenerationDeliveryComplete({
       runId: input.item.runId,
       outboxId: input.item.outboxId,
@@ -173,11 +173,14 @@ export async function sendTelegramMessage(input: {
       try {
         payload = await response.json() as typeof payload;
       } catch(error) {
-        if(response.ok) throw new TelegramProviderOutcomeUnknownError(error);
-        throw new Error(`Telegram delivery failed with an unreadable provider response (${response.status}).`);
+        throw new TelegramProviderOutcomeUnknownError(error);
       }
       if(!response.ok || !payload.ok) {
-        throw new Error(payload.description || `Telegram delivery failed (${response.status}).`);
+        const failure = new Error(payload.description || `Telegram delivery failed (${response.status}).`);
+        if (response.status < 500 && response.status !== 408 && payload.ok === false) {
+          throw new TelegramProviderConfirmedRejectionError(failure);
+        }
+        throw new TelegramProviderOutcomeUnknownError(failure);
       }
       if(!payload.result?.message_id) {
         throw new TelegramProviderOutcomeUnknownError(
@@ -220,10 +223,17 @@ class TelegramProviderOutcomeUnknownError extends Error {
   }
 }
 
+class TelegramProviderConfirmedRejectionError extends Error {
+  readonly code = "telegram_provider_confirmed_rejection";
+  constructor(cause: Error) {
+    super(cause.message, { cause });
+  }
+}
+
 class ProviderAcceptancePendingCommitError extends Error {
   readonly code = "provider_acceptance_pending_commit";
   constructor(cause: unknown) {
-    super("Provider acceptance is durable, but the current work lease could not finalize delivery.", { cause });
+    super("The provider returned acceptance, but delivery could not be finalized.", { cause });
     this.name = "ProviderAcceptancePendingCommitError";
   }
 }
@@ -232,11 +242,15 @@ export function isProviderAcceptancePendingCommit(error: unknown) {
   return Boolean(error && typeof error === "object" && "code" in error && error.code === "provider_acceptance_pending_commit");
 }
 
-export function buildProviderOutcomeUnknownRetry(error: unknown): Record<string, never> | {
-  providerOutcomeUnknown: true;
-  providerOutcomeCode: "telegram_provider_outcome_unknown" | "matrix_provider_outcome_unknown";
+export function buildProviderOutcomeUnknownRetry(error: unknown): {
+  providerOutcomeUnknown?: true;
+  providerOutcomeCode?: "telegram_provider_outcome_unknown" | "matrix_provider_outcome_unknown";
+  providerRejected?: true;
 } {
   if(!error || typeof error !== "object" || !("code" in error)) return {};
+  if (error.code === "telegram_provider_confirmed_rejection" || error.code === "matrix_provider_confirmed_rejection") {
+    return { providerRejected: true };
+  }
   if(error.code !== "telegram_provider_outcome_unknown" && error.code !== "matrix_provider_outcome_unknown") return {};
   return { providerOutcomeUnknown: true, providerOutcomeCode: error.code };
 }

@@ -1,8 +1,13 @@
 import { createHash } from "node:crypto";
-import { Prisma } from "@prisma/client";
+import { Prisma, type EpisodeCitationSource } from "@prisma/client";
 import { z } from "zod";
 import { AgentContextAuthorizationError, AgentContextTemporaryError } from "@delegate/runtime";
-import { citationAuthorityInTransaction } from "./agent-context-authorization";
+import {
+  citationAuthorityInTransaction,
+  citationHistoryScopeInTransaction,
+  readStoredCitationScope,
+  type CitationHistoryScope,
+} from "./agent-context-authorization";
 import { prisma } from "./prisma";
 import { fenceGenerationWorkLease } from "./conversation-platform";
 import { isPrismaWriteConflict, runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
@@ -36,8 +41,7 @@ export function parseCitationAcquisition(value: unknown): CitationAcquisition | 
 const bindingKey = "citationSourceBindings";
 function bindings(snapshot: Record<string, unknown>) { return bindingsSchema.parse(snapshot[bindingKey] ?? {}); }
 type Authority = Awaited<ReturnType<typeof citationAuthorityInTransaction>>;
-function identityHash(authority: Authority) {
-  const s = authority.scope;
+function identityHash(s: Authority["scope"]) {
   if (!s.episodeId || s.sourceChannel !== "web"
     || (!s.clarificationInputFromPreviousEpisode && s.episodeId !== s.messageEpisodeId)) return reject();
   return citationFingerprint([s.representativeId, s.representativeVersionId, s.conversationId, s.contactId, s.audienceIdentityId, s.episodeId]);
@@ -108,17 +112,27 @@ export async function allocateEpisodeCitationSourceInTransaction(tx: Tx, input: 
   // Same-run registrations serialize before touching the episode allocation lock.
   await tx.$queryRaw`SELECT "id" FROM "GenerationRun" WHERE "id" = ${input.runId} FOR UPDATE`;
   const authority = await citationAuthorityInTransaction(tx, input.runId, true);
-  const scopeHash = identityHash(authority);
+  const scopeHash = identityHash(authority.scope);
   const episodeId = authority.scope.episodeId!;
   const version = await resolveVersion(tx, authority, input.source, input.receiptReference);
-  const sourceKey = citationFingerprint([authority.scope.representativeId, version.sourceKind, version.coordinate, version.versionKey, version.contentHash]);
+  const sourceIdentity = [authority.scope.representativeId, version.sourceKind, version.coordinate, version.versionKey, version.contentHash];
+  const sourceKey = citationFingerprint(sourceIdentity);
   await tx.$queryRaw`SELECT "id" FROM "ConversationEpisode" WHERE "id" = ${episodeId} FOR UPDATE`;
-  let row = await tx.episodeCitationSource.findUnique({ where: { episodeId_sourceKey: { episodeId, sourceKey } } });
-  if (row && row.identityScopeHash !== scopeHash) return reject();
+  const original = await tx.episodeCitationSource.findUnique({ where: { episodeId_sourceKey: { episodeId, sourceKey } } });
+  let row = original?.identityScopeHash === scopeHash ? original : null;
+  let allocationKey = sourceKey;
+  if (!row) {
+    const scopedKey = citationFingerprint(["episode-citation-identity-v1", scopeHash, sourceKey]);
+    row = await tx.episodeCitationSource.findUnique({ where: { episodeId_sourceKey: { episodeId, sourceKey: scopedKey } } });
+    if (original || row) allocationKey = scopedKey;
+  }
+  if (row && (row.identityScopeHash !== scopeHash || citationFingerprint([
+    row.representativeId, row.sourceKind, row.coordinate, row.versionKey, row.contentHash,
+  ]) !== sourceKey)) return reject();
   if (!row) {
     const maximum = await tx.episodeCitationSource.aggregate({ where: { episodeId }, _max: { ordinal: true } });
     row = await tx.episodeCitationSource.create({ data: { episodeId, representativeId: authority.scope.representativeId, identityScopeHash: scopeHash,
-      ordinal: (maximum._max.ordinal ?? 0) + 1, sourceKey, sourceKind: version.sourceKind, coordinate: version.coordinate,
+      ordinal: (maximum._max.ordinal ?? 0) + 1, sourceKey: allocationKey, sourceKind: version.sourceKind, coordinate: version.coordinate,
       versionKey: version.versionKey, contentHash: version.contentHash, metadata: version.metadata } });
   }
   const current = bindings(authority.snapshot);
@@ -148,7 +162,7 @@ export function assertCitationRangeBounds(text: string, ranges: PersistedCitatio
 export async function persistCitationRangesInTransaction(tx: Tx, input: { runId: string; messageId: string; text: string; ranges: PersistedCitationRangeInput[] }) {
   assertCitationRangeBounds(input.text, input.ranges);
   const authority = await citationAuthorityInTransaction(tx, input.runId);
-  const scopeHash = identityHash(authority);
+  const scopeHash = identityHash(authority.scope);
   const message = await tx.message.findFirst({ where: { id: input.messageId, conversationId: authority.scope.conversationId,
     episodeId: authority.scope.episodeId, senderType: "REPRESENTATIVE", redactedAt: null }, select: { text: true, content: true } });
   if (!message || message.text !== input.text) return reject();
@@ -197,4 +211,111 @@ export async function readCitationRangesInTransaction(tx: Tx, messageId: string,
       || row.sources.some(item => item.episodeId !== row.episodeId || !acquisitionSchema.safeParse(item.acquisition).success))) return null;
   } catch { return null; }
   return rows;
+}
+
+type DeliveredCitationOrigin = {
+  scope: CitationHistoryScope;
+  currentScope: CitationHistoryScope;
+  snapshot: Record<string, unknown>;
+  outputMessageId: string;
+  merged: boolean;
+};
+
+/** Resolve the immutable attribution of an already delivered reply. An identity
+ * merge bridges attribution only. Each use still needs current authorization. */
+export async function readDeliveredCitationOriginInTransaction(
+  tx: Tx,
+  originRunId: string,
+  outputMessageId: string,
+): Promise<DeliveredCitationOrigin | null> {
+  const run = await tx.generationRun.findFirst({
+    where: { id: originRunId, status: "COMPLETED", outputMessageId },
+    select: {
+      contextSnapshot: true,
+      outputMessage: {
+        select: {
+          conversationId: true,
+          episodeId: true,
+          senderType: true,
+          deliveryStatus: true,
+          redactedAt: true,
+          retentionExpiresAt: true,
+        },
+      },
+    },
+  });
+  const output = run?.outputMessage;
+  if (!run || !output || output.senderType !== "REPRESENTATIVE" || output.deliveryStatus !== "SENT"
+    || output.redactedAt || (output.retentionExpiresAt && output.retentionExpiresAt <= new Date())) return null;
+  let currentScope: CitationHistoryScope;
+  try {
+    currentScope = await citationHistoryScopeInTransaction(tx, originRunId, true);
+  } catch (error) {
+    if (error instanceof AgentContextAuthorizationError) return null;
+    throw error;
+  }
+  const snapshot = run.contextSnapshot;
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
+  const scope = readStoredCitationScope(snapshot);
+  if (!scope || output.conversationId !== scope.conversationId || output.episodeId !== scope.episodeId) return null;
+  for (const field of [
+    "runId", "representativeId", "ownerId", "representativeVersionId", "conversationId", "contactId",
+    "sourceChannel", "channel", "inputMessageId", "episodeId", "messageEpisodeId", "clarificationInputFromPreviousEpisode",
+  ] as const) {
+    if (scope[field] !== currentScope[field]) return null;
+  }
+  const merged = scope.audienceIdentityId !== currentScope.audienceIdentityId;
+  if (merged) {
+    if (scope.sourceChannel !== "web" || !scope.audienceIdentityId || !currentScope.audienceIdentityId) return null;
+    const merge = await tx.audienceIdentity.findFirst({
+      where: { id: scope.audienceIdentityId, status: "MERGED", mergedIntoId: currentScope.audienceIdentityId },
+      select: { id: true },
+    });
+    if (!merge) return null;
+  }
+  return { scope, currentScope, snapshot, outputMessageId, merged };
+}
+
+export function readHistoricalCitationAcquisition(
+  origin: DeliveredCitationOrigin,
+  source: EpisodeCitationSource,
+  value: unknown,
+) {
+  if (source.episodeId !== origin.scope.episodeId || source.representativeId !== origin.scope.representativeId
+    || source.identityScopeHash !== identityHash(origin.scope)) return null;
+  const acquisition = parseCitationAcquisition(value);
+  const parsed = bindingsSchema.safeParse(origin.snapshot[bindingKey]);
+  const binding = parsed.success ? parsed.data[String(source.ordinal)] : undefined;
+  if (!acquisition || binding?.sourceId !== source.id || binding.identityScopeHash !== source.identityScopeHash
+    || citationFingerprint(binding.acquisition) !== citationFingerprint(acquisition)) return null;
+  return acquisition;
+}
+
+export async function readHistoricalPublicCitationProjectionInTransaction(
+  tx: Tx,
+  origin: DeliveredCitationOrigin,
+  source: EpisodeCitationSource,
+  acquisition: CitationAcquisition,
+) {
+  if (source.sourceKind !== "public_knowledge" || acquisition.kind !== "memory"
+    || source.versionKey !== origin.scope.representativeVersionId) return null;
+  const item = await tx.memoryUseItem.findFirst({
+    where: {
+      id: acquisition.itemId,
+      useRunId: acquisition.useRunId,
+      representativeId: origin.scope.representativeId,
+      sourceKind: "PUBLIC_KNOWLEDGE",
+      contentHash: source.contentHash,
+      injectedAt: { not: null },
+      useRun: { generationRunId: origin.scope.runId, outputMessageId: origin.outputMessageId },
+    },
+    select: { publicKnowledgeProjection: true },
+  });
+  const projection = item?.publicKnowledgeProjection;
+  if (!projection || projection.representativeId !== origin.scope.representativeId
+    || projection.publishedVersionId !== source.versionKey || projection.contentHash !== source.contentHash
+    || citationFingerprint({
+      resourceKey: projection.resourceKey, assetId: projection.knowledgeAssetId, sourceKind: projection.sourceKind,
+    }) !== citationFingerprint(source.coordinate)) return null;
+  return projection;
 }

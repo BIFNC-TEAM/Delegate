@@ -51,7 +51,12 @@ function buildTx() {
     },
     outboxEvent: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
     message: {
-      findFirst: vi.fn().mockResolvedValue(null),
+      findFirst: vi.fn().mockResolvedValue({
+        content: null,
+        text: "Synthetic delivery text",
+        redactedAt: null,
+        conversation: { sourceChannel: "telegram" },
+      }),
       findUnique: vi.fn().mockResolvedValue({
         conversationId: "conversation-1",
       }),
@@ -158,4 +163,19 @@ describe("generation delivery atomic admission", () => {
     );
   });
 
+  it("rejects admission when the visible message has been redacted before storing its delivery proof", async () => {
+    const tx = buildTx();
+    databaseMocks.state.tx = tx;
+    tx.messageDeliveryAttempt.findUnique.mockResolvedValueOnce(currentPreparedAttempt());
+    tx.message.findUnique.mockResolvedValueOnce({ content: { previous: true }, text: "Synthetic visible text", redactedAt: null });
+    tx.message.updateMany.mockResolvedValueOnce({ count: 0 });
+
+    await expect(admitGenerationMessageProviderDelivery({
+      ...buildInput(),
+      deliveryText: "Synthetic visible text",
+    })).rejects.toThrow("Generation delivery text changed before admission");
+    expect(tx.message.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "output-message-1", redactedAt: null, text: "Synthetic visible text" },
+    }));
+  });
 });

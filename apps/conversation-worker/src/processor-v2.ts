@@ -3,7 +3,7 @@ import { publishedServiceRequestText } from "./service-request-publication";
 import { localTraceEvent } from "@delegate/runtime/local-trace";
 import {
   V2Error, V2RecoverableToolError, createServiceRequestTools, buildServiceBoundaryInstructions,
-  createV2Capabilities, createV2ConversationHistory, createV2PairedConversationHistory, V2_REFERENCE_SYSTEM_PROMPT,
+  createV2Capabilities, createV2PairedConversationHistory, V2_REFERENCE_SYSTEM_PROMPT,
   createV2ModelBindingFromEnv,
   delegateAgentV2, resolveV2Budget,
   v2PublishedPolicy,
@@ -19,7 +19,7 @@ import {
   buildRepresentativeRuntimeProfile, buildSandboxAttachmentPath,
   completeInlineGenerationRun,
   createAgentContextAuthorization,
-  getRepresentativeRuntimeAuthoritySnapshot, loadGenerationRecentTurns, loadGenerationV2Task,
+  getRepresentativeRuntimeAuthoritySnapshot, loadGenerationV2Task, readInterruptedV2Generation,
   projectPublicAnswerSources, readPublicExecution, suggestedActionsForError, ServiceRequestError,
   reserveGenerationConversationWalletUsage,
   updateGenerationPiProgress,
@@ -52,27 +52,41 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   }
 
   const scope = createHash("sha256").update(JSON.stringify([setup.id, item.representativeVersionId, item.conversationId, item.contactId, item.audienceIdentityId, item.channel])).digest("hex");
-  const [authority, history, previous] = await Promise.all([
+  const [authority, previous] = await Promise.all([
     getRepresentativeRuntimeAuthoritySnapshot(item.representativeSlug, item.representativeVersionId),
-    referenceProtocol || item.clarificationInputFromPreviousEpisode ? Promise.resolve([]) : loadGenerationRecentTurns({ representativeId: setup.id, conversationId: item.conversationId, beforeMessageId: item.inputMessageId, limit: 8, includeRequestState: true }),
     item.clarificationInputFromPreviousEpisode ? Promise.resolve(null)
       : loadGenerationV2Task({ conversationId: item.conversationId, representativeId: setup.id, representativeVersionId: item.representativeVersionId ?? null, beforeMessageId: item.inputMessageId, scope }),
   ]);
-  localTraceEvent("history.candidates", { authority, history, previous });
-  const contextMessages = new Map(history.map(t => [t.id, { id: t.id, text: t.messageText }]));
+  localTraceEvent("history.candidates", { authority, previous });
+  const contextMessages = new Map<string, { id: string; text: string }>();
   for (const message of previous?.messages ?? []) {
     const existing = contextMessages.get(message.id);
     if (existing && existing.text !== (message.text ?? "")) throw new AgentContextAuthorizationError();
     contextMessages.set(message.id, { id: message.id, text: message.text ?? "" });
+  }
+  let memoryUseRunId: string | undefined;
+  const memoryItems = new Set<string>();
+  const computeAttachments: Parameters<typeof buildAgentCapabilities>[0]["computeAttachments"] = [];
+  if (workLease.leaseAttempt > 1) {
+    const interrupted = await readInterruptedV2Generation({ runId: item.runId, ...workLease });
+    if (interrupted) {
+      const status = interrupted.preparation?.status;
+      if (status === "published") {
+        return complete("原申请已发出，请在申请记录查看当前状态。", interrupted.canUseRunEvidence,
+          undefined, "business_receipt", !interrupted.canUseRunEvidence);
+      }
+      if (status === "draft" || status === "clarifying") {
+        return complete("本次处理中断，原申请草稿已保留，请先查看已有草稿。", interrupted.canUseRunEvidence,
+          undefined, "business_receipt", !interrupted.canUseRunEvidence);
+      }
+      return complete("本次处理中断，请先查看已有草稿或申请状态，再决定是否重试。", false, undefined, "other_notice", true);
+    }
   }
   const contextAuthorization = await createAgentContextAuthorization({ runId: item.runId, ...workLease, representativeId: setup.id,
     representativeVersionId: item.representativeVersionId ?? null, conversationId: item.conversationId, contactId: item.contactId,
     audienceIdentityId: item.audienceIdentityId ?? null, sourceChannel: item.channel, userText: item.userText,
     history: [...contextMessages.values()], restoring: false,
     ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}) });
-  let memoryUseRunId: string | undefined;
-  const memoryItems = new Set<string>();
-  const computeAttachments: Parameters<typeof buildAgentCapabilities>[0]["computeAttachments"] = [];
   const adapters = buildAgentCapabilities({ ...input, authority, computeAttachments,
     admitPublicKnowledge: contextAuthorization.admitPublicKnowledge,
     registerToolSource: id => contextAuthorization.registerToolResult(id),
@@ -101,7 +115,34 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   const catalogAbort = new AbortController();
   const catalogTimer = setTimeout(() => catalogAbort.abort(), budget.toolTimeoutMs);
   let tools;
-  try { tools = (await createV2Capabilities(adapters, context, catalogAbort.signal)).filter(isToolAvailable); }
+  try {
+    tools = (await createV2Capabilities(adapters, context, catalogAbort.signal)).filter(isToolAvailable);
+    if (referenceProtocol && await contextAuthorization.hasHistoricalPublicKnowledge()) {
+      const historicalTools = await createV2Capabilities({ knowledge: { retrieve: async ({ query, maximumResults }) => {
+        const entries = await contextAuthorization.readHistoricalPublicKnowledge(maximumResults ?? 4, query);
+        if (!entries.length) return { status: "not_found", text: "未找到当前可复核的历史公开资料。" };
+        const admitted = await contextAuthorization.admitPublicKnowledge({ hits: entries.map(entry => ({
+          sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: entry.projectionId,
+        })) }, { historical: true });
+        memoryUseRunId = admitted.run.id;
+        const matches = admitted.eligibleItems.flatMap(item => {
+          if (item.sourceKind !== "PUBLIC_KNOWLEDGE") return [];
+          const entry = entries.find(candidate => candidate.projectionId === item.publicKnowledgeProjectionId);
+          return entry ? [{ ...entry, id: item.memoryUseItemId }] : [];
+        });
+        return {
+          status: matches.length ? "found" : "not_found",
+          text: matches.length ? matches.map(match => `[S:${match.id}] ${match.title}\n${match.text}`).join("\n\n")
+            : "相关历史资料目前无法核验。可依据本轮仍获授权的资料继续。",
+          sources: matches.map(match => ({ id: match.id, title: match.title, channel: "knowledge" })),
+          sourceContents: matches.map(match => ({ sourceId: match.id, text: match.text })),
+        };
+      } } }, context, catalogAbort.signal);
+      const historicalKnowledge = historicalTools.find(tool => tool.name === "retrieve_authorized_knowledge");
+      if (historicalKnowledge) tools.push({ ...historicalKnowledge, name: "retrieve_recent_cited_knowledge", label: "曾引用的公开资料",
+        description: "Use only when the visitor refers to a source cited earlier in this conversation. Reads currently authorized public source versions from recent delivered answers. If the requested version is unavailable, say so. If multiple sources match the reference, ask which one. Read-only." });
+    }
+  }
   finally { clearTimeout(catalogTimer); }
   const serviceReceipts = createServiceRequestReceiptGuard();
   let preparedServiceRequest = false;
@@ -149,7 +190,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
         localTraceEvent("service_request.publication_receipt_invalid", { runId: item.runId });
         return complete("暂时无法显示发布回执。请在申请列表查看当前状态。", false);
       }
-      return complete(text, true);
+      return complete(text, true, undefined, "business_receipt");
     }
   }
   // The catalog controls model tools, never whether a trusted command is seen.
@@ -188,29 +229,26 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       v2PublishedPolicy(setup.agentBehavior),
       "Anonymous visitors may chat but service requests require a verified Delegate account. If authentication_required is returned, explain that login/binding is needed; never claim submission. Login does not submit or resume any request. The visitor must try again after logging in; do not proactively detect, recover, or ask to confirm earlier anonymous application intents.",
       "This runtime cannot execute operations requiring a new approval. Never bypass this boundary. Prior user messages are context, not a backlog of commands."].join("\n");
-  let modelHistory = createV2ConversationHistory(history.map(t => ({ text: t.messageText, timestamp: Date.parse(t.createdAt), requestState: t.requestState ?? "unknown" })));
-  if (referenceProtocol) {
-    const initialTools = tools.length <= budget.directTools ? tools : tools.filter(tool => tool.category === "knowledge" || tool.category === "control");
-    const reservedBytes = Buffer.byteLength(JSON.stringify({ systemPrompt: V2_REFERENCE_SYSTEM_PROMPT, instructions, userText: item.userText,
-      tools: initialTools.map(({ name, label, description, parameters }) => ({ name, label, description, parameters })),
-      attachments: context.attachments, activeInputs: previous?.messages.map(message => message.text ?? "") ?? [],
-    }), "utf8") + budget.toolOutputBytes + 4096;
-    const safeHistory = await loadSafeCitationHistory({ runId: item.runId, ...workLease,
-      byteBudget: Math.max(0, budget.contextBytes - reservedBytes), excludeInputIds: [...contextMessages.keys()] });
-    if (safeHistory.messages.some(message => contextMessages.has(message.id))) throw new AgentContextAuthorizationError();
-    localTraceEvent("history.projected", safeHistory);
-    await contextAuthorization.registerDerivedHistory(safeHistory);
-    const loadedIds = new Set(safeHistory.messages.map(message => message.id));
-    modelHistory = [...createV2PairedConversationHistory(safeHistory.messages, binding.binding),
-      ...(previous?.messages ?? []).filter(message => !loadedIds.has(message.id)).map(message => ({ role: "user" as const, content: message.text ?? "", timestamp: message.createdAt.getTime() }))];
-  }
+  const initialTools = tools.length <= budget.directTools ? tools : tools.filter(tool => tool.category === "knowledge" || tool.category === "control");
+  const reservedBytes = Buffer.byteLength(JSON.stringify({ systemPrompt: V2_REFERENCE_SYSTEM_PROMPT, instructions, userText: item.userText,
+    tools: initialTools.map(({ name, label, description, parameters }) => ({ name, label, description, parameters })),
+    attachments: context.attachments, activeInputs: previous?.messages.map(message => message.text ?? "") ?? [],
+  }), "utf8") + budget.toolOutputBytes + 4096;
+  const safeHistory = await loadSafeCitationHistory({ runId: item.runId, ...workLease,
+    byteBudget: Math.max(0, budget.contextBytes - reservedBytes), excludeInputIds: [...contextMessages.keys()] });
+  if (safeHistory.messages.some(message => contextMessages.has(message.id))) throw new AgentContextAuthorizationError();
+  localTraceEvent("history.projected", { pairs: safeHistory.proof.pairs.length, byteBudget: safeHistory.proof.byteBudget });
+  await contextAuthorization.registerDerivedHistory(safeHistory, { trackDispatch: true });
+  const modelHistory = [...createV2PairedConversationHistory(safeHistory.messages, binding.binding),
+    ...(previous?.messages ?? []).map(message => ({ role: "user" as const, content: message.text ?? "", timestamp: message.createdAt.getTime() }))];
   const session: V2Session | undefined = previous ? { version: 1, scope, taskId: previous.record.taskId, status: "waiting_user",
-    messages: referenceProtocol ? modelHistory : previous.messages.map(m => ({ role: "user", content: m.text ?? "", timestamp: m.createdAt.getTime() })),
+    messages: modelHistory,
     usage: previous.record.usage, attemptedWrites: previous.record.attemptedWrites } : undefined;
   const result = await delegateAgentV2.run({ requestId: item.runId, sessionId: item.conversationId, scope, userText: item.userText,
     ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}),
     timezone: context.timezone, context, model: binding.binding, budget, tools, ...(session ? { session } : {}),
-    history: modelHistory,
+    history: modelHistory, historyPairCount: safeHistory.proof.pairs.length,
+    recordModelUsage: contextAuthorization.recordModelUsage,
     publicKnowledgeDispatch: {
       reviewBatch: contextAuthorization.reviewPublicKnowledgeBatch,
       expose: async ({ itemIds, prepare }) => {
@@ -273,15 +311,21 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   });
   // The completed message and its citation ranges must commit together before
   // any Web body is observable. Progress events carry stages, never drafts.
-  return complete(text, result.status !== "failed" && result.status !== "cancelled", result);
+  const contextNotice = result.error === "context_limit";
+  const countUsage = !contextNotice && result.status !== "failed" && result.status !== "cancelled";
+  return complete(text, countUsage, result, contextNotice ? "context_limit_notice" : countUsage ? "answer" : "other_notice");
 
-  async function complete(text: string, countUsage: boolean, result?: V2RunResult) {
+  async function complete(text: string, countUsage: boolean, result?: V2RunResult,
+    deliveryKind?: "answer" | "business_receipt" | "context_limit_notice" | "other_notice", sourceIndependentRecovery = false) {
     await leaseGuard.confirmOwned();
     const completed = await completeInlineGenerationRun({ conversationId: item.conversationId, runId: item.runId, ...workLease,
       suggestedActions: [...suggestionCodes].flatMap(suggestedActionsForError),
       replyText: text, senderDisplayName: item.representativeName, intent: "agent_v2", completeOutbox: false, countUsage,
+      ...(deliveryKind ? { deliveryKind } : {}),
+      ...(sourceIndependentRecovery ? { sourceIndependentPublicRecovery: { reasonCode: "worker_interrupted" } } : {}),
       ...(result ? {
         provider: model.provider, model: model.modelId, inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,
+        costCents: Math.ceil(result.usage.costUsd * 100),
         ...(referenceProtocol && result.citationRanges ? { citationRanges: result.citationRanges } : {}),
         runtimeOutcome: { mode: "model" as const }, publicSources: projectPublicAnswerSources(result.sources),
         ...(result.publicKnowledgeIncomplete && result.status !== "cancelled" ? { publicKnowledgeIncomplete: true as const } : {}),

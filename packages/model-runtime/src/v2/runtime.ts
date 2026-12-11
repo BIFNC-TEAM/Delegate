@@ -3,8 +3,6 @@ import { setMaxListeners } from "node:events";
 import { Agent, type AgentMessage, type AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "@earendil-works/pi-ai";
 import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
-
-const MIN_OUTPUT_TOKENS = 1024;
 import { AgentContextTemporaryError, AgentContextUnavailableError, agentContextUnavailableMessage, auditReference, isAgentContextAuthorizationError, summarizeAuditArguments } from "@delegate/runtime";
 import { PiTelemetry } from "../pi/telemetry";
 import type { PiArtifact, PiCapabilityResult, PiSource } from "../pi/types";
@@ -12,7 +10,11 @@ import { PI_THINKING_ANSWER_RESERVE_TOKENS, v2BudgetSchema } from "./config";
 import { bounded, byteLength, fingerprint, safeError, Semaphore, truncateUtf8 } from "./guards";
 import { V2_REFERENCE_SYSTEM_PROMPT, V2_SYSTEM_PROMPT } from "./prompt";
 import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type CitationDiagnostics, type CitationParseResult } from "./citations";
-import { emptyV2Usage, V2Error, V2RecoverableToolError, type V2RunInput, type V2RunResult, type V2Session, type V2Tool, type V2TraceCall } from "./types";
+import { emptyV2Usage, V2ContextLimitError, V2Error, V2RecoverableToolError, type V2RunInput, type V2RunResult, type V2Session, type V2Tool, type V2TraceCall } from "./types";
+
+const MIN_OUTPUT_TOKENS = 256;
+const MIN_SHORT_OUTPUT_TOKENS = 64;
+const MAX_SHORT_OUTPUT_TOKENS = 255;
 
 export class DelegateAgentV2 {
   private readonly active = new Map<string, AbortController>();
@@ -35,6 +37,14 @@ export class DelegateAgentV2 {
       return !Number.isFinite(value) || value < 0;
     }) || input.session.messages.length > 64 || input.session.attemptedWrites.length > 100
       || input.session.attemptedWrites.some(value => !/^[a-f0-9]{64}$/.test(value)))) throw new Error("v2_invalid_session");
+    const history = input.session?.messages ?? input.history ?? [];
+    const leadingPairCount = input.historyPairCount ?? 0;
+    if (!Number.isSafeInteger(leadingPairCount) || leadingPairCount < 0 || leadingPairCount > 8
+      || leadingPairCount * 2 > history.length
+      || history.slice(0, leadingPairCount * 2).some((message, i) => message.role !== (i % 2 === 0 ? "user" : "assistant"))) {
+      throw new Error("v2_invalid_paired_history");
+    }
+    let historyPairCount = leadingPairCount;
     const budget = v2BudgetSchema.parse(input.budget ?? {});
     localTraceEvent("runtime.started", { requestId: input.requestId, userText: input.userText, history: input.history, session: input.session, budget });
     new Intl.DateTimeFormat("en", { timeZone: input.timezone }).format(); // Fail closed on invalid timezones.
@@ -59,6 +69,7 @@ export class DelegateAgentV2 {
     const sourceBindings: Record<string, string> = {};
     const sourceReceipts = new Map<string, NonNullable<V2RunResult["citedSourceReceipts"]>[string]>();
     const pendingPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
+    let dispatchedPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
     let revisedKnowledgeResults = new Map<string, { text: string; isError: boolean }>();
     let publicKnowledgeIncomplete = false;
     const artifacts = new Map<string, PiArtifact>();
@@ -94,7 +105,11 @@ export class DelegateAgentV2 {
     let stopped: string | undefined;
     let modelSpan: string | undefined;
     let modelInputCeiling = 0;
+    let modelOutputCeiling = 0;
+    let lastModelPrefix: { systemPrompt: string; toolsHash: string } | undefined;
     let finalMode = false;
+    let shortAnswerMode = false;
+    let contextLimitReason: V2RunResult["contextLimitReason"];
     let emptyTruncationFinalization = false;
     let hostFeedbackUsed = false;
     const referenceProtocol = !!input.citationSourceNumber;
@@ -108,6 +123,12 @@ export class DelegateAgentV2 {
     let firstTextMs: number | undefined;
     let answer = "";
     let finishReason: string | undefined;
+    let recordingUsage = Promise.resolve();
+    let usageRecordingFailed = false;
+    const checkRecordedUsage = async () => {
+      await bounded(() => recordingUsage, signal);
+      if (usageRecordingFailed) throw new AgentContextUnavailableError();
+    };
     let session: V2Session | undefined;
     let status: V2RunResult["status"] = "failed";
     let settled = false;
@@ -115,14 +136,14 @@ export class DelegateAgentV2 {
     const budgetSummary = () => ({ activeMs: Math.round(remainingMs()), modelTurns: budget.modelTurns - totals().modelTurns,
       toolCalls: budget.toolCalls - totals().toolCalls, attempts: budget.attempts - totals().attempts,
       tokens: budget.totalTokens - totals().tokens, finalAnswerOnly: finalMode || citationRecoveryUsed });
-    const hostPrompt = (traceUpdates?: ReadonlyMap<V2TraceCall, { sourceIds: string[] }>) => `${referenceProtocol ? V2_REFERENCE_SYSTEM_PROMPT : V2_SYSTEM_PROMPT}\n\nTrusted host context:\n${JSON.stringify({ currentTime: now, timezone: input.timezone,
+    const hostPrompt = (traceUpdates?: ReadonlyMap<V2TraceCall, { sourceIds: string[] }>, short = false) => `${referenceProtocol ? V2_REFERENCE_SYSTEM_PROMPT : V2_SYSTEM_PROMPT}\n\nTrusted host context:\n${JSON.stringify({ currentTime: now, timezone: input.timezone,
       timezonePurpose: "date_interpretation_only_not_user_location",
       authorizedUserLocation: input.authorizedUserLocation ?? null,
       activeTask: input.session ? { status: "waiting_user" } : null,
       completedToolResultsThisRequest: calls.filter(call => call.attempts > 0).map(call => ({
         tool: call.toolName, status: call.status, sourceCount: (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length,
       })),
-      attachments: input.context.attachments, remainingBudget: budgetSummary() })}\n${input.instructions ?? ""}`;
+      attachments: input.context.attachments, remainingBudget: { ...budgetSummary(), finalAnswerOnly: short || finalMode || citationRecoveryUsed } })}\n${input.instructions ?? ""}`;
     const authorizeBoundary = async <T>(boundary: Parameters<V2RunInput["authorize"]>[0], check: () => Promise<T>, tool?: V2Tool): Promise<T> => {
       try {
         localTraceEvent("authorization.started", { boundary, tool: tool?.name });
@@ -142,28 +163,60 @@ export class DelegateAgentV2 {
     const authorize = (boundary: Parameters<V2RunInput["authorize"]>[0], tool?: V2Tool, args?: unknown) =>
       authorizeBoundary(boundary, () => bounded(() => input.authorize(boundary, tool, args), signal), tool);
 
-    function preparePublicKnowledge(reviewed: Map<string, Set<string>>, eligibleIds: string[]) {
+    function preparePublicKnowledge(
+      reviewed: Map<string, Set<string>>,
+      eligibleIds: string[],
+      orderedCalls: readonly string[],
+      maxBodyBytes?: number,
+      maxSources = Number.POSITIVE_INFINITY,
+    ) {
       const exposed = new Set(eligibleIds);
       const revisions = new Map(revisedKnowledgeResults);
+      const batches = new Map(dispatchedPublicKnowledge);
       const sourcesToPublish: Array<{ retained: PiSource[]; bindings: Map<string, string> }> = [];
       const traceUpdates = new Map<V2TraceCall, { sourceIds: string[]; outputBytes: number }>();
-      for (const [callId, eligible] of reviewed) {
-        const { envelope, sourceSections, bindings } = pendingPublicKnowledge.get(callId)!;
+      const selectedItemIds = new Set<string>();
+      const seenBindings = new Set<string>();
+      let sourceCount = 0;
+      for (const callId of orderedCalls) {
+        const eligible = reviewed.get(callId);
+        const candidate = eligible ? pendingPublicKnowledge.get(callId)
+          : maxBodyBytes === undefined ? undefined : dispatchedPublicKnowledge.get(callId);
+        if (!candidate) continue;
+        const { envelope, sourceSections, bindings } = candidate;
         const retained = envelope.sources.filter(source => {
           const itemId = bindings.get(source.id)!;
-          return eligible.has(itemId) && exposed.has(itemId);
+          return (!eligible || eligible.has(itemId) && exposed.has(itemId)) && maxBodyBytes !== 0;
         });
-        sourcesToPublish.push({ retained, bindings });
-        if (retained.length === envelope.sources.length) continue;
         if (retained.some(source => !sourceSections.has(source.id))) throw new V2Error("invalid_result");
-        const text = retained.length ? retained.map(source => sourceSections.get(source.id)).join("\n\n")
+        const sections = retained.flatMap(source => {
+          const section = sourceSections.get(source.id)!;
+          const excerpt = maxBodyBytes === undefined ? section.body : truncateUtf8(section.body, maxBodyBytes);
+          const itemId = bindings.get(source.id)!;
+          if (!excerpt.trim() || sourceCount >= maxSources || maxBodyBytes !== undefined && seenBindings.has(itemId)) return [];
+          sourceCount++;
+          seenBindings.add(itemId);
+          if (eligible) selectedItemIds.add(itemId);
+          return [{ source, heading: section.heading, body: excerpt, shortened: excerpt !== section.body }];
+        });
+        const visible = sections.map(section => section.source);
+        if (eligible) sourcesToPublish.push({ retained: visible, bindings });
+        const shortened = sections.some(section => section.shortened);
+        if (visible.length === envelope.sources.length && !shortened) {
+          batches.set(callId, candidate);
+          continue;
+        }
+        const text = visible.length ? sections.map(section => section.heading + section.body).join("\n\n")
           : "本批没有仍可使用的公开资料。";
-        const revised = { ...envelope, sources: retained, text, status: retained.length ? envelope.status : "not_found" };
+        const revised = { ...envelope, sources: visible, text, truncated: envelope.truncated || shortened || maxBodyBytes !== undefined,
+          status: visible.length ? envelope.status : "not_found" };
+        batches.set(callId, { envelope: revised, bindings,
+          sourceSections: new Map(sections.map(section => [section.source.id, { heading: section.heading, body: section.body }])) });
         revisions.set(callId, { text: JSON.stringify(revised), isError: false });
         const trace = callRecords.get(callId)?.trace;
-        if (trace) traceUpdates.set(trace, { sourceIds: retained.map(source => auditReference(source.id)), outputBytes: byteLength(revised) });
+        if (trace) traceUpdates.set(trace, { sourceIds: visible.map(source => auditReference(source.id)), outputBytes: byteLength(revised) });
       }
-      return { revisions, sourcesToPublish, traceUpdates };
+      return { revisions, sourcesToPublish, traceUpdates, batches, selectedItemIds: [...selectedItemIds] };
     }
     const wrap = (tool: V2Tool): AgentTool<any> => ({
       name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters,
@@ -306,7 +359,6 @@ export class DelegateAgentV2 {
       }); exposed.add("discover_tools");
     }
     const selectedTools = () => [...exposed].map(name => wrap(registry.get(name)!));
-    const history = input.session?.messages ?? input.history ?? [];
     let agent: Agent | undefined;
     const abort = () => agent?.abort();
     try {
@@ -321,50 +373,111 @@ export class DelegateAgentV2 {
         streamFn: async (model, context, options) => {
           localTraceEvent("model.preflight", { nextTurn: totals().modelTurns + 1, usage: totals(), remaining: budgetSummary(), citationRecoveryUsed });
           try {
+            await checkRecordedUsage();
             finalMode = emptyTruncationFinalization || totals().modelTurns >= budget.modelTurns - 1 || totals().toolCalls >= budget.toolCalls
               || totals().attempts >= budget.attempts - 1 || remainingMs() <= budget.finalReserveMs;
-            let projected = { ...context, systemPrompt: hostPrompt(), tools: finalMode || citationRecoveryUsed ? [] : context.tools ?? [] };
-            const reviseModelRequest = (revisions: typeof revisedKnowledgeResults, traceUpdates?: Parameters<typeof hostPrompt>[0]) => ({
-              ...projected,
-              systemPrompt: hostPrompt(traceUpdates),
-              messages: projected.messages.map(message => {
-                if (message.role !== "toolResult") return message;
-                const revised = revisions.get(message.toolCallId);
-                return revised === undefined ? message : { ...message, isError: revised.isError, content: [{ type: "text" as const, text: revised.text }] };
-              }),
-            });
-            const calculateModelBudget = (request: typeof projected) => {
-              if (totals().modelTurns >= budget.modelTurns || totals().attempts >= budget.attempts) throw new V2Error("budget_exhausted");
-              const inputCeiling = byteLength(request) + 128; // Conservative UTF-8 ceiling, including protocol allowance.
-              if (inputCeiling > budget.contextBytes) throw new V2Error("context_limit");
+            const baseRequest = { ...context, systemPrompt: hostPrompt(), tools: finalMode || citationRecoveryUsed ? [] : context.tools ?? [] };
+            type ModelRequest = typeof baseRequest;
+            const calculateModelBudget = (request: ModelRequest, short: boolean) => {
+              if (totals().modelTurns >= budget.modelTurns || totals().attempts >= budget.attempts || remainingMs() <= 0) {
+                throw new V2Error("budget_exhausted");
+              }
+              const inputCeiling = byteLength(request) + 128;
+              if (inputCeiling > budget.contextBytes) throw new V2ContextLimitError("input_too_long");
+              const minimum = short ? MIN_SHORT_OUTPUT_TOKENS : MIN_OUTPUT_TOKENS;
               const tokensLeft = budget.totalTokens - totals().tokens - inputCeiling;
-              const requestedMaxTokens = Math.min(budget.outputTokens, tokensLeft - (finalMode ? 0 : budget.finalReserveTokens));
-              if (requestedMaxTokens < MIN_OUTPUT_TOKENS) throw new V2Error("budget_exhausted");
-              const maxTokens = clampMaxTokensToContext(model, request, requestedMaxTokens);
-              if (maxTokens < MIN_OUTPUT_TOKENS) throw new V2Error("context_limit");
+              let requestedMaxTokens = Math.min(model.maxTokens, budget.outputTokens, tokensLeft - (short || finalMode ? 0 : budget.finalReserveTokens));
+              if (short) requestedMaxTokens = Math.min(requestedMaxTokens, MAX_SHORT_OUTPUT_TOKENS);
               if (budget.costUsd !== undefined) {
                 const price = model.cost;
                 if (!(price.input > 0 && price.output > 0)) throw new Error("v2_cost_pricing_unavailable");
-                if (totals().costUsd + (inputCeiling * price.input + maxTokens * price.output) / 1e6 > budget.costUsd) throw new V2Error("budget_exhausted");
+                const costRoom = ((budget.costUsd - totals().costUsd) * 1e6 - inputCeiling * price.input) / price.output;
+                requestedMaxTokens = Math.min(requestedMaxTokens, Math.floor(costRoom));
               }
+              if (requestedMaxTokens < minimum) throw new V2Error("budget_exhausted");
+              const maxTokens = clampMaxTokensToContext(model, request, requestedMaxTokens);
+              if (maxTokens < minimum) throw new V2ContextLimitError("output_space");
               return { requestedMaxTokens, maxTokens, inputCeiling };
             };
             const isBudgetDenial = (error: unknown): error is V2Error =>
               error instanceof V2Error && (error.code === "context_limit" || error.code === "budget_exhausted");
-            let modelBudget: ReturnType<typeof calculateModelBudget>;
-            try {
-              modelBudget = calculateModelBudget(projected);
-            } catch (error) {
-              if (isBudgetDenial(error)) {
-                // Check previously dispatched evidence without promoting
-                // candidates from a request that will never be sent.
-                await authorize("model");
+
+            const prepare = (reviewed: Map<string, Set<string>>, eligibleIds: string[]) => {
+              const orderedCalls = baseRequest.messages.flatMap(message => message.role === "assistant"
+                ? message.content.flatMap(item => item.type === "toolCall" ? [item.id] : []) : []);
+              const baseToolsHash = fingerprint(baseRequest.tools);
+              const noToolsHash = fingerprint([]);
+              const project = (prepared: ReturnType<typeof preparePublicKnowledge>, pairCount: number, short: boolean) => {
+                const dropped = leadingPairCount - pairCount;
+                const systemPrompt = hostPrompt(prepared.traceUpdates, short);
+                const toolsHash = short ? noToolsHash : baseToolsHash;
+                const prefixChanged = lastModelPrefix && (lastModelPrefix.systemPrompt !== systemPrompt || lastModelPrefix.toolsHash !== toolsHash);
+                const messages = baseRequest.messages.slice(dropped * 2).map(message => {
+                  if (message.role === "toolResult") {
+                    const revised = prepared.revisions.get(message.toolCallId);
+                    if (revised) return { ...message, isError: revised.isError, content: [{ type: "text" as const, text: revised.text }] };
+                  }
+                  // Usage measures the prefix actually sent on the previous turn.
+                  // Clear it only in the outgoing projection when the prefix changed.
+                  if (message.role === "assistant" && (dropped || prepared.revisions.size || prefixChanged)) {
+                    return { ...message, usage: { ...message.usage, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } };
+                  }
+                  return message;
+                });
+                const request = { ...baseRequest, messages, systemPrompt, tools: short ? [] : baseRequest.tools };
+                return { accepted: true as const, prepared, request, budget: calculateModelBudget(request, short),
+                  selectedItemIds: prepared.selectedItemIds, historyPairCount: pairCount, short, toolsHash };
+              };
+
+              let denial: V2Error | undefined;
+              const full = preparePublicKnowledge(reviewed, eligibleIds, orderedCalls);
+              let pairCount = historyPairCount;
+              for (; pairCount >= 0; pairCount--) {
+                try {
+                  return project(full, pairCount, false);
+                } catch (error) {
+                  if (!isBudgetDenial(error)) throw error;
+                  denial = error;
+                }
               }
-              throw error;
-            }
-            if (knowledgeDispatch && pendingPublicKnowledge.size) {
-              const dispatch = await authorizeBoundary("model", async () => {
-                const reviewed = new Map<string, Set<string>>();
+              const compacted = [];
+              if ([...full.batches.values()].some(batch => batch.envelope.sources.length > 0)) {
+                const excerptLimits: Array<{ bytes: number; maxSources?: number }> = [2048, 1024, 512, 256, 128, 64]
+                  .map(bytes => ({ bytes }));
+                excerptLimits.push({ bytes: 64, maxSources: 4 }, { bytes: 64, maxSources: 2 }, { bytes: 64, maxSources: 1 }, { bytes: 0, maxSources: 0 });
+                for (const { bytes, maxSources } of excerptLimits) {
+                  const excerpts = preparePublicKnowledge(reviewed, eligibleIds, orderedCalls, bytes, maxSources);
+                  compacted.push(excerpts);
+                  try {
+                    return project(excerpts, 0, false);
+                  } catch (error) {
+                    if (!isBudgetDenial(error)) throw error;
+                    denial = error;
+                  }
+                }
+              }
+              for (let pairCount = historyPairCount; pairCount >= 0; pairCount--) {
+                try {
+                  return project(full, pairCount, true);
+                } catch (error) {
+                  if (!isBudgetDenial(error)) throw error;
+                  denial = error;
+                }
+              }
+              for (const prepared of compacted) {
+                try {
+                  return project(prepared, 0, true);
+                } catch (error) {
+                  if (!isBudgetDenial(error)) throw error;
+                  denial = error;
+                }
+              }
+              return { accepted: false as const, error: denial! };
+            };
+
+            const dispatch = await authorizeBoundary("model", async () => {
+              const reviewed = new Map<string, Set<string>>();
+              if (knowledgeDispatch) {
                 for (const [callId, { envelope, bindings }] of pendingPublicKnowledge) {
                   const itemIds = [...new Set(envelope.sources.map(source => bindings.get(source.id)!))];
                   try {
@@ -374,42 +487,32 @@ export class DelegateAgentV2 {
                     revisedKnowledgeResults.set(callId, { text: markKnowledgeBatchUnavailable(callId, error.code), isError: true });
                   }
                 }
-                await bounded(() => input.authorize("model"), signal);
-                const itemIds = [...new Set([...reviewed.values()].flatMap(ids => [...ids]))];
-                // The host may retry its final transaction. Prepare only local data until it commits.
-                const prepare = (eligibleIds: string[]) => {
-                  if (signal.aborted) return { accepted: false, error: signal.reason as unknown } as const;
-                  const prepared = preparePublicKnowledge(reviewed, eligibleIds);
-                  const request = prepared.revisions.size ? reviseModelRequest(prepared.revisions, prepared.traceUpdates) : projected;
-                  try {
-                    return { accepted: true, prepared, request, budget: calculateModelBudget(request) } as const;
-                  } catch (error) {
-                    if (!isBudgetDenial(error)) throw error;
-                    return { accepted: false, error } as const;
-                  }
-                };
-                return itemIds.length
-                  ? bounded(() => knowledgeDispatch.expose({ itemIds, prepare }), signal)
-                  : prepare([]);
-              });
-              if (!dispatch.accepted) throw dispatch.error;
-              projected = dispatch.request;
-              modelBudget = dispatch.budget;
-              revisedKnowledgeResults = dispatch.prepared.revisions;
-              for (const { retained, bindings } of dispatch.prepared.sourcesToPublish) recordModelSources(retained, bindings);
-              for (const [trace, update] of dispatch.prepared.traceUpdates) Object.assign(trace, update);
-              pendingPublicKnowledge.clear();
-            } else {
-              await authorize("model");
-              if (revisedKnowledgeResults.size) {
-                projected = reviseModelRequest(revisedKnowledgeResults);
-                modelBudget = calculateModelBudget(projected);
               }
-            }
-            const { requestedMaxTokens, maxTokens, inputCeiling } = modelBudget;
+              await bounded(() => input.authorize("model"), signal);
+              const itemIds = [...new Set([...reviewed.values()].flatMap(ids => [...ids]))];
+              // The host may retry its final transaction. Prepare only local data until it commits.
+              const prepareEligible = (eligibleIds: string[]) => signal.aborted
+                ? { accepted: false as const, error: signal.reason as unknown }
+                : prepare(reviewed, eligibleIds);
+              return knowledgeDispatch && (itemIds.length || input.historyPairCount !== undefined)
+                ? bounded(() => knowledgeDispatch.expose({ itemIds, prepare: prepareEligible }), signal)
+                : prepareEligible([]);
+            });
+            if (!dispatch.accepted) throw dispatch.error;
+            const projected = dispatch.request;
+            historyPairCount = dispatch.historyPairCount;
+            shortAnswerMode = dispatch.short;
+            finalMode ||= shortAnswerMode;
+            revisedKnowledgeResults = dispatch.prepared.revisions;
+            dispatchedPublicKnowledge = dispatch.prepared.batches;
+            for (const { retained, bindings } of dispatch.prepared.sourcesToPublish) recordModelSources(retained, bindings);
+            for (const [trace, update] of dispatch.prepared.traceUpdates) Object.assign(trace, update);
+            pendingPublicKnowledge.clear();
+            const { requestedMaxTokens, maxTokens, inputCeiling } = dispatch.budget;
             modelInputCeiling = inputCeiling;
-            localTraceEvent("model.context_admission", { requestedMaxTokens, maxTokens, minimumOutputTokens: MIN_OUTPUT_TOKENS,
-              contextWindow: model.contextWindow, finalAnswerOnly: finalMode || citationRecoveryUsed });
+            modelOutputCeiling = maxTokens;
+            localTraceEvent("model.context_admission", { requestedMaxTokens, maxTokens, minimumOutputTokens: shortAnswerMode ? MIN_SHORT_OUTPUT_TOKENS : MIN_OUTPUT_TOKENS,
+              contextWindow: model.contextWindow, historyPairCount, finalAnswerOnly: finalMode || citationRecoveryUsed });
             if (citationRecoveryUsed) citationDiagnostics.recoveryCount = 1;
             usage.modelTurns++;
             usage.attempts++;
@@ -418,16 +521,24 @@ export class DelegateAgentV2 {
             const { reasoning, ...streamOptions } = options ?? {};
             const canThink = !finalMode && !citationRecoveryUsed && maxTokens > PI_THINKING_ANSWER_RESERVE_TOKENS;
             localTraceEvent("model.input", { turn: totals().modelTurns, provider: input.model.provider, model: input.model.modelId, context: projected, options: { maxTokens, maxRetries: 0, temperature: budget.temperature, thinkingEnabled: canThink && !!reasoning }, usage: totals(), remaining: budgetSummary() });
-            return await baseStream(model, projected, { ...streamOptions,
+            lastModelPrefix = { systemPrompt: projected.systemPrompt, toolsHash: dispatch.toolsHash };
+            return await baseStream({ ...model, maxTokens: Math.min(model.maxTokens, maxTokens) }, projected, { ...streamOptions,
               ...(canThink && reasoning ? { reasoning } : {}), signal, maxTokens, maxRetries: 0, temperature: budget.temperature });
-          } catch (error) { localTraceEvent("model.failed", { error }); stopped = safeError(error); throw error; }
+          } catch (error) {
+            if (error instanceof V2ContextLimitError) contextLimitReason = error.reason;
+            localTraceEvent("model.failed", { error });
+            stopped = error instanceof AgentContextUnavailableError ? "context_unavailable" : safeError(error);
+            throw error;
+          }
         },
         beforeToolCall: async ({ toolCall, args, assistantMessage }) => {
           localTraceEvent("tool.proposed", { toolCall, args, finalMode, citationRecoveryUsed, remaining: budgetSummary() });
+          if (shortAnswerMode) return { block: true, reason: "Short answer mode does not allow tools." };
           if (citationRecoveryUsed) { recoveryToolAttempted = true; return { block: true, reason: "Citation recovery is answer-only. No tools are permitted." }; }
           if (assistantMessage.content.some(c => c.type === "toolCall" && c.name === "request_clarification") && assistantMessage.content.filter(c => c.type === "toolCall").length > 1) return { block: true, reason: "Call request_clarification alone, without business tools." };
           if (stopped || clarification || finalMode || totals().toolCalls > budget.toolCalls || remainingMs() <= budget.finalReserveMs) return { block: true, reason: "Execution budget exhausted. Provide a partial answer using available evidence." };
           if (!exposed.has(toolCall.name)) return { block: true, reason: "Discover this tool before calling it." };
+          await checkRecordedUsage();
           await authorize("tool", registry.get(toolCall.name), args);
           return undefined;
         },
@@ -449,6 +560,16 @@ export class DelegateAgentV2 {
           return clarification ? { terminate: true } : undefined;
         },
         shouldStopAfterTurn: ({ message }) => {
+          if (shortAnswerMode) {
+            const draft = message.content.filter(item => item.type === "text").map(item => item.text).join("");
+            if (message.stopReason === "length" || message.content.some(item => item.type === "toolCall")) {
+              stopped = "context_limit";
+              contextLimitReason = "output_space";
+            } else if (input.finalFeedback?.(draft)) {
+              stopped = "invalid_result";
+            }
+            return true;
+          }
           if (!hostFeedbackUsed && !citationRecoveryUsed && !clarification && !stopped && !signal.aborted
             && !message.content.some(c => c.type === "toolCall") && totals().modelTurns < budget.modelTurns
             && totals().attempts < budget.attempts - 1 && remainingMs() > budget.finalReserveMs
@@ -538,8 +659,13 @@ export class DelegateAgentV2 {
           if (modelSpan) {
             usage.inputTokens += message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
             usage.outputTokens += message.usage.output;
-            usage.tokens += message.usage.totalTokens > 0 ? message.usage.totalTokens : modelInputCeiling + budget.outputTokens;
+            usage.tokens += message.usage.totalTokens > 0 ? message.usage.totalTokens : modelInputCeiling + modelOutputCeiling;
             usage.costUsd += message.usage.cost.total;
+            if (input.recordModelUsage) {
+              const { inputTokens, outputTokens, costUsd } = usage;
+              recordingUsage = recordingUsage.then(() => input.recordModelUsage!({ inputTokens, outputTokens, costUsd }))
+                .catch(() => { usageRecordingFailed = true; });
+            }
             if (modelSpan) telemetry.end(modelSpan, { status: message.stopReason === "error" ? "error" : "ok", inputTokens: message.usage.input + message.usage.cacheRead + message.usage.cacheWrite, outputTokens: message.usage.output, totalTokens: message.usage.totalTokens });
             modelSpan = undefined;
           }
@@ -549,6 +675,7 @@ export class DelegateAgentV2 {
       });
       signal.addEventListener("abort", abort, { once: true });
       await bounded(() => agent!.prompt(input.userText), signal);
+      await checkRecordedUsage();
       if (signal.aborted) throw signal.reason;
       if (stopped) throw stopped === "operation_failed" ? new Error(stopped) : new V2Error(stopped as V2Error["code"]);
       if (referenceProtocol) {
@@ -557,8 +684,10 @@ export class DelegateAgentV2 {
         if (recoveryToolAttempted) citationResult.errors.push({ code: "tool_call_during_recovery", offset: 0, offsetSpace: "draft" });
         citationDiagnostics.finalErrors = citationResult.errors;
         if (!citationDiagnostics.firstErrors.length && !citationRecoveryUsed) citationDiagnostics.firstErrors = citationResult.errors;
-        citationDiagnostics.status = citationResult.errors.length ? "invalid" : citationResult.ranges.length ? "valid" : "not_cited";
-        if (citationResult.errors.length) {
+        const missingCitation = shortAnswerMode && declaredCitationState !== "waiting_user"
+          && sources.size > 0 && !citationResult.ranges.length && !!citationResult.text.trim();
+        citationDiagnostics.status = citationResult.errors.length || missingCitation ? "invalid" : citationResult.ranges.length ? "valid" : "not_cited";
+        if (citationDiagnostics.status === "invalid") {
           answer = `<partial>${CITATION_FAILURE_TEXT}`;
           clarification = undefined;
           declaredCitationState = "partial";
@@ -590,7 +719,8 @@ export class DelegateAgentV2 {
       if (status === "failed") stopped = "model_failed";
     } catch (error) {
       localTraceEvent("runtime.failed", { error, usage: totals(), citationDiagnostics });
-      stopped = signal.aborted ? signal.reason instanceof V2Error ? signal.reason.code : "cancelled" : safeError(error);
+      stopped = signal.aborted ? signal.reason instanceof V2Error ? signal.reason.code : "cancelled"
+        : error instanceof AgentContextUnavailableError ? "context_unavailable" : safeError(error);
       status = stopped === "cancelled" ? "cancelled" : ["budget_exhausted", "timeout", "context_limit", "unknown_effect"].includes(stopped) ? "partial" : "failed";
       if (referenceProtocol) { citationResult = undefined; session = undefined; }
       answer = ""; // A draft or revoked result is never released on a failed boundary.
@@ -620,6 +750,8 @@ export class DelegateAgentV2 {
         status = "partial";
         answer = "回答包含未登记的来源引用，因此本次没有交付该回答。需要取得可追溯的获授权资料后继续。";
         cited.clear();
+      } else if (shortAnswerMode && status === "partial" && sources.size > 0 && !cited.size && answer.trim()) {
+        answer = CITATION_FAILURE_TEXT;
       }
       // Missing citation fields are a format failure, not a semantic judgment or
       // a trigger for another model call. Never label unbound evidence as verified.
@@ -630,7 +762,8 @@ export class DelegateAgentV2 {
     }
     if (!answer) answer = status === "cancelled" ? "任务已取消。已发生的操作不会自动撤销。"
       : stopped === "context_unavailable" ? agentContextUnavailableMessage
-      : stopped === "context_limit" ? "本次上下文空间不足，无法保留至少1024 token的回答空间，已停止生成。请缩小问题范围后再试。"
+      : stopped === "context_limit" && contextLimitReason === "input_too_long" ? "本次输入内容过长，请缩小问题或资料范围后再试。"
+      : stopped === "context_limit" ? "本次回答空间不足，请缩小问题范围后再试。"
       : stopped === "unknown_effect" ? "操作的最终状态尚未确认；请先核查实际回执。本次没有自动重试或宣称完成。"
       : "本次未能完成请求；没有足够的已确认结果可以交付。";
     // Release only final text, never speculative pre-tool drafts or hidden reasoning.
@@ -649,7 +782,8 @@ export class DelegateAgentV2 {
       modelCalls: usage.modelTurns, toolCalls: usage.toolCalls, totalDurationMs: telemetry.offset(),
       costAvailable: input.model.model.cost.input > 0 && input.model.model.cost.output > 0,
       ...(firstTextMs !== undefined ? { firstTextMs } : {}), usage, taskUsage: totals(), ...(session ? { session } : {}),
-      events: telemetry.events, spans: telemetry.spans, calls, ...(stopped ? { error: stopped } : {}) };
+      events: telemetry.events, spans: telemetry.spans, calls, ...(stopped ? { error: stopped } : {}),
+      ...(stopped === "context_limit" && contextLimitReason ? { contextLimitReason } : {}) };
   }
 }
 
@@ -705,7 +839,7 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
   });
   const envelope = { status, text: "", sources: mapped, artifacts: visibleArtifacts, truncated: false,
     ...(result.details?.searchIncomplete === true ? { searchIncomplete: true } : {}) };
-  const sourceSections = new Map<string, string>();
+  const sourceSections = new Map<string, { heading: string; body: string }>();
   if (result.sourceContents?.length) {
     const suppliedSourceCount = result.sources?.length ?? 0;
     if (result.sourceContents.length !== suppliedSourceCount
@@ -720,7 +854,7 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
       const candidate = { ...envelope, sources: [...envelope.sources, source], text: envelope.text + prefix + body.text };
       if (byteLength(candidate) <= limit) {
         envelope.sources.push(source); envelope.text = candidate.text;
-        sourceSections.set(source.id, heading + body.text);
+        sourceSections.set(source.id, { heading, body: body.text });
       } else {
         // Retain a bounded prefix of the last source, or omit that source and
         // body together. Earlier source bodies are never left without IDs.
@@ -730,7 +864,7 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
         }
         if (tail.trim()) {
           envelope.sources.push(source); envelope.text += prefix + tail;
-          sourceSections.set(source.id, heading + tail);
+          sourceSections.set(source.id, { heading, body: tail });
         }
         envelope.truncated = true;
         break;

@@ -498,6 +498,25 @@ async function settlePendingGenerationDeliveryBillingInTransaction(
   return true;
 }
 
+async function finalizeGenerationDeliveryBillingInTransaction(
+  tx: Prisma.TransactionClient,
+  input: { generationRunId: string; outputMessageId: string; deliveredAt: Date },
+) {
+  const message = await tx.message.findUnique({
+    where: { id: input.outputMessageId },
+    select: { content: true },
+  });
+  const proof = isJsonRecord(message?.content) ? message.content.generationDeliveryResult : undefined;
+  if (isJsonRecord(proof) && proof.kind === "context_limit_notice") {
+    return releasePendingGenerationDeliveryBillingInTransaction(tx, {
+      generationRunId: input.generationRunId,
+      reason: "context_limit_notice",
+      releasedAt: input.deliveredAt,
+    });
+  }
+  return settlePendingGenerationDeliveryBillingInTransaction(tx, input);
+}
+
 export function readGenerationWalletReservation(
   snapshot: Prisma.JsonValue | null,
 ): GenerationWalletReservation | null {
@@ -2617,6 +2636,7 @@ export async function completeInlineGenerationRun(input: {
   replyText: string;
   senderDisplayName: string;
   intent?: string;
+  deliveryKind?: GenerationDeliveryKind;
   provider?: string;
   model?: string;
   inputTokens?: number;
@@ -3080,6 +3100,7 @@ export async function completeInlineGenerationRun(input: {
           : MessageContentType.TEXT,
         text: resolvedReplyText,
         ...(input.intent
+          || input.deliveryKind
           || input.citationRanges
           || input.publicSources?.length
           || input.suggestedActions?.length
@@ -3093,6 +3114,7 @@ export async function completeInlineGenerationRun(input: {
               content: {
                 ...(input.suggestedActions?.length ? { suggestedActions: readPublicSuggestedActions(input) as unknown as Prisma.InputJsonArray } : {}),
                 ...(input.intent ? { intent: input.intent } : {}),
+                ...(input.deliveryKind ? { generationDeliveryKind: input.deliveryKind } : {}),
                 ...(input.citationRanges ? { citationProtocol: "reference-v1" } : {}),
                 ...(input.agentTrace ? { requiresGenerationDelivery: true } : {}),
                 ...(input.publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true } : {}),
@@ -4222,14 +4244,7 @@ export async function claimNextGenerationWorkItem(
         });
         if (
           uncertainAttempt?.status === MessageDeliveryAttemptStatus.PROCESSING
-          && ([
-            MessageDeliveryAttemptPhase.CALL_STARTED,
-            MessageDeliveryAttemptPhase.RESPONSE_RECEIVED,
-            MessageDeliveryAttemptPhase.OUTCOME_UNKNOWN,
-            MessageDeliveryAttemptPhase.RECONCILIATION_REQUIRED,
-          ] as MessageDeliveryAttemptPhase[]).includes(
-            uncertainAttempt.attemptPhase,
-          )
+          && generationDeliveryMayHaveReachedProvider(uncertainAttempt.attemptPhase)
         ) {
           await terminalizeGenerationMessageDeliveryInTransaction(tx, {
             outboxId: candidate.id,
@@ -4799,8 +4814,9 @@ export async function claimNextGenerationWorkItem(
           externalMessageId: run.outputMessage.externalMessageId ?? null,
           completedAt: acceptedAt,
         });
-        await settlePendingGenerationDeliveryBillingInTransaction(tx, {
+        await finalizeGenerationDeliveryBillingInTransaction(tx, {
           generationRunId: run.id,
+          outputMessageId: run.outputMessage.id,
           deliveredAt: acceptedAt,
         });
         return null;
@@ -5734,14 +5750,19 @@ export async function markGenerationDeliveryComplete(input: {
       throw new Error("Output message does not belong to the generation conversation.");
     }
     const deliveredAt = new Date();
-    await settlePendingGenerationDeliveryBillingInTransaction(tx, {
+    if (publishToWeb) {
+      await persistGenerationDeliveryResultInTransaction(tx, input);
+    }
+    await finalizeGenerationDeliveryBillingInTransaction(tx, {
       generationRunId: run.id,
+      outputMessageId: input.outputMessageId,
       deliveredAt,
     });
     const deliveredMessage = await tx.message.updateMany({
       where: {
         id: input.outputMessageId,
         deliveryStatus: MessageDeliveryStatus.PROCESSING,
+        ...(publishToWeb ? { redactedAt: null } : {}),
       },
       data: {
         deliveryStatus: MessageDeliveryStatus.SENT,
@@ -5855,6 +5876,55 @@ export type GenerationMessageDeliveryFenceInput =
     deliveryAdmission: GenerationMessageDeliveryAdmission;
   };
 
+type GenerationDeliveryKind = "answer" | "business_receipt" | "context_limit_notice" | "other_notice";
+
+function readGenerationDeliveryKind(content: Prisma.JsonValue | null | undefined): GenerationDeliveryKind | undefined {
+  const kind = isJsonRecord(content) ? content.generationDeliveryKind : undefined;
+  switch (kind) {
+    case "answer":
+    case "business_receipt":
+    case "context_limit_notice":
+    case "other_notice":
+      return kind;
+    default:
+      return undefined;
+  }
+}
+
+async function persistGenerationDeliveryResultInTransaction(
+  tx: Prisma.TransactionClient,
+  input: { outputMessageId: string; leaseAttempt: number; deliveryText?: string; sourceVerificationNotice?: boolean },
+) {
+  const message = await tx.message.findUnique({
+    where: { id: input.outputMessageId },
+    select: { content: true, text: true, redactedAt: true },
+  });
+  if (!message || message.redactedAt || !message.text) {
+    throw new Error("Generation delivery text is unavailable.");
+  }
+  const kind = input.sourceVerificationNotice
+    ? "source_verification_notice"
+    : readGenerationDeliveryKind(message.content) ?? "answer";
+  const updated = await tx.message.updateMany({
+    where: { id: input.outputMessageId, redactedAt: null, text: message.text },
+    data: {
+      content: {
+        ...(isJsonRecord(message.content) ? message.content : {}),
+        generationDeliveryResult: {
+          version: 1,
+          attemptNumber: input.leaseAttempt,
+          kind,
+          bodyHash: citationBodyHash(input.deliveryText ?? message.text),
+          originalBodyHash: citationBodyHash(message.text),
+        },
+      },
+    },
+  });
+  if (updated.count !== 1) {
+    throw new Error("Generation delivery text changed before admission.");
+  }
+}
+
 async function admitGenerationMessageProviderCallInTransaction(
   tx: Prisma.TransactionClient,
   input: GenerationMessageDeliveryFenceInput,
@@ -5934,10 +6004,18 @@ async function admitGenerationMessageProviderCallInTransaction(
 }
 
 export async function admitGenerationMessageProviderDelivery(
-  input: GenerationMessageDeliveryFenceInput,
+  input: GenerationMessageDeliveryFenceInput & {
+    deliveryText?: string;
+    sourceVerificationNotice?: boolean;
+  },
 ) {
-  const admitted = await runConversationWriteTransaction((tx) =>
-    admitGenerationMessageProviderCallInTransaction(tx, input));
+  const admitted = await runConversationWriteTransaction(async (tx) => {
+    const accepted = await admitGenerationMessageProviderCallInTransaction(tx, input);
+    if (accepted && input.deliveryText !== undefined) {
+      await persistGenerationDeliveryResultInTransaction(tx, input);
+    }
+    return accepted;
+  });
   if (!admitted) throw new GenerationPlanDeliverySupersededError();
   return true;
 }
@@ -6080,9 +6158,10 @@ async function revalidateGenerationMessageMemoryDeliveryInTransaction(
       id: input.outputMessageId,
       conversationId: input.conversationId,
     },
-    select: { content: true, text: true, conversation: { select: { sourceChannel: true } } },
+    select: { content: true, text: true, redactedAt: true, conversation: { select: { sourceChannel: true } } },
   });
-  if (isSourceIndependentDeliveryAuthorized(
+  const available = message && !message.redactedAt;
+  if (available && isSourceIndependentDeliveryAuthorized(
     message?.content,
     input.runId,
   )) return true;
@@ -6092,7 +6171,7 @@ async function revalidateGenerationMessageMemoryDeliveryInTransaction(
   const authorizedWebKnowledge = grant?.generationRunId === input.runId
     && grant.conversationId === input.conversationId && grant.outputMessageId === input.outputMessageId
     && grant.bodyHash === citationBodyHash(message?.text ?? "") ? grant.grant : undefined;
-  const contextAuthorized = await revalidateAgentContextDeliveryInTransaction(tx, { ...input, authorizedWebKnowledge });
+  const contextAuthorized = available && await revalidateAgentContextDeliveryInTransaction(tx, { ...input, authorizedWebKnowledge });
   const memoryDelivery = contextAuthorized ? await revalidateMemoryUseDeliverySourcesInTransaction(
     tx,
     {
@@ -6356,6 +6435,13 @@ export async function prepareGenerationMessageChannelDelivery(input: {
   return outcome.preparation;
 }
 
+function generationDeliveryMayHaveReachedProvider(phase: MessageDeliveryAttemptPhase) {
+  return phase === MessageDeliveryAttemptPhase.CALL_STARTED
+    || phase === MessageDeliveryAttemptPhase.RESPONSE_RECEIVED
+    || phase === MessageDeliveryAttemptPhase.OUTCOME_UNKNOWN
+    || phase === MessageDeliveryAttemptPhase.RECONCILIATION_REQUIRED;
+}
+
 export async function retryGenerationDelivery(input: {
   runId: string;
   outboxId: string;
@@ -6363,21 +6449,40 @@ export async function retryGenerationDelivery(input: {
   outputMessageId?: string;
   errorMessage: string;
   providerOutcomeUnknown?: boolean;
+  providerRejected?: boolean;
   providerOutcomeCode?:
     | "telegram_provider_outcome_unknown"
     | "matrix_provider_outcome_unknown";
 }) {
-  const deadLetter =
-    input.providerOutcomeUnknown === true
-    || input.leaseAttempt >= GENERATION_WORK_MAX_ATTEMPTS;
-  const failureCode = input.providerOutcomeUnknown
-    ? input.providerOutcomeCode ?? "telegram_provider_outcome_unknown"
-    : deadLetter
-      ? "generation_delivery_attempts_exhausted"
-      : "channel_delivery_failed";
   await runConversationWriteTransaction(async (tx) => {
     const failedAt = new Date();
     await fenceGenerationWorkLease(tx, input);
+    const attempt = input.outputMessageId ? await tx.messageDeliveryAttempt.findUnique({
+      where: {
+        messageId_attemptNumber: {
+          messageId: input.outputMessageId,
+          attemptNumber: input.leaseAttempt,
+        },
+      },
+      select: { status: true, attemptPhase: true },
+    }) : null;
+    // A provider receipt already made it to the database. Reclaim will
+    // finalize the original message without dispatching it again.
+    if (attempt?.status === MessageDeliveryAttemptStatus.PROVIDER_ACCEPTED) return;
+    const providerOutcomeUnknown = input.providerOutcomeUnknown === true
+      || Boolean(attempt && (
+        attempt.attemptPhase === MessageDeliveryAttemptPhase.OUTCOME_UNKNOWN
+        || attempt.attemptPhase === MessageDeliveryAttemptPhase.RECONCILIATION_REQUIRED
+        || (!input.providerRejected && generationDeliveryMayHaveReachedProvider(attempt.attemptPhase))
+      ));
+    const deadLetter = providerOutcomeUnknown || input.leaseAttempt >= GENERATION_WORK_MAX_ATTEMPTS;
+    const failureCode = providerOutcomeUnknown
+      ? input.providerOutcomeCode ?? (input.providerOutcomeUnknown
+        ? "telegram_provider_outcome_unknown"
+        : "provider_outcome_unknown_after_dispatch")
+      : deadLetter
+        ? "generation_delivery_attempts_exhausted"
+        : "channel_delivery_failed";
     if (input.outputMessageId) {
       const failedMessage = await tx.message.updateMany({
         where: {
@@ -6416,12 +6521,12 @@ export async function retryGenerationDelivery(input: {
           MessageDeliveryAttemptStatus.PROCESSING,
           MessageDeliveryAttemptStatus.FAILED,
         ],
-        status: input.providerOutcomeUnknown
+        status: providerOutcomeUnknown
           ? MessageDeliveryAttemptStatus.RECONCILIATION_REQUIRED
           : deadLetter
             ? MessageDeliveryAttemptStatus.DEAD_LETTER
             : MessageDeliveryAttemptStatus.FAILED,
-        attemptPhase: input.providerOutcomeUnknown
+        attemptPhase: providerOutcomeUnknown
           ? MessageDeliveryAttemptPhase.OUTCOME_UNKNOWN
           : MessageDeliveryAttemptPhase.FAILED_CONFIRMED,
         failureCode,

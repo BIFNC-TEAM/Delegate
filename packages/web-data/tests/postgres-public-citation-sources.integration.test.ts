@@ -1,7 +1,7 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { prisma } from "../src/prisma";
 import { createAgentContextAuthorization } from "../src/agent-context-authorization";
-import { completeInlineGenerationRun } from "../src/conversation-platform";
+import { completeInlineGenerationRun, markGenerationDeliveryComplete, prepareGenerationMessageChannelDelivery } from "../src/conversation-platform";
 import { allocateEpisodeCitationSource } from "../src/citation-persistence";
 import { getPublicCitationSources, projectPublicCitationRanges } from "../src/public-citation-sources";
 import { buildWebConversationThreadId } from "../src/web-audience";
@@ -21,6 +21,7 @@ suite("public range sources under real PostgreSQL authorization", () => {
     const completed = await completeInlineGenerationRun({ ...f.input, conversationId: f.conversationId, replyText: "甲乙丙", senderDisplayName: "Synthetic", countUsage: false, completeOutbox: false,
       citationRanges: [{ start: 0, end: 1, sourceIds: ["1"] }, { start: 1, end: 2, sourceIds: ["2"] }, { start: 2, end: 3, sourceIds: ["1", "2"] }],
       memoryUse: { runId: f.knowledge.runId, outcome: "completed", injectedItemIds: [f.source.id, second.itemId], citedItemIds: [f.source.id, second.itemId] } });
+    await publish(f, completed.message.id);
     const ranges = await prisma.messageCitationRange.findMany({ where: { messageId: completed.message.id }, orderBy: { ordinal: "asc" } });
     const input = { representativeSlug: f.slug, audienceIdentityId: f.audienceId, audienceId: visitor, messageId: completed.message.id, rangeId: ranges[0]!.id };
     expect(await getPublicCitationSources(input)).toEqual({ status: "available", sources: [{ title: "Synthetic" }] });
@@ -40,6 +41,7 @@ suite("public range sources under real PostgreSQL authorization", () => {
     const web = await webObservation(f, guard); await allocateEpisodeCitationSource({ ...f.input, source: web.source, receiptReference: web.reference });
     const completed = await completeInlineGenerationRun({ ...f.input, conversationId: f.conversationId, replyText: "Web fact", senderDisplayName: "Synthetic", countUsage: false, completeOutbox: false,
       citationRanges: [{ start: 0, end: 8, sourceIds: ["1"] }] });
+    await publish(f, completed.message.id);
     const range = await prisma.messageCitationRange.findFirstOrThrow({ where: { messageId: completed.message.id } });
     const source = await prisma.episodeCitationSource.findFirstOrThrow({ where: { episodeId: f.episodeId } });
     vi.spyOn(Date, "now").mockReturnValue(Date.parse((source.metadata as { observedAt: string }).observedAt) + 7200_000);
@@ -50,6 +52,7 @@ suite("public range sources under real PostgreSQL authorization", () => {
     const f = await prepared(true); await bindVisitor(f.conversationId); await allocateEpisodeCitationSource({ ...f.input, source: f.source });
     const completed = await completeInlineGenerationRun({ ...f.input, conversationId: f.conversationId, replyText: "Old fact", senderDisplayName: "Synthetic", countUsage: false, completeOutbox: false,
       citationRanges: [{ start: 0, end: 8, sourceIds: ["1"] }], memoryUse: { runId: f.knowledge.runId, outcome: "completed", injectedItemIds: [f.source.id], citedItemIds: [f.source.id] } });
+    await publish(f, completed.message.id);
     const range = await prisma.messageCitationRange.findFirstOrThrow({ where: { messageId: completed.message.id } });
     const episode = await prisma.conversationEpisode.create({ data: { conversationId: f.conversationId, representativeVersionId: f.versionId, sequence: 2 } });
     await prisma.conversation.update({ where: { id: f.conversationId }, data: { activeEpisodeId: episode.id } });
@@ -64,3 +67,9 @@ suite("public range sources under real PostgreSQL authorization", () => {
   });
 });
 function bindVisitor(conversationId: string) { return prisma.conversation.update({ where: { id: conversationId }, data: { channelThreadId: buildWebConversationThreadId(visitor) } }); }
+
+async function publish(f: Awaited<ReturnType<typeof fixture>>, outputMessageId: string) {
+  const delivery = { ...f.input, outputMessageId };
+  const preparedDelivery = await prepareGenerationMessageChannelDelivery(delivery);
+  await markGenerationDeliveryComplete({ ...delivery, deliveryAdmission: preparedDelivery.deliveryAdmission });
+}

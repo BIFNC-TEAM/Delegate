@@ -1,5 +1,10 @@
-import { citationHistoryScopeInTransaction, revalidateCitationHistoryAcquisitionInTransaction } from "./agent-context-authorization";
-import { assertCitationRangeBounds, citationBodyHash, citationFingerprint, citationRangeManifest, parseCitationAcquisition, readCitationRangesInTransaction } from "./citation-persistence";
+import { Prisma } from "@prisma/client";
+import { revalidateCitationHistoryAcquisitionInTransaction } from "./agent-context-authorization";
+import {
+  assertCitationRangeBounds, citationBodyHash, citationFingerprint, citationRangeManifest,
+  readCitationRangesInTransaction, readDeliveredCitationOriginInTransaction,
+  readHistoricalCitationAcquisition, readHistoricalPublicCitationProjectionInTransaction,
+} from "./citation-persistence";
 import { prisma } from "./prisma";
 import { buildWebConversationThreadId } from "./web-audience";
 
@@ -48,28 +53,31 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
     const range = ranges?.find(item => item.id === input.rangeId);
     if (!range) return unavailable();
     try {
-      const scope = await citationHistoryScopeInTransaction(tx, origin.id, true);
-      const scopeHash = citationFingerprint([scope.representativeId, scope.representativeVersionId, scope.conversationId, scope.contactId, scope.audienceIdentityId, scope.episodeId]);
+      const historical = await readDeliveredCitationOriginInTransaction(tx, origin.id, message.id);
+      if (!historical || historical.currentScope.audienceIdentityId !== input.audienceIdentityId) return unavailable();
+      const { scope } = historical;
       const sources: PublicRangeSource[] = [];
       for (const item of [...range.sources].sort((a, b) => a.source.ordinal - b.source.ordinal)) {
         const source = item.source;
-        if (source.episodeId !== message.episodeId || source.identityScopeHash !== scopeHash || source.representativeId !== scope.representativeId) return unavailable();
-        const acquisition = parseCitationAcquisition(item.acquisition);
+        const acquisition = readHistoricalCitationAcquisition(historical, source, item.acquisition);
         if (!acquisition) return unavailable();
         if (source.sourceKind === "public_knowledge") {
           // Public historical metadata is tied to the old published resource,
           // with live asset/binding checks; it does not grant model reuse.
-          const coordinate = record(source.coordinate);
-          if (source.versionKey !== scope.representativeVersionId || typeof coordinate.resourceKey !== "string") return unavailable();
-          const resource = await tx.representativeVersionResource.findUnique({ where: { publishedVersionId_resourceKey: { publishedVersionId: source.versionKey, resourceKey: coordinate.resourceKey } },
-            select: { representativeId: true, contentHash: true, knowledgeAssetId: true, publishedVersion: { select: { status: true } } } });
-          if (!resource || resource.representativeId !== scope.representativeId || resource.contentHash !== source.contentHash || resource.publishedVersion.status !== "PUBLISHED") return unavailable();
+          const projection = await readHistoricalPublicCitationProjectionInTransaction(tx, historical, source, acquisition);
+          if (!projection) return unavailable();
+          const resource = await tx.representativeVersionResource.findUnique({ where: { publishedVersionId_resourceKey: { publishedVersionId: source.versionKey, resourceKey: projection.resourceKey } },
+            select: { representativeId: true, contentHash: true, safeText: true, sourceKind: true, knowledgeAssetId: true, publishedVersion: { select: { status: true } } } });
+          if (!resource || resource.representativeId !== scope.representativeId || resource.contentHash !== source.contentHash
+            || resource.knowledgeAssetId !== projection.knowledgeAssetId || resource.sourceKind !== projection.sourceKind
+            || resource.publishedVersion.status !== "PUBLISHED" || !resource.safeText
+            || citationBodyHash(resource.safeText) !== resource.contentHash) return unavailable();
           if (resource.knowledgeAssetId) {
             const asset = await tx.knowledgeAsset.findFirst({ where: { id: resource.knowledgeAssetId, ownerId: scope.ownerId, archivedAt: null, status: { not: "ARCHIVED" },
               representativeLinks: { some: { representativeId: scope.representativeId, enabled: true, reviewStatus: "APPROVED" } } }, select: { id: true } });
             if (!asset) return unavailable();
           }
-        } else if (["governed_memory", "web", "mcp"].includes(source.sourceKind)) {
+        } else if (!historical.merged && ["governed_memory", "web", "mcp"].includes(source.sourceKind)) {
           await revalidateCitationHistoryAcquisitionInTransaction(tx, scope, origin.id, acquisition, { delivery: true });
         } else return unavailable();
         const metadata = record(source.metadata);
@@ -83,5 +91,5 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
       }
       return { status: "available", sources };
     } catch { return unavailable(); }
-  });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 }

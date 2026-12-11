@@ -2,10 +2,21 @@ import { afterAll, describe, expect, it } from "vitest";
 import { createAssistantMessageEventStream, fauxAssistantMessage, fauxProvider, fauxToolCall, Type } from "../../model-runtime/node_modules/@earendil-works/pi-ai";
 import { DelegateAgentV2 } from "../../model-runtime/src/v2/runtime";
 import { prisma } from "../src/prisma";
-import { allocateEpisodeCitationSource } from "../src/citation-persistence";
-import { completeInlineGenerationRun, GenerationWorkLeaseLostError, markGenerationDeliveryComplete, prepareGenerationMessageChannelDelivery } from "../src/conversation-platform";
+import { createAgentContextAuthorization } from "../src/agent-context-authorization";
+import { allocateEpisodeCitationSource, citationBodyHash } from "../src/citation-persistence";
+import {
+  admitGenerationMessageProviderDelivery,
+  claimNextGenerationWorkItem,
+  completeInlineGenerationRun,
+  GenerationWorkLeaseLostError,
+  markGenerationDeliveryComplete,
+  prepareGenerationMessageChannelDelivery,
+  recordGenerationMessageProviderAcceptance,
+  retryGenerationDelivery,
+} from "../src/conversation-platform";
 import { acknowledgePublicMemoryDisplay } from "../src/public-memory-display";
-import { prepared } from "./citation-postgres-fixture";
+import { grantServiceEntitlement, reserveConversationEntitlement } from "../src/service-entitlements";
+import { fixture, prepared } from "./citation-postgres-fixture";
 
 const enabled = process.env.DELEGATE_CITATION_POSTGRES_E2E === "1";
 if (enabled) {
@@ -87,6 +98,117 @@ suite("r003 correction, persistence and delivery on isolated PostgreSQL", () => 
     const ack = { representativeSlug: f.slug, generationRunId: f.runId, outputMessageId: first.message.id, audienceIdentityId: f.audienceId, audienceId: visitor };
     expect(await acknowledgePublicMemoryDisplay(ack)).toEqual({ acknowledged: true, displayedCount: 1 });
     expect(await acknowledgePublicMemoryDisplay(ack)).toEqual({ acknowledged: true, displayedCount: 1 });
+    expect((await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).freeRepliesUsed).toBe(1);
+  });
+
+  it.each(["free", "service-credit"] as const)("records a pure context notice and releases its pending %s charge", async (billing) => {
+    const f = await fixture();
+    await createAgentContextAuthorization(f.input);
+    const text = "本次输入内容过长，请缩小问题范围后再试。";
+    const entitlement = {
+      audienceIdentityId: f.audienceId,
+      representativeId: f.repId,
+      productCode: "plan:pass",
+    };
+    let reservation = null;
+    if (billing === "service-credit") {
+      await grantServiceEntitlement({ ...entitlement, units: 1, operationKey: `delivery-context:${f.runId}` });
+      reservation = await reserveConversationEntitlement({
+        ...entitlement,
+        generationRunId: f.runId,
+        productCodes: [entitlement.productCode],
+      });
+      expect(reservation).not.toBeNull();
+    }
+    const reply = await completeInlineGenerationRun({
+      ...f.input,
+      replyText: text,
+      senderDisplayName: "Synthetic",
+      // Set a pending charge to verify that actual delivery makes the final decision.
+      countUsage: true,
+      completeOutbox: false,
+      deliveryKind: "context_limit_notice",
+      ...(reservation ? { entitlementReservation: reservation } : {}),
+    });
+    const coordinates = { ...f.input, outputMessageId: reply.message.id };
+    const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(coordinates);
+    await markGenerationDeliveryComplete({ ...coordinates, deliveryAdmission });
+
+    expect(await prisma.message.findUniqueOrThrow({ where: { id: reply.message.id } })).toMatchObject({
+      deliveryStatus: "SENT",
+      content: {
+        generationDeliveryResult: {
+          kind: "context_limit_notice",
+          bodyHash: citationBodyHash(text),
+          attemptNumber: 1,
+        },
+      },
+    });
+    expect(await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } })).toMatchObject({
+      contextSnapshot: { deliveryBilling: { status: "released", reason: "context_limit_notice" } },
+    });
+    expect((await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).freeRepliesUsed).toBe(0);
+    if (reservation) {
+      expect(await prisma.serviceEntitlementAccount.findUniqueOrThrow({ where: { id: reservation.accountId } }))
+        .toMatchObject({ remainingUnits: 1, reservedUnits: 0 });
+    }
+  });
+
+  it("holds an interrupted provider send for reconciliation after an unclassified failure", async () => {
+    const f = await fixture();
+    await createAgentContextAuthorization(f.input);
+    const reply = await completeInlineGenerationRun({
+      ...f.input,
+      replyText: "Synthetic response",
+      senderDisplayName: "Synthetic",
+      countUsage: false,
+      completeOutbox: false,
+    });
+    const coordinates = { ...f.input, outputMessageId: reply.message.id };
+    const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(coordinates);
+    await admitGenerationMessageProviderDelivery({ ...coordinates, deliveryAdmission, deliveryText: "Synthetic response" });
+    await retryGenerationDelivery({ ...coordinates, errorMessage: "Database failed after starting the channel send" });
+
+    expect(await prisma.messageDeliveryAttempt.findUniqueOrThrow({
+      where: { messageId_attemptNumber: { messageId: reply.message.id, attemptNumber: 1 } },
+    })).toMatchObject({ status: "RECONCILIATION_REQUIRED", attemptPhase: "OUTCOME_UNKNOWN" });
+    expect(await prisma.outboxEvent.findUniqueOrThrow({ where: { id: f.outboxId } })).toMatchObject({
+      status: "DEAD_LETTER",
+      lastError: "provider_outcome_unknown_after_dispatch",
+    });
+  });
+
+  it("finalizes only the accepted message after a worker loses its delivery lease", async () => {
+    const f = await fixture();
+    await createAgentContextAuthorization(f.input);
+    const text = "Synthetic provider acceptance";
+    const reply = await completeInlineGenerationRun({
+      ...f.input,
+      replyText: text,
+      senderDisplayName: "Synthetic",
+      countUsage: true,
+      completeOutbox: false,
+      deliveryKind: "answer",
+    });
+    const coordinates = { ...f.input, outputMessageId: reply.message.id };
+    const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(coordinates);
+    await admitGenerationMessageProviderDelivery({ ...coordinates, deliveryAdmission, deliveryText: text });
+    await recordGenerationMessageProviderAcceptance({
+      ...coordinates,
+      deliveryAdmission,
+      externalMessageId: "synthetic-provider-message-id",
+    });
+    await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { availableAt: new Date(0) } });
+
+    await expect(claimNextGenerationWorkItem()).resolves.toBeNull();
+    const confirmed = await prisma.message.findUniqueOrThrow({ where: { id: reply.message.id } });
+    expect(confirmed).toMatchObject({
+      deliveryStatus: "SENT",
+      externalMessageId: "synthetic-provider-message-id",
+      content: { generationDeliveryResult: { kind: "answer", bodyHash: citationBodyHash(text) } },
+    });
+    expect((await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).freeRepliesUsed).toBe(1);
+    await expect(claimNextGenerationWorkItem()).resolves.toBeNull();
     expect((await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).freeRepliesUsed).toBe(1);
   });
 });

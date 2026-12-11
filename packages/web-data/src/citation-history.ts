@@ -86,15 +86,14 @@ async function projectAnswer(tx: Tx, scope: CitationHistoryScope, run: { id: str
     annotationHash: citationFingerprint([citations.map(citation => ({ id: citation.id, memoryUseItem: citation.memoryUseItem })), dependencies, knownPublic]) };
 }
 
-async function projectPair(tx: Tx, scope: CitationHistoryScope, runId: string, modelTime: number, lockPublicKnowledge?: true) {
-  const current = await tx.message.findUniqueOrThrow({ where: { id: scope.inputMessageId }, select: { createdAt: true } });
+async function readPair(tx: Tx, scope: CitationHistoryScope, runId: string, before: Date) {
   const run = await tx.generationRun.findFirst({ where: { id: runId, conversationId: scope.conversationId, episodeId: scope.episodeId,
     representativeVersionId: scope.representativeVersionId, status: "COMPLETED" }, include: { inputMessage: true, outputMessage: true } });
   if (!run || !run.outputMessage || run.inputMessage.senderType !== "AUDIENCE" || run.outputMessage.senderType !== "REPRESENTATIVE"
     || run.outputMessage.deliveryStatus !== "SENT"
     || run.inputMessage.episodeId !== scope.episodeId || run.outputMessage.episodeId !== scope.episodeId
     || run.inputMessage.conversationId !== scope.conversationId || run.outputMessage.conversationId !== scope.conversationId
-    || run.inputMessage.createdAt >= current.createdAt || run.outputMessage.createdAt >= current.createdAt
+    || run.inputMessage.createdAt >= before || run.outputMessage.createdAt >= before
     || !alive(run.inputMessage) || !alive(run.outputMessage) || !run.inputMessage.text || !run.outputMessage.text) return reject();
   const status = object(object(run.contextSnapshot).agentTrace).status;
   if (status && !["completed", "partial"].includes(status)) return reject();
@@ -117,51 +116,63 @@ async function projectPair(tx: Tx, scope: CitationHistoryScope, runId: string, m
       select: { id: true },
     })) return reject();
   }
-  const projected = await projectAnswer(tx, scope, run, { ...run.outputMessage, text: run.outputMessage.text }, modelTime, origin, lockPublicKnowledge);
+  return { run, userText: run.inputMessage.text, output: { ...run.outputMessage, text: run.outputMessage.text }, origin };
+}
+
+async function projectPair(tx: Tx, scope: CitationHistoryScope, pair: Awaited<ReturnType<typeof readPair>>, modelTime: number, lockPublicKnowledge?: true) {
+  const { run, userText, output, origin } = pair;
+  const projected = await projectAnswer(tx, scope, run, output, modelTime, origin, lockPublicKnowledge);
   const messages: CitationHistoryMessage[] = [
-    { id: run.inputMessageId, role: "user", text: run.inputMessage.text, timestamp: run.inputMessage.createdAt.getTime() },
-    { id: run.outputMessage.id, role: "assistant", text: projected.text, timestamp: run.outputMessage.createdAt.getTime() },
+    { id: run.inputMessageId, role: "user", text: userText, timestamp: run.inputMessage.createdAt.getTime() },
+    { id: output.id, role: "assistant", text: projected.text, timestamp: output.createdAt.getTime() },
   ];
-  return { messages, proof: { runId, inputMessageId: run.inputMessageId, outputMessageId: run.outputMessage.id,
-    inputHash: citationFingerprint([run.inputMessage.text, run.inputMessage.createdAt]), outputHash: citationFingerprint([run.outputMessage.text, run.outputMessage.createdAt]),
+  return { messages, proof: { runId: run.id, inputMessageId: run.inputMessageId, outputMessageId: output.id,
+    inputHash: citationFingerprint([userText, run.inputMessage.createdAt]), outputHash: citationFingerprint([output.text, output.createdAt]),
     annotationHash: projected.annotationHash, derivedHash: citationFingerprint(projected.text) } };
 }
 
-export async function loadHistoricalPublicProjectionIdsInTransaction(tx: Tx, scope: CitationHistoryScope) {
-  if (scope.sourceChannel !== "web" || !scope.episodeId) return [];
+async function* recentPairs(tx: Tx, scope: CitationHistoryScope, excludeInputIds?: string[]) {
   const policy = await tx.representativeMemoryPolicy.findUnique({
     where: { representativeId: scope.representativeId }, select: { shortTermMemoryEnabled: true },
   });
-  if (policy?.shortTermMemoryEnabled === false) return [];
+  if (policy?.shortTermMemoryEnabled === false) return;
   const current = await tx.message.findUniqueOrThrow({ where: { id: scope.inputMessageId }, select: { createdAt: true } });
-  const visibleMessage = {
-    conversationId: scope.conversationId, episodeId: scope.episodeId, redactedAt: null, createdAt: { lt: current.createdAt },
-    OR: [{ retentionExpiresAt: null }, { retentionExpiresAt: { gt: new Date() } }],
-  };
-  const runs = await tx.generationRun.findMany({
-    where: {
-      conversationId: scope.conversationId, episodeId: scope.episodeId, representativeVersionId: scope.representativeVersionId,
-      status: "COMPLETED",
-      inputMessage: { ...visibleMessage, senderType: "AUDIENCE" },
-      outputMessage: { ...visibleMessage, senderType: "REPRESENTATIVE", deliveryStatus: "SENT" },
-    },
-    distinct: ["inputMessageId"],
-    orderBy: [{ inputMessage: { createdAt: "desc" } }, { id: "desc" }],
-    take: 8,
-    select: { id: true, outputMessage: { select: { id: true, text: true } } },
-  });
+  const seen = new Set(excludeInputIds ?? []);
+  let cursor: string | undefined;
+  let selected = 0;
+  while (selected < 8) {
+    const rows = await tx.generationRun.findMany({ where: { id: { not: scope.runId }, conversationId: scope.conversationId, episodeId: scope.episodeId,
+      representativeVersionId: scope.representativeVersionId, status: "COMPLETED", outputMessageId: { not: null },
+      inputMessage: { createdAt: { lt: current.createdAt } }, outputMessage: { deliveryStatus: "SENT", createdAt: { lt: current.createdAt } } },
+      orderBy: [{ inputMessage: { createdAt: "desc" } }, { id: "desc" }], take: 16, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      select: { id: true, inputMessageId: true } });
+    for (const row of rows) {
+      if (seen.has(row.inputMessageId)) continue;
+      seen.add(row.inputMessageId);
+      let pair;
+      try {
+        pair = await readPair(tx, scope, row.id, current.createdAt);
+      } catch (error) {
+        if (!(error instanceof AgentContextAuthorizationError)) throw error;
+        continue;
+      }
+      yield pair;
+      if (++selected === 8) return;
+    }
+    if (rows.length < 16) return;
+    cursor = rows.at(-1)!.id;
+  }
+}
+
+export async function loadHistoricalPublicProjectionIdsInTransaction(tx: Tx, scope: CitationHistoryScope, ordinal?: number) {
+  if (!scope.episodeId) return [];
   const ids = new Set<string>();
-  for (const run of runs) {
-    const output = run.outputMessage;
-    if (!output?.text) continue;
-    const origin = await readDeliveredCitationOriginInTransaction(tx, run.id, output.id).catch(error => {
-      if (error instanceof AgentContextAuthorizationError) return null;
-      throw error;
-    });
-    if (!origin || origin.currentScope.audienceIdentityId !== scope.audienceIdentityId) continue;
+  for await (const { output, origin } of recentPairs(tx, scope)) {
+    if (!origin || object(object(output.content).generationDeliveryResult).kind === "source_verification_notice") continue;
     const ranges = await readCitationRangesInTransaction(tx, output.id, output.text);
     for (const range of ranges ?? []) {
       for (const item of range.sources) {
+        if (ordinal !== undefined && item.source.ordinal !== ordinal) continue;
         const acquisition = readHistoricalCitationAcquisition(origin, item.source, item.acquisition);
         if (!acquisition) continue;
         const projection = await readHistoricalPublicCitationProjectionInTransaction(tx, origin, item.source, acquisition);
@@ -179,8 +190,6 @@ export async function loadSafeCitationHistory(input: { runId: string; outboxId: 
   return prisma.$transaction(async tx => {
     await fenceGenerationWorkLease(tx, input);
     const scope = await citationHistoryScopeInTransaction(tx, input.runId);
-    const policy = await tx.representativeMemoryPolicy.findUnique({ where: { representativeId: scope.representativeId }, select: { shortTermMemoryEnabled: true } });
-    const current = await tx.message.findUniqueOrThrow({ where: { id: scope.inputMessageId }, select: { createdAt: true } });
     const byteBudget = Math.max(0, Math.min(512000, Math.floor(input.byteBudget)));
     const run = await tx.generationRun.findUniqueOrThrow({ where: { id: input.runId }, select: { contextSnapshot: true } });
     const existing = object(object(run.contextSnapshot).agentContextAuthorization).derivedHistory;
@@ -192,26 +201,9 @@ export async function loadSafeCitationHistory(input: { runId: string; outboxId: 
     }
     const formedAt = Date.now();
     const selected: Array<Awaited<ReturnType<typeof projectPair>>> = [];
-    const seen = new Set(input.excludeInputIds ?? []);
-    let cursor: string | undefined;
-    if (policy?.shortTermMemoryEnabled !== false && byteBudget > 0) {
-      while (selected.length < 8) {
-        const rows = await tx.generationRun.findMany({ where: { id: { not: input.runId }, conversationId: scope.conversationId, episodeId: scope.episodeId,
-          representativeVersionId: scope.representativeVersionId, status: "COMPLETED", outputMessageId: { not: null },
-          inputMessage: { createdAt: { lt: current.createdAt } }, outputMessage: { deliveryStatus: "SENT", createdAt: { lt: current.createdAt } } },
-          orderBy: [{ inputMessage: { createdAt: "desc" } }, { id: "desc" }], take: 16, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-          select: { id: true, inputMessageId: true, contextSnapshot: true } });
-        if (!rows.length) break;
-        for (const row of rows) {
-          if (seen.has(row.inputMessageId)) continue;
-          seen.add(row.inputMessageId);
-          const status = object(object(row.contextSnapshot).agentTrace).status;
-          if (status && !["completed", "partial"].includes(status)) continue;
-          try { selected.push(await projectPair(tx, scope, row.id, formedAt)); } catch (error) { if (!(error instanceof AgentContextAuthorizationError)) throw error; }
-          if (selected.length === 8) break;
-        }
-        cursor = rows.at(-1)!.id;
-        if (rows.length < 16) break;
+    if (byteBudget > 0) {
+      for await (const pair of recentPairs(tx, scope, input.excludeInputIds)) {
+        selected.push(await projectPair(tx, scope, pair, formedAt));
       }
     }
     selected.reverse();
@@ -231,7 +223,10 @@ export async function revalidateDerivedCitationHistoryInTransaction(tx: Tx, scop
     const policy = await tx.representativeMemoryPolicy.findUnique({ where: { representativeId: scope.representativeId }, select: { shortTermMemoryEnabled: true } });
     if (policy?.shortTermMemoryEnabled === false) return reject();
   }
-  const rebuilt = await Promise.all(pairs.map(pair => projectPair(tx, scope, pair.runId, delivery ? parsed.formedAt : modelTime, lockPublicKnowledge)));
+  const current = pairs.length
+    ? await tx.message.findUniqueOrThrow({ where: { id: scope.inputMessageId }, select: { createdAt: true } }) : undefined;
+  const rebuilt = await Promise.all(pairs.map(async pair => projectPair(tx, scope, await readPair(tx, scope, pair.runId, current!.createdAt),
+    delivery ? parsed.formedAt : modelTime, lockPublicKnowledge)));
   const messages = rebuilt.flatMap(pair => pair.messages);
   if (new Set(messages.map(message => message.id)).size !== messages.length
     || messages.some((message, index) => index % 2 === 0 && index > 0 && message.timestamp < messages[index - 2]!.timestamp)) return reject();

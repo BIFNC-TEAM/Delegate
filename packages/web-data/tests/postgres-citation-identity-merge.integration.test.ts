@@ -1,15 +1,23 @@
 import { randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { afterAll, describe, expect, it } from "vitest";
 import { createAgentContextAuthorization } from "../src/agent-context-authorization";
 import { loadSafeCitationHistory } from "../src/citation-history";
 import { CITATION_HISTORY_UNAVAILABLE } from "../src/citation-history-types";
 import { allocateEpisodeCitationSource, readCitationRangesInTransaction } from "../src/citation-persistence";
-import { completeInlineGenerationRun, markGenerationDeliveryComplete, prepareGenerationMessageChannelDelivery } from "../src/conversation-platform";
+import {
+  admitGenerationMessageProviderDelivery, completeInlineGenerationRun, markGenerationDeliveryComplete,
+  prepareGenerationMessageChannelDelivery, recordGenerationMessageProviderAcceptance,
+} from "../src/conversation-platform";
 import { recordMemoryUseSearchHits, startOrReuseMemoryUseRun } from "../src/memory-use-execution";
+import { readPublishedKnowledgeByProjectionInTransaction } from "../src/openviking";
 import { prisma } from "../src/prisma";
 import { getPublicCitationSources } from "../src/public-citation-sources";
+import { renderPrivateChannelGenerationDeliveryText } from "../src/private-channel-answer-source";
 import { buildWebConversationThreadId, mergeAudienceIdentity } from "../src/web-audience";
 import { addKnowledge, canary, digest, fixture, nextRun, prepared } from "./citation-postgres-fixture";
+import { createV2PairedConversationHistory, DelegateAgentV2, type V2Tool } from "../../model-runtime/src/v2";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, Type } from "../../model-runtime/tests/faux-source-fixture";
 
 const enabled = process.env.DELEGATE_CITATION_POSTGRES_E2E === "1";
 if (enabled) {
@@ -75,8 +83,30 @@ async function mergeAfterAnonymousReply(asset = false, preserveIdentity = false,
   return { first, oldReply, oldRow, oldNumber, next, guard, cardRequest };
 }
 
-async function preparePublishedRecall(kind: "valid" | "mismatched") {
-  const base = await fixture();
+type TestGuide = { title: string; text: string };
+
+async function createGuide(repId: string, guide: TestGuide) {
+  const { ownerId } = await prisma.representative.findUniqueOrThrow({ where: { id: repId }, select: { ownerId: true } });
+  const asset = await prisma.knowledgeAsset.create({ data: {
+    ownerId, kind: "TEXT", status: "READY", title: guide.title, extractedText: guide.text, checksum: digest(guide.text),
+    representativeLinks: { create: { representativeId: repId, enabled: true, reviewStatus: "APPROVED" } },
+  } });
+  return { ...guide, pin: { assetId: asset.id, checksum: digest(guide.text), processingVersion: 1 } };
+}
+
+async function publishGuideProjection(rep: { repId: string; slug: string }, versionId: string, guide: Awaited<ReturnType<typeof createGuide>>) {
+  const resourceKey = `knowledge/${guide.pin.assetId}.md`;
+  const shared = { representativeId: rep.repId, publishedVersionId: versionId, knowledgeAssetId: guide.pin.assetId,
+    sourceKind: "KNOWLEDGE_ASSET" as const, resourceKey, contentHash: guide.pin.checksum };
+  // Publishing snapshots the approved asset; only the projection is simulated.
+  return prisma.publicKnowledgeProjectionItem.create({ data: {
+    ...shared, remoteUri: `viking://resources/delegate/reps/${rep.slug}/versions/${versionId}/${resourceKey}`, projectedAt: new Date(),
+  } });
+}
+
+async function preparePublishedRecall(kind: "valid" | "mismatched", sourceChannel: "web" | "telegram" | "matrix" = "web", extraGuide?: TestGuide) {
+  const base = await fixture(sourceChannel);
+  const guide = extraGuide && await createGuide(base.repId, extraGuide);
   const version = await prisma.representativeVersion.create({
     data: {
       representativeId: base.repId,
@@ -90,7 +120,7 @@ async function preparePublishedRecall(kind: "valid" | "mismatched") {
         conversation: { freeReplyLimit: 5, handoffWindowHours: 24, handoffPrompt: "Help" },
         governance: { allowedSkills: [] },
         knowledge: { identitySummary: canary, faq: [], materials: [], policies: [] },
-        knowledgeAssets: [{ assetId: base.assetId, checksum: digest(canary), processingVersion: 1 }],
+        knowledgeAssets: [{ assetId: base.assetId, checksum: digest(canary), processingVersion: 1 }, ...(guide ? [guide.pin] : [])],
       },
     },
   });
@@ -113,7 +143,8 @@ async function preparePublishedRecall(kind: "valid" | "mismatched") {
   const guard = await createAgentContextAuthorization(run.input);
   const knowledge = kind === "valid" ? await addKnowledge(first, true) : await addMismatchedManifest(first);
   await guard.registerKnowledge(knowledge.runId, [knowledge.itemId]);
-  return { ...first, guard, knowledge, source: { id: knowledge.itemId, title: "Synthetic", channel: "knowledge" as const } };
+  const extraProjection = guide ? await publishGuideProjection(first, version.id, guide) : null;
+  return { ...first, guard, knowledge, extraProjection, version, source: { id: knowledge.itemId, title: "Synthetic", channel: "knowledge" as const } };
 }
 
 async function addMismatchedManifest(first: { repId: string; versionId: string; slug: string; runId: string }) {
@@ -247,7 +278,7 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
   });
 
   it("reuses one scoped number across independent generation leases", async () => {
-    const { first, next, guard, oldNumber } = await mergeAfterAnonymousReply();
+    const { first, next, guard, oldNumber, oldRow } = await mergeAfterAnonymousReply();
     const other = await nextRun({ ...first, input: next.input });
     const otherGuard = await createAgentContextAuthorization(other.input);
     const hits = [{ sourceKind: "PUBLIC_KNOWLEDGE" as const, publicKnowledgeProjectionId: first.knowledge.projectionId }];
@@ -262,6 +293,15 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
     ]);
     expect(numbers[0]).toBe(numbers[1]);
     expect(numbers[0]).not.toBe(oldNumber);
+    const registered = await prisma.episodeCitationSource.findUniqueOrThrow({ where: {
+      episodeId_ordinal: { episodeId: first.episodeId, ordinal: Number(numbers[0]) },
+    } });
+    expect(registered.identityScopeHash).not.toBe(oldRow.identityScopeHash);
+    expect(registered.versionKey).toBe(oldRow.versionKey);
+    expect(registered.contentHash).toBe(oldRow.contentHash);
+    expect(await prisma.episodeCitationSource.count({ where: {
+      episodeId: first.episodeId, identityScopeHash: registered.identityScopeHash, sourceKey: registered.sourceKey,
+    } })).toBe(1);
     expect(await prisma.episodeCitationSource.count({ where: { episodeId: first.episodeId } })).toBe(2);
   });
 
@@ -285,6 +325,133 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
     expect(await getPublicCitationSources(cardRequest)).toEqual({ status: "unavailable", sources: [] });
     expect(await prisma.episodeCitationSource.findMany({ where: { episodeId: first.episodeId } })).toEqual([oldRow]);
   });
+
+  it("cannot quote a withdrawn original and cites only the current guide for a general follow-up", async () => {
+    const availableGuide = { title: "当前办理指南", text: "办理时段为工作日 9:00 至 17:00。" };
+    const first = await preparePublishedRecall("valid", "web", availableGuide);
+    const currentProjectionId = first.extraProjection!.id;
+    const foreignGuide = await createGuide(first.repId, { title: "另一发布版本的指南", text: "FOREIGN_VERSION_FIXTURE" });
+    const foreignVersion = await prisma.representativeVersion.create({ data: {
+      representativeId: first.repId, versionNumber: 3, status: "PUBLISHED",
+      snapshot: { ...first.version.snapshot as Prisma.InputJsonObject, knowledgeAssets: [foreignGuide.pin] },
+    } });
+    const foreignProjection = await publishGuideProjection(first, foreignVersion.id, foreignGuide);
+    const loadGuides = (versionId: string, ids: string[]) => prisma.$transaction(tx =>
+      readPublishedKnowledgeByProjectionInTransaction(tx, first.repId, versionId, ids));
+    expect(await loadGuides(foreignVersion.id, [foreignProjection.id])).toMatchObject([{ text: foreignGuide.text }]);
+
+    const visitor = randomUUID();
+    await prisma.conversation.update({ where: { id: first.conversationId }, data: { channelThreadId: buildWebConversationThreadId(visitor) } });
+    const oldNumber = await allocateEpisodeCitationSource({ ...first.input, source: first.source });
+    const oldReply = await completeInlineGenerationRun({
+      ...first.input, replyText: canary, senderDisplayName: "Synthetic", countUsage: false, completeOutbox: true,
+      citationRanges: [citationRange(canary, oldNumber)],
+      memoryUse: { runId: first.knowledge.runId, outcome: "completed", injectedItemIds: [first.source.id], citedItemIds: [first.source.id] },
+    });
+    const scope = { episodeId: first.episodeId, ordinal: Number(oldNumber) };
+    const original = await prisma.episodeCitationSource.findFirstOrThrow({ where: scope });
+    await prisma.knowledgeAssetRepresentative.updateMany({
+      where: { assetId: first.assetId, representativeId: first.repId }, data: { enabled: false },
+    });
+
+    const unknown = "无法核验旧版指南的原文。";
+    const newNumber = String(Number(oldNumber) + 1);
+    async function followUp(question: string, generalQuestion: boolean) {
+      await prisma.conversationEpisode.update({ where: { id: first.episodeId }, data: { status: "ACTIVE" } });
+      const turn = await nextRun(first);
+      const { inputMessageId } = await prisma.generationRun.findUniqueOrThrow({ where: { id: turn.runId }, select: { inputMessageId: true } });
+      await prisma.message.update({ where: { id: inputMessageId }, data: { text: question } });
+      const input = { ...turn.input, userText: question };
+      const guard = await createAgentContextAuthorization(input);
+      const history = await loadSafeCitationHistory({ ...input, byteBudget: 24_000 });
+      expect(history.messages.map(message => message.text)).toContain(CITATION_HISTORY_UNAVAILABLE);
+      await guard.registerDerivedHistory(history, { trackDispatch: true });
+
+      const historical = "retrieve_recent_cited_knowledge";
+      const current = "retrieve_authorized_knowledge";
+      const lookup: V2Tool = { name: historical, label: "历史公开资料", description: "Check the exact earlier source", category: "knowledge",
+        effect: "read", parameters: Type.Object({ query: Type.String() }), execute: async (_id, args) => {
+          expect(await guard.readHistoricalPublicKnowledge(4, String(args.query), question)).toEqual([]);
+          return { status: "not_found", text: unknown };
+        } };
+      const currentSearch: V2Tool = { name: current, label: "当前公开资料", description: "Search the current approved version",
+        category: "knowledge", effect: "read", parameters: Type.Object({}), execute: async () => {
+          const projectionIds = [first.knowledge.projectionId, foreignProjection.id, currentProjectionId];
+          const guides = await loadGuides(first.versionId, projectionIds);
+          expect(guides).toEqual([{ ...availableGuide, projectionId: currentProjectionId }]);
+          const batch = await guard.admitPublicKnowledge({ hits: projectionIds.map(publicKnowledgeProjectionId => ({
+            sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId,
+          })) });
+          expect(batch.eligibleItems.map(item => item.sourceKind === "PUBLIC_KNOWLEDGE" && item.publicKnowledgeProjectionId)).toEqual([currentProjectionId]);
+          const id = batch.eligibleItems[0]!.memoryUseItemId;
+          return { status: "found", text: `[S:${id}] ${availableGuide.title}\n${availableGuide.text}`,
+            sources: [{ id, title: availableGuide.title, channel: "knowledge" }],
+            sourceContents: [{ sourceId: id, text: availableGuide.text }] };
+        } };
+      const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+      const noWithdrawnText = (messages: unknown) => {
+        expect(JSON.stringify(messages)).not.toContain(canary);
+        expect(JSON.stringify(messages)).not.toContain(foreignGuide.text);
+      };
+      const responses: Parameters<typeof faux.setResponses>[0] = [
+        context => {
+          noWithdrawnText(context.messages);
+          return fauxAssistantMessage(fauxToolCall(historical, { query: `#${oldNumber}` }), { stopReason: "toolUse" });
+        },
+        context => {
+          noWithdrawnText(context.messages);
+          expect(JSON.stringify(context.messages)).toContain(unknown);
+          return generalQuestion
+            ? fauxAssistantMessage(fauxToolCall(current, {}), { stopReason: "toolUse" })
+            : fauxAssistantMessage(unknown);
+        },
+      ];
+      if (generalQuestion) {
+        responses.push(context => {
+          noWithdrawnText(context.messages);
+          expect(JSON.stringify(context.messages)).toContain(availableGuide.text);
+          return fauxAssistantMessage(`${unknown}依据《${availableGuide.title}》，<reference source="${newNumber}">${availableGuide.text}</reference>`);
+        });
+      }
+      faux.setResponses(responses);
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = { model: faux.getModel(), provider: "faux", modelId: "faux", streamFn: models.streamSimple.bind(models) };
+      const result = await new DelegateAgentV2().run({
+        requestId: turn.runId, sessionId: first.conversationId, scope: first.episodeId, userText: question, timezone: "UTC", model,
+        context: { traceId: turn.runId, runId: turn.runId, sessionId: first.conversationId, timezone: "UTC", attachments: [], idempotencyKey: turn.runId },
+        tools: [lookup, currentSearch], history: createV2PairedConversationHistory(history.messages, model), historyPairCount: history.proof.pairs.length,
+        authorize: boundary => guard.check(boundary), recordModelUsage: guard.recordModelUsage,
+        citationSourceNumber: source => allocateEpisodeCitationSource({ ...input, source }),
+        publicKnowledgeDispatch: { reviewBatch: guard.reviewPublicKnowledgeBatch,
+          expose: async ({ itemIds, prepare }) => (await guard.preparePublicKnowledgeDispatch(itemIds, prepare)).prepared },
+      });
+      expect(result).toMatchObject({ status: "completed", toolCalls: generalQuestion ? 2 : 1 });
+      noWithdrawnText(result.text);
+      const { useRunId, itemIds } = guard.memorySources();
+      const saved = await completeInlineGenerationRun({
+        ...input, replyText: result.text, senderDisplayName: "Synthetic", countUsage: false, completeOutbox: false,
+        citationRanges: result.citationRanges!, ...(generalQuestion ? { showCitationNumbers: true as const } : {}),
+        ...(useRunId ? { memoryUse: { runId: useRunId, outcome: "completed" as const,
+          injectedItemIds: itemIds, citedItemIds: Object.values(result.sourceBindings) } } : {}),
+      });
+      const delivery = { ...input, outputMessageId: saved.message.id };
+      const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(delivery);
+      await markGenerationDeliveryComplete({ ...delivery, deliveryAdmission });
+      return saved.message;
+    }
+
+    const exactReply = await followUp(`请逐字复述刚才第 ${oldNumber} 条来源的旧版原文。`, false);
+    expect(exactReply.text).toBe(unknown);
+    expect(await prisma.messageCitationRange.count({ where: { messageId: exactReply.id } })).toBe(0);
+    const generalReply = await followUp(`如果第 ${oldNumber} 条来源已经撤回，能按现行资料告诉我办理时段吗？`, true);
+    const range = await prisma.messageCitationRange.findFirstOrThrow({ where: { messageId: generalReply.id } });
+    expect(generalReply.text!.slice(range.start, range.end)).toBe(availableGuide.text);
+    expect(await getPublicCitationSources({ representativeSlug: first.slug, audienceIdentityId: first.audienceId, audienceId: visitor,
+      messageId: generalReply.id, rangeId: range.id })).toEqual({ status: "available", sources: [{ title: availableGuide.title, number: Number(newNumber) }] });
+    expect(await prisma.episodeCitationSource.findFirstOrThrow({ where: scope })).toEqual(original);
+    expect((await prisma.message.findUniqueOrThrow({ where: { id: oldReply.message.id } })).text).toBe(canary);
+  }, 15_000);
 
   it("excludes a saved citation from model exposure when short-term memory is disabled after selection", async () => {
     const { first, guard } = await mergeAfterAnonymousReply(false, false, "valid");
@@ -325,14 +492,79 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
     const history = await loadSafeCitationHistory({ ...current.input, byteBudget: 0 });
     expect(history.messages).toEqual([]);
     await eighth.registerDerivedHistory(history, { trackDispatch: true });
-    expect(await eighth.readHistoricalPublicKnowledge(4)).toEqual([
+    expect(await eighth.readHistoricalPublicKnowledge(4, "#1")).toEqual([
       { projectionId: first.knowledge.projectionId, title: expect.any(String), text: canary },
     ]);
 
     await addDeliveredTurn(8);
     const ninth = await createAgentContextAuthorization(current.input);
-    expect(await ninth.readHistoricalPublicKnowledge(4)).toEqual([]);
+    expect(await ninth.readHistoricalPublicKnowledge(4, "#1")).toEqual([]);
   }, 15_000);
+
+  it.each(["telegram", "matrix"] as const)("delivers and reacquires a bound source number in %s", async channel => {
+    const first = await preparePublishedRecall("valid", channel);
+    const displayNumber = await allocateEpisodeCitationSource({ ...first.input, source: first.source });
+    const replyText = "Synthetic answer from an authorized version";
+    const reply = await completeInlineGenerationRun({
+      ...first.input, replyText, senderDisplayName: "Synthetic", countUsage: false, completeOutbox: false,
+      runtimeOutcome: { mode: "model" }, citationRanges: [citationRange(replyText, displayNumber)],
+      memoryUse: { runId: first.knowledge.runId, outcome: "completed", injectedItemIds: [first.source.id], citedItemIds: [first.source.id] },
+    });
+    expect(reply.message.text).toBe(replyText);
+    const delivery = { ...first.input, outputMessageId: reply.message.id };
+    const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(delivery);
+    const deliveryText = await renderPrivateChannelGenerationDeliveryText({
+      generationRunId: first.runId, outputMessageId: reply.message.id, text: replyText,
+    });
+    expect(deliveryText).toBe(`${replyText}\n\n——\n[来源 ${displayNumber}] 公开知识：${first.source.title}`);
+    const admitted = { ...delivery, deliveryAdmission, externalMessageId: channel === "matrix" ? "$test" : "101" };
+    await expect(admitGenerationMessageProviderDelivery({ ...admitted, deliveryText: replyText })).rejects.toThrow("authorization_failed");
+    await admitGenerationMessageProviderDelivery({ ...admitted, deliveryText });
+    await recordGenerationMessageProviderAcceptance(admitted);
+    await markGenerationDeliveryComplete(admitted);
+    const stored = await prisma.message.findUniqueOrThrow({ where: { id: reply.message.id } });
+    expect(stored.content).toMatchObject({
+      generationDeliveryResult: { bodyHash: digest(deliveryText), originalBodyHash: digest(replyText) },
+    });
+
+    // Simulate the new inbound message reactivating the episode after delivery.
+    await prisma.conversationEpisode.update({ where: { id: first.episodeId }, data: { status: "ACTIVE" } });
+    const next = await nextRun(first);
+    const guard = await createAgentContextAuthorization(next.input);
+    const history = await loadSafeCitationHistory({ ...next.input, byteBudget: 0 });
+    await guard.registerDerivedHistory(history, { trackDispatch: true });
+    expect(history.messages).toEqual([]);
+    expect(await guard.readHistoricalPublicKnowledge(4, "#987")).toEqual([]);
+    const entries = await guard.readHistoricalPublicKnowledge(4, "旧版原文", `刚才第 ${displayNumber} 条来源怎么说？`);
+    expect(entries).toEqual([{ projectionId: first.knowledge.projectionId, title: expect.any(String), text: canary }]);
+    const batch = await guard.admitPublicKnowledge({ hits: entries.map(entry => ({
+      sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: entry.projectionId,
+    })) }, { historical: true });
+    expect(batch.eligibleItems).toHaveLength(1);
+    const itemId = batch.eligibleItems[0]!.memoryUseItemId;
+    expect(await guard.reviewPublicKnowledgeBatch([itemId])).toEqual([itemId]);
+    expect(await allocateEpisodeCitationSource({ ...next.input, source: { ...first.source, id: itemId } })).toBe(displayNumber);
+
+    const otherChannel = channel === "telegram" ? "matrix" : "telegram";
+    const contact = await prisma.contact.create({ data: { representativeId: first.repId, audienceIdentityId: first.audienceId, sourceChannel: otherChannel } });
+    const conversation = await prisma.conversation.create({ data: { representativeId: first.repId, contactId: contact.id,
+      audienceIdentityId: first.audienceId, channel: "PRIVATE_CHAT", sourceChannel: otherChannel } });
+    const episode = await prisma.conversationEpisode.create({ data: { conversationId: conversation.id, representativeVersionId: first.versionId, sequence: 1 } });
+    await prisma.conversation.update({ where: { id: conversation.id }, data: { activeEpisodeId: episode.id } });
+    const crossChannel = await nextRun({ ...first, episodeId: episode.id, conversationId: conversation.id,
+      input: { ...first.input, conversationId: conversation.id, contactId: contact.id, sourceChannel: otherChannel } });
+    const crossGuard = await createAgentContextAuthorization(crossChannel.input);
+    expect(await crossGuard.readHistoricalPublicKnowledge(4, `#${displayNumber}`)).toEqual([]);
+
+    await prisma.knowledgeAssetRepresentative.updateMany({
+      where: { assetId: first.assetId, representativeId: first.repId }, data: { enabled: false },
+    });
+    expect(await guard.readHistoricalPublicKnowledge(4, `#${displayNumber}`)).toEqual([]);
+    expect(await guard.exposePublicKnowledge([itemId])).toEqual([]);
+    expect(await prisma.episodeCitationSource.findFirst({
+      where: { episodeId: first.episodeId, ordinal: Number(displayNumber) },
+    })).toMatchObject({ versionKey: first.versionId });
+  });
 
   it("excludes the stored body of a saved citation whose manifest hash does not match it", async () => {
     const { first, guard, cardRequest } = await mergeAfterAnonymousReply(false, false, "mismatched");

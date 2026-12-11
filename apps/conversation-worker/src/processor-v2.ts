@@ -36,7 +36,6 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   const suggestionCodes = new Set<string>();
   const budget = resolveV2Budget();
   localTraceEvent("worker.preparing", { runId: item.runId, userText: item.userText, budget });
-  const referenceProtocol = item.channel === "web";
   // Disable hidden SDK retries. Explicit tool retries are counted by V2.
   const binding = createV2ModelBindingFromEnv();
   if (!binding.ok) throw new Error(binding.reason);
@@ -68,15 +67,18 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   const memoryItems = new Set<string>();
   const computeAttachments: Parameters<typeof buildAgentCapabilities>[0]["computeAttachments"] = [];
   if (workLease.leaseAttempt > 1) {
-    const interrupted = await readInterruptedV2Generation({ runId: item.runId, ...workLease });
+    const interrupted = await readInterruptedV2Generation({ runId: item.runId, ...workLease,
+      ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}) });
     if (interrupted) {
-      const status = interrupted.preparation?.status;
-      if (status === "published") {
-        return complete("原申请已发出，请在申请记录查看当前状态。", interrupted.canUseRunEvidence,
+      const preparation = interrupted.preparation;
+      if (preparation?.status === "published") {
+        const text = publishedServiceRequestText(interrupted.publicationReceipt, preparation.id, true)
+          ?? "原申请已发出，请在申请记录查看当前状态。";
+        return complete(text, interrupted.canUseRunEvidence,
           undefined, "business_receipt", !interrupted.canUseRunEvidence);
       }
-      if (status === "draft" || status === "clarifying") {
-        return complete("本次处理中断，原申请草稿已保留，请先查看已有草稿。", interrupted.canUseRunEvidence,
+      if (preparation?.status === "draft" || preparation?.status === "clarifying") {
+        return complete(`本次处理中断，原草稿（第 ${preparation.revision} 版）已保留，请在申请记录查看。\n草稿编号：${preparation.id}`, interrupted.canUseRunEvidence,
           undefined, "business_receipt", !interrupted.canUseRunEvidence);
       }
       return complete("本次处理中断，请先查看已有草稿或申请状态，再决定是否重试。", false, undefined, "other_notice", true);
@@ -117,10 +119,10 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   let tools;
   try {
     tools = (await createV2Capabilities(adapters, context, catalogAbort.signal)).filter(isToolAvailable);
-    if (referenceProtocol && await contextAuthorization.hasHistoricalPublicKnowledge()) {
+    if (await contextAuthorization.hasHistoricalPublicKnowledge(item.userText)) {
       const historicalTools = await createV2Capabilities({ knowledge: { retrieve: async ({ query, maximumResults }) => {
-        const entries = await contextAuthorization.readHistoricalPublicKnowledge(maximumResults ?? 4, query);
-        if (!entries.length) return { status: "not_found", text: "未找到当前可复核的历史公开资料。" };
+        const entries = await contextAuthorization.readHistoricalPublicKnowledge(maximumResults ?? 4, query, item.userText);
+        if (!entries.length) return { status: "not_found", text: "无法核验所指的旧版公开资料。若继续回答一般问题，请明确实际使用的本轮依据。" };
         const admitted = await contextAuthorization.admitPublicKnowledge({ hits: entries.map(entry => ({
           sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: entry.projectionId,
         })) }, { historical: true });
@@ -140,7 +142,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       } } }, context, catalogAbort.signal);
       const historicalKnowledge = historicalTools.find(tool => tool.name === "retrieve_authorized_knowledge");
       if (historicalKnowledge) tools.push({ ...historicalKnowledge, name: "retrieve_recent_cited_knowledge", label: "曾引用的公开资料",
-        description: "Use only when the visitor refers to a source cited earlier in this conversation. Reads currently authorized public source versions from recent delivered answers. If the requested version is unavailable, say so. If multiple sources match the reference, ask which one. Read-only." });
+        description: "Use when the visitor refers to a source cited earlier in this conversation. For a numbered reference, include the exact displayed number as #N in query even when the answer is missing from the transcript. If the old version cannot be verified, say so and do not reconstruct or substitute its text. If the user also asks a general question, answer it with other currently authorized sources and explicitly identify the basis. If multiple sources match an ambiguous reference, ask which one. Read-only." });
     }
   }
   finally { clearTimeout(catalogTimer); }
@@ -198,6 +200,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   const serviceRules = item.representativeVersionId ? await readPublishedServiceBoundaries(setup.id, item.representativeVersionId) : null;
   const serviceBinding = serviceRules ? messageBinding : null;
   const linkedApplication = serviceBinding?.type === "intake" || serviceBinding?.type === "clarification_answer";
+  const mayRequireStructuredClarification = linkedApplication || serviceRules?.boundaries.some(rule => rule.action === "approve");
   if (serviceRules && serviceContext) {
     tools.push(...createServiceRequestTools({
       query: args => observeServiceReceipt(queryServiceRequestOperation(serviceContext.actor, new URLSearchParams(Object.entries(args).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])))),
@@ -257,14 +260,15 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
         return prepared;
       },
     },
-    ...(referenceProtocol ? { citationSourceNumber: (source, acquisition) => allocateEpisodeCitationSource({ runId: item.runId, ...workLease, source, ...(acquisition.contextSourceRef ? { receiptReference: acquisition.contextSourceRef } : {}) }) } : {}),
+    citationSourceNumber: (source, acquisition) => allocateEpisodeCitationSource({ runId: item.runId, ...workLease, source, ...(acquisition.contextSourceRef ? { receiptReference: acquisition.contextSourceRef } : {}) }),
     instructions,
     clarificationFeedback,
-    finalFeedback: draft => /<waiting_user>/.test(draft) && clarificationFeedback()
+    finalFeedback: (draft, mode) => /<waiting_user>/.test(draft)
+      && (!mode?.shortAnswer || linkedApplication || mayRequireStructuredClarification && mode.intent !== "consultation") && clarificationFeedback()
       ? clarificationFeedback()
       : serviceRules && serviceReceipts.needsPreparation(draft, linkedApplication)
       ? "You have no host receipt for the draft you claim is ready. Call prepare_service_requests to persist the draft using the provided current information before asking for confirmation. Do not query formal applications to stand in for draft creation. Do not invent missing facts."
-      : linkedApplication && !preparedServiceRequest && !serviceHandoffAttempted
+      : linkedApplication && !preparedServiceRequest && !serviceHandoffAttempted && mode?.intent !== "application_deferred"
       ? "This is an explicit application-preparation interaction. You must persist the clarification or draft through prepare_service_requests, not only ask a question or print options in prose. If a published rule prohibits the service, explain the refusal instead. Use the provided authorized preparation context, never publish without confirmation."
       : serviceRules && !serviceReceipts.permits(draft, linkedApplication)
       ? "No host receipt supports the claimed service request status in this turn. Query actual status if needed and explain the limitation. A prepared draft is not submitted. Existing formal requests are read-only in this chat: do not select a target or submit an answer, replacement or withdrawal, and do not turn a follow-up reply into a new application. Do not replay completed or unknown-outcome writes. Never invent success or an available reply UI." : undefined,
@@ -305,15 +309,11 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     throw new AgentContextTemporaryError();
   }
   await contextAuthorization.check("release");
-  const text = referenceProtocol ? result.text : result.text.replace(/\[S:([^\]\s]+)\]/g, (_match, id: string) => {
-    const source = result.sources.find(s => s.id === id);
-    return source ? `〔${source.title}〕` : "〔来源不可用〕";
-  });
   // The completed message and its citation ranges must commit together before
-  // any Web body is observable. Progress events carry stages, never drafts.
+  // the answer can be delivered. Progress events carry stages, never drafts.
   const contextNotice = result.error === "context_limit";
   const countUsage = !contextNotice && result.status !== "failed" && result.status !== "cancelled";
-  return complete(text, countUsage, result, contextNotice ? "context_limit_notice" : countUsage ? "answer" : "other_notice");
+  return complete(result.text, countUsage, result, contextNotice ? "context_limit_notice" : countUsage ? "answer" : "other_notice");
 
   async function complete(text: string, countUsage: boolean, result?: V2RunResult,
     deliveryKind?: "answer" | "business_receipt" | "context_limit_notice" | "other_notice", sourceIndependentRecovery = false) {
@@ -323,16 +323,21 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       replyText: text, senderDisplayName: item.representativeName, intent: "agent_v2", completeOutbox: false, countUsage,
       ...(deliveryKind ? { deliveryKind } : {}),
       ...(sourceIndependentRecovery ? { sourceIndependentPublicRecovery: { reasonCode: "worker_interrupted" } } : {}),
+      ...(!result && deliveryKind ? { runtimeOutcome: {
+        mode: "fallback" as const, fallbackStrategy: "deterministic_preview" as const,
+        modelRuntimeState: "ready" as const, fallbackReason: "policy_fallback" as const,
+      } } : {}),
       ...(result ? {
         provider: model.provider, model: model.modelId, inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,
         costCents: Math.ceil(result.usage.costUsd * 100),
-        ...(referenceProtocol && result.citationRanges ? { citationRanges: result.citationRanges } : {}),
+        ...(result.citationRanges ? { citationRanges: result.citationRanges } : {}),
+        ...(item.channel === "web" && result.citationRanges?.length ? { showCitationNumbers: true as const } : {}),
         runtimeOutcome: { mode: "model" as const }, publicSources: projectPublicAnswerSources(result.sources),
         ...(result.publicKnowledgeIncomplete && result.status !== "cancelled" ? { publicKnowledgeIncomplete: true as const } : {}),
         publicExecution: readPublicExecution({ publicExecution: result.calls }),
         agentTrace: { ...(result.error ? { error: result.error } : {}), runtime: result.runtime, traceId: result.traceId, status: result.status, totalDurationMs: result.totalDurationMs,
           modelCalls: result.modelCalls, toolCalls: result.toolCalls, ...(result.firstTextMs !== undefined ? { firstTextMs: result.firstTextMs } : {}),
-          ...(referenceProtocol && result.citationStatus ? { citationStatus: result.citationStatus, citationDiagnostics: { ...result.citationDiagnostics } } : {}),
+          ...(result.citationStatus ? { citationStatus: result.citationStatus, citationDiagnostics: { ...result.citationDiagnostics } } : {}),
           events: result.events.map(e => ({ ...e })), spans: result.spans.map(s => ({ ...s })), calls: result.calls,
           sources: result.sources.map(s => ({ id: auditReference(s.id), channel: s.channel })),
           v2Task: { version: 1 as const, scope, taskId: result.session?.taskId ?? previous?.record.taskId ?? item.runId, status: result.status,

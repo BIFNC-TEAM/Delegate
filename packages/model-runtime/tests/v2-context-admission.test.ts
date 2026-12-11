@@ -64,6 +64,84 @@ describe("V2 SDK context admission", () => {
     expect(result.text).not.toContain("bounded answer");
     expect(stream).toHaveBeenCalledOnce();
   });
+  it.each(["legacy", "reference"])("allows one necessary clarification in a short %s response", async protocol => {
+    const input = request(180);
+    input.userText = "我想知道当地的天气。";
+    if (protocol === "reference") input.citationSourceNumber = async () => "1";
+    const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+    faux.setResponses([fauxAssistantMessage('<waiting_user kind="consultation">请问你想查哪个城市？</waiting_user>')]);
+    const models = createModels(); models.setProvider(faux.provider);
+    const stream = vi.fn(models.streamSimple.bind(models));
+    input.model.streamFn = stream;
+    input.saveSession = vi.fn(async () => undefined);
+    input.finalFeedback = vi.fn();
+
+    const result = await new DelegateAgentV2().run(input);
+
+    expect(result).toMatchObject({ status: "waiting_user", text: "请问你想查哪个城市？", modelCalls: 1, toolCalls: 0 });
+    expect(input.saveSession).toHaveBeenCalledOnce();
+    expect(input.finalFeedback).toHaveBeenCalledExactlyOnceWith("<waiting_user>请问你想查哪个城市？", {
+      shortAnswer: true, intent: "consultation",
+    });
+    const [, context, options] = stream.mock.calls[0]!;
+    expect(context.tools).toEqual([]);
+    expect(options?.reasoning).toBeUndefined();
+    expect(context.systemPrompt).toContain("只问一个必要问题");
+    expect(context.systemPrompt).toContain('<partial kind="application">');
+  });
+  it("gives a host-authored notice for an application that needs a preparation tool during short mode", async () => {
+    const input = request(180);
+    input.userText = "帮我申请预约。";
+    input.citationSourceNumber = async () => "1";
+    const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+    faux.setResponses([fauxAssistantMessage('<partial kind="application">不可信的申请声明。')]);
+    const models = createModels(); models.setProvider(faux.provider);
+    input.model.streamFn = vi.fn(models.streamSimple.bind(models));
+    input.saveSession = vi.fn(async () => undefined);
+    input.finalFeedback = vi.fn();
+
+    const result = await new DelegateAgentV2().run(input);
+
+    expect(result).toMatchObject({ status: "partial", modelCalls: 1, toolCalls: 0, citationRanges: [] });
+    expect(result.text).toMatch(/^本次无法继续准备申请/);
+    expect(result.text).not.toContain("不可信的申请声明");
+    expect(input.saveSession).not.toHaveBeenCalled();
+    expect(input.finalFeedback).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("本次无法继续准备申请"), {
+      shortAnswer: true, intent: "application_deferred",
+    });
+  });
+  it.each([
+    ['<waiting_user kind="consultation">', "reference"],
+    ["<waiting_user>", "legacy"],
+    ["好的。\n<waiting_user>", "reference"],
+    ["好的。\n<waiting_user>", "legacy"],
+  ])("rejects multiple short questions with %s in %s mode", async (tag, protocol) => {
+    const input = request(180);
+    if (protocol === "reference") input.citationSourceNumber = async () => "1";
+    const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+    faux.setResponses([fauxAssistantMessage(`${tag}哪个城市？哪一天？`)]);
+    const models = createModels(); models.setProvider(faux.provider);
+    input.model.streamFn = models.streamSimple.bind(models);
+    input.saveSession = vi.fn(async () => undefined);
+
+    const result = await new DelegateAgentV2().run(input);
+
+    expect(result).toMatchObject({ status: "failed", error: "invalid_result", modelCalls: 1, toolCalls: 0 });
+    expect(input.saveSession).not.toHaveBeenCalled();
+  });
+  it("fails closed with a distinct result for an invalid history pair", async () => {
+    const input = request(6500);
+    input.historyPairCount = 1;
+    const stream = vi.fn(input.model.streamFn);
+    input.model.streamFn = stream;
+
+    const result = await new DelegateAgentV2().run(input);
+
+    expect(result).toMatchObject({ status: "failed", error: "invalid_paired_history", modelCalls: 0, toolCalls: 0 });
+    expect(result.text).not.toContain("previous evidence");
+    expect(stream).not.toHaveBeenCalled();
+    expect(input.authorize).not.toHaveBeenCalled();
+  });
   it("drops only the marked oldest pair and projects past usage without modifying its stored value", async () => {
     const input = request(1);
     const old = { ...input.history![0]! };

@@ -15,6 +15,10 @@ import { emptyV2Usage, V2ContextLimitError, V2Error, V2RecoverableToolError, typ
 const MIN_OUTPUT_TOKENS = 256;
 const MIN_SHORT_OUTPUT_TOKENS = 64;
 const MAX_SHORT_OUTPUT_TOKENS = 255;
+const SHORT_CONSULTATION_TAG = '<waiting_user kind="consultation">';
+const SHORT_APPLICATION_TAG = '<partial kind="application">';
+const SHORT_ANSWER_INSTRUCTIONS = `本轮只有一次收尾响应，直接给出简短回答，不调用工具。只有普通咨询缺少访客能补充的必需信息时，才以 ${SHORT_CONSULTATION_TAG} 开头，只问一个必要问题。需要用工具保存申请草稿、补充申请资料或准备确认面板时，仅输出 ${SHORT_APPLICATION_TAG}，由系统说明本轮无法继续准备申请。继续遵守服务申请的草稿和确认规则。`;
+const SHORT_APPLICATION_NOTICE = "本次无法继续准备申请。请先查看申请记录或已有草稿，再决定下一步。";
 
 export class DelegateAgentV2 {
   private readonly active = new Map<string, AbortController>();
@@ -39,11 +43,6 @@ export class DelegateAgentV2 {
       || input.session.attemptedWrites.some(value => !/^[a-f0-9]{64}$/.test(value)))) throw new Error("v2_invalid_session");
     const history = input.session?.messages ?? input.history ?? [];
     const leadingPairCount = input.historyPairCount ?? 0;
-    if (!Number.isSafeInteger(leadingPairCount) || leadingPairCount < 0 || leadingPairCount > 8
-      || leadingPairCount * 2 > history.length
-      || history.slice(0, leadingPairCount * 2).some((message, i) => message.role !== (i % 2 === 0 ? "user" : "assistant"))) {
-      throw new Error("v2_invalid_paired_history");
-    }
     let historyPairCount = leadingPairCount;
     const budget = v2BudgetSchema.parse(input.budget ?? {});
     localTraceEvent("runtime.started", { requestId: input.requestId, userText: input.userText, history: input.history, session: input.session, budget });
@@ -109,6 +108,7 @@ export class DelegateAgentV2 {
     let lastModelPrefix: { systemPrompt: string; toolsHash: string } | undefined;
     let finalMode = false;
     let shortAnswerMode = false;
+    let shortResponse: { text: string; intent?: "consultation" | "application_deferred" } | undefined;
     let contextLimitReason: V2RunResult["contextLimitReason"];
     let emptyTruncationFinalization = false;
     let hostFeedbackUsed = false;
@@ -143,7 +143,7 @@ export class DelegateAgentV2 {
       completedToolResultsThisRequest: calls.filter(call => call.attempts > 0).map(call => ({
         tool: call.toolName, status: call.status, sourceCount: (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length,
       })),
-      attachments: input.context.attachments, remainingBudget: { ...budgetSummary(), finalAnswerOnly: short || finalMode || citationRecoveryUsed } })}\n${input.instructions ?? ""}`;
+      attachments: input.context.attachments, remainingBudget: { ...budgetSummary(), finalAnswerOnly: short || finalMode || citationRecoveryUsed } })}\n${input.instructions ?? ""}${short ? `\n${SHORT_ANSWER_INSTRUCTIONS}` : ""}`;
     const authorizeBoundary = async <T>(boundary: Parameters<V2RunInput["authorize"]>[0], check: () => Promise<T>, tool?: V2Tool): Promise<T> => {
       try {
         localTraceEvent("authorization.started", { boundary, tool: tool?.name });
@@ -163,6 +163,8 @@ export class DelegateAgentV2 {
     const authorize = (boundary: Parameters<V2RunInput["authorize"]>[0], tool?: V2Tool, args?: unknown) =>
       authorizeBoundary(boundary, () => bounded(() => input.authorize(boundary, tool, args), signal), tool);
 
+    let queryTerms: RegExp[] | undefined;
+
     function preparePublicKnowledge(
       reviewed: Map<string, Set<string>>,
       eligibleIds: string[],
@@ -176,29 +178,38 @@ export class DelegateAgentV2 {
       const sourcesToPublish: Array<{ retained: PiSource[]; bindings: Map<string, string> }> = [];
       const traceUpdates = new Map<V2TraceCall, { sourceIds: string[]; outputBytes: number }>();
       const selectedItemIds = new Set<string>();
-      const seenBindings = new Set<string>();
-      let sourceCount = 0;
-      for (const callId of orderedCalls) {
+      const projectedBatches = orderedCalls.flatMap(callId => {
         const eligible = reviewed.get(callId);
         const candidate = eligible ? pendingPublicKnowledge.get(callId)
           : maxBodyBytes === undefined ? undefined : dispatchedPublicKnowledge.get(callId);
-        if (!candidate) continue;
+        if (!candidate) return [];
         const { envelope, sourceSections, bindings } = candidate;
-        const retained = envelope.sources.filter(source => {
+        const sections = envelope.sources.flatMap(source => {
           const itemId = bindings.get(source.id)!;
-          return (!eligible || eligible.has(itemId) && exposed.has(itemId)) && maxBodyBytes !== 0;
+          if (maxBodyBytes === 0 || eligible && (!eligible.has(itemId) || !exposed.has(itemId))) return [];
+          const section = sourceSections.get(source.id);
+          if (!section) throw new V2Error("invalid_result");
+          const excerpt = maxBodyBytes === undefined ? { body: section.body, score: 0 }
+            : selectKnowledgeExcerpt(section.body, source.title, maxBodyBytes, queryTerms ??= knowledgeQueryTerms(input.userText));
+          if (!excerpt.body.trim()) return [];
+          return [{ source, itemId, heading: section.heading, shortened: excerpt.body !== section.body, ...excerpt }];
         });
-        if (retained.some(source => !sourceSections.has(source.id))) throw new V2Error("invalid_result");
-        const sections = retained.flatMap(source => {
-          const section = sourceSections.get(source.id)!;
-          const excerpt = maxBodyBytes === undefined ? section.body : truncateUtf8(section.body, maxBodyBytes);
-          const itemId = bindings.get(source.id)!;
-          if (!excerpt.trim() || sourceCount >= maxSources || maxBodyBytes !== undefined && seenBindings.has(itemId)) return [];
-          sourceCount++;
-          seenBindings.add(itemId);
-          if (eligible) selectedItemIds.add(itemId);
-          return [{ source, heading: section.heading, body: excerpt, shortened: excerpt !== section.body }];
-        });
+        return [{ callId, candidate, eligible, sections }];
+      });
+      const orderedSections = projectedBatches.flatMap(batch => batch.sections);
+      const selected = new Set<typeof orderedSections[number]>();
+      const seenBindings = new Set<string>();
+      if (maxBodyBytes !== undefined) orderedSections.sort((left, right) => right.score - left.score);
+      for (const section of orderedSections) {
+        if (selected.size >= maxSources) break;
+        if (maxBodyBytes !== undefined && seenBindings.has(section.itemId)) continue;
+        selected.add(section);
+        seenBindings.add(section.itemId);
+      }
+      for (const { callId, candidate, eligible, sections: offered } of projectedBatches) {
+        const { envelope, bindings } = candidate;
+        const sections = offered.filter(section => selected.has(section));
+        if (eligible) sections.forEach(section => selectedItemIds.add(section.itemId));
         const visible = sections.map(section => section.source);
         if (eligible) sourcesToPublish.push({ retained: visible, bindings });
         const shortened = sections.some(section => section.shortened);
@@ -362,6 +373,11 @@ export class DelegateAgentV2 {
     let agent: Agent | undefined;
     const abort = () => agent?.abort();
     try {
+      if (!Number.isSafeInteger(leadingPairCount) || leadingPairCount < 0 || leadingPairCount > 8
+        || leadingPairCount * 2 > history.length
+        || history.slice(0, leadingPairCount * 2).some((message, i) => message.role !== (i % 2 === 0 ? "user" : "assistant"))) {
+        throw new V2Error("invalid_paired_history");
+      }
       await telemetry.event({ type: "request.accepted", module: "request" });
       const baseStream = input.model.streamFn;
       agent = new Agent({
@@ -565,9 +581,27 @@ export class DelegateAgentV2 {
             if (message.stopReason === "length" || message.content.some(item => item.type === "toolCall")) {
               stopped = "context_limit";
               contextLimitReason = "output_space";
-            } else if (input.finalFeedback?.(draft)) {
-              stopped = "invalid_result";
+              return true;
             }
+            const trimmed = draft.trim();
+            if (trimmed.startsWith(SHORT_APPLICATION_TAG)) {
+              shortResponse = { text: `<partial>${SHORT_APPLICATION_NOTICE}`, intent: "application_deferred" };
+            } else {
+              const consultation = trimmed.startsWith(SHORT_CONSULTATION_TAG);
+              const reply = consultation ? `<waiting_user>${trimmed.slice(SHORT_CONSULTATION_TAG.length)}` : trimmed;
+              const parsed = readCitationAnswer(reply);
+              const question = parsed.state === "waiting_user" ? parsed.text
+                : !referenceProtocol ? reply.match(/(?:^|\n)<waiting_user>([\s\S]*)$/u)?.[1]?.trim() : undefined;
+              if (question !== undefined) {
+                if (!question || /[\r\n]/u.test(question) || (question.match(/[?？؟]/gu)?.length ?? 0) > 1) {
+                  stopped = "invalid_result";
+                  return true;
+                }
+                shortResponse = { text: `<waiting_user>${question}`, ...(consultation ? { intent: "consultation" as const } : {}) };
+              }
+            }
+            const mode = { shortAnswer: true as const, ...(shortResponse?.intent ? { intent: shortResponse.intent } : {}) };
+            if (input.finalFeedback?.(shortResponse?.text ?? draft, mode)) stopped = "invalid_result";
             return true;
           }
           if (!hostFeedbackUsed && !citationRecoveryUsed && !clarification && !stopped && !signal.aborted
@@ -678,13 +712,14 @@ export class DelegateAgentV2 {
       await checkRecordedUsage();
       if (signal.aborted) throw signal.reason;
       if (stopped) throw stopped === "operation_failed" ? new Error(stopped) : new V2Error(stopped as V2Error["code"]);
+      if (shortResponse) answer = shortResponse.text;
       if (referenceProtocol) {
         declaredCitationState = clarification || recoveringClarification ? "waiting_user" : readCitationAnswer(answer).state;
         citationResult = inspectCitationDraft(clarification ?? answer);
         if (recoveryToolAttempted) citationResult.errors.push({ code: "tool_call_during_recovery", offset: 0, offsetSpace: "draft" });
         citationDiagnostics.finalErrors = citationResult.errors;
         if (!citationDiagnostics.firstErrors.length && !citationRecoveryUsed) citationDiagnostics.firstErrors = citationResult.errors;
-        const missingCitation = shortAnswerMode && declaredCitationState !== "waiting_user"
+        const missingCitation = shortAnswerMode && shortResponse?.intent !== "application_deferred" && declaredCitationState !== "waiting_user"
           && sources.size > 0 && !citationResult.ranges.length && !!citationResult.text.trim();
         citationDiagnostics.status = citationResult.errors.length || missingCitation ? "invalid" : citationResult.ranges.length ? "valid" : "not_cited";
         if (citationDiagnostics.status === "invalid") {
@@ -750,7 +785,7 @@ export class DelegateAgentV2 {
         status = "partial";
         answer = "回答包含未登记的来源引用，因此本次没有交付该回答。需要取得可追溯的获授权资料后继续。";
         cited.clear();
-      } else if (shortAnswerMode && status === "partial" && sources.size > 0 && !cited.size && answer.trim()) {
+      } else if (shortAnswerMode && shortResponse?.intent !== "application_deferred" && status === "partial" && sources.size > 0 && !cited.size && answer.trim()) {
         answer = CITATION_FAILURE_TEXT;
       }
       // Missing citation fields are a format failure, not a semantic judgment or
@@ -785,6 +820,42 @@ export class DelegateAgentV2 {
       events: telemetry.events, spans: telemetry.spans, calls, ...(stopped ? { error: stopped } : {}),
       ...(stopped === "context_limit" && contextLimitReason ? { contextLimitReason } : {}) };
   }
+}
+
+function knowledgeQueryTerms(query: string): RegExp[] {
+  const words = new Set<string>();
+  for (const part of new Intl.Segmenter(undefined, { granularity: "word" }).segment(query.normalize("NFKC"))) {
+    if (part.isWordLike && part.segment.length > 1) words.add(part.segment.toLowerCase());
+    if (words.size === 24) break;
+  }
+  return [...words].map(word => new RegExp(word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu"));
+}
+
+/** Pick a contiguous original passage and preserve source order on relevance ties. */
+function selectKnowledgeExcerpt(body: string, title: string, bytes: number, terms: readonly RegExp[]) {
+  const titleScore = terms.filter(term => term.test(title)).length;
+  let best = truncateUtf8(body, bytes);
+  let bodyScore = terms.filter(term => term.test(best)).length;
+  if (best === body) return { body: best, score: bodyScore * 2 + titleScore };
+
+  for (const term of terms) {
+    const match = term.exec(body);
+    if (!match) continue;
+    // Leave a little room before the match. At most four UTF-8 bytes per
+    // code point keeps the selected occurrence inside even the smallest excerpt.
+    let start = Math.max(0, match.index - Math.floor(bytes / 8));
+    const before = body.slice(start, match.index);
+    start += Math.max(before.lastIndexOf("\n"), before.lastIndexOf("。"), before.lastIndexOf("！"), before.lastIndexOf("？")) + 1;
+    const firstCodeUnit = body.charCodeAt(start);
+    if (firstCodeUnit >= 0xdc00 && firstCodeUnit <= 0xdfff) start++;
+    const candidate = truncateUtf8(body.slice(start), bytes);
+    const score = terms.filter(queryTerm => queryTerm.test(candidate)).length;
+    if (score > bodyScore) {
+      best = candidate;
+      bodyScore = score;
+    }
+  }
+  return { body: best, score: bodyScore * 2 + titleScore };
 }
 
 async function normalizeResult(result: PiCapabilityResult, limit: number, scope: string, tool: Pick<V2Tool, "effect" | "category">, signal: AbortSignal, sourceNumber?: V2RunInput["citationSourceNumber"]) {

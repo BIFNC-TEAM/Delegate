@@ -61,7 +61,7 @@ export type V2RunInput = {
   onEvent?(event: PiRuntimeEvent): Promise<void> | void;
   /** Deterministic host validation only. At most one correction within the
    * existing task budget; does not reset write fingerprints or usage. */
-  finalFeedback?(draft: string): string | undefined;
+  finalFeedback?(draft: string, mode?: { shortAnswer: true; intent?: "consultation" | "application_deferred" }): string | undefined;
   clarificationFeedback?(question: string): string | undefined;
 };
 export type V2RunResult = {
@@ -84,7 +84,7 @@ export type V2RunResult = {
   contextLimitReason?: "input_too_long" | "output_space";
 };
 export class V2Error extends Error {
-  constructor(readonly code: "permission_denied" | "context_temporarily_unavailable" | "context_unavailable" | "unavailable" | "invalid_result" | "invalid_knowledge_source_pairing" | "empty_result" | "transient" | "timeout" | "cancelled" | "budget_exhausted" | "no_progress" | "unknown_effect" | "context_limit" | "session_scope_mismatch") { super(code); }
+  constructor(readonly code: "permission_denied" | "context_temporarily_unavailable" | "context_unavailable" | "unavailable" | "invalid_result" | "invalid_paired_history" | "invalid_knowledge_source_pairing" | "empty_result" | "transient" | "timeout" | "cancelled" | "budget_exhausted" | "no_progress" | "unknown_effect" | "context_limit" | "session_scope_mismatch") { super(code); }
 }
 
 export class V2ContextLimitError extends V2Error {

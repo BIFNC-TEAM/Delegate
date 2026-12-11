@@ -66,42 +66,61 @@ export async function deliverGenerationOutput(input: {
     outputMessageId: input.outputMessageId,
     deliveryAdmission: preparation.deliveryAdmission,
   };
-  const admitProviderDelivery = () => admitGenerationMessageProviderDelivery({
-    conversationId: input.item.conversationId,
-    ...providerDeliveryFence,
-    deliveryText,
-    ...(deliveryText === privateChannelSourceVerificationUnavailableStatement
-      ? { sourceVerificationNotice: true }
-      : {}),
-  });
-  if(input.item.channel === "matrix") {
-    if(!input.item.externalConversationId || !input.item.matrixSenderUserId || !input.item.matrixEndpointLifecycleRevision) {
-      throw new Error("Matrix generation delivery is missing its room, sender, or lifecycle fence.");
+  let providerAdmitted = false;
+  const admitProviderDelivery = async (providerTarget?: { roomId: string; senderUserId: string }) => {
+    await admitGenerationMessageProviderDelivery({
+      conversationId: input.item.conversationId,
+      ...providerDeliveryFence,
+      deliveryText,
+      ...(deliveryText === privateChannelSourceVerificationUnavailableStatement
+        ? { sourceVerificationNotice: true }
+        : {}),
+      ...(providerTarget ? { providerTarget } : {}),
+    });
+    providerAdmitted = true;
+  };
+  let providerRequestStarted = false;
+  const onProviderRequestStart = () => { providerRequestStarted = true; };
+  try {
+    if(input.item.channel === "matrix") {
+      if(!input.item.externalConversationId || !input.item.matrixSenderUserId || !input.item.matrixEndpointLifecycleRevision) {
+        throw new Error("Matrix generation delivery is missing its room, sender, or lifecycle fence.");
+      }
+      await admitProviderDelivery({
+        roomId: input.item.externalConversationId,
+        senderUserId: input.item.matrixSenderUserId,
+      });
+      externalMessageId = await sendMatrixRepresentativeMessage({
+        config: input.config,
+        conversationId: input.item.conversationId,
+        roomId: input.item.externalConversationId,
+        senderUserId: input.item.matrixSenderUserId,
+        expectedEndpointLifecycleRevision: input.item.matrixEndpointLifecycleRevision,
+        deliveryId: input.item.runId,
+        senderMode: "ai",
+        generationRunId: input.item.runId,
+        generationDelivery: providerDeliveryFence,
+        onProviderRequestStart,
+        text: deliveryText,
+      });
+    } else if(input.item.channel === "telegram") {
+      if(!input.item.externalConversationId) throw new Error("Telegram chat binding is missing.");
+      await admitProviderDelivery();
+      externalMessageId = await sendTelegramMessage({
+        config: input.config,
+        conversationId: input.item.conversationId,
+        chatId: input.item.externalConversationId,
+        ...(input.item.telegramConnectionId ? { connectionId: input.item.telegramConnectionId } : {}),
+        generationDelivery: providerDeliveryFence,
+        onProviderRequestStart,
+        text: deliveryText,
+      });
     }
-    await admitProviderDelivery();
-    externalMessageId = await sendMatrixRepresentativeMessage({
-      config: input.config,
-      conversationId: input.item.conversationId,
-      roomId: input.item.externalConversationId,
-      senderUserId: input.item.matrixSenderUserId,
-      expectedEndpointLifecycleRevision: input.item.matrixEndpointLifecycleRevision,
-      deliveryId: input.item.runId,
-      senderMode: "ai",
-      generationRunId: input.item.runId,
-      generationDelivery: providerDeliveryFence,
-      text: deliveryText,
-    });
-  } else if(input.item.channel === "telegram") {
-    if(!input.item.externalConversationId) throw new Error("Telegram chat binding is missing.");
-    await admitProviderDelivery();
-    externalMessageId = await sendTelegramMessage({
-      config: input.config,
-      conversationId: input.item.conversationId,
-      chatId: input.item.externalConversationId,
-      ...(input.item.telegramConnectionId ? { connectionId: input.item.telegramConnectionId } : {}),
-      generationDelivery: providerDeliveryFence,
-      text: deliveryText,
-    });
+  } catch (error) {
+    // The durable admission stays before dispatch to cover process loss. A
+    // surviving worker can additionally prove the send itself never started.
+    if (providerAdmitted && !providerRequestStarted) throw new GenerationProviderPreSendError(error);
+    throw error;
   }
   try {
     if(externalMessageId) {
@@ -137,6 +156,7 @@ export async function sendTelegramMessage(input: {
     outputMessageId: string;
     deliveryAdmission: GenerationMessageDeliveryAdmission;
   };
+  onProviderRequestStart?: () => void;
   text: string;
 }) {
   if(input.config.telegramConversationPlatformMode !== "worker") {
@@ -158,33 +178,51 @@ export async function sendTelegramMessage(input: {
       throw new Error("Telegram Bot credential does not match the conversation connection.");
     }
     const send = async () => {
+      const request = {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: input.chatId, text: input.text }),
+        signal: AbortSignal.timeout(input.config.telegramRequestTimeoutMs ?? 15_000),
+      };
+      input.onProviderRequestStart?.();
       let response: Response;
       try {
-        response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chat_id: input.chatId, text: input.text }),
-          signal: AbortSignal.timeout(input.config.telegramRequestTimeoutMs ?? 15_000),
-        });
+        response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, request);
       } catch(error) {
         throw new TelegramProviderOutcomeUnknownError(error);
       }
-      let payload: { ok?: boolean; result?: { message_id?: number }; description?: string };
+      let payload: {
+        ok?: boolean;
+        result?: { message_id?: number; chat?: { id?: number } };
+        description?: string;
+        parameters?: { retry_after?: number };
+      } | null;
       try {
         payload = await response.json() as typeof payload;
       } catch(error) {
         throw new TelegramProviderOutcomeUnknownError(error);
       }
-      if(!response.ok || !payload.ok) {
-        const failure = new Error(payload.description || `Telegram delivery failed (${response.status}).`);
-        if (response.status < 500 && response.status !== 408 && payload.ok === false) {
-          throw new TelegramProviderConfirmedRejectionError(failure);
+      if(!response.ok || !payload?.ok) {
+        const failure = new Error(payload?.description || `Telegram delivery failed (${response.status}).`);
+        if (response.status < 500 && response.status !== 408 && payload?.ok === false) {
+          const retryAfter = payload.parameters?.retry_after;
+          const retryAfterMs = response.status === 429 && typeof retryAfter === "number" &&
+            Number.isSafeInteger(retryAfter * 1_000) && Number.isInteger(retryAfter) && retryAfter >= 0
+            ? retryAfter * 1_000
+            : undefined;
+          throw new TelegramProviderConfirmedRejectionError(failure, retryAfterMs);
         }
         throw new TelegramProviderOutcomeUnknownError(failure);
       }
-      if(!payload.result?.message_id) {
+      if(!Number.isSafeInteger(payload.result?.message_id) || !payload.result?.message_id) {
         throw new TelegramProviderOutcomeUnknownError(
           new Error("Telegram accepted the request without returning a message id."),
+        );
+      }
+      if (input.generationDelivery &&
+        (!Number.isSafeInteger(payload.result.chat?.id) || String(payload.result.chat?.id) !== input.chatId)) {
+        throw new TelegramProviderOutcomeUnknownError(
+          new Error("Telegram returned a message for a different or missing chat."),
         );
       }
       return String(payload.result.message_id);
@@ -193,7 +231,7 @@ export async function sendTelegramMessage(input: {
     return withGenerationMessageProviderDeliveryFence(tx, {
       conversationId: input.conversationId,
       ...input.generationDelivery,
-    }, send);
+    }, send, externalMessageId => externalMessageId);
   });
   if(!fenced.executed) throw new Error("Telegram channel assignment changed before outbound delivery.");
   const providerDelivery = fenced.value;
@@ -225,8 +263,15 @@ class TelegramProviderOutcomeUnknownError extends Error {
 
 class TelegramProviderConfirmedRejectionError extends Error {
   readonly code = "telegram_provider_confirmed_rejection";
-  constructor(cause: Error) {
+  constructor(cause: Error, readonly retryAfterMs?: number) {
     super(cause.message, { cause });
+  }
+}
+
+export class GenerationProviderPreSendError extends Error {
+  constructor(override readonly cause: unknown) {
+    super(cause instanceof Error ? cause.message : "Generation delivery failed before sending.", { cause });
+    this.name = "GenerationProviderPreSendError";
   }
 }
 
@@ -246,10 +291,15 @@ export function buildProviderOutcomeUnknownRetry(error: unknown): {
   providerOutcomeUnknown?: true;
   providerOutcomeCode?: "telegram_provider_outcome_unknown" | "matrix_provider_outcome_unknown";
   providerRejected?: true;
+  providerRetryAfterMs?: number;
 } {
   if(!error || typeof error !== "object" || !("code" in error)) return {};
   if (error.code === "telegram_provider_confirmed_rejection" || error.code === "matrix_provider_confirmed_rejection") {
-    return { providerRejected: true };
+    const retryAfterMs = "retryAfterMs" in error ? error.retryAfterMs : undefined;
+    return {
+      providerRejected: true,
+      ...(typeof retryAfterMs === "number" ? { providerRetryAfterMs: retryAfterMs } : {}),
+    };
   }
   if(error.code !== "telegram_provider_outcome_unknown" && error.code !== "matrix_provider_outcome_unknown") return {};
   return { providerOutcomeUnknown: true, providerOutcomeCode: error.code };

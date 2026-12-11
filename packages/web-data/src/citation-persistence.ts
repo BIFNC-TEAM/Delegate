@@ -42,9 +42,11 @@ const bindingKey = "citationSourceBindings";
 function bindings(snapshot: Record<string, unknown>) { return bindingsSchema.parse(snapshot[bindingKey] ?? {}); }
 type Authority = Awaited<ReturnType<typeof citationAuthorityInTransaction>>;
 function identityHash(s: Authority["scope"]) {
-  if (!s.episodeId || s.sourceChannel !== "web"
+  if (!s.episodeId || !["web", "telegram", "matrix"].includes(s.sourceChannel)
     || (!s.clarificationInputFromPreviousEpisode && s.episodeId !== s.messageEpisodeId)) return reject();
-  return citationFingerprint([s.representativeId, s.representativeVersionId, s.conversationId, s.contactId, s.audienceIdentityId, s.episodeId]);
+  const coordinates = [s.representativeId, s.representativeVersionId, s.conversationId, s.contactId, s.audienceIdentityId, s.episodeId];
+  // Keep Web's existing source keys on upgrade.
+  return citationFingerprint(s.sourceChannel === "web" ? coordinates : [...coordinates, s.sourceChannel]);
 }
 
 function publicMetadata(source: Source, observedAt?: string) {
@@ -213,7 +215,7 @@ export async function readCitationRangesInTransaction(tx: Tx, messageId: string,
   return rows;
 }
 
-type DeliveredCitationOrigin = {
+type CitationOutputOrigin = {
   scope: CitationHistoryScope;
   currentScope: CitationHistoryScope;
   snapshot: Record<string, unknown>;
@@ -227,7 +229,17 @@ export async function readDeliveredCitationOriginInTransaction(
   tx: Tx,
   originRunId: string,
   outputMessageId: string,
-): Promise<DeliveredCitationOrigin | null> {
+): Promise<CitationOutputOrigin | null> {
+  return readCitationOutputOriginInTransaction(tx, originRunId, outputMessageId, "SENT");
+}
+
+/** Also used by the transport before dispatching a saved private reply. */
+export async function readCitationOutputOriginInTransaction(
+  tx: Tx,
+  originRunId: string,
+  outputMessageId: string,
+  deliveryStatus: "SENT" | "PROCESSING",
+): Promise<CitationOutputOrigin | null> {
   const run = await tx.generationRun.findFirst({
     where: { id: originRunId, status: "COMPLETED", outputMessageId },
     select: {
@@ -245,7 +257,7 @@ export async function readDeliveredCitationOriginInTransaction(
     },
   });
   const output = run?.outputMessage;
-  if (!run || !output || output.senderType !== "REPRESENTATIVE" || output.deliveryStatus !== "SENT"
+  if (!run || !output || output.senderType !== "REPRESENTATIVE" || output.deliveryStatus !== deliveryStatus
     || output.redactedAt || (output.retentionExpiresAt && output.retentionExpiresAt <= new Date())) return null;
   let currentScope: CitationHistoryScope;
   try {
@@ -277,7 +289,7 @@ export async function readDeliveredCitationOriginInTransaction(
 }
 
 export function readHistoricalCitationAcquisition(
-  origin: DeliveredCitationOrigin,
+  origin: CitationOutputOrigin,
   source: EpisodeCitationSource,
   value: unknown,
 ) {
@@ -293,7 +305,7 @@ export function readHistoricalCitationAcquisition(
 
 export async function readHistoricalPublicCitationProjectionInTransaction(
   tx: Tx,
-  origin: DeliveredCitationOrigin,
+  origin: CitationOutputOrigin,
   source: EpisodeCitationSource,
   acquisition: CitationAcquisition,
 ) {

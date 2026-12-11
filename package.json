@@ -72,6 +72,7 @@
     "db:seed": "tsx prisma/seed.ts",
     "db:setup": "pnpm db:generate && pnpm db:deploy && pnpm db:seed",
     "wallet:reconcile": "node --import tsx scripts/wallet-reconcile.ts",
+    "generation:reconcile": "node --import tsx scripts/generation-delivery-reconcile.ts",
     "wechat:callback-proxy": "node --import tsx scripts/wechat-pay-callback-proxy.ts",
     "wechat:public-key:probe": "node --env-file-if-exists=.env --import tsx scripts/wechat-pay-public-key-probe.ts",
     "test:wechat-callback-proxy": "vitest run scripts/tests/wechat-pay-callback-proxy.test.ts scripts/tests/wechat-pay-private-bridge.test.ts",

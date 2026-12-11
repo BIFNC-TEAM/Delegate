@@ -60,6 +60,7 @@ export * from "./pi-approval-continuation";
 export * from "./public-compute-artifacts";
 export * from "./public-chat-rate-limit";
 export * from "./conversation-platform";
+export * from "./generation-delivery-reconciliation";
 export * from "./conversation-intake";
 export * from "./creator-payout-profiles";
 export * from "./deliverable-insights";

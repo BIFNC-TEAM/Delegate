@@ -230,12 +230,20 @@ function snapshotWithState(snapshot: Record<string, any>, previous: State, next:
   return { ...snapshot, [key]: next };
 }
 const connectionRetryDelaysMs = [100, 200, 400] as const;
-const connectionErrorCodes = new Set(["P1001", "P1002", "P1017"]);
+const connectionErrorCodes = new Set(["P1001", "P1002", "P1017", "P2024"]);
 
 function isDatabaseConnectionFailure(error: unknown) {
   const code = error instanceof Prisma.PrismaClientInitializationError ? error.errorCode
     : error instanceof Prisma.PrismaClientKnownRequestError ? error.code : undefined;
   return code !== undefined && connectionErrorCodes.has(code);
+}
+
+function historicalCitationOrdinal(value: string, toolQuery = false): number | undefined {
+  const text = value.normalize("NFKC");
+  const recentReference = /刚才|之前|上一[条轮]|\b(?:previous|earlier|last)\b/iu.test(text);
+  const match = /(?:来源|引用|\bsource)\s*(?:(?:编号|number)\s*)?[:#]?\s*([1-9]\d*)\b|第\s*([1-9]\d*)\s*(?:条|个|项)?\s*(?:来源|引用)/iu.exec(text)
+    ?? (toolQuery || recentReference ? /#([1-9]\d*)\b|^\s*([1-9]\d*)\s*$/u.exec(text) : null);
+  return match ? Number(match[1] ?? match[2]) : undefined;
 }
 
 async function retryAuthorizationConnection<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -283,8 +291,8 @@ export async function createAgentContextAuthorization(input: {
 }): Promise<AgentContextAuthorization & {
   registerKnowledge(useRunId: string, itemIds: string[]): Promise<void>;
   admitPublicKnowledge(batch: PublicKnowledgeBatchInput, options?: { historical?: boolean }): Promise<RecordMemoryUseSearchHitsResult>;
-  hasHistoricalPublicKnowledge(): Promise<boolean>;
-  readHistoricalPublicKnowledge(maximumResults: number, query?: string): ReturnType<typeof readPublishedKnowledgeByProjectionInTransaction>;
+  hasHistoricalPublicKnowledge(requestText?: string): Promise<boolean>;
+  readHistoricalPublicKnowledge(maximumResults: number, query?: string, requestText?: string): ReturnType<typeof readPublishedKnowledgeByProjectionInTransaction>;
   reviewPublicKnowledgeBatch(itemIds: string[]): Promise<string[]>;
   exposePublicKnowledge(itemIds: string[]): Promise<string[]>;
   preparePublicKnowledgeDispatch<T extends ModelDispatchSelection>(itemIds: string[], prepare: (eligibleIds: string[]) => T):
@@ -443,7 +451,7 @@ export async function createAgentContextAuthorization(input: {
         outputTokens: usage.outputTokens,
         costCents: Math.ceil(usage.costUsd * 100),
       } });
-    }))),
+    }), { retryConflicts: true, retryConnection: true, signal: input.signal })),
     check: (_boundary, expected) => serialize(async () => {
       await safe(() => prisma.$transaction(async tx => {
         await fenceGenerationWorkLease(tx, input);
@@ -465,14 +473,15 @@ export async function createAgentContextAuthorization(input: {
         return updated;
       }));
     }),
-    hasHistoricalPublicKnowledge: () => serialize(() => safe(() => prisma.$transaction(async tx => {
+    hasHistoricalPublicKnowledge: (requestText = "") => serialize(() => safe(() => prisma.$transaction(async tx => {
       await fenceGenerationWorkLease(tx, input);
       const current = await frame(tx, input.runId);
       const latest = stateSchema.parse(current.snapshot[key]);
       if (hash(latest) !== hash(state)) return fail();
-      return (await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope)).length > 0;
+      return historicalCitationOrdinal(requestText) !== undefined
+        || (await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope)).length > 0;
     }), { retryConflicts: true })),
-    readHistoricalPublicKnowledge: (maximumResults, query = "") => serialize(() => safe(() => prisma.$transaction(async tx => {
+    readHistoricalPublicKnowledge: (maximumResults, query = "", requestText = "") => serialize(() => safe(() => prisma.$transaction(async tx => {
       await fenceGenerationWorkLease(tx, input);
       const current = await frame(tx, input.runId);
       const latest = stateSchema.parse(current.snapshot[key]);
@@ -480,7 +489,8 @@ export async function createAgentContextAuthorization(input: {
       await validate(tx, latest);
       const version = latest.scope.representativeVersionId;
       if (!version) return [];
-      const ids = await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope);
+      const ordinal = historicalCitationOrdinal(requestText) ?? historicalCitationOrdinal(query, true);
+      const ids = await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope, ordinal);
       const entries = await readPublishedKnowledgeByProjectionInTransaction(tx, latest.scope.representativeId, version, ids);
       const normalized = query.normalize("NFKC").toLowerCase();
       const segments = new Intl.Segmenter(undefined, { granularity: "word" }).segment(normalized);
@@ -591,9 +601,9 @@ export async function citationAuthorityInTransaction(tx: Tx, generationRunId: st
 
 export type CitationHistoryScope = State["scope"];
 
-export async function readInterruptedV2Generation(input: { runId: string; outboxId: string; leaseAttempt: number }) {
+export async function readInterruptedV2Generation(input: { runId: string; outboxId: string; leaseAttempt: number; signal?: AbortSignal }) {
   if (input.leaseAttempt < 2) return null;
-  return prisma.$transaction(async tx => {
+  return safe(() => prisma.$transaction(async tx => {
     await fenceGenerationWorkLease(tx, input);
     const current = await frame(tx, input.runId);
     if (current.snapshot[modelDispatchKey] === undefined) return null;
@@ -620,10 +630,11 @@ export async function readInterruptedV2Generation(input: { runId: string; outbox
         OR: [{ sourceMessageId: scope.inputMessageId }, { confirmationMessageId: scope.inputMessageId }, ...boundDraft],
         status: { in: ["draft", "clarifying", "published"] },
       },
-      select: { id: true, revision: true, status: true },
+      select: { id: true, revision: true, status: true, result: true },
     }) : null;
-    return { preparation, canUseRunEvidence };
-  });
+    return { preparation: preparation ? { id: preparation.id, revision: preparation.revision, status: preparation.status } : null,
+      canUseRunEvidence, ...(preparation?.status === "published" && preparation.result !== null ? { publicationReceipt: preparation.result } : {}) };
+  }), { retryConflicts: true, retryConnection: true, signal: input.signal });
 }
 
 export function readStoredCitationScope(snapshot: unknown): CitationHistoryScope | null {

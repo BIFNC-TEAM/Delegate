@@ -32,7 +32,7 @@ export async function webObservation(f: Awaited<ReturnType<typeof fixture>>, gua
   return { reference: reference!, source: { id: artifact.id, title: "Web fixture", channel: "web" as const, url: "https://example.invalid/same-url" } };
 }
 
-export async function fixture() {
+export async function fixture(sourceChannel: "web" | "telegram" | "matrix" = "web") {
   const id = randomUUID(); const owner = await prisma.owner.create({ data: { displayName: "Synthetic source owner" } });
   const rep = await prisma.representative.create({ data: { ownerId: owner.id, slug: `context-${id}`, displayName: "Synthetic", roleSummary: "Assistant", tone: "neutral", languages: ["zh"], freeScope: [], paywalledIntents: [], handoffPrompt: "Help", allowedSkills: [], actionGate: {}, computeEnabled: true, computeDefaultPolicyMode: "ASK", computeNetworkMode: "FULL", computeFilesystemMode: "EPHEMERAL_FULL", computeAutoApproveTokenLimit: 10000 } });
   await prisma.capabilityPolicyProfile.create({ data: { representativeId: rep.id, name: "Synthetic", isDefault: true, defaultDecision: "ASK", networkMode: "FULL", filesystemMode: "EPHEMERAL_FULL" } });
@@ -41,8 +41,8 @@ export async function fixture() {
   const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1, status: "PUBLISHED", snapshot: { knowledgeAssets: [{ assetId: asset.id, checksum: digest(canary), processingVersion: 1 }], compute: { enabled: true, defaultPolicyMode: "ask", baseImage: rep.computeBaseImage, maxSessionMinutes: 15, autoApproveTokenLimit: 10000, artifactRetentionDays: 14, networkMode: "full", networkAllowlist: [], filesystemMode: "ephemeral_full", capabilityModes: { exec: "ask", read: "allow", write: "ask", process: "deny", browser: "allow", mcp: "ask" } } } } });
   await prisma.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id } });
   const audience = await prisma.audienceIdentity.create({ data: { audienceKey: id, status: "REGISTERED" } });
-  const contact = await prisma.contact.create({ data: { representativeId: rep.id, audienceIdentityId: audience.id, sourceChannel: "web" } });
-  const conversation = await prisma.conversation.create({ data: { representativeId: rep.id, contactId: contact.id, audienceIdentityId: audience.id, channel: "PRIVATE_CHAT", sourceChannel: "web" } });
+  const contact = await prisma.contact.create({ data: { representativeId: rep.id, audienceIdentityId: audience.id, sourceChannel } });
+  const conversation = await prisma.conversation.create({ data: { representativeId: rep.id, contactId: contact.id, audienceIdentityId: audience.id, channel: "PRIVATE_CHAT", sourceChannel } });
   const episode = await prisma.conversationEpisode.create({ data: { conversationId: conversation.id, representativeVersionId: version.id, sequence: 1 } });
   await prisma.conversation.update({ where: { id: conversation.id }, data: { activeEpisodeId: episode.id } });
   const history = await prisma.message.create({ data: { conversationId: conversation.id, episodeId: episode.id, senderType: "AUDIENCE", text: "SYNTHETIC_PRIOR_USER_MESSAGE" } });
@@ -50,7 +50,7 @@ export async function fixture() {
   const run = await prisma.generationRun.create({ data: { conversationId: conversation.id, episodeId: episode.id, representativeVersionId: version.id, inputMessageId: message.id, status: "PROCESSING", idempotencyKey: id, runtimePolicySnapshot: { billingMode: "free" }, contextSnapshot: { piExecutionProtocol: "goal_v2" } } });
   const outbox = await prisma.outboxEvent.create({ data: { aggregateType: "generation_run", aggregateId: run.id, eventType: "generation.requested", payload: {}, status: "PROCESSING", attemptCount: 1, availableAt: new Date(Date.now()+300000), idempotencyKey: id } });
   const input = { runId: run.id, outboxId: outbox.id, leaseAttempt: 1, representativeId: rep.id, representativeVersionId: version.id, conversationId: conversation.id,
-    contactId: contact.id, audienceIdentityId: audience.id, sourceChannel: "web", userText: message.text!, history: [{ id: history.id, text: history.text! }], restoring: false };
+    contactId: contact.id, audienceIdentityId: audience.id, sourceChannel, userText: message.text!, history: [{ id: history.id, text: history.text! }], restoring: false };
   return { input, episodeId: episode.id, repId: rep.id, slug: rep.slug, assetId: asset.id, versionId: version.id, audienceId: audience.id, conversationId: conversation.id, contactId: contact.id, runId: run.id, outboxId: outbox.id, messageId: message.id, historyId: history.id };
 }
 
@@ -60,7 +60,7 @@ export async function addKnowledge(f: Awaited<ReturnType<typeof fixture>>, asset
   const knowledgeAssetId = asset ? f.assetId : null;
   if (!asset) await prisma.representativeVersionResource.create({ data: { representativeId: f.repId, publishedVersionId: f.versionId, sourceKind, resourceKey, knowledgeAssetId, contentHash: digest(canary), safeText: canary } });
   const projected = await prisma.publicKnowledgeProjectionItem.create({ data: { representativeId: f.repId, publishedVersionId: f.versionId, sourceKind, resourceKey, knowledgeAssetId, contentHash: digest(canary), remoteUri: `viking://resources/delegate/reps/${f.slug}/versions/${f.versionId}/${resourceKey}`, projectedAt: new Date() } });
-  const use = await startOrReuseMemoryUseRun({ generationRunId: f.runId, sourceChannel: "web" });
+  const use = await startOrReuseMemoryUseRun({ generationRunId: f.runId, sourceChannel: f.input.sourceChannel });
   const hits = await recordMemoryUseSearchHits({ useRunId: use.run.id, hits: [{ sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: projected.id }] });
   expect(hits.eligibleItems).toHaveLength(1);
   return { runId: use.run.id, itemId: hits.eligibleItems[0]!.memoryUseItemId, projectionId: projected.id };

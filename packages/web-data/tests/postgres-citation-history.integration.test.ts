@@ -1,5 +1,7 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
+import { Prisma } from "@prisma/client";
 import { prisma } from "../src/prisma";
 import { createAgentContextAuthorization, captureAgentExecutionSources, persistAgentExecutionSourceReceipt, isAgentContextArtifactAuthorized, readInterruptedV2Generation } from "../src/agent-context-authorization";
 import {
@@ -34,11 +36,8 @@ suite("safe citation conversation history on real PostgreSQL", () => {
       proof: { ...history.proof, transcriptHash: "0".repeat(64) },
     })).rejects.toThrow("authorization_failed");
   });
-  it.each(["web", "telegram", "matrix"])("projects only complete delivered pairs on %s", async sourceChannel => {
-    const f = await fixture();
-    await prisma.conversation.update({ where: { id: f.conversationId }, data: { sourceChannel } });
-    await prisma.contact.update({ where: { id: f.contactId }, data: { sourceChannel } });
-    const first = { ...f, input: { ...f.input, sourceChannel } };
+  it.each(["web", "telegram", "matrix"] as const)("projects only complete delivered pairs on %s", async sourceChannel => {
+    const first = await fixture(sourceChannel);
     await createAgentContextAuthorization(first.input);
     const complete = (input: typeof first.input, replyText: string) => completeInlineGenerationRun({
       ...input,
@@ -63,7 +62,7 @@ suite("safe citation conversation history on real PostgreSQL", () => {
     await guard.registerDerivedHistory(history);
     await guard.check("model");
   });
-  it.each([0, 1])("rechecks revoked history after dispatching %i pairs", async historyPairCount => {
+  it.each([0, 1])("rechecks revoked history when the first dispatch retained %i pairs", async historyPairCount => {
     const f = await prepared(true);
     await allocateEpisodeCitationSource({ ...f.input, source: f.source });
     await finish(f, "原事实", [{ start: 0, end: 3, sourceIds: ["1"] }]);
@@ -73,7 +72,7 @@ suite("safe citation conversation history on real PostgreSQL", () => {
     expect(history.proof.pairs).toHaveLength(1);
     await guard.registerDerivedHistory(history, { trackDispatch: true });
     await guard.preparePublicKnowledgeDispatch([], () => ({ accepted: true, historyPairCount }));
-    // Even if the next request drops this history, the first dispatch still counts.
+    // A later trim cannot drop the first dispatch's authorization dependency.
     await guard.preparePublicKnowledgeDispatch([], () => ({ accepted: true, historyPairCount: 0 }));
     await prisma.knowledgeAssetRepresentative.updateMany({ where: { assetId: f.assetId, representativeId: f.repId }, data: { enabled: false } });
     if (historyPairCount === 0) {
@@ -108,11 +107,7 @@ suite("safe citation conversation history on real PostgreSQL", () => {
     expect(run.contextSnapshot).not.toHaveProperty("v2ModelDispatch");
   });
   it.each(["input", "output"] as const)("projects a decorated private delivery and then omits the pair when its original %s changes", async change => {
-    const fixtureData = await fixture();
-    const sourceChannel = "telegram";
-    await prisma.conversation.update({ where: { id: fixtureData.conversationId }, data: { sourceChannel } });
-    await prisma.contact.update({ where: { id: fixtureData.contactId }, data: { sourceChannel } });
-    const first = { ...fixtureData, input: { ...fixtureData.input, sourceChannel } };
+    const first = await fixture("telegram");
     await createAgentContextAuthorization(first.input);
     const replyText = "Visible answer";
     const deliveryText = `${replyText}\n\nChannel footer`;
@@ -156,6 +151,67 @@ suite("safe citation conversation history on real PostgreSQL", () => {
     })))).rejects.toThrow("authorization_failed");
     const persisted = await prisma.generationRun.findUniqueOrThrow({ where: { id: runId } });
     expect(persisted).toMatchObject({ inputTokens: 50, outputTokens: 10, costCents: 3 });
+  });
+  it("waits on the same generation run row before preparing a model dispatch", async () => {
+    const { input, runId } = await fixture();
+    const guard = await createAgentContextAuthorization(input);
+    const history = await loadSafeCitationHistory({ ...input, byteBudget: 0 });
+    await guard.registerDerivedHistory(history, { trackDispatch: true });
+    const prepare = vi.fn(() => ({ accepted: true, historyPairCount: 0 }));
+    const dispatch = () => guard.preparePublicKnowledgeDispatch([], prepare);
+    let settled: Promise<PromiseSettledResult<Awaited<ReturnType<typeof dispatch>>>[]> | undefined;
+    try {
+      await prisma.$transaction(async tx => {
+        const [holder] = await tx.$queryRaw<Array<{ pid: number }>>`
+          SELECT pg_backend_pid() AS pid FROM "GenerationRun" WHERE "id" = ${runId} FOR UPDATE
+        `;
+        expect(holder).toBeDefined();
+        settled = Promise.allSettled([dispatch()]);
+        const deadline = Date.now() + 4_000;
+        let waiting: { pid: number } | undefined;
+        do {
+          [waiting] = await tx.$queryRaw<Array<{ pid: number }>>`
+            SELECT pid FROM pg_locks
+            WHERE NOT granted AND ${holder!.pid}::integer = ANY(pg_blocking_pids(pid))
+          `;
+          if (!waiting) await wait(15);
+        } while (!waiting && Date.now() < deadline);
+        expect(waiting?.pid, "dispatch must wait on the connection holding this run row").toBeDefined();
+        expect(waiting?.pid).not.toBe(holder!.pid);
+        expect(prepare).not.toHaveBeenCalled();
+      }, { timeout: 8_000 });
+      expect(await settled!).toEqual([{ status: "fulfilled", value: { eligible: [], prepared: { accepted: true, historyPairCount: 0 } } }]);
+      expect(prepare).toHaveBeenCalledExactlyOnceWith([]);
+      expect(await prisma.generationRun.findUniqueOrThrow({ where: { id: runId } })).toMatchObject({
+        contextSnapshot: { v2ModelDispatch: { leaseAttempt: 1, calls: 1 } },
+      });
+    } finally {
+      await settled;
+    }
+  }, 12_000);
+  it.each(["P1017", "P2024"])("retries cumulative usage on %s and interruption reads on write conflict", async usageFailureCode => {
+    const { input, outboxId, runId } = await fixture();
+    const guard = await createAgentContextAuthorization(input);
+    const history = await loadSafeCitationHistory({ ...input, byteBudget: 0 });
+    await guard.registerDerivedHistory(history, { trackDispatch: true });
+    await guard.preparePublicKnowledgeDispatch([], () => ({ accepted: true, historyPairCount: 0 }));
+    const transaction = vi.spyOn(prisma, "$transaction");
+    transaction.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("Synthetic connection interruption", {
+      code: usageFailureCode, clientVersion: Prisma.prismaVersion.client,
+    }));
+    await guard.recordModelUsage({ inputTokens: 50, outputTokens: 10, costUsd: 0.025 });
+    expect(transaction).toHaveBeenCalledTimes(2);
+    expect(await prisma.generationRun.findUniqueOrThrow({ where: { id: runId } })).toMatchObject({
+      inputTokens: 50, outputTokens: 10, costCents: 3,
+    });
+
+    await prisma.outboxEvent.update({ where: { id: outboxId }, data: { attemptCount: 2 } });
+    transaction.mockClear();
+    transaction.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("Synthetic write conflict", {
+      code: "P2034", clientVersion: Prisma.prismaVersion.client,
+    }));
+    await expect(readInterruptedV2Generation({ ...input, leaseAttempt: 2 })).resolves.toEqual({ preparation: null, canUseRunEvidence: true });
+    expect(transaction).toHaveBeenCalledTimes(2);
   });
   it.each(["draft", "published"])("recovers an existing %s by its original business ID after the lease expires", async status => {
     const f = await fixture();

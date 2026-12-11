@@ -9,7 +9,7 @@ import { prisma } from "./prisma";
 import { buildWebConversationThreadId } from "./web-audience";
 
 export type PublicCitationRange = { id: string; start: number; end: number };
-export type PublicRangeSource = { title: string; domain?: string; url?: string };
+export type PublicRangeSource = { title: string; number?: number; domain?: string; url?: string };
 export type PublicCitationSources = { status: "available" | "unavailable"; sources: PublicRangeSource[] };
 export const publicCitationRangeProjection = {
   orderBy: { ordinal: "asc" as const }, select: { id: true, start: true, end: true, ordinal: true, bodyHash: true,
@@ -43,7 +43,7 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
     const message = await tx.message.findFirst({ where: { id: input.messageId, senderType: "REPRESENTATIVE", deliveryStatus: "SENT", redactedAt: null,
       OR: [{ retentionExpiresAt: null }, { retentionExpiresAt: { gt: new Date() } }],
       conversation: { representative: { slug: input.representativeSlug }, audienceIdentityId: input.audienceIdentityId, sourceChannel: "web", channelThreadId: buildWebConversationThreadId(input.audienceId) } },
-      select: { id: true, text: true, episodeId: true, outputForGenerationRuns: { where: { status: "COMPLETED" }, take: 1, orderBy: { completedAt: "desc" }, select: { id: true } } } });
+      select: { id: true, text: true, content: true, outputForGenerationRuns: { where: { status: "COMPLETED" }, take: 1, orderBy: { completedAt: "desc" }, select: { id: true } } } });
     if (!message) throw new PublicCitationSourceError(404);
     const origin = message.outputForGenerationRuns[0];
     if (!origin || !message.text) return unavailable();
@@ -56,6 +56,7 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
       const historical = await readDeliveredCitationOriginInTransaction(tx, origin.id, message.id);
       if (!historical || historical.currentScope.audienceIdentityId !== input.audienceIdentityId) return unavailable();
       const { scope } = historical;
+      const showNumbers = !historical.merged && record(message.content).showCitationNumbers === true;
       const sources: PublicRangeSource[] = [];
       for (const item of [...range.sources].sort((a, b) => a.source.ordinal - b.source.ordinal)) {
         const source = item.source;
@@ -82,7 +83,7 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
         } else return unavailable();
         const metadata = record(source.metadata);
         if (typeof metadata.title !== "string" || !metadata.title.trim()) return unavailable();
-        const visible: PublicRangeSource = { title: metadata.title.slice(0, 200) };
+        const visible: PublicRangeSource = { title: metadata.title.slice(0, 200), ...(showNumbers ? { number: source.ordinal } : {}) };
         if (source.sourceKind !== "public_knowledge" && typeof metadata.url === "string") {
           const url = new URL(metadata.url);
           if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash) { visible.url = url.href; visible.domain = url.hostname; }

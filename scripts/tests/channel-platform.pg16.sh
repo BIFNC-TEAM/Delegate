@@ -67,5 +67,6 @@ printf 'phase=run_channel_platform_postgres_closure\n'
 DATABASE_URL="$FIXTURE_DATABASE_URL" \
 NODE_ENV=test \
 DELEGATE_CHANNEL_POSTGRES_E2E=1 \
-  pnpm --dir "$REPO_ROOT" exec vitest run \
+MATRIX_HOMESERVER_URL="http://127.0.0.1:1" \
+  node "$SCRIPT_DIR/postgres-test-gate.mjs" "Channel platform PostgreSQL 16" "$REPO_ROOT" \
   scripts/tests/channel-platform.postgres.test.ts

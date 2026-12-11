@@ -9,8 +9,9 @@ import { setServiceBoundaryDraft, readPublishedServiceBoundaries } from "../src/
 import { flushServiceRequestNotification } from "../src/service-request-notifications";
 import { prisma } from "../src/prisma";
 import { createServiceRequestBatch, createServiceRequest, createServiceRequestSuccessor, resolveServiceRequest, getServiceRequestChain, listServiceRequests, getServiceRequestOwnerActor, getServiceRequest, type ServiceRequestActor } from "../src/service-requests";
-const url = new URL(process.env.DATABASE_URL ?? "postgresql://invalid/none");
-const enabled = process.env.DELEGATE_SERVICE_REQUEST_E2E === "1" && ["127.0.0.1", "localhost"].includes(url.hostname) && url.pathname.endsWith("_test");
+import { serviceRequestPostgresEnabled } from "./c008-postgres-fixture";
+
+const enabled = serviceRequestPostgresEnabled();
 async function fixture(actions: Record<string, string> = {}) {
   const owner = await prisma.owner.create({ data: { displayName: "Synthetic c007 owner" } });
   const rep = await prisma.representative.create({ data: { ownerId: owner.id, slug: `c007-${randomUUID()}`, displayName: "Synthetic", roleSummary: "Assistant", tone: "neutral", languages: ["zh"], publicMode: true, lifecycleState: "PUBLISHED", freeScope: [], paywalledIntents: [], handoffPrompt: "Help", allowedSkills: [], actionGate: {} } });

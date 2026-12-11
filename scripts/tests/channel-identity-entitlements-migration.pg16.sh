@@ -662,7 +662,12 @@ printf '%s\n' "$POST_DEPLOY_REPORT"
 printf '%s\n' "$POST_DEPLOY_REPORT" | grep -F 'TELEGRAM_IDENTITY_CONFLICT' >/dev/null
 printf '%s\n' "$POST_DEPLOY_REPORT" | grep -F 'DUPLICATE_CHANNEL_COORDINATE' >/dev/null
 printf '%s\n' "$POST_DEPLOY_REPORT" | grep -F 'SERIALIZED_CHANNEL_KEY_COLLISION' >/dev/null
-printf '%s\n' "$POST_DEPLOY_REPORT" | grep -F 'LEGACY_INVOICE_ENTITLEMENT_DECISION_REQUIRED' >/dev/null
+for invoice_id in invoice_legacy_paid invoice_duplicate_charge; do
+  if ! grep -q "^LEGACY_INVOICE_PRICE_CATALOG_RETIRED,invoice,${invoice_id}," <<< "$POST_DEPLOY_REPORT"; then
+    printf 'Expected retired catalog diagnostic for %s.\n' "$invoice_id" >&2
+    exit 1
+  fi
+done
 printf '%s\n' "$POST_DEPLOY_REPORT" | grep -F 'REVOKED_MATRIX_LINK_REQUIRES_RELINK' >/dev/null
 printf '%s\n' "$POST_DEPLOY_REPORT" | grep -F 'MATRIX_LINK_DEFAULT_ISSUER' >/dev/null
 printf '%s\n' "$POST_DEPLOY_REPORT" | grep -F 'MATRIX_LINK_INVALID_FULL_MXID' >/dev/null

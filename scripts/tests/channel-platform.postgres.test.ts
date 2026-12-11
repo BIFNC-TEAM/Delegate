@@ -263,24 +263,20 @@ describePostgres("channel platform PostgreSQL 16 closure", () => {
     );
 
     const telegramClientMessageId = `telegram:${fixture.telegramChatId}:1`;
-    await acceptInboundConversationMessage({
+    const telegramInbound = {
       representativeSlug: fixture.representativeSlug,
       conversationId: telegram.conversationId,
       text: "hello from Telegram",
       senderId: String(fixture.telegramUserId),
       clientMessageId: telegramClientMessageId,
       externalMessageId: "1",
-      channel: "telegram",
-    });
-    await acceptInboundConversationMessage({
-      representativeSlug: fixture.representativeSlug,
-      conversationId: telegram.conversationId,
-      text: "hello from Telegram",
-      senderId: String(fixture.telegramUserId),
-      clientMessageId: telegramClientMessageId,
-      externalMessageId: "1",
-      channel: "telegram",
-    });
+      channel: "telegram" as const,
+    };
+    await expect(acceptInboundConversationMessage(telegramInbound))
+      .rejects.toThrow("Trusted provider event time is required");
+    const telegramEvent = { ...telegramInbound, occurredAt: new Date() };
+    await acceptInboundConversationMessage(telegramEvent);
+    await acceptInboundConversationMessage(telegramEvent);
 
     const matrixMessageId = `$message_${fixture.suffix}`;
     const matrixMessage = matrixTextEvent({
@@ -372,6 +368,7 @@ describePostgres("channel platform PostgreSQL 16 closure", () => {
       actorId: fixture.ownerId,
       bindingId: matrixControlPlane.binding.id,
       desiredState: "PAUSED",
+      expectedCurrentEndpointAssignmentRevision: matrixControlPlane.binding.endpointAssignmentRevision,
       requestId: `${fixture.suffix}:matrix-pause`,
       idempotencyKey: `${fixture.suffix}:matrix-pause`,
     });
@@ -415,6 +412,7 @@ describePostgres("channel platform PostgreSQL 16 closure", () => {
       actorId: fixture.ownerId,
       bindingId: matrixControlPlane.binding.id,
       desiredState: "ACTIVE",
+      expectedCurrentEndpointAssignmentRevision: matrixControlPlane.binding.endpointAssignmentRevision,
       requestId: `${fixture.suffix}:matrix-resume`,
       idempotencyKey: `${fixture.suffix}:matrix-resume`,
     });
@@ -527,6 +525,7 @@ describePostgres("channel platform PostgreSQL 16 closure", () => {
         actorId: ownerA.ownerId,
         bindingId: ownerBMatrix.binding.id,
         desiredState: "PAUSED",
+        expectedCurrentEndpointAssignmentRevision: ownerBMatrix.binding.endpointAssignmentRevision,
         requestId: crossOwnerRequestId,
         idempotencyKey: crossOwnerRequestId,
       }),
@@ -544,11 +543,35 @@ describePostgres("channel platform PostgreSQL 16 closure", () => {
     const actorId = `operator_${ownerA.suffix}`;
     const pauseRequestId = `${ownerA.suffix}:owner-matrix-pause`;
     const resumeRequestId = `${ownerA.suffix}:owner-matrix-resume`;
+    const currentAssignment = await prisma.representativeChannelBinding.update({
+      where: { id: firstProvision.binding.id },
+      data: { endpointAssignmentRevision: { increment: 1 } },
+      select: { endpointAssignmentRevision: true },
+    });
+    const ownerMatrixState = {
+      ownerId: ownerA.ownerId,
+      actorId,
+      bindingId: firstProvision.binding.id,
+      expectedCurrentEndpointAssignmentRevision: currentAssignment.endpointAssignmentRevision,
+    };
     await expect(
       setOwnerChannelDesiredState({
-        ownerId: ownerA.ownerId,
-        actorId,
-        bindingId: firstProvision.binding.id,
+        ...ownerMatrixState,
+        desiredState: "PAUSED",
+        expectedCurrentEndpointAssignmentRevision: firstProvision.binding.endpointAssignmentRevision,
+        requestId: `${pauseRequestId}:stale`,
+        idempotencyKey: `${pauseRequestId}:stale`,
+      }),
+    ).rejects.toMatchObject({
+      name: "ChannelManagementError",
+      statusCode: 409,
+    });
+    await expect(prisma.representativeChannelBinding.findUniqueOrThrow({
+      where: { id: ownerMatrixState.bindingId },
+    })).resolves.toMatchObject({ desiredState: ChannelDesiredState.ACTIVE });
+    await expect(
+      setOwnerChannelDesiredState({
+        ...ownerMatrixState,
         desiredState: "PAUSED",
         requestId: pauseRequestId,
         idempotencyKey: `${pauseRequestId}:idem`,
@@ -559,9 +582,7 @@ describePostgres("channel platform PostgreSQL 16 closure", () => {
     });
     await expect(
       setOwnerChannelDesiredState({
-        ownerId: ownerA.ownerId,
-        actorId,
-        bindingId: firstProvision.binding.id,
+        ...ownerMatrixState,
         desiredState: "PAUSED",
         requestId: `${pauseRequestId}:replay`,
         idempotencyKey: `${pauseRequestId}:idem`,
@@ -572,9 +593,7 @@ describePostgres("channel platform PostgreSQL 16 closure", () => {
     });
     await expect(
       setOwnerChannelDesiredState({
-        ownerId: ownerA.ownerId,
-        actorId,
-        bindingId: firstProvision.binding.id,
+        ...ownerMatrixState,
         desiredState: "ACTIVE",
         requestId: `${pauseRequestId}:conflict`,
         idempotencyKey: `${pauseRequestId}:idem`,
@@ -585,9 +604,7 @@ describePostgres("channel platform PostgreSQL 16 closure", () => {
     });
     await expect(
       setOwnerChannelDesiredState({
-        ownerId: ownerA.ownerId,
-        actorId,
-        bindingId: firstProvision.binding.id,
+        ...ownerMatrixState,
         desiredState: "ACTIVE",
         requestId: resumeRequestId,
         idempotencyKey: `${resumeRequestId}:idem`,
@@ -734,12 +751,13 @@ describePostgres("channel platform PostgreSQL 16 closure", () => {
       requestId: `${fixture.suffix}:matrix-health-provision`,
       idempotencyKey: `${fixture.suffix}:matrix-health-provision`,
     });
-    await prisma.representativeChannelBinding.update({
+    const currentBinding = await prisma.representativeChannelBinding.update({
       where: { id: matrixControlPlane.binding.id },
       data: {
         desiredState: ChannelDesiredState.PAUSED,
         healthStatus: ChannelHealthStatus.HEALTHY,
         lastError: null,
+        endpointAssignmentRevision: { increment: 1 },
       },
     });
     const contact = await prisma.contact.create({
@@ -752,33 +770,49 @@ describePostgres("channel platform PostgreSQL 16 closure", () => {
         sourceChannel: "matrix",
       },
     });
-    const conversation = await prisma.conversation.create({
-      data: {
-        representativeId: fixture.representativeId,
-        contactId: contact.id,
-        audienceIdentityId: fixture.webAudienceIdentityId,
-        channel: Channel.PRIVATE_CHAT,
-        sourceChannel: "matrix",
-        externalConversationId:
-          `!health_${fixture.suffix}:matrix.local.test`,
-      },
-    });
-    const failedOutbox = await prisma.outboxEvent.create({
-      data: {
-        conversationId: conversation.id,
-        aggregateType: "Conversation",
-        aggregateId: conversation.id,
-        eventType: "matrix.message",
+    async function createFailure(label: string, assignmentRevision: number, createdAt: Date) {
+      const externalConversationId = `!health_${label}_${fixture.suffix}:matrix.local.test`;
+      const channel = {
         transport: ChannelTransport.MATRIX,
         sourceProvider: ChannelSourceProvider.MATRIX,
         connectionId: process.env.MATRIX_AS_CONNECTION_ID!,
-        payload: { fixture: true },
-        status: "FAILED",
-        idempotencyKey: `${fixture.suffix}:matrix-health-failure`,
-        lastError: "Matrix delivery failed.",
-        createdAt: new Date(now.getTime() - 60 * 60 * 1_000),
-      },
-    });
+      };
+      const conversation = await prisma.conversation.create({
+        data: {
+          representativeId: fixture.representativeId,
+          contactId: contact.id,
+          audienceIdentityId: fixture.webAudienceIdentityId,
+          channel: Channel.PRIVATE_CHAT,
+          sourceChannel: "matrix",
+          externalConversationId,
+          channelBindings: { create: {
+            kind: RepresentativeChannelKind.MATRIX,
+            ...channel,
+            externalConversationId,
+            representativeBindingId: currentBinding.id,
+            representativeAssignmentRevision: assignmentRevision,
+          } },
+        },
+      });
+      return prisma.outboxEvent.create({
+        data: {
+          conversationId: conversation.id,
+          aggregateType: "Conversation",
+          aggregateId: conversation.id,
+          eventType: "matrix.message",
+          ...channel,
+          payload: { fixture: true },
+          status: "FAILED",
+          idempotencyKey: `${fixture.suffix}:matrix-health-failure-${label}`,
+          lastError: `Matrix delivery failed on the ${label} assignment.`,
+          createdAt,
+        },
+      });
+    }
+    const failedOutbox = await createFailure("current", currentBinding.endpointAssignmentRevision,
+      new Date(now.getTime() - 60 * 60 * 1_000));
+    await createFailure("previous", matrixControlPlane.binding.endpointAssignmentRevision,
+      new Date(now.getTime() - 60 * 1_000));
 
     const degradedRequestId = `${fixture.suffix}:matrix-health-degraded`;
     await expect(
@@ -792,7 +826,7 @@ describePostgres("channel platform PostgreSQL 16 closure", () => {
       }),
     ).resolves.toMatchObject({
       healthStatus: ChannelHealthStatus.DEGRADED,
-      lastError: "Matrix delivery failed.",
+      lastError: "Matrix delivery failed on the current assignment.",
     });
     await expect(
       prisma.representativeChannelBinding.findUniqueOrThrow({
@@ -968,6 +1002,7 @@ function matrixTextEvent(input: {
     type: "m.room.message",
     room_id: input.roomId,
     sender: input.sender,
+    origin_server_ts: Date.now(),
     content: {
       msgtype: "m.text",
       body: input.body,

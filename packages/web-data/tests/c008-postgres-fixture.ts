@@ -1,6 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { prisma } from "../src/prisma";
 import { prepareWebServiceRequestContext } from "../src/service-request-preparations";
+
+export function serviceRequestPostgresEnabled() {
+  if (process.env.DELEGATE_SERVICE_REQUEST_E2E !== "1") return false;
+  const databaseUrl = process.env.DATABASE_URL ?? "";
+  const target = URL.canParse(databaseUrl) ? new URL(databaseUrl) : null;
+  if (!target || !["postgres:", "postgresql:"].includes(target.protocol)
+    || !["localhost", "127.0.0.1"].includes(target.hostname) || !target.pathname.endsWith("_test")) {
+    throw new Error("Service request regressions require a loopback PostgreSQL _test database.");
+  }
+  return true;
+}
+
 export async function c008Fixture() {
   const owner = await prisma.owner.create({ data: { displayName: "c008 Synthetic Owner" } });
   const rep = await prisma.representative.create({ data: { ownerId: owner.id, slug: `c008-${randomUUID()}`, displayName: "商品服务代表（测试）", roleSummary: "商品a和b的优惠需owner审批", tone: "neutral", languages: ["zh-CN"], freeReplyLimit: 1000, accessMode: "FREE", freeScope: [], paywalledIntents: [], handoffPrompt: "等待人工", allowedSkills: [], actionGate: {}, publicMode: true, lifecycleState: "PUBLISHED", openvikingEnabled: false } });

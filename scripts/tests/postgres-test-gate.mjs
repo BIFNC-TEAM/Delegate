@@ -4,17 +4,24 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export function assertPostgresTestReport(report, { name, packageRoot, files }) {
+export function assertPostgresTestReport(report, { name, packageRoot, files, requiredCases = {} }) {
   const fail = message => { throw new Error(`${name} gate: ${message}`); };
   if (!report || report.success !== true || !Array.isArray(report.testResults)) fail("missing successful report");
-  const expected = new Set(files.map(file => resolve(packageRoot, file)));
+  const expected = new Map(files.map(file => [resolve(packageRoot, file), requiredCases[file]]));
   if (expected.size === 0 || report.testResults.length !== expected.size) fail("file coverage does not match manifest");
   let passed = 0;
   const counts = [];
   for (const result of report.testResults) {
-    if (!result || typeof result.name !== "string" || !expected.delete(resolve(result.name))) fail("unexpected or duplicate file");
+    const path = typeof result?.name === "string" ? resolve(result.name) : undefined;
+    const required = expected.get(path);
+    if (!expected.delete(path)) fail("unexpected or duplicate file");
     if (result.status !== "passed" || !Array.isArray(result.assertionResults) || result.assertionResults.length === 0) fail("file failed or has no tests");
     if (result.assertionResults.some(test => !test || test.status !== "passed")) fail("a test failed, skipped, or remains pending/todo");
+    if (required) {
+      const reported = new Set(result.assertionResults.map(test => test.fullName));
+      const missing = required.find(fullName => !reported.has(fullName));
+      if (missing !== undefined) fail(`missing required test: ${missing}`);
+    }
     passed += result.assertionResults.length;
     counts.push({ file: result.name, passed: result.assertionResults.length });
   }

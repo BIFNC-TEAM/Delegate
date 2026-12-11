@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { afterAll, describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
-import { c008Fixture } from "./c008-postgres-fixture";
+import { c008Fixture, serviceRequestPostgresEnabled } from "./c008-postgres-fixture";
 import { submitServiceRequestForm, prepareInitialRequestTool, editPreparation, confirmInitialPreparation, publishConfirmedInitial,
   answerClarification, retryClarification, listPreparations, serviceRequestMessageBinding } from "../src/service-request-preparations";
 import { serviceRequestPublicResult } from "../src/service-request-api";
@@ -11,8 +11,7 @@ import { acceptInboundConversationMessage, assignConversationOperator, claimNext
 import { createAgentContextAuthorization } from "../src/agent-context-authorization";
 import { loadSafeCitationHistory } from "../src/citation-history";
 import { readPublishedServiceBoundaries } from "../src/service-requests";
-const target = new URL(process.env.DATABASE_URL ?? "postgresql://invalid/none");
-const enabled = process.env.DELEGATE_SERVICE_REQUEST_E2E === "1" && ["localhost", "127.0.0.1"].includes(target.hostname) && target.pathname.endsWith("_test");
+const enabled = serviceRequestPostgresEnabled();
 type Fixture = Awaited<ReturnType<typeof c008Fixture>>;
 async function publish(f: Fixture, action: "approve" | "decline") {
   const version = await prisma.representativeVersion.create({ data: { representativeId: f.rep.id, versionNumber: 2, status: "PUBLISHED",

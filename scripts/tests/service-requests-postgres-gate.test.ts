@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { dirname, resolve, join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { channelPlatformPostgresGate } from "./channel-platform-postgres-gate.mjs";
+import { assertPostgresTestReport } from "./postgres-test-gate.mjs";
 import { assertServiceRequestPostgresReport, requireServiceRequestTestTarget, serviceRequestPostgresFiles } from "./service-requests-postgres-gate.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
@@ -51,6 +53,36 @@ describe("service-request PostgreSQL evidence", () => {
   });
   it("accepts the explicitly enabled loopback test target", () => {
     expect(() => requireServiceRequestTestTarget({ DATABASE_URL: "postgresql://127.0.0.1/fixture_test", DELEGATE_SERVICE_REQUEST_E2E: "1" })).not.toThrow();
+  });
+});
+
+describe("channel platform PostgreSQL evidence", () => {
+  const gate = channelPlatformPostgresGate;
+  const [file] = gate.files;
+  const requiredCases = gate.requiredCases[file];
+
+  function channelReport(caseNames: string[]) {
+    return {
+      ...report(),
+      numTotalTests: caseNames.length,
+      numPassedTests: caseNames.length,
+      testResults: [{
+        name: resolve(gate.packageRoot, file),
+        status: "passed",
+        assertionResults: caseNames.map(fullName => ({ fullName, status: "passed" })),
+      }],
+    };
+  }
+
+  it("accepts all required cases and additional passing cases", () => {
+    const caseNames = [...requiredCases, "additional passing case"];
+    expect(assertPostgresTestReport(channelReport(caseNames), gate).passed).toBe(caseNames.length);
+  });
+
+  it.each([false, true])("rejects a missing case with replacement=%s", withReplacement => {
+    const [missing, ...caseNames] = requiredCases;
+    if (withReplacement) caseNames.push("unrelated passing case");
+    expect(() => assertPostgresTestReport(channelReport(caseNames), gate)).toThrow(`missing required test: ${missing}`);
   });
 });
 

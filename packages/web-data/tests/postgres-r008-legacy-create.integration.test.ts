@@ -4,17 +4,9 @@ import { prisma } from "../src/prisma";
 import { executeServiceRequestOperation } from "../src/service-request-api";
 import { executeConversationRequestOperation } from "../src/conversation-service-request-api";
 import { prepareInitialRequestTool, editPreparation, publishConfirmedInitial } from "../src/service-request-preparations";
-import { c008Fixture } from "./c008-postgres-fixture";
+import { c008Fixture, serviceRequestPostgresEnabled } from "./c008-postgres-fixture";
 
-const enabled = process.env.DELEGATE_SERVICE_REQUEST_E2E === "1";
-if (enabled) {
-  const databaseUrl = process.env.DATABASE_URL ?? "";
-  const target = URL.canParse(databaseUrl) ? new URL(databaseUrl) : null;
-  if (!target || !["postgres:", "postgresql:"].includes(target.protocol)
-    || !["localhost", "127.0.0.1"].includes(target.hostname) || !target.pathname.endsWith("_test")) {
-    throw new Error("r008 legacy create regression requires a loopback PostgreSQL _test database.");
-  }
-}
+const enabled = serviceRequestPostgresEnabled();
 afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 
 describe.skipIf(!enabled)("r008 legacy create retirement", () => {

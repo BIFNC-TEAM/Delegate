@@ -1,12 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
-import { c008Fixture } from "./c008-postgres-fixture";
+import { c008Fixture, serviceRequestPostgresEnabled } from "./c008-postgres-fixture";
 import { requestServiceHandoffs, readWebServiceRequestContext, prepareWebServiceRequestContext, submitServiceRequestForm, prepareInitialRequestTool, answerClarification, getPreparation, previewRequestSuccessor, confirmRequestSuccessor } from "../src/service-request-preparations";
 import { createServiceRequestBatch, getServiceRequest } from "../src/service-requests";
 import { executeConversationRequestOperation } from "../src/conversation-service-request-api";
-const target = new URL(process.env.DATABASE_URL ?? "postgresql://invalid/none");
-const enabled = process.env.DELEGATE_SERVICE_REQUEST_E2E === "1" && ["localhost", "127.0.0.1"].includes(target.hostname) && target.pathname.endsWith("_test");
+const enabled = serviceRequestPostgresEnabled();
 afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 const summary = async () => ({ content: "商品a八折", summary: "商品a八折", ruleIds: ["discount"] });
 const options = async () => [{ id: "a", label: "商品a" }];

@@ -5,10 +5,10 @@ import { prepareWebServiceRequestContext, prepareInitialRequestTool, getPreparat
   submitServiceRequestForm, previewRequestSuccessor, confirmRequestSuccessor, answerClarification, listPreparations } from "../src/service-request-preparations";
 import { serviceRequestPublicResult } from "../src/service-request-api";
 import { getServiceRequest, resolveServiceRequest, createServiceRequestBatch } from "../src/service-requests";
-const target = new URL(process.env.DATABASE_URL ?? "postgresql://invalid/none");
-const enabled = process.env.DELEGATE_SERVICE_REQUEST_E2E === "1" && ["localhost", "127.0.0.1"].includes(target.hostname) && target.pathname.endsWith("_test");
-import { c008Fixture } from "./c008-postgres-fixture";
 import { getPublicConversationHistory } from "../src/conversation-platform";
+import { c008Fixture, serviceRequestPostgresEnabled } from "./c008-postgres-fixture";
+
+const enabled = serviceRequestPostgresEnabled();
 afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 describe.skipIf(!enabled)("c008 PostgreSQL", () => {
   it("requires typed details and preserves the selected option plus actual supplemental text", async () => {

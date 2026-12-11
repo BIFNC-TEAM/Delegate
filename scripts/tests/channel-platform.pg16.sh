@@ -68,5 +68,4 @@ DATABASE_URL="$FIXTURE_DATABASE_URL" \
 NODE_ENV=test \
 DELEGATE_CHANNEL_POSTGRES_E2E=1 \
 MATRIX_HOMESERVER_URL="http://127.0.0.1:1" \
-  node "$SCRIPT_DIR/postgres-test-gate.mjs" "Channel platform PostgreSQL 16" "$REPO_ROOT" \
-  scripts/tests/channel-platform.postgres.test.ts
+  node "$SCRIPT_DIR/channel-platform-postgres-gate.mjs"

@@ -1,10 +1,15 @@
-import { randomUUID } from "node:crypto";
-import { afterAll, describe, expect, it } from "vitest";
 import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
+import { randomUUID, createHash } from "node:crypto";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { readPublishedServiceBoundaries, setServiceBoundaryDraft } from "../src/service-requests";
+import { resolveServiceBoundaryAction } from "../src/service-request-contract";
+import { prepareInitialRequestTool, confirmInitialPreparation, publishConfirmedInitial, requestServiceHandoffs } from "../src/service-request-preparations";
+import { executeConversationRequestOperation } from "../src/conversation-service-request-api";
+import { registeredRequestVisitor } from "./c008-postgres-fixture";
 import { prisma } from "../src/prisma";
-import { createRepresentative } from "../src/representative-setup";
+import { createRepresentative, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
 import {
-  acceptInboundConversationMessage,
+  acceptInboundConversationMessage, publishRepresentativeVersion, inboxListRevision,
   getConversationDetailSnapshot,
   listConversationInboxSnapshot,
   getPublicConversationHistory,
@@ -38,7 +43,7 @@ it("keeps general and explicitly declined inquiries out of the commercial queue"
 });
 describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
   afterAll(() => prisma.$disconnect());
-  async function fixture() {
+  async function publish(withFile = false) {
     const owner = await prisma.owner.create({
       data: { displayName: "测试委托人" },
     });
@@ -60,6 +65,87 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
       },
       { ownerId: owner.id },
     );
+    const text = "Published test document with a reproducible checksum.";
+    const asset = withFile ? await prisma.knowledgeAsset.create({ data: {
+      ownerId: owner.id, status: "READY", title: "测试文档", kind: "TEXT", extractedText: text,
+      checksum: createHash("sha256").update(text).digest("hex"), processingVersion: 3,
+    } }) : null;
+    const staged = asset ? await updateRepresentativeSetup({ representativeSlug: rep.slug,
+      input: { ...rep, knowledgeSettings: defaultKnowledgeSettings([asset.id]) }, syncOpenViking: false }) : rep;
+    const draft = await saveRepresentativeChannelDraft(rep.slug, staged.knowledgePackRevision,
+      { publicMode: true, groupActivation: "always" });
+    const actor = { role: "owner" as const, ownerId: owner.id, representativeId: rep.id };
+    const rules = { version: 1, boundaries: draft.knowledgeSettings!.boundaries };
+    await setServiceBoundaryDraft(actor, rules);
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    const version = await publishRepresentativeVersion({
+      ownerId: owner.id, representativeSlug: rep.slug, publishedBy: owner.id,
+      expectedRevision: draft.knowledgePackRevision + 1, expectedLatestVersion: 0,
+    }).finally(() => vi.unstubAllEnvs());
+    expect(await readPublishedServiceBoundaries(rep.id, version.id)).toEqual(rules);
+    return { owner, rep, actor, version, rules, asset };
+  }
+  it("pins approved document bytes before starting a binding-only index refresh", async () => {
+    const { rep, version, asset } = await publish(true);
+    const assetId = asset!.id;
+    expect(await prisma.knowledgeAssetRepresentative.findFirst({ where: { representativeId: rep.id, assetId } }))
+      .toMatchObject({ enabled: true, reviewStatus: "APPROVED", usageMode: "QA_SOURCE" });
+    expect(await prisma.representativeVersionResource.findFirst({ where: { publishedVersionId: version.id, knowledgeAssetId: assetId } }))
+      .toMatchObject({ safeText: asset!.extractedText, contentHash: asset!.checksum });
+    expect(await prisma.knowledgeIngestionJob.findUnique({ where: { assetId } }))
+      .toMatchObject({ status: "pending", checkpoint: { indexProtocol: "scoped", extracted: "yes" } });
+    expect(await prisma.knowledgeAsset.findUnique({ where: { id: assetId } }))
+      .toMatchObject({ status: "PROCESSING", processingVersion: 3 });
+  });
+  it("only shows a handoff with a real receipt and keeps repeated requests in one thread", async () => {
+    const { owner, rep } = await publish();
+    const { context, source, item } = await registeredRequestVisitor(rep);
+    const inbox = () => listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    const handoff = () => requestServiceHandoffs(context, source.id, {
+      overflow: false, items: [{ ...item, summary: "想和本人交流", ruleIds: ["human"] }],
+    });
+    expect((await handoff()).results[0]?.status).toBe("entitlement_required");
+    expect((await inbox())?.pending).toHaveLength(0);
+    await prisma.representative.update({ where: { id: rep.id }, data: { handoffAccessMode: "FREE" } });
+    expect((await handoff()).results[0]?.status).toBe("created");
+    await handoff();
+    expect((await inbox())?.pending).toMatchObject([{ kind: "handoff", reason: "希望与你本人交流" }]);
+  });
+  it("shows confirmed applications only and delivers the owner decision exactly once", async () => {
+    const { owner, rep, actor, version, rules } = await publish();
+    const { context, source, item } = await registeredRequestVisitor(rep);
+    const inbox = () => listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    const stamp = () => inboxListRevision(rep.slug, owner.id);
+    const live = await readPublishedServiceBoundaries(rep.id, version.id);
+    expect(resolveServiceBoundaryAction(live!, ["discount"])).toBe("approve");
+    await setServiceBoundaryDraft(actor, { ...rules, boundaries: rules.boundaries.map(rule =>
+      rule.id === "discount" ? { ...rule, action: "decline" } : rule) });
+    expect(await readPublishedServiceBoundaries(rep.id, version.id)).toEqual(rules);
+    const prep = await prepareInitialRequestTool(context, source.id, { overflow: false, items: [item] });
+    expect((await inbox())?.pending).toEqual([]);
+    const confirmed = await confirmInitialPreparation(context, { id: prep.id, revision: prep.revision });
+    const before = await stamp();
+    await publishConfirmedInitial(context, prep.id, confirmed.confirmationMessageId!);
+    const submitted = await stamp();
+    expect(submitted).not.toBe(before);
+    const list = await inbox();
+    expect(list?.pending).toHaveLength(1);
+    const task = list!.pending[0]!;
+    expect(task.boundary).toBe("特殊报价与折扣");
+    const request = task.serviceRequest!;
+    const respond = () => executeConversationRequestOperation({ actor, summarize: vi.fn(), generateOptions: vi.fn() },
+      { operation: "select", id: request.id, selectedOptionId: "accept", text: "按申请执行" });
+    await respond();
+    await expect(respond()).rejects.toThrow("state_conflict");
+    expect(await stamp()).not.toBe(submitted);
+    const done = await inbox();
+    expect(done?.pending).toEqual([]);
+    expect(done?.handled).toMatchObject([{ id: task.id, status: "accept", reply: "按申请执行" }]);
+    expect(await prisma.serviceRequestNotification.count({ where: { requestId: request.id } })).toBe(1);
+    expect(await prisma.message.count({ where: { conversationId: context.conversationId, text: { contains: "按申请执行" } } })).toBe(1);
+  });
+  async function fixture() {
+    const {owner, rep, version} = await publish();
     const audienceId = randomUUID(),
       identity = await prisma.audienceIdentity.create({
         data: { audienceKey: "web:" + audienceId },
@@ -69,22 +155,6 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
         representativeId: rep.id,
         displayName: "来访者",
         audienceIdentityId: identity.id,
-      },
-    });
-    // Isolate the downstream contract from the separate, gated Agent boundary classifier.
-    const version = await prisma.representativeVersion.create({
-      data: {
-        representativeId: rep.id,
-        versionNumber: 1,
-        snapshot: { knowledgeSettings: defaultKnowledgeSettings() },
-      },
-    });
-    await prisma.representative.update({
-      where: { id: rep.id },
-      data: {
-        activeVersionId: version.id,
-        lifecycleState: "PUBLISHED",
-        publicMode: true,
       },
     });
     const chat = await prisma.conversation.create({

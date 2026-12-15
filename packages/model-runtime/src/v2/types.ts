@@ -35,6 +35,9 @@ export type V2RunInput = {
   authorizedUserLocation?: string;
   context: PiToolContext; budget?: Partial<V2Budget>; session?: V2Session;
   history?: AgentMessage[]; signal?: AbortSignal;
+  /** Leading complete, independently authorized history pairs in the selected
+   * history/session input. Active task messages follow those pairs. */
+  historyPairCount?: number;
   /** Staged reference protocol. The trusted host assigns source numbers only
    * after acquisition/authorization. Absent until persistence/host rollout.
    * A stable episode number is not itself an authorization grant.
@@ -44,19 +47,21 @@ export type V2RunInput = {
   publicKnowledgeDispatch?: {
     reviewBatch(itemIds: string[]): Promise<string[]>;
     /** Prepare the actual request from the final eligible IDs before committing them. The callback can run again on transaction retry. */
-    expose<T extends { accepted: boolean }>(input: {
+    expose<T extends { accepted: boolean; selectedItemIds?: string[]; historyPairCount?: number }>(input: {
       itemIds: string[];
       prepare(eligibleIds: string[]): T;
     }): Promise<T>;
   };
   /** Required host gate; rechecked before each model/tool/result/release boundary. */
   authorize(boundary: "model" | "tool" | "tool_result" | "release", tool?: V2Tool, args?: unknown): Promise<void>;
+  /** This run's known cumulative model usage, excluding previous clarification runs. */
+  recordModelUsage?(usage: Pick<V2Usage, "inputTokens" | "outputTokens" | "costUsd">): Promise<void>;
   /** Host-supplied task store. Save must succeed before exposing a clarification. */
   saveSession?(session: V2Session): Promise<void>;
   onEvent?(event: PiRuntimeEvent): Promise<void> | void;
   /** Deterministic host validation only. At most one correction within the
    * existing task budget; does not reset write fingerprints or usage. */
-  finalFeedback?(draft: string): string | undefined;
+  finalFeedback?(draft: string, mode?: { shortAnswer: true; intent?: "consultation" | "application_deferred" }): string | undefined;
   clarificationFeedback?(question: string): string | undefined;
 };
 export type V2RunResult = {
@@ -76,9 +81,14 @@ export type V2RunResult = {
   /** Costs use configured provider prices; false means zero is not a price claim. */
   costAvailable: boolean;
   events: PiRuntimeEvent[]; spans: PiSpan[]; calls: V2TraceCall[]; error?: string;
+  contextLimitReason?: "input_too_long" | "output_space";
 };
 export class V2Error extends Error {
-  constructor(readonly code: "permission_denied" | "context_temporarily_unavailable" | "context_unavailable" | "unavailable" | "invalid_result" | "invalid_knowledge_source_pairing" | "empty_result" | "transient" | "timeout" | "cancelled" | "budget_exhausted" | "no_progress" | "unknown_effect" | "context_limit" | "session_scope_mismatch") { super(code); }
+  constructor(readonly code: "permission_denied" | "context_temporarily_unavailable" | "context_unavailable" | "unavailable" | "invalid_result" | "invalid_paired_history" | "invalid_knowledge_source_pairing" | "empty_result" | "transient" | "timeout" | "cancelled" | "budget_exhausted" | "no_progress" | "unknown_effect" | "context_limit" | "session_scope_mismatch") { super(code); }
+}
+
+export class V2ContextLimitError extends V2Error {
+  constructor(readonly reason: NonNullable<V2RunResult["contextLimitReason"]>) { super("context_limit"); }
 }
 
 /** A trusted host has established that parameter correction is safe. */

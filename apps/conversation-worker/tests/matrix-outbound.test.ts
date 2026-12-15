@@ -37,6 +37,7 @@ describe("Matrix outbound authorship", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.useRealTimers();
     vi.clearAllMocks();
   });
 
@@ -113,6 +114,7 @@ describe("Matrix outbound authorship", () => {
       body: "AI reply",
       "com.delegate.sender_mode": "ai",
       "com.delegate.generation_run_id": "run-1",
+      "com.delegate.generation_delivery_attempt": 2,
     });
     expect(
       mocks.withGenerationMessageProviderDeliveryFence,
@@ -130,7 +132,10 @@ describe("Matrix outbound authorship", () => {
         },
       },
       expect.any(Function),
+      expect.any(Function),
     );
+    const extractReceipt = mocks.withGenerationMessageProviderDeliveryFence.mock.calls[0]?.[3];
+    expect(extractReceipt("$ai-event")).toBe("$ai-event");
   });
 
   it.each([
@@ -159,6 +164,40 @@ describe("Matrix outbound authorship", () => {
       senderMode: "ai",
       text: "possibly delivered",
     })).rejects.toMatchObject({ code: "matrix_provider_outcome_unknown" });
+  });
+
+  it.each([
+    { label: "seconds", header: "90", legacy: 4_000, delay: 90_000 },
+    { label: "HTTP date", header: "Fri, 11 Dec 2026 01:02:30 GMT", legacy: 4_000, delay: 90_000 },
+    { label: "legacy milliseconds", header: undefined, legacy: 7_500, delay: 7_500 },
+    { label: "legacy fallback", header: "invalid", legacy: 7_500, delay: 7_500 },
+    { label: "malformed hints", header: "-5", legacy: "7500", delay: undefined },
+  ])("classifies a structured Matrix 429 and uses $label for its retry", async ({ header, legacy, delay }) => {
+    vi.setSystemTime(new Date("2026-12-11T01:01:00Z"));
+    mockActiveRoom();
+    const fetchMock = validatedRoomFetch().mockResolvedValueOnce(Response.json({
+      errcode: "M_LIMIT_EXCEEDED",
+      retry_after_ms: legacy,
+    }, {
+      status: 429,
+      ...(header === undefined ? {} : { headers: { "Retry-After": header } }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const onProviderRequestStart = vi.fn();
+
+    await expect(sendMatrixRepresentativeMessage({
+      config,
+      conversationId,
+      roomId,
+      senderUserId,
+      expectedEndpointLifecycleRevision: 7,
+      deliveryId: "same-message",
+      senderMode: "ai",
+      onProviderRequestStart,
+      text: "Try again later",
+    })).rejects.toMatchObject({ code: "matrix_provider_confirmed_rejection", retryAfterMs: delay });
+    expect(onProviderRequestStart).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("does not call Matrix after the provider memory fence cancels delivery", async () => {
@@ -208,6 +247,7 @@ describe("Matrix outbound authorship", () => {
       },
     }));
     vi.stubGlobal("fetch", fetchMock);
+    const onProviderRequestStart = vi.fn();
 
     await expect(sendMatrixRepresentativeMessage({
       config,
@@ -217,6 +257,7 @@ describe("Matrix outbound authorship", () => {
       expectedEndpointLifecycleRevision: 7,
       deliveryId: "unsafe-members",
       senderMode: "ai",
+      onProviderRequestStart,
       text: "must not leave",
     })).rejects.toThrow("membership changed");
 
@@ -225,6 +266,7 @@ describe("Matrix outbound authorship", () => {
       reason: "matrix_remote_room_validation_failed",
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(onProviderRequestStart).not.toHaveBeenCalled();
   });
 
   it("isolates an encrypted room before sending", async () => {

@@ -13,6 +13,7 @@ vi.mock("../src/generation-lease", () => ({ startGenerationLeaseHeartbeat: () =>
 vi.mock("../src/processor-v2", () => ({ processV2ConversationTurn: mocks.run }));
 vi.mock("../src/generation-delivery", async original => ({ ...await original<typeof import("../src/generation-delivery")>(), deliverGenerationOutput: mocks.deliver }));
 import { processNextConversationWork } from "../src/processor";
+import { GenerationProviderPreSendError } from "../src/generation-delivery";
 const config = { port: 4040, pollMs: 500, telegramConversationPlatformMode: "worker" as const };
 const item = () => ({ outboxId: "outbox", leaseAttempt: 1, runId: "run", conversationId: "conversation", representativeSlug: "any-representative", representativeVersionId: "version", representativeName: "Rep", channel: "web", userText: "Explain a map", contextSnapshot: {}, inputAttachments: [] });
 beforeEach(() => {
@@ -70,6 +71,18 @@ describe("single V2 worker entry", () => {
     await processNextConversationWork(config);
     expect(mocks.deliver).toHaveBeenCalledWith(expect.objectContaining({ text: "Persisted answer", outputMessageId: "old-reply" }));
     expect(mocks.pin).not.toHaveBeenCalled(); expect(mocks.run).not.toHaveBeenCalled();
+  });
+  it("retries a persisted deterministic reply when no provider request was sent", async () => {
+    mocks.claim.mockResolvedValue({ ...item(), channel: "telegram", userText: "删除我的记忆" });
+    mocks.deliver.mockRejectedValueOnce(new GenerationProviderPreSendError(new Error("missing credential")));
+    await expect(processNextConversationWork(config)).resolves.toMatchObject({ status: "failed" });
+    expect(mocks.retryDelivery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      outputMessageId: "output",
+      providerRequestNotSent: true,
+      errorMessage: "missing credential",
+    }));
+    expect(mocks.run).not.toHaveBeenCalled();
+    expect(mocks.fail).not.toHaveBeenCalled();
   });
   it("preserves human ownership before the model boundary", async () => {
     mocks.claim.mockResolvedValue({ ...item(), controlState: "HUMAN_ACTIVE" });

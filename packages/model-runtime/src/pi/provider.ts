@@ -20,6 +20,7 @@ export type PiModelBindingResult =
 export function createPiModelBindingFromEnv(
   processEnv: NodeJS.ProcessEnv = process.env,
   preferredProvider?: ModelProvider,
+  contextWindow?: number,
 ): PiModelBindingResult {
   const env = resolveModelRuntimeEnv(processEnv);
   const piMaxOutputTokens = positiveInteger(
@@ -46,7 +47,7 @@ export function createPiModelBindingFromEnv(
     Boolean(provider) && values.indexOf(provider) === index);
   for (const provider of order) {
     const binding = createProviderBinding(provider, env, piMaxOutputTokens, piModelMaxRetries,
-      positiveInteger(processEnv.DELEGATE_PI_CONTEXT_WINDOW_TOKENS, Math.max(env.maxInputTokens + piMaxOutputTokens, 16_384)));
+      contextWindow ?? positiveInteger(processEnv.DELEGATE_PI_CONTEXT_WINDOW_TOKENS, Math.max(env.maxInputTokens + piMaxOutputTokens, 16_384)));
     if (binding) return { ok: true, binding };
   }
   return {

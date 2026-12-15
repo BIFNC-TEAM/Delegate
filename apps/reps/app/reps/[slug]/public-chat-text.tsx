@@ -6,7 +6,7 @@ import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown"
 import { delegateMarkdown } from "@delegate/model-runtime/markdown";
 import { citationRangePlugin, type CitationTextRange } from "./citation-markdown";
 
-type Source = { title: string; domain?: string; url?: string };
+type Source = { title: string; number?: number; domain?: string; url?: string };
 type Card = { rangeId: string; request: number; left: number; top: number; anchorLeft: number; anchorBottom: number; state: "loading" | "available" | "unavailable"; sources: Source[] };
 type CitationInteraction = { messageId?: string | undefined; locale: "zh" | "en"; activeRange?: string | undefined; open: (id: string, target: HTMLButtonElement) => Promise<void> };
 const CitationContext = createContext<CitationInteraction | null>(null);
@@ -95,7 +95,8 @@ export function PublicChatText({ text, ranges, messageId, representativeSlug, lo
       <button type="button" className="representative-citation-close" onClick={() => close()} aria-label={locale === "zh" ? "关闭来源" : "Close sources"}>×</button>
       <div aria-live="polite">{card.state === "loading" ? (locale === "zh" ? "正在核验来源…" : "Checking sources…")
         : card.state === "unavailable" ? (locale === "zh" ? "来源已不可用" : "Source unavailable")
-          : <ul>{card.sources.map((source, index) => <li key={index}>{source.title}</li>)}</ul>}</div>
+          : <ul>{card.sources.map((source, index) => <li key={index}>{source.number !== undefined
+            ? `[${locale === "zh" ? "来源" : "Source"} ${source.number}] ${source.title}` : source.title}</li>)}</ul>}</div>
     </div>, document.body) : null}
   </div></CitationContext.Provider>;
 }

@@ -1893,7 +1893,7 @@ async function loadPublicKnowledgeRecallAuthorization(params: {
   representative: { id: string; ownerId: string; slug: string };
   publishedVersionId: string;
   snapshot: z.output<typeof publishedRepresentativeSnapshotSchema>;
-}): Promise<Pick<RepresentativeRecallAuthorization, "publicKnowledgeGrantsByUri">> {
+}, db: Pick<Prisma.TransactionClient, "knowledgeAssetRepresentative" | "representativeVersionResource" | "publicKnowledgeProjectionItem"> = prisma): Promise<Pick<RepresentativeRecallAuthorization, "publicKnowledgeGrantsByUri">> {
   const empty = {
     publicKnowledgeGrantsByUri: new Map<string, PublicKnowledgeRecallGrant>(),
   };
@@ -1906,14 +1906,14 @@ async function loadPublicKnowledgeRecallAuthorization(params: {
     );
     // Determine current visibility from metadata BEFORE selecting stored text.
     // A published pin preserves bytes, not permission after archive/unbinding.
-    const liveBindings = pinByAssetId.size ? await prisma.knowledgeAssetRepresentative.findMany({
+    const liveBindings = pinByAssetId.size ? await db.knowledgeAssetRepresentative.findMany({
       where: { representativeId: params.representative.id, assetId: { in: [...pinByAssetId.keys()] }, enabled: true, reviewStatus: "APPROVED",
         asset: { ownerId: params.representative.ownerId, archivedAt: null, status: { not: "ARCHIVED" } } },
       select: { assetId: true },
     }) : [];
     const liveAssetIds = liveBindings.map(binding => binding.assetId);
     const [manifestItems, ledgerItems] = await Promise.all([
-      prisma.representativeVersionResource.findMany({
+      db.representativeVersionResource.findMany({
         where: {
           representativeId: params.representative.id,
           publishedVersionId: params.publishedVersionId,
@@ -1933,7 +1933,7 @@ async function loadPublicKnowledgeRecallAuthorization(params: {
           citationTitle: true,
         },
       }),
-      prisma.publicKnowledgeProjectionItem.findMany({
+      db.publicKnowledgeProjectionItem.findMany({
         where: {
           representativeId: params.representative.id,
           publishedVersionId: params.publishedVersionId,
@@ -2036,6 +2036,28 @@ async function loadPublicKnowledgeRecallAuthorization(params: {
     // knowledge from this recall. Remote bytes are never used as fallback.
     return empty;
   }
+}
+
+export async function readPublishedKnowledgeByProjectionInTransaction(tx: Prisma.TransactionClient, representativeId: string,
+  publishedVersionId: string, projectionIds: string[]) {
+  if (!projectionIds.length) return [];
+  const version = await tx.representativeVersion.findFirst({
+    where: { id: publishedVersionId, representativeId, status: "PUBLISHED", representative: {
+      lifecycleState: "PUBLISHED", openvikingEnabled: true, openvikingAutoRecall: true,
+    } },
+    select: { snapshot: true, representative: { select: { id: true, ownerId: true, slug: true } } },
+  });
+  const snapshot = publishedRepresentativeSnapshotSchema.safeParse(version?.snapshot);
+  if (!version || !snapshot.success) return [];
+  const { publicKnowledgeGrantsByUri } = await loadPublicKnowledgeRecallAuthorization({
+    representative: version.representative, publishedVersionId, snapshot: snapshot.data,
+  }, tx);
+  const grants = new Map([...publicKnowledgeGrantsByUri.values()].map(grant => [grant.publicKnowledgeProjectionId, grant]));
+  return projectionIds.flatMap(projectionId => {
+    const grant = grants.get(projectionId);
+    const text = grant && sanitizePublicSafeText(grant.safeText, 4_000);
+    return grant && text ? [{ projectionId, title: grant.title, text }] : [];
+  });
 }
 
 async function loadAndSearchGovernedMemoryRecall(input: {

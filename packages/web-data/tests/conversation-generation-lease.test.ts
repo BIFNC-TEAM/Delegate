@@ -566,6 +566,57 @@ describe("conversation generation work leases", () => {
     });
   });
 
+  it.each([
+    ["PROCESSING", "CALL_STARTED", {}, "DEAD_LETTER"],
+    ["PROCESSING", "CALL_STARTED", { providerRequestNotSent: true }, "FAILED"],
+    ["PROCESSING", "RESPONSE_RECEIVED", { providerRequestNotSent: true }, "DEAD_LETTER"],
+    ["PROCESSING", "RESPONSE_RECEIVED", { providerRejected: true }, "FAILED"],
+    ["PROCESSING", "CALL_PREPARED", {}, "FAILED"],
+    ["PROVIDER_ACCEPTED", "PROVIDER_ACCEPTED", {}, null],
+  ] as const)("uses a durable %s/%s attempt to decide whether a retry might duplicate delivery", async (
+    status,
+    attemptPhase,
+    retryOptions,
+    expectedOutboxStatus,
+  ) => {
+    mocks.tx.messageDeliveryAttempt.findUnique.mockResolvedValueOnce({ status, attemptPhase });
+    await retryGenerationDelivery({
+      runId: "run-stale",
+      outboxId: "outbox-stale",
+      leaseAttempt: 1,
+      outputMessageId: "message-attempt-b",
+      errorMessage: "delivery interrupted",
+      ...retryOptions,
+    });
+    if (expectedOutboxStatus === null) {
+      expect(mocks.tx.messageDeliveryAttempt.updateMany).not.toHaveBeenCalled();
+      return;
+    }
+    expect(mocks.tx.outboxEvent.updateMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: expectedOutboxStatus }),
+    }));
+  });
+
+  it("keeps the persisted provider receipt available for reconciliation despite contradictory retry evidence", async () => {
+    mocks.tx.messageDeliveryAttempt.findUnique.mockResolvedValueOnce({
+      status: "PROCESSING", attemptPhase: "RESPONSE_RECEIVED", externalMessageId: "accepted-message",
+    });
+    await retryGenerationDelivery({
+      runId: "run-stale",
+      outboxId: "outbox-stale",
+      leaseAttempt: 1,
+      outputMessageId: "message-attempt-b",
+      errorMessage: "contradictory rejection",
+      providerRejected: true,
+      providerRetryAfterMs: 90_000,
+    });
+    expect(mocks.tx.outboxEvent.updateMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: "DEAD_LETTER" }),
+    }));
+    const [transition] = mocks.tx.messageDeliveryAttempt.updateMany.mock.calls;
+    expect(transition?.[0].data).not.toHaveProperty("externalMessageId");
+  });
+
   it("renews only the attempt that still owns the lease", async () => {
     mocks.prisma.outboxEvent.updateMany.mockResolvedValue({ count: 1 });
 

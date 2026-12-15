@@ -50,7 +50,7 @@ import {
 import { sendMatrixRepresentativeMessage } from "./matrix-outbound";
 
 import { delegateAgentV2 } from "@delegate/model-runtime/v2";
-import { buildProviderOutcomeUnknownRetry, deliverGenerationOutput, isConversationHumanControlError, isProviderAcceptancePendingCommit, isRecoverableOperatorPause, sendTelegramMessage } from "./generation-delivery";
+import { buildProviderOutcomeUnknownRetry, deliverGenerationOutput, GenerationProviderPreSendError, isConversationHumanControlError, isProviderAcceptancePendingCommit, isRecoverableOperatorPause, sendTelegramMessage } from "./generation-delivery";
 import { startGenerationLeaseHeartbeat, type GenerationItem, type WorkLease } from "./generation-lease";
 export async function processNextConversationWork(config: ConversationWorkerConfig) {
   const telegramWorkerEnabled = config.telegramConversationPlatformMode === "worker";
@@ -249,6 +249,7 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
   const leaseGuard = startGenerationLeaseHeartbeat(item);
   const workLease = { outboxId: item.outboxId, leaseAttempt: item.leaseAttempt };
   let outputMessageId: string | undefined;
+  const onOutputCommitted = (messageId: string) => { outputMessageId = messageId; };
   try {
     leaseGuard.assertOwned();
     if(item.deliveryOnly) {
@@ -279,10 +280,11 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
       (item.channel === "matrix" || item.channel === "telegram")
       && isDeterministicContactMemoryDeleteCommand(item.userText)
     ) {
-      return completeDeterministicGenerationTurn({
+      return await completeDeterministicGenerationTurn({
         config,
         item,
         workLease,
+        onOutputCommitted,
         replyText: renderContactMemoryDeleteConfirmation(item.channel),
         intent: "contact_memory_delete_confirmation",
       });
@@ -296,10 +298,11 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
         item,
         command: sharingCommand,
       });
-      return completeDeterministicGenerationTurn({
+      return await completeDeterministicGenerationTurn({
         config,
         item,
         workLease,
+        onOutputCommitted,
         replyText,
         intent: `contact_memory_sharing_${sharingCommand.toLowerCase()}`,
       });
@@ -324,10 +327,11 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
         conversationId: item.conversationId,
         ...(item.audienceIdentityId ? { audienceIdentityId: item.audienceIdentityId } : {}),
       });
-      return completeDeterministicGenerationTurn({
+      return await completeDeterministicGenerationTurn({
         config,
         item,
         workLease,
+        onOutputCommitted,
         replyText: renderConversationOperationalStatus(context),
         intent: "conversation_status",
       });
@@ -357,9 +361,11 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
 
     return await processV2ConversationTurn({
       config, item, setup, leaseGuard, workLease,
-      onOutputCommitted: messageId => { outputMessageId = messageId; },
+      onOutputCommitted,
     });
-  } catch(error) {
+  } catch(failure) {
+    const preSendFailure = failure instanceof GenerationProviderPreSendError;
+    const error = preSendFailure ? failure.cause : failure;
     localTraceEvent("worker.processing_error", { error });
     if(isGenerationMemoryDeliveryBlockedError(error) || isGenerationPlanDeliverySupersededError(error)) {
       return { processed: true as const, runId: item.runId, status: "canceled" as const };
@@ -403,7 +409,9 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
           ...workLease,
           outputMessageId,
           errorMessage,
-          ...buildProviderOutcomeUnknownRetry(error),
+          ...(preSendFailure
+            ? { providerRequestNotSent: true }
+            : buildProviderOutcomeUnknownRetry(error)),
         });
       } else {
         await failGenerationRun({
@@ -432,6 +440,7 @@ async function completeDeterministicGenerationTurn(input: {
   config: ConversationWorkerConfig;
   item: GenerationItem;
   workLease: WorkLease;
+  onOutputCommitted: (messageId: string) => void;
   replyText: string;
   intent: string;
 }) {
@@ -452,6 +461,7 @@ async function completeDeterministicGenerationTurn(input: {
     },
   });
   const outputMessageId = completed.message.id;
+  input.onOutputCommitted(outputMessageId);
   await deliverGenerationOutput({
     config: input.config,
     item: input.item,

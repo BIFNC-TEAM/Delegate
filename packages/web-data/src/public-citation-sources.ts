@@ -1,10 +1,15 @@
-import { citationHistoryScopeInTransaction, revalidateCitationHistoryAcquisitionInTransaction } from "./agent-context-authorization";
-import { assertCitationRangeBounds, citationBodyHash, citationFingerprint, citationRangeManifest, parseCitationAcquisition, readCitationRangesInTransaction } from "./citation-persistence";
+import { Prisma } from "@prisma/client";
+import { revalidateCitationHistoryAcquisitionInTransaction } from "./agent-context-authorization";
+import {
+  assertCitationRangeBounds, citationBodyHash, citationFingerprint, citationRangeManifest,
+  readCitationRangesInTransaction, readDeliveredCitationOriginInTransaction,
+  readHistoricalCitationAcquisition, readHistoricalPublicCitationProjectionInTransaction,
+} from "./citation-persistence";
 import { prisma } from "./prisma";
 import { buildWebConversationThreadId } from "./web-audience";
 
 export type PublicCitationRange = { id: string; start: number; end: number };
-export type PublicRangeSource = { title: string; domain?: string; url?: string };
+export type PublicRangeSource = { title: string; number?: number; domain?: string; url?: string };
 export type PublicCitationSources = { status: "available" | "unavailable"; sources: PublicRangeSource[] };
 export const publicCitationRangeProjection = {
   orderBy: { ordinal: "asc" as const }, select: { id: true, start: true, end: true, ordinal: true, bodyHash: true,
@@ -38,7 +43,7 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
     const message = await tx.message.findFirst({ where: { id: input.messageId, senderType: "REPRESENTATIVE", deliveryStatus: "SENT", redactedAt: null,
       OR: [{ retentionExpiresAt: null }, { retentionExpiresAt: { gt: new Date() } }],
       conversation: { representative: { slug: input.representativeSlug }, audienceIdentityId: input.audienceIdentityId, sourceChannel: "web", channelThreadId: buildWebConversationThreadId(input.audienceId) } },
-      select: { id: true, text: true, episodeId: true, outputForGenerationRuns: { where: { status: "COMPLETED" }, take: 1, orderBy: { completedAt: "desc" }, select: { id: true } } } });
+      select: { id: true, text: true, content: true, outputForGenerationRuns: { where: { status: "COMPLETED" }, take: 1, orderBy: { completedAt: "desc" }, select: { id: true } } } });
     if (!message) throw new PublicCitationSourceError(404);
     const origin = message.outputForGenerationRuns[0];
     if (!origin || !message.text) return unavailable();
@@ -48,33 +53,37 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
     const range = ranges?.find(item => item.id === input.rangeId);
     if (!range) return unavailable();
     try {
-      const scope = await citationHistoryScopeInTransaction(tx, origin.id, true);
-      const scopeHash = citationFingerprint([scope.representativeId, scope.representativeVersionId, scope.conversationId, scope.contactId, scope.audienceIdentityId, scope.episodeId]);
+      const historical = await readDeliveredCitationOriginInTransaction(tx, origin.id, message.id);
+      if (!historical || historical.currentScope.audienceIdentityId !== input.audienceIdentityId) return unavailable();
+      const { scope } = historical;
+      const showNumbers = !historical.merged && record(message.content).showCitationNumbers === true;
       const sources: PublicRangeSource[] = [];
       for (const item of [...range.sources].sort((a, b) => a.source.ordinal - b.source.ordinal)) {
         const source = item.source;
-        if (source.episodeId !== message.episodeId || source.identityScopeHash !== scopeHash || source.representativeId !== scope.representativeId) return unavailable();
-        const acquisition = parseCitationAcquisition(item.acquisition);
+        const acquisition = readHistoricalCitationAcquisition(historical, source, item.acquisition);
         if (!acquisition) return unavailable();
         if (source.sourceKind === "public_knowledge") {
           // Public historical metadata is tied to the old published resource,
           // with live asset/binding checks; it does not grant model reuse.
-          const coordinate = record(source.coordinate);
-          if (source.versionKey !== scope.representativeVersionId || typeof coordinate.resourceKey !== "string") return unavailable();
-          const resource = await tx.representativeVersionResource.findUnique({ where: { publishedVersionId_resourceKey: { publishedVersionId: source.versionKey, resourceKey: coordinate.resourceKey } },
-            select: { representativeId: true, contentHash: true, knowledgeAssetId: true, publishedVersion: { select: { status: true } } } });
-          if (!resource || resource.representativeId !== scope.representativeId || resource.contentHash !== source.contentHash || resource.publishedVersion.status !== "PUBLISHED") return unavailable();
+          const projection = await readHistoricalPublicCitationProjectionInTransaction(tx, historical, source, acquisition);
+          if (!projection) return unavailable();
+          const resource = await tx.representativeVersionResource.findUnique({ where: { publishedVersionId_resourceKey: { publishedVersionId: source.versionKey, resourceKey: projection.resourceKey } },
+            select: { representativeId: true, contentHash: true, safeText: true, sourceKind: true, knowledgeAssetId: true, publishedVersion: { select: { status: true } } } });
+          if (!resource || resource.representativeId !== scope.representativeId || resource.contentHash !== source.contentHash
+            || resource.knowledgeAssetId !== projection.knowledgeAssetId || resource.sourceKind !== projection.sourceKind
+            || resource.publishedVersion.status !== "PUBLISHED" || !resource.safeText
+            || citationBodyHash(resource.safeText) !== resource.contentHash) return unavailable();
           if (resource.knowledgeAssetId) {
             const asset = await tx.knowledgeAsset.findFirst({ where: { id: resource.knowledgeAssetId, ownerId: scope.ownerId, archivedAt: null, status: { not: "ARCHIVED" },
               representativeLinks: { some: { representativeId: scope.representativeId, enabled: true, reviewStatus: "APPROVED" } } }, select: { id: true } });
             if (!asset) return unavailable();
           }
-        } else if (["governed_memory", "web", "mcp"].includes(source.sourceKind)) {
+        } else if (!historical.merged && ["governed_memory", "web", "mcp"].includes(source.sourceKind)) {
           await revalidateCitationHistoryAcquisitionInTransaction(tx, scope, origin.id, acquisition, { delivery: true });
         } else return unavailable();
         const metadata = record(source.metadata);
         if (typeof metadata.title !== "string" || !metadata.title.trim()) return unavailable();
-        const visible: PublicRangeSource = { title: metadata.title.slice(0, 200) };
+        const visible: PublicRangeSource = { title: metadata.title.slice(0, 200), ...(showNumbers ? { number: source.ordinal } : {}) };
         if (source.sourceKind !== "public_knowledge" && typeof metadata.url === "string") {
           const url = new URL(metadata.url);
           if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash) { visible.url = url.href; visible.domain = url.hostname; }
@@ -83,5 +92,5 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
       }
       return { status: "available", sources };
     } catch { return unavailable(); }
-  });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 }

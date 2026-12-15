@@ -110,3 +110,27 @@ export function normalizeFaqQuestion(value: string) {
   // Only remove incidental input padding; punctuation, case and wording stay significant.
   return value.trim();
 }
+
+// Only these representative draft fields can be changed from the owner dialog.
+export const ownerChangeSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("intro"),
+    value: z.string().trim().min(1).max(500),
+  }),
+  z.object({
+    kind: z.literal("tone"),
+    value: z.string().trim().min(1).max(600),
+  }),
+  z.object({
+    kind: z.literal("boundary"),
+    ruleId: z.enum(["appointment", "discount", "scope", "dispute", "human"]),
+    action: z.enum(["approve", "handoff", "decline"]),
+  }),
+  z.object({
+    kind: z.literal("faq"),
+    question: z.string().trim().min(1).max(100),
+    answer: z.string().trim().min(1).max(2000),
+    id: z.string().uuid(),
+  }),
+]);
+export type OwnerChange = z.infer<typeof ownerChangeSchema>;

@@ -48,6 +48,7 @@ export async function POST(
       changeSummary?: unknown;
       expectedRevision?: unknown;
       expectedLatestVersion?: unknown;
+      expectedActiveVersion?: unknown;
     };
     if (
       body.changeSummary !== undefined
@@ -71,6 +72,7 @@ export async function POST(
       representativeSlug: slug,
       publishedBy: session?.ownerId || "Owner",
       ...(Number.isSafeInteger(body.expectedRevision) ? {expectedRevision: Number(body.expectedRevision)} : {}),
+      ...(Number.isSafeInteger(body.expectedActiveVersion) ? {expectedActiveVersion:Number(body.expectedActiveVersion)} : {}),
       ...(Number.isSafeInteger(body.expectedLatestVersion) ? {expectedLatestVersion: Number(body.expectedLatestVersion)} : {}),
       ...(session?.ownerId ? { ownerId: session.ownerId } : {}),
       ...(changeSummary ? { changeSummary } : {}),

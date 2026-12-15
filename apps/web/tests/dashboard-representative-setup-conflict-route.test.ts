@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => {
   return {
     RepresentativeSetupConflictError,
     assertOwnerCanManageSkills: vi.fn(),
+    applyOwnerDialogChange: vi.fn(),
     requireDashboardRepresentativeAccess: vi.fn(),
     dashboardAuthErrorResponse: vi.fn(),
     updateRepresentativeSetup: vi.fn(),
@@ -20,6 +21,7 @@ const mocks = vi.hoisted(() => {
 });
 
 vi.mock("@delegate/web-data", () => ({
+  applyOwnerDialogChange: mocks.applyOwnerDialogChange,
   RepresentativeSetupConflictError: mocks.RepresentativeSetupConflictError,
   assertOwnerCanManageSkills: mocks.assertOwnerCanManageSkills,
   getRepresentativeSetupSnapshot: vi.fn(),
@@ -30,7 +32,8 @@ vi.mock("@delegate/web-data", () => ({
 vi.mock("../app/api/dashboard/auth", () => ({
   authorizeDashboardRepresentativeAccess: vi.fn(),
   dashboardAuthErrorResponse: mocks.dashboardAuthErrorResponse,
-  requireDashboardRepresentativeAccess: mocks.requireDashboardRepresentativeAccess,
+  requireDashboardRepresentativeAccess:
+    mocks.requireDashboardRepresentativeAccess,
 }));
 
 import { PATCH } from "../app/api/dashboard/representatives/[slug]/setup/route";
@@ -69,5 +72,45 @@ describe("representative setup optimistic concurrency route", () => {
         }),
       }),
     );
+  });
+  it("requires the creator identity even in local mode, and takes it from the session", async () => {
+    const context = { params: Promise.resolve({ slug: "1234567" }) };
+    const change = { kind: "intro", value: "产品咨询" };
+    const send = () =>
+      PATCH(
+        new Request(
+          "http://localhost/api/dashboard/representatives/1234567/setup",
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              ownerId: "wrong",
+              section: "owner-dialog",
+              change,
+              knowledgePackRevision: 8,
+              activeVersion: 3,
+            }),
+          },
+        ),
+        context,
+      );
+    mocks.requireDashboardRepresentativeAccess.mockResolvedValue(null);
+    expect((await send()).status).toBe(401);
+    expect(mocks.applyOwnerDialogChange).not.toHaveBeenCalled();
+    mocks.requireDashboardRepresentativeAccess.mockResolvedValue({
+      ownerId: "creator",
+    });
+    mocks.applyOwnerDialogChange.mockResolvedValue({ tagline: "产品咨询" });
+    expect((await send()).status).toBe(200);
+    expect(mocks.applyOwnerDialogChange).toHaveBeenCalledWith({
+      ownerId: "creator",
+      slug: "1234567",
+      change,
+      revision: 8,
+      activeVersion: 3,
+    });
+    mocks.applyOwnerDialogChange.mockRejectedValue(
+      new mocks.RepresentativeSetupConflictError(),
+    );
+    expect((await send()).status).toBe(409);
   });
 });

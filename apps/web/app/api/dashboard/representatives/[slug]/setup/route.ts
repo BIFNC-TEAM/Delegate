@@ -1,9 +1,10 @@
 import { after, NextResponse } from "next/server";
 import { agentBehaviorSchema } from "@delegate/domain";
-import { channelDraftSchema, knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
+import { ownerChangeSchema, channelDraftSchema, knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
 import { z } from "zod";
 
 import {
+  applyOwnerDialogChange,
   assertOwnerCanManageSkills,
   getRepresentativeSetupSnapshot,
   maybeSyncRepresentativeOpenVikingResources,
@@ -61,6 +62,30 @@ export async function PATCH(
     const session = await requireDashboardRepresentativeAccess(slug);
     if (session?.ownerId) await assertOwnerCanManageSkills(session.ownerId);
     const body = (await request.json()) as Record<string, unknown>;
+    if (body.section === "owner-dialog") {
+      if (!session?.ownerId)
+        return NextResponse.json(
+          { error: "请先登录创建者账号，再应用到草稿。" },
+          { status: 401 },
+        );
+      return NextResponse.json(
+        await applyOwnerDialogChange({
+          slug,
+          ownerId: session.ownerId,
+          change: ownerChangeSchema.parse(body.change),
+          revision: z
+            .number()
+            .int()
+            .nonnegative()
+            .parse(body.knowledgePackRevision),
+          activeVersion: z
+            .number()
+            .int()
+            .nonnegative()
+            .parse(body.activeVersion),
+        }),
+      );
+    }
     if (body.section === "publication") {
       const revision = z.number().int().nonnegative().parse(body.knowledgePackRevision);
       return NextResponse.json(await saveRepresentativeChannelDraft(slug, revision, channelDraftSchema.parse(body.channels)));

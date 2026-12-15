@@ -1,5 +1,5 @@
 import { randomInt } from "node:crypto";
-import { defaultKnowledgeSettings, knowledgeSettingsSchema, normalizeFaqQuestion, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
+import { defaultKnowledgeSettings, knowledgeSettingsSchema, normalizeFaqQuestion, type KnowledgeSettings, ownerChangeSchema, type OwnerChange } from "@delegate/domain/representative-knowledge-settings";
 import { onboardingCreateSchema, generateRepresentativeBasics } from "@delegate/domain/representative-onboarding";
 import { managedAvatarObjectKey } from "./owner-avatar-storage";
 import { createHash } from "node:crypto";
@@ -1220,6 +1220,107 @@ export async function getPublicRepresentativeRuntime(
     governedContextEnabled: governedMemoryDisclosure.enabled,
     governedMemoryDisclosure,
   };
+}
+
+export async function applyOwnerDialogChange(input: {
+  slug: string;
+  ownerId: string;
+  revision: number;
+  activeVersion: number;
+  change: OwnerChange;
+}) {
+  const change = ownerChangeSchema.parse(input.change);
+  return prisma.$transaction(async (tx) => {
+    const target = await tx.representative.findFirstOrThrow({
+      where: { slug: input.slug, ownerId: input.ownerId },
+      select: { id: true },
+    });
+    if (!target.id.startsWith("onboarding-"))
+      throw new Error("此代表使用旧版配置。");
+    await acquireRepresentativeKnowledgePackLock(tx, target.id, {
+      required: true,
+    });
+    const rep = await tx.representative.findUniqueOrThrow({
+      where: { id: target.id },
+      include: {
+        ...representativeSetupInclude,
+        activeVersion: { select: { versionNumber: true } },
+      },
+    });
+    const pack = rep.knowledgePack;
+    if (
+      !pack ||
+      pack.revision !== input.revision ||
+      (rep.activeVersion?.versionNumber ?? 0) !== input.activeVersion
+    )
+      throw new RepresentativeSetupConflictError();
+    const patch: Prisma.KnowledgePackUpdateInput = {
+      revision: { increment: 1 },
+    };
+    if (change.kind === "intro" || change.kind === "tone") {
+      await tx.representative.update({
+        where: { id: rep.id },
+        data:
+          change.kind === "intro"
+            ? { roleSummary: change.value }
+            : { tone: change.value },
+      });
+    } else {
+      const settings = pack.workbenchSettings
+        ? knowledgeSettingsSchema.parse(pack.workbenchSettings)
+        : defaultKnowledgeSettings(
+            (
+              await tx.knowledgeAssetRepresentative.findMany({
+                where: {
+                  representativeId: rep.id,
+                  enabled: true,
+                  asset: { archivedAt: null },
+                },
+                select: { assetId: true },
+              })
+            ).map((f) => f.assetId),
+          );
+      if (change.kind === "boundary") {
+        settings.boundaries = settings.boundaries.map((b) =>
+          b.id === change.ruleId ? { ...b, action: change.action } : b,
+        );
+      } else {
+        const faq = z
+          .array(knowledgeDocumentSchema.passthrough())
+          .parse(pack.faq);
+        if (
+          faq.some(
+            (f) =>
+              f.id === change.id ||
+              normalizeFaqQuestion(f.title) ===
+                normalizeFaqQuestion(change.question),
+          )
+        )
+          throw new Error("这条常见问题已存在。");
+        patch.faq = [
+          ...faq,
+          {
+            id: change.id,
+            title: change.question,
+            summary: change.answer,
+            kind: "faq",
+          },
+        ] as Prisma.InputJsonValue;
+        settings.faqSources = {
+          ...settings.faqSources,
+          [change.id]: "创建者对话整理",
+        };
+      }
+      patch.workbenchSettings = knowledgeSettingsSchema.parse(settings);
+    }
+    await tx.knowledgePack.update({ where: { id: pack.id }, data: patch });
+    return serializeRepresentativeSetup(
+      await tx.representative.findUniqueOrThrow({
+        where: { id: rep.id },
+        include: representativeSetupInclude,
+      }),
+    );
+  });
 }
 
 export async function saveRepresentativeChannelDraft(slug: string, revision: number, channels: NonNullable<KnowledgeSettings["channels"]>) {

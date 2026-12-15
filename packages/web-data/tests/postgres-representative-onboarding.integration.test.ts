@@ -3,7 +3,7 @@ import { listPublicWorkbenchRepresentatives } from "../src/public-representative
 import { getPublicRepresentativeRuntime } from "../src/representative-setup";
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { createRepresentative, getRepresentativeSetupSnapshot, listRepresentativeDirectoryItems, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
+import { applyOwnerDialogChange, createRepresentative, getRepresentativeSetupSnapshot, listRepresentativeDirectoryItems, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
 import {getOwnerRepresentativeBillingCatalog, archiveOwnerBillingProduct, restoreOwnerBillingProduct, publishOwnerBillingPriceVersion} from "../src/owner-billing-products";
 import { prisma } from "../src/prisma";
 import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
@@ -81,6 +81,121 @@ if (enabled) {
     })).rejects.toThrow("test rollback");
     expect(await prisma.knowledgeAssetRepresentative.count({where:{representativeId:a.id}})).toBe(0);
   });
+  it("applies only the owner's confirmed change, guarding against stale drafts and versions", async () => {
+    const owner = await prisma.owner.create({
+      data: { displayName: "管理对话测试" },
+    });
+    const foreign = await prisma.owner.create({
+      data: { displayName: "其他创建者" },
+    });
+    const onboarding = {
+      version: 1 as const,
+      requestId: randomUUID(),
+      step: 3,
+      fields: ["产品" as const],
+      customField: "",
+      name: "配置助手",
+      services: "整理需求",
+      tone: 2,
+      avatarUrl: "",
+    };
+    const rep = await createRepresentative(
+      {
+        ownerName: owner.displayName,
+        representativeName: onboarding.name,
+        onboarding,
+      },
+      { ownerId: owner.id },
+    );
+    const base = {
+      ownerId: owner.id,
+      slug: rep.slug,
+      revision: rep.knowledgePackRevision,
+      activeVersion: 0,
+    };
+    const value = { kind: "intro" as const, value: "产品咨询和需求评审" };
+    await expect(
+      applyOwnerDialogChange({ ...base, ownerId: foreign.id, change: value }),
+    ).rejects.toThrow();
+    await expect(
+      applyOwnerDialogChange({ ...base, activeVersion: 1, change: value }),
+    ).rejects.toMatchObject({ statusCode: 409 });
+    const simultaneous = await Promise.allSettled(
+      [1, 2].map(() => applyOwnerDialogChange({ ...base, change: value })),
+    );
+    expect(simultaneous.filter((r) => r.status === "fulfilled")).toHaveLength(
+      1,
+    );
+    expect(simultaneous.find((r) => r.status === "rejected")).toMatchObject({
+      reason: { statusCode: 409 },
+    });
+    const updated = await getRepresentativeSetupSnapshot(rep.slug);
+    expect(updated).toMatchObject({
+      tagline: value.value,
+      tone: rep.tone,
+      knowledgePackRevision: base.revision + 1,
+      knowledgePack: rep.knowledgePack,
+    });
+    const tone = await applyOwnerDialogChange({
+      ...base,
+      revision: updated!.knowledgePackRevision,
+      change: { kind: "tone", value: "简洁直接，先说重点。" },
+    });
+    const boundary = await applyOwnerDialogChange({
+      ...base,
+      revision: tone.knowledgePackRevision,
+      change: { kind: "boundary", ruleId: "discount", action: "decline" },
+    });
+    expect(
+      boundary.knowledgeSettings?.boundaries.find((r) => r.id === "appointment")
+        ?.action,
+    ).toBe("approve");
+    expect(
+      boundary.knowledgeSettings?.boundaries.find((r) => r.id === "discount")
+        ?.action,
+    ).toBe("decline");
+    const item = {
+      kind: "faq" as const,
+      id: randomUUID(),
+      question: "能打折吗？",
+      answer: "当前不提供折扣。",
+    };
+    const faq = await applyOwnerDialogChange({
+      ...base,
+      revision: boundary.knowledgePackRevision,
+      change: item,
+    });
+    expect(faq).toMatchObject({
+      tagline: value.value,
+      tone: tone.tone,
+      knowledgeSettings: {
+        featuredFaqIds: [],
+        boundaries: boundary.knowledgeSettings?.boundaries,
+        faqSources: { [item.id]: "创建者对话整理" },
+      },
+    });
+    expect(faq.knowledgePack.faq).toContainEqual({
+      kind: "faq",
+      id: item.id,
+      title: item.question,
+      summary: item.answer,
+    });
+    await expect(
+      applyOwnerDialogChange({
+        ...base,
+        revision: faq.knowledgePackRevision,
+        change: { ...item, id: randomUUID(), question: " " + item.question },
+      }),
+    ).rejects.toThrow("已存在");
+    expect(
+      (await getRepresentativeSetupSnapshot(rep.slug))?.knowledgePackRevision,
+    ).toBe(faq.knowledgePackRevision);
+    expect(
+      await prisma.representativeVersion.count({
+        where: { representativeId: rep.id },
+      }),
+    ).toBe(0);
+  });
   it("applies channels only on release, removes private links and restores the selected version", async () => {
     const owner = await prisma.owner.create({ data: { displayName: "发布测试创建者" } });
     const onboarding = {version:1 as const, requestId:randomUUID(), step:3, fields:["产品" as const], customField:"",
@@ -108,12 +223,13 @@ if (enabled) {
       expect(publishedCard?.offers[0]?.amountCents).toBe(500);
       await expect(publishRepresentativeVersion({...first, expectedLatestVersion:1})).rejects.toThrow("已经发布");
       expect(v1.value.snapshot).toMatchObject({publicMode:true,groupActivation:"always"});
-      const edited = await updateRepresentativeSetup({representativeSlug:rep.slug,input:{...draft,tagline:"只在草稿中修改的说明"},syncOpenViking:false});
+      const edited = await applyOwnerDialogChange({slug:rep.slug,ownerId:owner.id,activeVersion:1,revision:draft.knowledgePackRevision,change:{kind:"intro",value:"只在草稿中修改的说明"}});
       expect((await visible())?.intro).toBe(onboarding.services);
       const privateDraft = await saveRepresentativeChannelDraft(rep.slug,edited.knowledgePackRevision,{publicMode:false,groupActivation:"mention_only"});
       expect(await visible()).toBeDefined();
       expect(await publicState()).toBe("available");
       await expect(publishRepresentativeVersion({...first,expectedLatestVersion:1})).rejects.toThrow("草稿已更新");
+      await expect(publishRepresentativeVersion({...args,expectedActiveVersion:0,expectedRevision:privateDraft.knowledgePackRevision,expectedLatestVersion:1})).rejects.toThrow("记录已更新");
       const v2 = await publishRepresentativeVersion({...args,expectedRevision:privateDraft.knowledgePackRevision,expectedLatestVersion:1});
       expect(v2.versionNumber).toBe(2);
       expect(await visible()).toBeUndefined();

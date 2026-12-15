@@ -6,3 +6,5 @@ export * from "./pi";
 
 export * from "./faq";
 export * from "./service-content";
+
+export * from "./owner-dialog";

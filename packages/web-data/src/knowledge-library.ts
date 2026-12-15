@@ -1,10 +1,12 @@
 import { knowledgeIngestionContext, KnowledgeProcessingPending, KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS, lockKnowledgeAssetRows, type IngestionCheckpoint } from "./knowledge-ingestion-context";
-import { readKnowledgeResponse } from "./knowledge-response";
+import { KnowledgeResponseLimitError, readKnowledgeResponse } from "./knowledge-response";
 import { KNOWLEDGE_FILE_BYTES, KNOWLEDGE_TEXT_CHARACTERS, knowledgeTextLimitMessage, requiresKnowledgeSourceChange } from "@delegate/domain/knowledge-limits";
 import { knowledgeTitleSchema, knowledgeOriginalFileNameSchema } from "./knowledge-filenames";
 import { createHash, randomUUID } from "node:crypto";
-import { isIP } from "node:net";
+import { BlockList, isIP } from "node:net";
+import type { LookupAddress } from "node:dns";
 import { lookup } from "node:dns/promises";
+import { Agent } from "undici";
 
 import JSZip from "jszip";
 import { PDFParse } from "pdf-parse";
@@ -1526,23 +1528,89 @@ function extractionBackendLabel(backend: KnowledgeExtractionBackend) {
   return labels[backend];
 }
 
+const knowledgeRedirectStatuses = new Set([301, 302, 303, 307, 308]);
+const maxKnowledgeRedirects = 3;
+const nonPublicIPv4 = new BlockList();
+for (const [prefix, length] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
+  ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24],
+  ["203.0.113.0", 24], ["224.0.0.0", 3],
+] as const) nonPublicIPv4.addSubnet(prefix, length, "ipv4");
+const globalUnicastIPv6 = new BlockList();
+globalUnicastIPv6.addSubnet("2000::", 3, "ipv6");
+const nonPublicIPv6 = new BlockList();
+for (const [prefix, length] of [
+  ["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["3fff::", 20],
+] as const) nonPublicIPv6.addSubnet(prefix, length, "ipv6");
+
 async function fetchKnowledgeUrl(rawUrl: string): Promise<string> {
-  const url = await assertSafePublicUrl(rawUrl);
+  let url = parseKnowledgeUrl(rawUrl);
+  const visited = new Set<string>();
+  for (let hop = 0; ; hop++) {
+    if (visited.has(url.href)) throw new KnowledgeLibraryError("网址存在循环跳转。", 422);
+    visited.add(url.href);
+    const result = await readKnowledgeUrlHop(url, hop);
+    if (typeof result === "string") return result;
+    url = result;
+  }
+}
+
+async function readKnowledgeUrlHop(url: URL, hop: number): Promise<string | URL> {
   const controller = new AbortController();
+  const { signal } = controller;
   const timer = setTimeout(() => controller.abort(), URL_TIMEOUT_MS);
+  let dispatcher: Agent | undefined;
   try {
-    const response = await fetch(url, {
-      redirect: "error",
-      signal: controller.signal,
-      headers: { "User-Agent": "Delegate-Knowledge-Ingest/1.0", Accept: "text/html,text/plain" },
+    const addresses = await resolveKnowledgeAddresses(url, signal);
+    signal.throwIfAborted();
+    // A fresh dispatcher keeps the socket on this hop's validated address set.
+    // Preserving the URL hostname also preserves Host, SNI, and certificate checks.
+    dispatcher = new Agent({
+      connect: {
+        rejectUnauthorized: true,
+        lookup: (_hostname, options, callback) => {
+          const candidates = options.family ? addresses.filter(item => item.family === options.family) : addresses;
+          const first = candidates[0];
+          if (signal.aborted || !first) {
+            callback(new Error("已验证地址不可用。"), "", 0);
+          } else if (options.all) {
+            callback(null, candidates);
+          } else {
+            callback(null, first.address, first.family);
+          }
+        },
+      },
     });
+    const init = {
+      redirect: "manual" as const,
+      signal,
+      dispatcher,
+      headers: { "User-Agent": "Delegate-Knowledge-Ingest/1.0", Accept: "text/html,text/plain" },
+    };
+    const response = await untilKnowledgeAbort(fetch(url, init), signal);
+    if (knowledgeRedirectStatuses.has(response.status)) {
+      const location = response.headers.get("location");
+      if (response.body) await untilKnowledgeAbort(response.body.cancel(), signal);
+      if (!location?.trim()) throw new KnowledgeLibraryError("网址跳转缺少有效目标。", 422);
+      if (hop >= maxKnowledgeRedirects) throw new KnowledgeLibraryError("网址跳转超过 3 次，请核对最终地址后重新导入。", 422);
+      const next = parseKnowledgeUrl(location, url);
+      if (next.hostname !== url.hostname) {
+        throw new KnowledgeLibraryError("网址跳转到了其他主机，请核对最终地址后重新导入。", 422);
+      }
+      const sameProtocolAndPort = next.protocol === url.protocol && next.port === url.port;
+      // URL canonicalizes explicitly specified default ports to an empty string.
+      const standardUpgrade = url.protocol === "http:" && next.protocol === "https:" && !url.port && !next.port;
+      if (!sameProtocolAndPort && !standardUpgrade) {
+        throw new KnowledgeLibraryError("网址跳转更改了协议或端口，请核对最终地址后重新导入。", 422);
+      }
+      return next;
+    }
     if (!response.ok) throw new KnowledgeLibraryError(
       `无法读取网址（HTTP ${response.status}）。${[401, 403, 429].includes(response.status) ? " 请使用浏览器采集，完成登录或验证后导入正文。" : ""}`,
       422,
     );
-    const contentLength = Number(response.headers.get("content-length") || 0);
-    if (contentLength > MAX_FILE_BYTES) throw new KnowledgeLibraryError("网址内容超过 150 MB 限制。", 413);
-    const body = await readKnowledgeResponse(response, MAX_FILE_BYTES);
+    const body = await untilKnowledgeAbort(readKnowledgeResponse(response, MAX_FILE_BYTES), signal);
     if (body.length > MAX_SOURCE_CHARACTERS * 2) {
       throw new KnowledgeLibraryError("网址正文过长，请拆分后导入。", 413);
     }
@@ -1552,56 +1620,90 @@ async function fetchKnowledgeUrl(rawUrl: string): Promise<string> {
     }
     return htmlToText(body);
   } catch (error) {
+    if (signal.aborted) throw new KnowledgeLibraryError("读取网址超时，请稍后重试。", 422);
     if (error instanceof KnowledgeLibraryError) throw error;
-    if (error instanceof Error && error.name === "AbortError") {
-      throw new KnowledgeLibraryError("读取网址超时，请稍后重试。", 422);
+    if (error instanceof KnowledgeResponseLimitError) {
+      throw new KnowledgeLibraryError("网址内容超过 150 MB 限制。", 413);
     }
-    throw new KnowledgeLibraryError(error instanceof Error ? `无法读取网址：${error.message}` : "无法读取网址。", 422);
+    throw new KnowledgeLibraryError(describeKnowledgeNetworkError(error), 422);
   } finally {
     clearTimeout(timer);
+    // Tear down the request-scoped sockets without delaying failure or the next hop.
+    void dispatcher?.destroy().catch(() => undefined);
   }
 }
 
-async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+const knowledgeNetworkErrors = new Map([
+  ["ECONNREFUSED", "无法读取网址：服务器拒绝连接。"],
+  ["ECONNRESET", "无法读取网址：服务器中断了连接。"],
+  ["ERR_TLS_CERT_ALTNAME_INVALID", "无法读取网址：HTTPS 证书校验失败。"],
+  ["CERT_HAS_EXPIRED", "无法读取网址：HTTPS 证书已过期。"],
+  ["DEPTH_ZERO_SELF_SIGNED_CERT", "无法读取网址：HTTPS 证书校验失败。"],
+  ["SELF_SIGNED_CERT_IN_CHAIN", "无法读取网址：HTTPS 证书校验失败。"],
+  ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "无法读取网址：HTTPS 证书校验失败。"],
+]);
+
+function describeKnowledgeNetworkError(error: unknown): string {
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+  const code = cause instanceof Error && "code" in cause ? cause.code : undefined;
+  const message = typeof code === "string" ? knowledgeNetworkErrors.get(code) : undefined;
+  return message ?? "无法读取网址，请检查地址或稍后重试。";
+}
+
+function parseKnowledgeUrl(input: string, base?: URL): URL {
   let url: URL;
   try {
-    url = new URL(rawUrl);
+    url = new URL(input, base);
   } catch {
-    throw new KnowledgeLibraryError("网址格式无效。", 422);
+    throw new KnowledgeLibraryError(base ? "网址跳转缺少有效目标。" : "网址格式无效。", 422);
   }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
     throw new KnowledgeLibraryError("仅支持不包含账号信息的 HTTP/HTTPS 公网网址。", 422);
   }
-  const hostname = url.hostname.toLowerCase();
-  if (hostname === "localhost" || hostname.endsWith(".local") || isPrivateAddress(hostname)) {
-    throw new KnowledgeLibraryError("不能导入本机或私有网络地址。", 422);
-  }
-  try {
-    const resolved = await lookup(hostname, { all: true });
-    if (!resolved.length || resolved.some((item) => isPrivateAddress(item.address))) {
-      throw new KnowledgeLibraryError("不能导入解析到私有网络的地址。", 422);
-    }
-  } catch (error) {
-    if (error instanceof KnowledgeLibraryError) throw error;
-    throw new KnowledgeLibraryError("网址域名无法解析。", 422);
-  }
+  // Fragments are never sent to the server and must not hide a redirect loop.
+  url.hash = "";
   return url;
 }
 
-function isPrivateAddress(address: string): boolean {
-  if (!isIP(address)) return false;
-  const value = address.toLowerCase();
-  if (value === "::1" || value === "::" || value.startsWith("fe80:") || value.startsWith("fc") || value.startsWith("fd")) return true;
-  if (value.startsWith("::ffff:")) return isPrivateAddress(value.slice(7));
-  const parts = value.split(".").map(Number);
-  if (parts.length !== 4) return false;
-  return parts[0] === 10 || parts[0] === 127 || parts[0] === 0 ||
-    (parts[0] === 169 && parts[1] === 254) ||
-    (parts[0] === 172 && parts[1]! >= 16 && parts[1]! <= 31) ||
-    (parts[0] === 192 && parts[1] === 168) ||
-    (parts[0] === 100 && parts[1]! >= 64 && parts[1]! <= 127) ||
-    (parts[0] === 198 && (parts[1] === 18 || parts[1] === 19)) ||
-    (parts[0]! >= 224);
+async function resolveKnowledgeAddresses(url: URL, signal: AbortSignal): Promise<LookupAddress[]> {
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  const family = isIP(hostname);
+  if (hostname === "localhost" || hostname.endsWith(".local") || (family !== 0 && !isPublicKnowledgeAddress({ address: hostname, family }))) {
+    throw new KnowledgeLibraryError("不能导入本机或私有网络地址。", 422);
+  }
+  if (family) return [{ address: hostname, family }];
+
+  let addresses: LookupAddress[];
+  try {
+    addresses = await untilKnowledgeAbort(lookup(hostname, { all: true }), signal);
+  } catch {
+    signal.throwIfAborted();
+    throw new KnowledgeLibraryError("网址域名无法解析。", 422);
+  }
+  if (!addresses.length || addresses.some(address => !isPublicKnowledgeAddress(address))) {
+    throw new KnowledgeLibraryError("不能导入解析到私有网络的地址。", 422);
+  }
+  return addresses;
+}
+
+function isPublicKnowledgeAddress({ address, family }: LookupAddress): boolean {
+  if (isIP(address) !== family) return false;
+  if (family === 4) return !nonPublicIPv4.check(address);
+  return family === 6 && globalUnicastIPv6.check(address, "ipv6") && !nonPublicIPv6.check(address, "ipv6");
+}
+
+async function untilKnowledgeAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let onAbort!: () => void;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
 function htmlToText(html: string): string {

@@ -23,6 +23,7 @@ export function createServiceRequestReceiptGuard() {
   let submitted = false;
   let approved = false;
   let prepared = false;
+  let missingEntitlement = false;
   function observe(value: unknown) {
     if (Array.isArray(value)) { value.forEach(observe); return; }
     if (!value || typeof value !== "object") return;
@@ -38,11 +39,17 @@ export function createServiceRequestReceiptGuard() {
       const action = (record.reply as { action?: unknown } | null)?.action;
       if (action === "accepted") approved = true;
     }
+    if (record.handoffId === null && record.status === "entitlement_required") missingEntitlement = true;
     if (typeof record.handoffId === "string" && ["created", "reused", "active_request_exists"].includes(String(record.status))) submitted = true;
     for (const key of ["items", "results", "request"]) if (record[key]) observe(record[key]);
   }
   return {
     observe,
+    invalidHandoffExplanation(text: string) {
+      if (!missingEntitlement) return false;
+      return /请.{0,8}登[录陆]|需要.{0,10}登[录陆]|匿名访客|匿名状态|未登录|sign in|log in|anonymous|entitlement_required/i.test(text)
+        || /热线|拨打|客服电话|https?:\/\/|\d[\d -]{7,}\d/i.test(text);
+    },
     needsPreparation(text: string, linkedApplication = false) {
       return !prepared && claimsApplicationDraft(text, linkedApplication);
     },

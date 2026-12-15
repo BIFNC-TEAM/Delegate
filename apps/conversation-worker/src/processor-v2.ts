@@ -224,6 +224,8 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     clarificationFeedback,
     finalFeedback: draft => /<waiting_user>/.test(draft) && clarificationFeedback()
       ? clarificationFeedback()
+      : serviceReceipts.invalidHandoffExplanation(draft)
+      ? "Explain that no human service allowance is available. Do not mention login or internal codes, invent contact details or promise service. Preserve unrelated answers. Do not retry the handoff."
       : serviceRules && serviceReceipts.needsPreparation(draft, linkedApplication)
       ? "You have no host receipt for the draft you claim is ready. Call prepare_service_requests to persist the draft using the provided current information before asking for confirmation. Do not query formal applications to stand in for draft creation. Do not invent missing facts."
       : linkedApplication && !preparedServiceRequest && !serviceHandoffAttempted
@@ -239,8 +241,11 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       await progress.onEvent(event);
     },
   });
-  if (serviceRules && !serviceReceipts.permits(result.text, linkedApplication)) {
-    result.text = serviceReceipts.needsPreparation(result.text, linkedApplication)
+  const invalidHandoff = serviceReceipts.invalidHandoffExplanation(result.text);
+  if (serviceRules && (invalidHandoff || !serviceReceipts.permits(result.text, linkedApplication))) {
+    result.text = invalidHandoff
+      ? "当前没有可用的人工服务次数，未能转接。你可以在服务与订单中查看剩余额度。"
+      : serviceReceipts.needsPreparation(result.text, linkedApplication)
       ? "本次尚未保存申请草稿。"
       : "本次尚未取得能够确认该申请状态的业务回执，请查询申请状态后再确认。";
     result.status = "partial";

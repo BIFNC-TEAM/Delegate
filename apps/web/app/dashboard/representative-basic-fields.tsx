@@ -91,6 +91,7 @@ export function RepresentativeBasicFields({
               required
               maxLength={500}
               rows={3}
+              id="owner-config-intro"
               value={draft.tagline}
               onChange={(e) => onChange({ tagline: e.target.value })}
             />
@@ -101,6 +102,7 @@ export function RepresentativeBasicFields({
               required
               rows={2}
               maxLength={600}
+              id="owner-config-tone"
               value={draft.tone}
               onChange={(e) => onChange({ tone: e.target.value })}
             />

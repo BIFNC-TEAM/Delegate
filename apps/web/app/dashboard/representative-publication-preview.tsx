@@ -16,8 +16,6 @@ import {
   Package,
   Paperclip,
   RotateCcw,
-  Settings2,
-  ArrowDown,
   UserRound,
   X,
 } from "lucide-react";
@@ -29,7 +27,6 @@ import type {
 import type { RepresentativeSetupSnapshot } from "./dashboard-representative-setup";
 import { RepresentativeAvatar } from "./representative-avatar-editor";
 import { RepresentativeId } from "./representative-id";
-import { Modal } from "./representative-knowledge-rules";
 import {
   PreviewCheckout,
   PreviewOffer,
@@ -47,6 +44,7 @@ type Turn = {
   files: Attachment[];
   handoff: boolean;
   canAdopt: boolean;
+  fingerprint?:string;
 };
 const patterns = {
   appointment: /见面|会议|开会|预约|面谈|约.*(?:见|聊|时间)|下周.*(?:点|会)/,
@@ -174,6 +172,7 @@ export function PublicationPreview({
   linkedIds,
   representativeBaseUrl,
   onAdoptFaq,
+  ownerPreview,
 }: {
   draft: RepresentativeSetupSnapshot;
   published: RepresentativeOperationsSnapshot["publishedPreview"];
@@ -185,7 +184,8 @@ export function PublicationPreview({
   assets: PreviewAsset[];
   linkedIds: string[];
   representativeBaseUrl: string;
-  onAdoptFaq: (q: string, a: string) => void;
+  onAdoptFaq: (q: string, a: string, fingerprint:string) => void;
+ ownerPreview:boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null),
     transcript = useRef<HTMLDivElement>(null),
@@ -197,7 +197,6 @@ export function PublicationPreview({
     [files, setFiles] = useState<Attachment[]>([]),
     [messages, setMessages] = useState<Turn[]>([]),
     [checkout, setCheckout] = useState<Product | null>(null),
-    [review, setReview] = useState<Turn | null>(null),
     [copied, setCopied] = useState<boolean | null>(null);
   useEffect(() => {
     const el = dialog.current;
@@ -239,7 +238,6 @@ export function PublicationPreview({
     setError("");
     setFiles([]);
     setMessages([]);
-    setReview(null);
     setCheckout(null);
     setCopied(null);
   }
@@ -276,6 +274,7 @@ export function PublicationPreview({
         : (known?.summary ??
           suggested ??
           "当前为配置试聊演示，未连接真实 AI。你可以点击常见问题，或在右侧选择一个服务边界场景，检查这份配置的处理方式。");
+    const canAdopt=!usePublished && !attached.length && Boolean(action || known?.summary || (suggested && featured.some(f=>f.summary===suggested)));
     setMessages((m) => [
       ...m,
       {
@@ -283,7 +282,8 @@ export function PublicationPreview({
         answer,
         files: attached,
         handoff: !attached.length && action === "handoff",
-        canAdopt: !attached.length && Boolean(action),
+        canAdopt,
+        ...(canAdopt ? {fingerprint:JSON.stringify(draft)} : {}),
       },
     ]);
     setError("");
@@ -368,7 +368,7 @@ export function PublicationPreview({
           <div className="d-preview-heading">
             <button className="d-button d-ghost" onClick={onClose}>
               <ArrowLeft />
-              返回配置
+              {ownerPreview?"返回管理对话":"返回配置"}
             </button>
             <h1>预览与测试</h1>
           </div>
@@ -651,11 +651,11 @@ export function PublicationPreview({
             AI；不产生真实会话、待处理事项或订单。套餐与访问策略使用当前生效设置。
           </span>
           {!usePublished &&
-            last?.canAdopt &&
+            last?.canAdopt && last.fingerprint &&
             Array.from(last.question).length <= 100 &&
             Array.from(last.answer).length <= 2000 &&
             !faq.some((f) => f.title.trim() === last.question) && (
-              <button className="d-button" onClick={() => setReview(last)}>
+              <button className="d-button" onClick={() => onAdoptFaq(last.question,last.answer,last.fingerprint!)}>
                 整理为常见问题
               </button>
             )}
@@ -670,44 +670,6 @@ export function PublicationPreview({
               requestAnimationFrame(() => composer.current?.focus());
             }}
           />
-        )}
-        {review && (
-          <Modal
-            title="整理为常见问题"
-            onClose={() => setReview(null)}
-            footer={
-              <>
-                <button className="d-button" onClick={() => setReview(null)}>
-                  取消
-                </button>
-                <button
-                  className="d-button d-primary"
-                  onClick={() => {
-                    onAdoptFaq(review.question, review.answer);
-                    setReview(null);
-                  }}
-                >
-                  应用到草稿
-                </button>
-              </>
-            }
-          >
-            <section className="d-od-proposal" aria-label="配置修改建议">
-              <div className="d-od-proposal-head">
-                <Settings2 />
-                <strong>待确认的配置修改</strong>
-                <small>尚未应用</small>
-              </div>
-              <div className="d-od-change">
-                <small>02 知识与规则 / 常见问题</small>
-                <strong>{review.question}</strong>
-                <div className="d-od-before">原内容：新增一条问答</div>
-                <div className="d-od-after">
-                  <ArrowDown /> {review.answer}
-                </div>
-              </div>
-            </section>
-          </Modal>
         )}
       </div>
     </dialog>

@@ -47,6 +47,7 @@ type Asset = {
 };
 type Candidate = Faq & { selected: boolean; source: string };
 type Props = {
+  initialTab?:"files"|"faq"|"boundaries";
   representativeSlug: string;
   name: string;
   description: string;
@@ -149,7 +150,7 @@ export function Modal({
   );
 }
 export function RepresentativeKnowledgeRules(p: Props) {
-  const [tab, setTab] = useState("files"),
+  const [tab, setTab] = useState<string>(p.initialTab??"files"),
     [modal, setModal] = useState<string | null>(null);
   const [assets, setAssets] = useState<Asset[]>([]),
     [loading, setLoading] = useState(true),

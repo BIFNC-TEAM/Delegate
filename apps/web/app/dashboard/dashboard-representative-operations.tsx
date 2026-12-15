@@ -1,7 +1,7 @@
 "use client";
 
 import { usePathname, useSearchParams } from "next/navigation";
-import { useEffect, useState, useTransition } from "react";
+import { useEffect, useMemo, useState, useTransition } from "react";
 
 import type {
   RepresentativeDirectoryItem,
@@ -21,6 +21,8 @@ import {
 } from "./representative-section-navigation";
 import { formatVersionDateTime } from "./dashboard-time";
 
+import { ownerDialogSessions } from "./representative-owner-dialog";
+
 export function DashboardRepresentativeOperations({
   ownerId,
   accountLabel,
@@ -38,6 +40,7 @@ export function DashboardRepresentativeOperations({
   representativeBaseUrl: string;
   representatives: RepresentativeDirectoryItem[];
 }) {
+  const ownerSessions = useMemo(() => ownerDialogSessions(ownerId), [ownerId]);
   const zh = locale === "zh";
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -235,6 +238,9 @@ export function DashboardRepresentativeOperations({
         <>
           <div className="representative-section-panel" hidden={activeSection !== "setup"}>
             <DashboardRepresentativeSetup
+              key={ownerId + ":" + activeSlug}
+              ownerSessions={ownerSessions}
+              operations={snapshot}
               representativeBaseUrl={representativeBaseUrl}
               activeVersion={snapshot.representative.activeVersion}
               initialSection={requestedSetupSection === "publication" && !snapshot.representative.id.startsWith("onboarding-") ? "basics" : requestedSetupSection}

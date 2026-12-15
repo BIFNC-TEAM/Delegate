@@ -40,7 +40,9 @@ type Props = {
   saved: RepresentativeSetupSnapshot;
   linkedIds: string[];
   assets: { id: string; status: string; title: string; originalFileName: string | null }[];
-  onAdoptFaq:(question:string,answer:string)=>void;
+  onAdoptFaq:(question:string,answer:string,fingerprint:string)=>void;
+  ownerPreview:boolean;
+  onReturnToOwner:()=>void;
   loadingAssets: boolean;
   assetReadError: string | null;
   saving: boolean;
@@ -547,16 +549,16 @@ export function RepresentativePublication(p: Props) {
           </p>
         </Modal>
       )}
-      {modal === "preview" && (
+      {(modal === "preview" || p.ownerPreview) && (
         <PublicationPreview
           published={published}
           version={version}
-          assets={p.assets} linkedIds={p.linkedIds} representativeBaseUrl={p.representativeBaseUrl} onAdoptFaq={p.onAdoptFaq}
+          assets={p.assets} linkedIds={p.linkedIds} representativeBaseUrl={p.representativeBaseUrl} ownerPreview={p.ownerPreview} onAdoptFaq={(q,a,f)=>{closeModal();p.onAdoptFaq(q,a,f)}}
           draft={p.draft}
           dirty={p.dirty}
           catalog={price}
           pricingStatus={priceError}
-          onClose={closeModal}
+          onClose={p.ownerPreview?p.onReturnToOwner:closeModal}
         />
       )}
       {modal === "history" && (

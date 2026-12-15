@@ -1,6 +1,10 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import type { RepresentativeOperationsSnapshot } from "@delegate/web-data";
+import { OwnerDialog, type OwnerConversation, type OwnerEntry } from "./representative-owner-dialog";
+import type { Suggestion } from "./representative-owner-commands";
 import { RepresentativeId } from "./representative-id";
 import { WorkbenchIcon } from "./representative-workbench";
 import { RepresentativeAvatar } from "./representative-avatar-editor";
@@ -309,12 +313,16 @@ const setupSectionsEn: Array<{
 ];
 
 export function DashboardRepresentativeSetup({
+  operations,
+  ownerSessions,
   representativeBaseUrl,
   initialSection = "basics",
   activeVersion,
   representativeSlug,
   locale,
 }: {
+  ownerSessions: Map<string, OwnerConversation>;
+  operations: RepresentativeOperationsSnapshot;
   representativeBaseUrl: string;
   initialSection?: RepresentativeSetupSectionId;
   activeVersion?: number | null | undefined;
@@ -345,6 +353,183 @@ export function DashboardRepresentativeSetup({
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [copiedId, setCopiedId] = useState<{ slug: string; ok: boolean } | null>(null);
   const [basicSaving, setBasicSaving] = useState(false);
+  const router = useRouter(),
+    search = useSearchParams();
+  const [entry, setEntry] = useState<OwnerEntry | null>(null);
+  const [ownerPreview, setOwnerPreview] = useState(false);
+  const [previewOrigin, setPreviewOrigin] =
+    useState<RepresentativeSetupSectionId>("publication");
+  const [knowledgeView, setKnowledgeView] = useState({
+    tab: "files" as "files" | "faq" | "boundaries",
+    sequence: 0,
+  });
+  useEffect(() => {
+    if (
+      search.get("ownerChat") !== "1" ||
+      search.get("rep") !== representativeSlug ||
+      !draft ||
+      draft.slug !== representativeSlug
+    )
+      return;
+    setEntry({});
+    const url = new URL(window.location.href);
+    url.searchParams.delete("ownerChat");
+    window.history.replaceState(null, "", url);
+  }, [search, draft, representativeSlug]);
+  function navigateSetup(section: RepresentativeSetupSectionId) {
+    const url = new URL(window.location.href);
+    url.searchParams.set("setupSection", section);
+    window.history.replaceState(null, "", url);
+    setActiveSection(section);
+  }
+  const canOwnerPublish =
+    !!activeVersion &&
+    !knowledgeAssetsLoading &&
+    !assetReadError &&
+    sameStringSet(knowledgeAssetIds, savedKnowledgeAssetIds) &&
+    operations.publicationRestriction === null &&
+    operations.publishedDraftRevision === snapshot?.knowledgePackRevision &&
+    JSON.stringify(snapshot) === JSON.stringify(draft) &&
+    !basicSaving &&
+    !avatarBusy;
+  async function applyOwnerChange(
+    proposal: Suggestion & { version: number; fingerprint: string },
+    publish: boolean,
+  ) {
+    if (
+      !draft ||
+      !snapshot ||
+      draft.slug !== representativeSlug ||
+      proposal.fingerprint !== JSON.stringify(draft) ||
+      proposal.version !== (activeVersion ?? 0)
+    )
+      throw new Error("配置已变化，请重新确认。");
+    if (publish && !canOwnerPublish)
+      throw new Error("请先应用到草稿，再到发布检查中确认。");
+    const base =
+      "/api/dashboard/representatives/" +
+      encodeURIComponent(representativeSlug);
+    const change = proposal.change;
+    const response = await fetch(base + "/setup", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        section: "owner-dialog",
+        knowledgePackRevision: snapshot.knowledgePackRevision,
+        activeVersion: proposal.version,
+        change,
+      }),
+    });
+    if (response.status === 401)
+      throw new Error("请先登录创建者账号，再应用到草稿。");
+    if (response.status === 403)
+      throw new Error("当前账号没有权限修改这个对外代理。");
+    if (!response.ok)
+      throw new Error(
+        response.status === 409
+          ? "配置或版本已被修改。请刷新读取最新草稿，再重新发送指令。"
+          : await extractError(response),
+      );
+    const saved = (await response.json()) as RepresentativeSetupSnapshot;
+    setSnapshot(saved);
+    setDraft((current) => {
+      if (!current || current.id !== saved.id) return current;
+      if (JSON.stringify(current) === JSON.stringify(snapshot))
+        return cloneSnapshot(saved);
+      const next = {
+        ...current,
+        knowledgePackRevision: saved.knowledgePackRevision,
+      };
+      if (change.kind === "intro") next.tagline = saved.tagline;
+      else if (change.kind === "tone") next.tone = saved.tone;
+      else {
+        const settings =
+          current.knowledgeSettings ??
+          defaultKnowledgeSettings(knowledgeAssetIds);
+        if (change.kind === "boundary")
+          next.knowledgeSettings = {
+            ...settings,
+            boundaries: settings.boundaries.map((b) =>
+              b.id === change.ruleId ? { ...b, action: change.action } : b,
+            ),
+          };
+        else {
+          next.knowledgePack = {
+            ...current.knowledgePack,
+            faq: [
+              ...current.knowledgePack.faq,
+              {
+                kind: "faq",
+                id: change.id,
+                title: change.question,
+                summary: change.answer,
+              },
+            ],
+          };
+          next.knowledgeSettings = {
+            ...settings,
+            faqSources: {
+              ...settings.faqSources,
+              [change.id]: "创建者对话整理",
+            },
+          };
+        }
+      }
+      return next;
+    });
+    if (!publish) return { published: false };
+    try {
+      const res = await fetch(base + "/versions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expectedRevision: saved.knowledgePackRevision,
+          expectedActiveVersion: proposal.version,
+          expectedLatestVersion: operations.versions[0]?.versionNumber ?? 0,
+          changeSummary: proposal.title,
+        }),
+      });
+      if (!res.ok && res.status < 500)
+        return {
+          published: false,
+          warning: "草稿已保存。" + (await extractError(res)),
+        };
+      if (res.ok) {
+        const receipt = await res.json();
+        if (Number.isSafeInteger(receipt.version?.versionNumber)) {
+          router.refresh();
+          return { published: true };
+        }
+      }
+    } catch {
+      // The server may have committed before the connection was lost.
+    }
+    return {
+      published: null,
+      warning:
+        "草稿已保存。请到发布与渠道查看发布记录，确认本次修改是否已经上线。",
+    };
+  }
+  const [focusField, setFocusField] = useState<"intro" | "tone" | null>(null);
+  useEffect(() => {
+    if (activeSection === "basics" && focusField && !entry) {
+      document.getElementById("owner-config-" + focusField)?.focus();
+      setFocusField(null);
+    }
+  }, [activeSection, focusField, entry]);
+  function viewOwnerChange(kind: Suggestion["change"]["kind"]) {
+    setEntry(null);
+    if (kind === "intro" || kind === "tone") {
+      setFocusField(kind);
+      navigateSetup("basics");
+    } else {
+      setKnowledgeView((v) => ({
+        tab: kind === "faq" ? "faq" : "boundaries",
+        sequence: v.sequence + 1,
+      }));
+      navigateSetup("knowledge");
+    }
+  }
   const localizedSetupSections = locale === "zh" ? setupSections : setupSectionsEn;
 
   useEffect(() => {
@@ -493,9 +678,26 @@ export function DashboardRepresentativeSetup({
   if ((activeSection === "basics" || activeSection === "knowledge" || activeSection === "pricing" || activeSection === "publication") && draft.id.startsWith("onboarding-")) {
     return (
       <section className="d-basic-setup">
+        <OwnerDialog
+          sessions={ownerSessions}
+          entry={entry}
+          draft={draft}
+          version={activeVersion ?? 0}
+          canPublish={canOwnerPublish}
+          onClose={() => setEntry(null)}
+          onApply={applyOwnerChange}
+          onTest={() => {
+            setEntry(null);
+            setPreviewOrigin(activeSection);
+            setOwnerPreview(true);
+            navigateSetup("publication");
+          }}
+          onView={viewOwnerChange}
+        />
+
         <header className="d-workflow-header">
           <div className="d-workflow-toolbar"><Link className="d-back-link" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&lang=${locale}`}><WorkbenchIcon name="back"/>对外代理列表</Link><div className="d-workflow-tools"><button type="button" className="d-button d-ghost" onClick={() => setActiveSection("compute")}><WorkbenchIcon name="advanced"/>高级设置</button><Link className="d-button d-ghost" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&create=1&lang=${locale}`}><WorkbenchIcon name="plus"/>创建对外代理</Link></div></div>
-          <div className="d-agent-heading"><RepresentativeAvatar url={draft.avatarUrl} name={draft.name} className="d-agent-portrait"/><div className="d-agent-heading-body"><div className="d-agent-title-line"><h1>{draft.name}</h1><span className={`d-badge${activeVersion ? " teal" : ""}`}>{activeVersion ? `已发布 v${activeVersion}` : "未发布"}</span></div><RepresentativeId slug={representativeSlug} name={draft.name} result={copiedId?.slug === representativeSlug ? copiedId.ok : null} onCopy={ok => setCopiedId({slug: representativeSlug, ok})}/><p className="d-agent-description">{draft.tagline}</p><div className="d-agent-metadata"><span><WorkbenchIcon name="files"/>知识文件 {draft.knowledgeSettings?.files.length ?? knowledgeAssetIds.length} 份</span>{draft.accessMode && <span><WorkbenchIcon name="wallet"/>{{FREE:"免费使用",TRIAL_THEN_CREDITS:"免费试用后购买额度",CREDITS_ONLY:"购买额度后使用"}[draft.accessMode]}</span>}</div></div><div className="d-agent-heading-action"><Link className="d-button" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=setup&setupSection=${activeSection === "publication" ? "basics" : "publication"}&lang=${locale}`}>{activeSection === "publication" ? <><WorkbenchIcon name="back"/> 返回配置</> : <>发布与渠道 <WorkbenchIcon name="external"/></>}</Link></div></div>
+          <div className="d-agent-heading"><RepresentativeAvatar url={draft.avatarUrl} name={draft.name} className="d-agent-portrait"/><div className="d-agent-heading-body"><div className="d-agent-title-line"><h1>{draft.name}</h1><span className={`d-badge${activeVersion ? " teal" : ""}`}>{activeVersion ? `已发布 v${activeVersion}` : "未发布"}</span></div><RepresentativeId slug={representativeSlug} name={draft.name} result={copiedId?.slug === representativeSlug ? copiedId.ok : null} onCopy={ok => setCopiedId({slug: representativeSlug, ok})}/><p className="d-agent-description">{draft.tagline}</p><div className="d-agent-metadata"><span><WorkbenchIcon name="files"/>知识文件 {draft.knowledgeSettings?.files.length ?? knowledgeAssetIds.length} 份</span>{draft.accessMode && <span><WorkbenchIcon name="wallet"/>{{FREE:"免费使用",TRIAL_THEN_CREDITS:"免费试用后购买额度",CREDITS_ONLY:"购买额度后使用"}[draft.accessMode]}</span>}</div></div><div className="d-agent-heading-action"><button type="button" disabled={basicSaving || avatarBusy} className="d-button d-owner-entry" onClick={()=>setEntry({})}><WorkbenchIcon name="inbox"/> 与我的对外代理对话</button><Link className="d-button" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=setup&setupSection=${activeSection === "publication" ? "basics" : "publication"}&lang=${locale}`}>{activeSection === "publication" ? <><WorkbenchIcon name="back"/> 返回配置</> : <>发布与渠道 <WorkbenchIcon name="external"/></>}</Link></div></div>
           {activeSection === "publication" ? <div className="d-workflow-location">发布与渠道</div> : <nav className="d-workflow-steps" aria-label="配置步骤">{([{id:"basics",label:"基本信息"},{id:"knowledge",label:"知识与规则"},{id:"pricing",label:"价格"}] as const).map((step,index) => <button className={step.id === activeSection ? "active" : ""} type="button" disabled={basicSaving || avatarBusy} key={step.id} aria-current={step.id === activeSection ? "step" : undefined} onClick={() => setActiveSection(step.id)}><span className="d-workflow-number">0{index+1}</span>{step.label}</button>)}</nav>}
         </header>
         {error ? <p className="status-banner status-error" role="alert">{error}</p> : null}
@@ -523,24 +725,9 @@ export function DashboardRepresentativeSetup({
             window.history.pushState(null, "", url);
             setActiveSection(section);
           }}
-          onAdoptFaq={(question, answer) => {
-            const id = crypto.randomUUID();
-            updateDraft(value => {
-              if (value.knowledgePack.faq.some(item => item.title.trim() === question.trim())) return value;
-              const settings = value.knowledgeSettings ?? defaultKnowledgeSettings(savedKnowledgeAssetIds);
-              return {
-                ...value,
-                knowledgePack: {
-                  ...value.knowledgePack,
-                  faq: [...value.knowledgePack.faq, { id, kind: "faq", title: question, summary: answer }],
-                },
-                knowledgeSettings: {
-                  ...settings,
-                  faqSources: { ...settings.faqSources, [id]: "试聊整理" },
-                },
-              };
-            });
-          }}
+          ownerPreview={ownerPreview}
+          onReturnToOwner={()=>{setOwnerPreview(false);navigateSetup(previewOrigin);setEntry({})}}
+          onAdoptFaq={(question,answer,fingerprint)=>{if(ownerPreview)navigateSetup(previewOrigin);setOwnerPreview(false);setEntry({faq:{question,answer,fingerprint}})}}
           onChange={channels => updateDraft(current => ({
             ...current, knowledgeSettings: {...(current.knowledgeSettings ?? defaultKnowledgeSettings(savedKnowledgeAssetIds)), channels},
           }))}
@@ -554,7 +741,7 @@ export function DashboardRepresentativeSetup({
         }}>
           <fieldset disabled={basicSaving} className="d-basic-fieldset">
             {activeSection === "knowledge" ? <RepresentativeKnowledgeRules
-              key={representativeSlug}
+              initialTab={knowledgeView.tab} key={representativeSlug+":"+knowledgeView.sequence}
               representativeSlug={representativeSlug}
               name={draft.name} description={draft.tagline} initialSetup={draft.knowledgePackRevision === 0}
               settings={draft.knowledgeSettings ?? defaultKnowledgeSettings(knowledgeAssetIds)}

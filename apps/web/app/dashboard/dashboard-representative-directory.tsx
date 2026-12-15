@@ -172,6 +172,7 @@ export function DashboardRepresentativeDirectory({
                 </span>
               </div>
               <div className="d-directory-actions">
+                {rep.id.startsWith("onboarding-") && <Link className="d-button d-owner-entry" href={`/dashboard?rep=${encodeURIComponent(rep.slug)}&view=representatives&repSection=setup&setupSection=basics&ownerChat=1&lang=${locale}`}><WorkbenchIcon name="inbox"/>与我的对外代理对话</Link>}
                 {rep.activeVersion && rep.publicMode ? (
                   <a
                     className="d-button"

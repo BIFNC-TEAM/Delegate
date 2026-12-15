@@ -35,7 +35,7 @@ export async function PATCH(request: Request, context: RouteContext) {
     const body = (await request.json()) as { assetIds?: unknown };
     const result = await setRepresentativeKnowledgeAssetBindings(ownerId, slug, body.assetIds);
 
-    if (result.changedAssetIds.length) {
+    if (!process.env.DATABASE_URL && result.changedAssetIds.length) {
       after(async () => {
         for (const assetId of result.changedAssetIds) {
           try {

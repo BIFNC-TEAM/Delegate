@@ -3,6 +3,12 @@ import { Prisma } from "@prisma/client";
 const MAX_WRITE_CONFLICT_ATTEMPTS = 3;
 const DEFAULT_RETRY_DELAY_MS = 10;
 const RETRYABLE_RAW_DATABASE_CODES = new Set(["40001", "40P01"]);
+const RETRYABLE_PRISMA_CODES = new Set(["P2034"]);
+export const POSTGRES_LOCK_NOT_AVAILABLE = "55P03";
+
+export function isPrismaWriteConflict(error: unknown, additionalDatabaseCodes: readonly string[] = []): boolean {
+  return isRetryablePrismaWriteError(error, RETRYABLE_PRISMA_CODES, additionalDatabaseCodes);
+}
 
 export async function runWithPrismaWriteConflictRetry<T>(
   operation: () => Promise<T>,
@@ -10,6 +16,7 @@ export async function runWithPrismaWriteConflictRetry<T>(
     retryDelayMs?: number;
     sleep?: (delayMs: number) => Promise<void>;
     additionalRetryableCodes?: readonly string[];
+    additionalRetryableDatabaseCodes?: readonly string[];
   } = {},
 ): Promise<T> {
   const retryDelayMs = Math.max(
@@ -18,7 +25,7 @@ export async function runWithPrismaWriteConflictRetry<T>(
   );
   const sleep = options.sleep ?? wait;
   const retryableCodes = new Set([
-    "P2034",
+    ...RETRYABLE_PRISMA_CODES,
     ...(options.additionalRetryableCodes ?? []),
   ]);
 
@@ -26,7 +33,7 @@ export async function runWithPrismaWriteConflictRetry<T>(
     try {
       return await operation();
     } catch (error) {
-      if (!isRetryablePrismaWriteError(error, retryableCodes) || attempt === MAX_WRITE_CONFLICT_ATTEMPTS) {
+      if (!isRetryablePrismaWriteError(error, retryableCodes, options.additionalRetryableDatabaseCodes ?? []) || attempt === MAX_WRITE_CONFLICT_ATTEMPTS) {
         throw error;
       }
       await sleep(retryDelayMs * attempt);
@@ -39,14 +46,16 @@ export async function runWithPrismaWriteConflictRetry<T>(
 function isRetryablePrismaWriteError(
   error: unknown,
   retryableCodes: ReadonlySet<string>,
+  additionalDatabaseCodes: readonly string[],
 ): boolean {
+  const matches = (code: string) => RETRYABLE_RAW_DATABASE_CODES.has(code) || additionalDatabaseCodes.includes(code);
   // Prisma 6 can wrap PostgreSQL deadlocks/serialization aborts from model
   // updates as UnknownRequestError. These SQLSTATEs guarantee transaction
   // rollback, so the same bounded whole-transaction retry remains safe.
   // Do not retry connection errors or match arbitrary "deadlock" wording.
   if (error instanceof Prisma.PrismaClientUnknownRequestError) {
     const code = /PostgresError \{ code: "([0-9A-Z]{5})"[,}]/u.exec(error.message)?.[1];
-    return code !== undefined && RETRYABLE_RAW_DATABASE_CODES.has(code);
+    return code !== undefined && matches(code);
   }
   if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
   if (retryableCodes.has(error.code)) return true;
@@ -56,7 +65,7 @@ function isRetryablePrismaWriteError(
   // localized error-message string.
   return error.code === "P2010"
     && typeof error.meta?.code === "string"
-    && RETRYABLE_RAW_DATABASE_CODES.has(error.meta.code);
+    && matches(error.meta.code);
 }
 
 function wait(delayMs: number) {

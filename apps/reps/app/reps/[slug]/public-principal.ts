@@ -137,15 +137,24 @@ export async function resolvePublicAudienceVerifiedAuthContext(input: {
   };
 }
 
+type PublicAudienceRequestInput = {
+  representativeSlug: string;
+  cookieStore: PublicAudienceCookieReader;
+};
+export function resolvePublicAudienceRequestPrincipal(
+  input: PublicAudienceRequestInput & { authenticatedRead: true },
+): Promise<PublicAudienceRequestPrincipal | null>;
+export function resolvePublicAudienceRequestPrincipal(
+  input: PublicAudienceRequestInput & { authenticatedRead?: false },
+): Promise<PublicAudienceRequestPrincipal>;
 /**
  * Verifies both signed browser cookies and delegates current identity-link
  * validation to web-data. A present but stale/revoked audience auth session is
  * never downgraded to anonymous access.
  */
-export async function resolvePublicAudienceRequestPrincipal(input: {
-  representativeSlug: string;
-  cookieStore: PublicAudienceCookieReader;
-}): Promise<PublicAudienceRequestPrincipal> {
+export async function resolvePublicAudienceRequestPrincipal(
+  input: PublicAudienceRequestInput & { authenticatedRead?: boolean },
+): Promise<PublicAudienceRequestPrincipal | null> {
   const publicCookieValue = input.cookieStore.get(
     getPublicChatCookieName(input.representativeSlug),
   )?.value;
@@ -157,6 +166,7 @@ export async function resolvePublicAudienceRequestPrincipal(input: {
     cookieStore: input.cookieStore,
   });
   const audienceAuthSession = verifiedAuth.session;
+  const activity = input.authenticatedRead ? { recordActivity: false as const } : {};
 
   if (audienceAuthSession) {
     if (!audienceAuthSession.audienceId?.trim()) {
@@ -175,14 +185,18 @@ export async function resolvePublicAudienceRequestPrincipal(input: {
     const principal = await resolvePublicAudiencePrincipal({
       audienceId: sessionState.audienceId,
       verifiedAuthSession: audienceAuthSession,
+      ...activity,
     });
     return createRequestPrincipal({
       principal,
       sessionState,
       verifiedAuthSession: audienceAuthSession,
       accountSessionToken: verifiedAuth.accountSessionToken,
+      ...activity,
     });
   }
+
+  if (input.authenticatedRead) return null;
 
   try {
     const principal = await resolvePublicAudiencePrincipal({
@@ -219,6 +233,7 @@ function createRequestPrincipal(input: {
   sessionState: PublicChatSessionState;
   verifiedAuthSession: ReturnType<typeof verifyDelegateAuthSession>;
   accountSessionToken: string | null;
+  recordActivity?: false;
 }): PublicAudienceRequestPrincipal {
   const expectedPrincipal = input.principal;
   const audienceId = input.sessionState.audienceId;
@@ -263,6 +278,7 @@ function createRequestPrincipal(input: {
 
       const currentPrincipal = await resolvePublicAudiencePrincipal({
         audienceId,
+        ...(input.recordActivity === false ? { recordActivity: false } : {}),
         ...(currentAuthSession
           ? { verifiedAuthSession: currentAuthSession }
           : {}),

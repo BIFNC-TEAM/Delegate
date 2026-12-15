@@ -934,7 +934,78 @@ export function DashboardSettings({
           />
         </form>
       ) : null}
+      {initialSection === "notifications" && snapshot.persistenceAvailable
+        ? <KnowledgeDiagnosticsCard locale={locale} />
+        : null}
     </section>
+  );
+}
+
+const knowledgeDiagnosticsEndpoint = "/api/dashboard/settings/knowledge-diagnostics";
+
+function KnowledgeDiagnosticsCard({ locale }: { locale: Locale }) {
+  const zh = locale === "zh";
+  const [setting, setSetting] = useState<{ override: boolean | null; deploymentDefault: boolean } | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      try {
+        const response = await fetch(knowledgeDiagnosticsEndpoint, { signal: controller.signal });
+        if (!response.ok) throw new Error("Could not read the diagnostics setting");
+        const value = await response.json();
+        if (!controller.signal.aborted) setSetting(value);
+      } catch {
+        if (!controller.signal.aborted) setError(true);
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, []);
+
+  async function save(value: string) {
+    setPending(true);
+    setError(false);
+    try {
+      const response = await fetch(knowledgeDiagnosticsEndpoint, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ override: value === "default" ? null : value === "on" }),
+      });
+      if (!response.ok) throw new Error("Could not save the diagnostics setting");
+      setSetting(await response.json());
+    } catch {
+      setError(true);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <article className="dashboard-v2-panel settings-card">
+      <header><h2>{zh ? "知识库诊断" : "Knowledge diagnostics"}</h2></header>
+      <p className="settings-card-description">
+        {zh ? "控制此工作区新建记忆关联任务的详细错误记录。" : "Control detailed error records for new memory associations in this workspace."}
+      </p>
+      <label className="settings-field">
+        <span>{zh ? "详细错误记录" : "Detailed error records"}</span>
+        <select
+          disabled={!setting || pending}
+          onChange={(event) => void save(event.target.value)}
+          value={setting?.override == null ? "default" : setting.override ? "on" : "off"}
+        >
+          <option value="default">
+            {zh ? "使用部署默认值" : "Use deployment default"}
+            {setting ? (setting.deploymentDefault ? (zh ? "（开启）" : " (On)") : (zh ? "（关闭）" : " (Off)")) : ""}
+          </option>
+          <option value="on">{zh ? "开启" : "On"}</option>
+          <option value="off">{zh ? "关闭" : "Off"}</option>
+        </select>
+      </label>
+      {error ? <p role="alert">{zh ? "无法更新诊断设置。" : "Unable to update the diagnostics setting."}</p> : null}
+    </article>
   );
 }
 

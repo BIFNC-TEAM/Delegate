@@ -26,8 +26,8 @@ host:
   `10.77.0.2:8000`
 
 Set `MINERU_STAGING_API_BASE_URL=http://10.77.0.2:8000` in the private staging
-source environment. `prepare-env.mjs` writes the corresponding Dashboard
-runtime settings with `MINERU_BACKEND=pipeline` by default. WireGuard private
+source environment. `prepare-env.mjs` writes the runtime settings for Dashboard
+and Workflow Runner, with `MINERU_BACKEND=pipeline` by default. WireGuard private
 keys and host configuration must remain outside this repository.
 
 Build and start:

@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 
 import { PublicAnswerSources, PublicRunProgress, PublicExecution, type PublicSourceCitation } from "./public-agent-feedback";
 import type { PublicAgentProgress, PublicAnswerSource, PublicWebAnswerSourceDisclosure } from "@delegate/web-data";
+import { buildLocalizedHref } from "@delegate/web-ui";
 
 import {
   removeRejectedPublicChatOptimisticMessage,
@@ -14,7 +15,11 @@ import {
   restoreRejectedPublicChatDraft,
   type PublicChatResponse,
 } from "./public-chat";
+import { buildPublicAudienceLoginHref } from "./public-auth";
+import type { PublicSuggestedAction } from "@delegate/web-data";
 import { PublicChatText } from "./public-chat-text";
+import { RepresentativeRequestPrompt, type RequestPromptApi } from "./representative-request-prompt";
+import { isRequestConfirmationText } from "./request-text-confirmation";
 import type { PublicCitationRange } from "@delegate/web-data";
 import {
   PUBLIC_WALLET_UPDATED_EVENT,
@@ -34,6 +39,10 @@ import {
   type PublicMemoryDisplayAck,
 } from "./memory-display-client";
 
+function readPublicSuggestedActions(message: { suggestedActions?: PublicSuggestedAction[] }): PublicSuggestedAction[] {
+  return message.suggestedActions?.some(action => action?.type === "login") ? [{ type: "login" }] : [];
+}
+
 type Citation = PublicSourceCitation & { uri?: string };
 type ChatAttachment = { id: string; fileName: string; mimeType?: string; sizeBytes?: number; url?: string };
 type ChatMessage = {
@@ -52,7 +61,9 @@ type ChatMessage = {
   senderType?: string;
   senderDisplayName?: string;
   displayAck?: PublicMemoryDisplayAck;
+  suggestedActions?: PublicSuggestedAction[];
   sourceDisclosure?: PublicWebAnswerSourceDisclosure;
+  publicKnowledgeIncomplete?: true;
   generationInputClientMessageId?: string;
 };
 type RepresentativeAccessMode =
@@ -108,6 +119,7 @@ const PROFILE_RAIL_FOCUSABLE_SELECTOR = [
 
 export function RepresentativeChatPanel(props: {
   representativeSlug: string;
+  audienceAuthenticated?: boolean;
   representativeName: string;
   ownerName: string;
   humanInLoop: boolean;
@@ -130,6 +142,7 @@ export function RepresentativeChatPanel(props: {
   );
   const governedContextEnabled = governedMemoryDisclosure.enabled;
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const requestPromptRef = useRef<RequestPromptApi>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const chatLogRef = useRef<HTMLDivElement>(null);
   const keepChatPinnedRef = useRef(true);
@@ -343,8 +356,10 @@ export function RepresentativeChatPanel(props: {
             ...(message.sources?.length ? { sources: message.sources } : {}),
             ...(message.execution?.length ? { execution: message.execution } : {}),
             ...(message.attachments?.length ? { attachments: message.attachments } : {}),
+            suggestedActions: readPublicSuggestedActions(message),
             ...(message.displayAck ? { displayAck: message.displayAck } : {}),
             ...(message.sourceDisclosure ? { sourceDisclosure: message.sourceDisclosure } : {}),
+            ...(message.publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true as const } : {}),
             ...(message.generationInputClientMessageId
               ? {
                   generationInputClientMessageId:
@@ -402,8 +417,10 @@ export function RepresentativeChatPanel(props: {
             ...(message.sources?.length ? { sources: message.sources } : {}),
             ...(message.execution?.length ? { execution: message.execution } : {}),
             ...(message.attachments?.length ? { attachments: message.attachments } : {}),
+            suggestedActions: readPublicSuggestedActions(message),
             ...(message.displayAck ? { displayAck: message.displayAck } : {}),
             ...(message.sourceDisclosure ? { sourceDisclosure: message.sourceDisclosure } : {}),
+            ...(message.publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true as const } : {}),
             ...(message.generationInputClientMessageId
               ? {
                   generationInputClientMessageId:
@@ -653,6 +670,15 @@ export function RepresentativeChatPanel(props: {
   async function submitMessage(value: string) {
     const text = value.trim();
     if (!text || busy || hydrating) return;
+    if (props.audienceAuthenticated && isRequestConfirmationText(text)) {
+      if (!requestPromptRef.current) {
+        setError(props.locale === "zh" ? "正在读取当前申请草稿，请稍后再确认。" : "Loading the current request draft. Try confirming again in a moment.");
+        return;
+      }
+      const outcome = await requestPromptRef.current.confirmText(text, pendingAttachments.length > 0);
+      if (outcome === "submitted") { setInput(""); return; }
+      if (outcome !== "not_applicable") return;
+    }
     const submittedAttachments = [...pendingAttachments];
     keepChatPinnedRef.current = true;
     const userMessage = {
@@ -957,7 +983,9 @@ export function RepresentativeChatPanel(props: {
             execution?: import("@delegate/web-data").PublicExecutionCall[];
             attachments?: ChatAttachment[];
             displayAck?: PublicMemoryDisplayAck;
+            suggestedActions?: PublicSuggestedAction[];
             sourceDisclosure?: PublicWebAnswerSourceDisclosure;
+            publicKnowledgeIncomplete?: true;
           };
         };
         setProgress(snapshot.statusOnly ? undefined : snapshot.progress);
@@ -988,10 +1016,12 @@ export function RepresentativeChatPanel(props: {
             ...(snapshot.message.sources ? { sources: snapshot.message.sources } : {}),
             ...(snapshot.message.execution ? { execution: snapshot.message.execution } : {}),
             ...(snapshot.message.attachments?.length ? { attachments: snapshot.message.attachments } : {}),
+            suggestedActions: readPublicSuggestedActions(snapshot.message),
             ...(snapshot.message.displayAck ? { displayAck: snapshot.message.displayAck } : {}),
             ...(snapshot.message.sourceDisclosure
               ? { sourceDisclosure: snapshot.message.sourceDisclosure }
               : {}),
+            ...(snapshot.message.publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true as const } : {}),
           });
           setConversationState("active");
           if (snapshot.status === "completed") { activeTaskRef.current = null; setActiveTaskId(null); }
@@ -1221,6 +1251,9 @@ export function RepresentativeChatPanel(props: {
                   <div className="representative-message-content">
                     <div className="representative-message-bubble">
                       {message.corrected && <small>{props.locale==="zh"?"委托人已纠正":"Corrected by owner"}</small>}
+                      {message.publicKnowledgeIncomplete ? (
+                        <small className="representative-answer-source-disclosure">{t.publicKnowledgeIncomplete}</small>
+                      ) : null}
                       <PublicChatText text={message.text} ranges={message.citationRanges} messageId={message.id} representativeSlug={props.representativeSlug} locale={props.locale} />
                   {message.role === "assistant" && !isOperator ? <>{message.citationRanges === undefined ? <PublicAnswerSources sources={message.sources} citations={message.citations} locale={props.locale} /> : null}<PublicExecution calls={message.execution} locale={props.locale} /></> : null}
                   {message.role === "assistant"
@@ -1238,6 +1271,11 @@ export function RepresentativeChatPanel(props: {
                           ? t.unverifiedToolFallbackSourceDisclosure
                           : t.generalModelSourceDisclosure}
                     </small>
+                  ) : null}
+                  {message.role === "assistant" && !props.audienceAuthenticated && message.suggestedActions?.some(action => action.type === "login") ? (
+                    <a href={buildPublicAudienceLoginHref(props.representativeSlug, props.locale)}>
+                      {props.locale === "zh" ? "登录后继续" : "Log in to continue"}
+                    </a>
                   ) : null}
                   {message.attachments?.length ? (
                     <div className="representative-chat-artifacts">
@@ -1320,6 +1358,15 @@ export function RepresentativeChatPanel(props: {
             </div>
           ) : null}
 
+          <div className="representative-chat-input-dock">
+          <RepresentativeRequestPrompt
+            apiRef={requestPromptRef}
+            locale={props.locale}
+            key={`${props.representativeSlug}:${Boolean(props.audienceAuthenticated)}`}
+            slug={props.representativeSlug}
+            authenticated={Boolean(props.audienceAuthenticated)}
+            refreshKey={`${messages.at(-1)?.id ?? ""}:${busy}`}
+          />
           <form className="representative-chat-form representative-chat-composer" onSubmit={handleSubmit}>
             <header className="representative-chat-composer-header">
               <span className="representative-chat-composer-recipient">{responder.kind === "human"
@@ -1327,6 +1374,9 @@ export function RepresentativeChatPanel(props: {
                 : responder.kind === "waiting"
                   ? t.waitingComposerContext
                   : t.aiComposerContext}</span>
+              <a href={buildLocalizedHref(`/reps/${encodeURIComponent(props.representativeSlug)}/requests`, props.locale)} className="representative-request-history">
+                {props.locale === "zh" ? "申请记录 / 手填申请" : "Requests / application form"}
+              </a>
               {responder.kind === "waiting" || responder.kind === "human" ? (
                 <button
                   className="representative-handoff-control-trigger"
@@ -1519,6 +1569,7 @@ export function RepresentativeChatPanel(props: {
               </div>
             </footer>
           </form>
+          </div>
           {error && !serviceGateCoversError ? <p className="feedback-error" role="alert">{error}</p> : null}
         </div>
 
@@ -1858,6 +1909,7 @@ const zhCopy = {
   authorizedKnowledgeOrMemorySourceDisclosure: "来源说明：本回答引用了已授权知识或记忆。",
   unverifiedToolFallbackSourceDisclosure: "来源说明：外部工具本轮未执行，以下内容由通用模型根据已有知识概括；未核验相关项目或仓库的最新内容，也未引用已授权知识或记忆。",
   sameConversationSourceDisclosure: "来源说明：根据本次对话记录整理。",
+  publicKnowledgeIncomplete: "部分资料暂时未能核验，以下回答基于已核验的资料。",
   artifactsLabel: "任务结果", downloadArtifact: "下载",
   addAttachments: "添加附件", attach: "附件", selectedAttachments: "待发送附件",
   removeAttachment: (name: string) => `移除附件 ${name}`,
@@ -1943,6 +1995,7 @@ const enCopy = {
   authorizedKnowledgeOrMemorySourceDisclosure: "Source note: This answer cited authorized knowledge or memory.",
   unverifiedToolFallbackSourceDisclosure: "Source note: The external tool was not run. This answer is a general-model summary, was not checked against the latest project or repository content, and did not cite authorized knowledge or memory.",
   sameConversationSourceDisclosure: "Source note: Based on this conversation's record.",
+  publicKnowledgeIncomplete: "Some sources could not be verified. This answer uses the sources that were verified.",
   artifactsLabel: "Task results", downloadArtifact: "Download",
   addAttachments: "Add attachments", attach: "Attach", selectedAttachments: "Selected attachments",
   removeAttachment: (name: string) => `Remove attachment ${name}`,

@@ -53,6 +53,7 @@ export function sanitizePublicAudienceReturnTo(
   try {
     const url = new URL(normalized, "http://delegate.local");
     const allowedPathnames = new Set([
+      `/reps/${representativeSlug}/requests`,
       `/reps/${representativeSlug}`,
       `/reps/${representativeSlug}/settings`,
     ]);

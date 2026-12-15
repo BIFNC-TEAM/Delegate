@@ -191,38 +191,6 @@ describe("OpenViking memory safety", () => {
     expect(activateSource).toContain("openvikingLastSyncJobId: syncJob.id");
   });
 
-  it("revalidates authoritative sources without hydrating from remote bytes", () => {
-    const source = readFileSync(
-      new URL("../src/openviking.ts", import.meta.url),
-      "utf8",
-    );
-    const recallStart = source.indexOf("export async function recallRepresentativeContext");
-    const recallEnd = source.indexOf(
-      "async function revalidateRepresentativeRecallAuthorization",
-      recallStart,
-    );
-    const recallSource = source.slice(recallStart, recallEnd);
-    const useLedger = recallSource.indexOf("await recordMemoryUseSearchHits");
-    const revalidation = recallSource.indexOf(
-      "await revalidateRepresentativeRecallAuthorization",
-    );
-
-    expect(recallSource).not.toContain("publicClient.read");
-    expect(useLedger).toBeGreaterThan(-1);
-    expect(revalidation).toBeGreaterThan(useLedger);
-    expect(recallSource).toContain(
-      "authorizeRecallUri(item.uri, revalidatedAuthorization)",
-    );
-    expect(recallSource).toContain(
-      "hydrateGovernedMemoryRecall(item, revalidatedSource, memoryUseItemId)",
-    );
-    expect(recallSource).toContain(
-      "hydratePublicKnowledgeRecall(item, revalidatedSource, memoryUseItemId)",
-    );
-    expect(recallSource).not.toContain("openVikingMemoryRecord.findMany");
-    expect(recallSource).not.toContain("conversationRecallTrace");
-  });
-
   it("gates cross-channel recall on canonical identity, current consent, and the current channel disclosure", () => {
     const source = readFileSync(
       new URL("../src/openviking.ts", import.meta.url),

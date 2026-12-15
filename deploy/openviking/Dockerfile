@@ -16,5 +16,14 @@ RUN pip install \
 
 COPY deploy/openviking /opt/delegate-openviking
 
+RUN cd /app/.venv/lib/python3.13/site-packages \
+  && git apply /opt/delegate-openviking/session-commit-recovery.patch \
+    /opt/delegate-openviking/historical-resource-recovery.patch \
+    /opt/delegate-openviking/delegate-knowledge-ingestion.patch \
+  && cp /opt/delegate-openviking/delegate-knowledge-ingestion.py \
+    openviking/server/delegate_knowledge_ingestion.py \
+  && cp /opt/delegate-openviking/delegate-memory-execution.py \
+    openviking/delegate_memory_execution.py
+
 RUN chmod 0555 /opt/delegate-openviking/entrypoint.sh \
   /opt/delegate-openviking/render-config.py

@@ -17,6 +17,12 @@ suite("r003 correction, persistence and delivery on isolated PostgreSQL", () => 
   afterAll(async () => { await prisma.$disconnect(); });
   it("clears old ranges when a skipped handoff replaces the answer", async () => {
     const f = await prepared();
+    await prisma.audienceIdentity.update({ where: { id: f.audienceId }, data: {
+      account: { create: { authIdentities: { create: {
+        provider: "LOGTO", issuer: "https://synthetic.invalid", subject: f.audienceId,
+        verifiedAt: new Date(), lastAuthenticatedAt: new Date(),
+      } } } },
+    } });
     await prisma.representative.update({ where: { id: f.repId }, data: { humanInLoop: false } });
     await allocateEpisodeCitationSource({ ...f.input, source: f.source });
     const completed = await completeInlineGenerationRun({ ...f.input, conversationId: f.conversationId,
@@ -51,7 +57,8 @@ suite("r003 correction, persistence and delivery on isolated PostgreSQL", () => 
       context: { traceId: f.runId, runId: f.runId, sessionId: f.conversationId, timezone: "Asia/Shanghai", attachments: [], idempotencyKey: f.runId },
       citationSourceNumber: source => allocateEpisodeCitationSource({ ...f.input, source }),
       tools: [{ name: "lookup", label: "lookup", description: "Read synthetic authorized evidence", category: "knowledge", effect: "read", parameters: Type.Object({}),
-        execute: async () => ({ text: "synthetic evidence", sources: [f.source] }) }] });
+        execute: async () => ({ text: "synthetic evidence", sources: [f.source],
+          sourceContents: [{ sourceId: f.source.id, text: "synthetic evidence" }] }) }] });
     expect(result).toMatchObject({ status: "completed", requestId: f.runId, modelCalls: 3, toolCalls: 1, citationStatus: "valid" });
     expect(result.citationDiagnostics?.recoveryCount).toBe(1);
     expect(result.usage).toMatchObject({ inputTokens: 300, outputTokens: 30, tokens: 330 });

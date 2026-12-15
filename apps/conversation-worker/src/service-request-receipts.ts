@@ -1,0 +1,58 @@
+const applicationDraft = /(?:服务)?申请(?:的)?草稿/u;
+const readyApplicationDraft = [
+  /(?:^|[\n。！？!?])\s*(?:[#*>-]+\s*)*(?:服务)?申请(?:的)?草稿(?:如下|[：:]|已(?:经)?(?:准备|生成|整理)(?:好|完成))/u,
+  /(?:以下|下面)是(?:您|你)?(?:的)?(?:服务)?申请(?:的)?草稿(?=\s*(?:[，。,:：!！]|$))/u,
+  /\b(?:here is|below is) (?:your |the |an? )?(?:service request|application) draft\b/iu,
+  /(?:^|\n)\s*(?:[#*>-]+\s*)*(?:service request|application) draft\s*:/iu,
+];
+const readyDraft = /已(?:经)?(?:为您|为你)?(?:准备|生成|整理)(?:好|了)?[^\n。！？!?]{0,80}?草稿|草稿已(?:经)?(?:准备|生成|整理)(?:好|完成)|(?:以下|下面)是(?:我)?(?:为您|为你)?(?:准备|生成|整理)的[^\n。！？!?]{0,80}?草稿|\b(?:here is|below is) (?:your |the )draft\b/giu;
+const unqualifiedDraft = /(?:准备|生成|整理|好|了|的)草稿$|^草稿已|\bdraft$/iu;
+const confirmToSubmit = /请(?:您|你)?\s*(?:回复|点击)?\s*[「“"]?确认[」”"]?\s*(?:提交|发布)|\bplease (?:reply to )?confirm (?:to )?(?:submit|publish)\b/iu;
+
+function claimsApplicationDraft(text: string, linkedApplication: boolean) {
+  if (readyApplicationDraft.some(pattern => pattern.test(text))) return true;
+  for (const [claim] of text.matchAll(readyDraft)) {
+    if (applicationDraft.test(claim) || linkedApplication
+      || (unqualifiedDraft.test(claim) && confirmToSubmit.test(text))) return true;
+  }
+  return false;
+}
+
+/** Inspect only host-produced status fields, never prose returned in content/reply. */
+export function createServiceRequestReceiptGuard() {
+  let submitted = false;
+  let approved = false;
+  let prepared = false;
+  function observe(value: unknown) {
+    if (Array.isArray(value)) { value.forEach(observe); return; }
+    if (!value || typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    if (typeof record.id === "string" && ["initial", "follow_up", "answer"].includes(String(record.mode)) && record.status === "draft" && record.payload) prepared = true;
+    if (typeof record.id === "string" && record.direction === "visitor_to_owner") {
+      if (["pending", "accepted", "rejected", "completed", "disabled"].includes(String(record.status))) submitted = true;
+      if (record.status === "accepted") approved = true;
+    }
+    // Chain nodes intentionally omit status/direction, but carry saved receiver actions.
+    if (typeof record.id === "string" && "parentId" in record && typeof record.content === "string") {
+      submitted = true;
+      const action = (record.reply as { action?: unknown } | null)?.action;
+      if (action === "accepted") approved = true;
+    }
+    if (typeof record.handoffId === "string" && ["created", "reused", "active_request_exists"].includes(String(record.status))) submitted = true;
+    for (const key of ["items", "results", "request"]) if (record[key]) observe(record[key]);
+  }
+  return {
+    observe,
+    needsPreparation(text: string, linkedApplication = false) {
+      return !prepared && claimsApplicationDraft(text, linkedApplication);
+    },
+    permits(text: string, linkedApplication = false) {
+      if (this.needsPreparation(text, linkedApplication)) return false;
+      if (/已(?:经|成功)?(?:为您|为你|帮您|帮你)?(?:提交|登记|发布|发起)|(?:提交|登记|发布|发起)(?:了|成功)|已更新(?:申请|为)|申请已(?:经)?更新|(?:request|application) (?:has been |was )?(?:submitted|published|created)/i.test(text) && !submitted) return false;
+      if (/已(?:经)?(?:批准|获批)|申请已(?:经)?接受|owner已(?:经)?接受|(?:request|application) (?:has been |was )?approved/i.test(text) && !approved) return false;
+      // A handoff registration is never proof that a person has joined.
+      if (/真人已(?:经)?(?:加入|接入)|本人已(?:经)?接手|human (?:has )?joined/i.test(text)) return false;
+      return true;
+    },
+  };
+}

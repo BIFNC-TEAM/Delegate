@@ -1,0 +1,1328 @@
+{
+  "date": "2026-12-01",
+  "scope": "r006 and r007 additions on c008; local code content identified by SHA-256",
+  "baseline": "2f3e0faecc43d20446e0ab9aef30ad89d4f01e8c",
+  "source_hashes": {
+    "docs/agent-v2.md": "a62585812431b56ffacc89d571b636d233a10c8948f913192680035139866c8c",
+    "packages/web-data/src/agent-context-authorization.ts": "4969d0555b4f7cff346b9b369791cf3cec82ce0eab75b7d41b3ad0e4493d1c1e",
+    "packages/web-data/tests/postgres-agent-context-authorization.integration.test.ts": "766c43e20e3dd9d9eeca1e64411b17c211e46375de51ae3f570dd201045774f6",
+    "packages/web-data/tests/postgres-citation-history.integration.test.ts": "3249d2d9f813a915e4161e71d003725c4fee9dd7194cc56fc4a95cfe9db28fd3",
+    "packages/web-data/tests/postgres-citation-persistence.integration.test.ts": "7e52ef3af8b6d9fdf515f5855adfcd0f96b54e90e21a63e84b2c00ec8304f033",
+    "packages/web-ui/src/service-request-workbench.tsx": "15e69c3bb8f0ca005bb0d8171c1d9539df5bde15ac086928e36148a870c74387",
+    "apps/web/tests/dashboard-auth-routes.test.ts": "961ad904909464e711947cc1c481b87109e0ac3938ee3fbf291437b8d0adee26",
+    "apps/web/tests/request-workflow-route.test.ts": "297ca674c2058c8314c757e06c37b6ca30abc885ca8024d83094ec8588544932",
+    "packages/web-data/tests/postgres-service-requests.integration.test.ts": "3004179683b818973a36f82f83881ae9f7d3c659cae20daff5a79e62a051920d",
+    "packages/web-data/tests/postgres-openviking-operations.integration.test.ts": "307598a4b8e66a645db2af11dfb39184ed7609f40d4ebe14a73d38ca99fd1f5d",
+    "packages/web-data/tests/postgres-runtime-release-pin.integration.test.ts": "5b5fc51d3b08b127e16d6bf4edcd2bf79c28c9a66a52248f6d633d25a3392554"
+  },
+  "environment": {
+    "node": "26.13.0",
+    "pnpm": "10.23.0",
+    "platform": "macOS arm64",
+    "postgres": "16-alpine",
+    "logto": "1.41.0",
+    "ci_node": "22",
+    "dependency_install": "Reused existing dependencies; no fresh frozen-lockfile install or new build script approval."
+  },
+  "focused": {
+    "terminology_passed": true,
+    "render": {
+      "passed": 10,
+      "failed": 0,
+      "skipped": 0
+    },
+    "dashboard": {
+      "passed": 19,
+      "failed": 0,
+      "skipped": 0
+    },
+    "database_files": [
+      {
+        "file": "packages/web-data/tests/postgres-openviking-operations.integration.test.ts",
+        "id": "postgres-openviking-operations",
+        "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-openviking-operations.integration.test.ts",
+        "database": "delegate_test",
+        "start": "2026-12-01T04:58:15.864Z",
+        "end": "2026-12-01T04:58:17.097Z",
+        "exitCode": 0,
+        "counts": {
+          "passed": 3,
+          "failed": 0,
+          "skipped": 0
+        }
+      },
+      {
+        "file": "packages/web-data/tests/postgres-runtime-release-pin.integration.test.ts",
+        "id": "postgres-runtime-release-pin",
+        "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-runtime-release-pin.integration.test.ts",
+        "database": "delegate_test",
+        "start": "2026-12-01T04:58:17.330Z",
+        "end": "2026-12-01T04:58:18.023Z",
+        "exitCode": 0,
+        "counts": {
+          "passed": 1,
+          "failed": 0,
+          "skipped": 0
+        }
+      },
+      {
+        "file": "packages/web-data/tests/postgres-service-requests.integration.test.ts",
+        "id": "postgres-service-requests",
+        "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-service-requests.integration.test.ts",
+        "database": "delegate_test",
+        "start": "2026-12-01T04:58:18.224Z",
+        "end": "2026-12-01T04:58:20.327Z",
+        "exitCode": 0,
+        "counts": {
+          "passed": 25,
+          "failed": 0,
+          "skipped": 0
+        }
+      }
+    ]
+  },
+  "primary_gates": [
+    {
+      "id": "prisma-generate",
+      "command": "pnpm db:generate",
+      "start": "2026-12-01T05:00:03.077Z",
+      "end": "2026-12-01T05:00:05.020Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "prisma-validate",
+      "command": "pnpm db:validate",
+      "start": "2026-12-01T05:00:05.020Z",
+      "end": "2026-12-01T05:00:05.745Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "seed-typecheck",
+      "command": "pnpm typecheck:seed",
+      "start": "2026-12-01T05:00:05.746Z",
+      "end": "2026-12-01T05:00:07.656Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-config",
+      "command": "pnpm test:logto:config",
+      "start": "2026-12-01T05:00:07.657Z",
+      "end": "2026-12-01T05:00:08.217Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-compose",
+      "command": "bash -c pnpm logto:local:config > /dev/null",
+      "start": "2026-12-01T05:00:08.217Z",
+      "end": "2026-12-01T05:00:08.483Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-phone",
+      "command": "pnpm test:logto:phone",
+      "start": "2026-12-01T05:00:08.483Z",
+      "end": "2026-12-01T05:00:08.985Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-phone-runtime",
+      "command": "pnpm test:logto:phone:runtime",
+      "start": "2026-12-01T05:00:08.986Z",
+      "end": "2026-12-01T05:00:10.374Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-wechat",
+      "command": "pnpm test:logto:wechat",
+      "start": "2026-12-01T05:00:10.375Z",
+      "end": "2026-12-01T05:00:10.953Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-wechat-runtime",
+      "command": "pnpm test:logto:wechat:runtime",
+      "start": "2026-12-01T05:00:10.953Z",
+      "end": "2026-12-01T05:00:11.930Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-unified",
+      "command": "pnpm test:logto:unified",
+      "start": "2026-12-01T05:00:11.930Z",
+      "end": "2026-12-01T05:00:12.507Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-ses-runtime",
+      "command": "pnpm test:logto:ses:runtime",
+      "start": "2026-12-01T05:00:12.507Z",
+      "end": "2026-12-01T05:00:13.447Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-identity-contracts",
+      "command": "pnpm test:logto:identity-contracts",
+      "start": "2026-12-01T05:00:13.448Z",
+      "end": "2026-12-01T05:00:14.612Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "terminology",
+      "command": "pnpm test:terminology",
+      "start": "2026-12-01T05:00:14.612Z",
+      "end": "2026-12-01T05:00:15.303Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "workspace-typecheck",
+      "command": "pnpm exec turbo run typecheck --concurrency=1 --force",
+      "start": "2026-12-01T05:00:15.303Z",
+      "end": "2026-12-01T05:02:15.227Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "workspace-tests",
+      "command": "pnpm exec turbo run test --concurrency=1 --force --continue=always",
+      "start": "2026-12-01T05:02:15.227Z",
+      "end": "2026-12-01T05:03:13.802Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "wechat-callback-proxy",
+      "command": "pnpm test:wechat-callback-proxy",
+      "start": "2026-12-01T05:03:13.802Z",
+      "end": "2026-12-01T05:03:14.229Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "wechat-public-key-probe-cli",
+      "command": "pnpm test:wechat-public-key-probe-cli",
+      "start": "2026-12-01T05:03:14.229Z",
+      "end": "2026-12-01T05:03:15.548Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "wallet-reconcile-cli",
+      "command": "pnpm test:wallet-reconcile-cli",
+      "start": "2026-12-01T05:03:15.548Z",
+      "end": "2026-12-01T05:03:16.863Z",
+      "exitCode": 0,
+      "signal": null
+    }
+  ],
+  "ci_database_gates": [
+    {
+      "id": "owner-settings-pg16",
+      "command": "pnpm test:postgres:owner-settings",
+      "start": "2026-12-01T05:00:01.951Z",
+      "end": "2026-12-01T05:00:11.030Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "logto-issuer-safe-pg16",
+      "command": "pnpm test:postgres:logto-issuer-safe",
+      "start": "2026-12-01T05:00:11.031Z",
+      "end": "2026-12-01T05:00:16.208Z",
+      "exitCode": 0,
+      "signal": null
+    },
+    {
+      "id": "account-appsession-shadow-pg16",
+      "command": "pnpm test:postgres:account-appsession-shadow",
+      "start": "2026-12-01T05:00:16.208Z",
+      "end": "2026-12-01T05:00:23.536Z",
+      "exitCode": 0,
+      "signal": null
+    }
+  ],
+  "typecheck": {
+    "passed": 21,
+    "total": 21,
+    "cached": 0
+  },
+  "workspace_turbo": {
+    "passed": 30,
+    "total": 30,
+    "cached": 0
+  },
+  "build": {
+    "exitCode": 0,
+    "signal": null,
+    "passed": 4,
+    "total": 4,
+    "cached": 0,
+    "source_files": 2266,
+    "original_next_configs": true,
+    "new_untracked_route_test_included": true,
+    "source_changes_after_snapshot": []
+  },
+  "deduplicated_counts": {
+    "passed": 4441,
+    "failed": 0,
+    "skipped_by_user": 32,
+    "total": 4473
+  },
+  "deferred": {
+    "memory_files": [
+      "postgres-memory-namespace-lock.integration.test.ts",
+      "postgres-memory-extraction.integration.test.ts",
+      "postgres-memory-governance.integration.test.ts",
+      "postgres-memory-projection-execution.integration.test.ts",
+      "postgres-memory-settings-concurrency.integration.test.ts"
+    ],
+    "memory_cases": 31,
+    "cloud_probe_cases": 1,
+    "authorization": "User excluded namespace-lock, accepted Q5 and deferred Q6; real cloud probe deferred earlier. Files, implementation, constraints and historical failures retained."
+  },
+  "q7_boundary": "Route-function tests mock auth and data services; actor and transfer tests use real isolated PostgreSQL. No real IdP or end-to-end HTTP authorization claim.",
+  "q8": "Only resource count 6->5 and removal of pricing/index.md expectation; production sync code and all subsequent assertions unchanged; all 3 database tests passed.",
+  "q9": "Own owner/representative and explicit PUBLISHED version, no row cleanup of immutable fixture; local *_test database required; owning disposable container removed after tests.",
+  "r006_focused_counts": {
+    "passed": 68,
+    "failed": 0,
+    "skipped": 0
+  },
+  "captured_before_push": true,
+  "q10Followup": {
+    "date": "2026-12-01",
+    "scope": "Q10 user-approved test precondition only",
+    "test": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+    "sha256": "0a1cd7af895f6fdf7caccaf2d9cf589f13c119aba3afd279531277f0d0818cd5",
+    "firstPrepush": {
+      "integrationFiles": 44,
+      "passedFiles": 43,
+      "failedFiles": 1,
+      "isolatedUnchangedRetryPassed": 7
+    },
+    "beforeFixDiagnostic": {
+      "runs": 40,
+      "passed": 37,
+      "failed": 3,
+      "claimFailures": [
+        {
+          "status": "QUEUED",
+          "attemptCount": 0,
+          "availableAt": "2026-12-01 06:31:00.661",
+          "claimTransactionTime": "2026-12-01 06:31:00.660476+00",
+          "millisecondsUntilDue": "0.524"
+        },
+        {
+          "status": "QUEUED",
+          "attemptCount": 0,
+          "availableAt": "2026-12-01 06:31:01.528",
+          "claimTransactionTime": "2026-12-01 06:31:01.527701+00",
+          "millisecondsUntilDue": "0.299"
+        },
+        {
+          "status": "QUEUED",
+          "attemptCount": 0,
+          "availableAt": "2026-12-01 06:31:03.211",
+          "claimTransactionTime": "2026-12-01 06:31:03.210249+00",
+          "millisecondsUntilDue": "0.751"
+        }
+      ],
+      "instrumentation": "Only failed-claim diagnostic added in isolated copy; original assertions preserved; diagnostic production-source copy restored afterward"
+    },
+    "fix": "Bounded database-clock readiness polling, at most 1 second; availableAt unchanged, process called once, production code and original assertions preserved",
+    "afterFix": {
+      "runs": 40,
+      "passed": 40,
+      "failed": 0,
+      "testsPerRun": 7,
+      "totalAssertionsCasesPassed": 280,
+      "results": [
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:17.009Z",
+          "end": "2026-12-01T06:34:17.863Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:17.997Z",
+          "end": "2026-12-01T06:34:18.753Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:18.872Z",
+          "end": "2026-12-01T06:34:19.641Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:19.771Z",
+          "end": "2026-12-01T06:34:20.624Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:20.750Z",
+          "end": "2026-12-01T06:34:21.497Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:21.616Z",
+          "end": "2026-12-01T06:34:22.357Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:22.489Z",
+          "end": "2026-12-01T06:34:23.247Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:23.366Z",
+          "end": "2026-12-01T06:34:24.118Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:24.255Z",
+          "end": "2026-12-01T06:34:25.015Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:25.144Z",
+          "end": "2026-12-01T06:34:25.898Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:26.037Z",
+          "end": "2026-12-01T06:34:26.809Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:26.942Z",
+          "end": "2026-12-01T06:34:27.690Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:27.830Z",
+          "end": "2026-12-01T06:34:28.595Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:28.728Z",
+          "end": "2026-12-01T06:34:29.593Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:29.729Z",
+          "end": "2026-12-01T06:34:30.517Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:30.651Z",
+          "end": "2026-12-01T06:34:31.426Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:31.549Z",
+          "end": "2026-12-01T06:34:32.320Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:32.461Z",
+          "end": "2026-12-01T06:34:33.223Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:33.347Z",
+          "end": "2026-12-01T06:34:34.103Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:34.245Z",
+          "end": "2026-12-01T06:34:35.011Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:35.147Z",
+          "end": "2026-12-01T06:34:35.915Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:36.041Z",
+          "end": "2026-12-01T06:34:36.795Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:36.942Z",
+          "end": "2026-12-01T06:34:37.689Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:37.809Z",
+          "end": "2026-12-01T06:34:38.561Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:38.695Z",
+          "end": "2026-12-01T06:34:39.484Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:39.633Z",
+          "end": "2026-12-01T06:34:40.512Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:40.656Z",
+          "end": "2026-12-01T06:34:41.451Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:41.582Z",
+          "end": "2026-12-01T06:34:42.326Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:42.449Z",
+          "end": "2026-12-01T06:34:43.210Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:43.352Z",
+          "end": "2026-12-01T06:34:44.112Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:44.235Z",
+          "end": "2026-12-01T06:34:44.992Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:45.120Z",
+          "end": "2026-12-01T06:34:45.861Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:45.982Z",
+          "end": "2026-12-01T06:34:46.729Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:46.860Z",
+          "end": "2026-12-01T06:34:47.693Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:47.815Z",
+          "end": "2026-12-01T06:34:48.596Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:48.725Z",
+          "end": "2026-12-01T06:34:49.483Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:49.611Z",
+          "end": "2026-12-01T06:34:50.371Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:50.487Z",
+          "end": "2026-12-01T06:34:51.246Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:51.378Z",
+          "end": "2026-12-01T06:34:52.136Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "database": "delegate_test",
+          "start": "2026-12-01T06:34:52.270Z",
+          "end": "2026-12-01T06:34:53.126Z",
+          "exitCode": 0
+        }
+      ]
+    },
+    "finalFullValidation": "Completed for f26d905; see finalCommittedSourceValidation."
+  },
+  "finalCommittedSourceValidation": {
+    "commit": "f26d9050e3d196439b092200c1d27e4a35015a5d",
+    "snapshot": "git archive HEAD with independently copied dependencies and git metadata; no .env; checks source clean after run",
+    "environment": {
+      "node": "26.13.0",
+      "pnpm": "10.23.0",
+      "platform": "macOS arm64",
+      "postgres": "16",
+      "ciNode": "22",
+      "dependencies": "existing installation copied; no fresh install"
+    },
+    "commands": {
+      "primaryGates": [
+        {
+          "id": "prisma-generate",
+          "command": "pnpm db:generate",
+          "start": "2026-12-01T06:36:59.096Z",
+          "end": "2026-12-01T06:37:01.185Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "prisma-validate",
+          "command": "pnpm db:validate",
+          "start": "2026-12-01T06:37:01.185Z",
+          "end": "2026-12-01T06:37:01.764Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "seed-typecheck",
+          "command": "pnpm typecheck:seed",
+          "start": "2026-12-01T06:37:01.765Z",
+          "end": "2026-12-01T06:37:03.760Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "logto-config",
+          "command": "pnpm test:logto:config",
+          "start": "2026-12-01T06:37:03.761Z",
+          "end": "2026-12-01T06:37:04.958Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "logto-compose",
+          "command": "bash -c pnpm logto:local:config > /dev/null",
+          "start": "2026-12-01T06:37:04.959Z",
+          "end": "2026-12-01T06:37:05.364Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "logto-phone",
+          "command": "pnpm test:logto:phone",
+          "start": "2026-12-01T06:37:05.364Z",
+          "end": "2026-12-01T06:37:05.958Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "logto-phone-runtime",
+          "command": "pnpm test:logto:phone:runtime",
+          "start": "2026-12-01T06:37:05.960Z",
+          "end": "2026-12-01T06:37:06.974Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "logto-wechat",
+          "command": "pnpm test:logto:wechat",
+          "start": "2026-12-01T06:37:06.975Z",
+          "end": "2026-12-01T06:37:07.492Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "logto-wechat-runtime",
+          "command": "pnpm test:logto:wechat:runtime",
+          "start": "2026-12-01T06:37:07.493Z",
+          "end": "2026-12-01T06:37:08.494Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "logto-unified",
+          "command": "pnpm test:logto:unified",
+          "start": "2026-12-01T06:37:08.494Z",
+          "end": "2026-12-01T06:37:09.156Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "logto-ses-runtime",
+          "command": "pnpm test:logto:ses:runtime",
+          "start": "2026-12-01T06:37:09.157Z",
+          "end": "2026-12-01T06:37:10.689Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "logto-identity-contracts",
+          "command": "pnpm test:logto:identity-contracts",
+          "start": "2026-12-01T06:37:10.689Z",
+          "end": "2026-12-01T06:37:11.990Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "terminology",
+          "command": "pnpm test:terminology",
+          "start": "2026-12-01T06:37:11.990Z",
+          "end": "2026-12-01T06:37:12.640Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "workspace-typecheck",
+          "command": "pnpm exec turbo run typecheck --concurrency=1 --force",
+          "start": "2026-12-01T06:37:12.640Z",
+          "end": "2026-12-01T06:39:14.904Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "workspace-tests",
+          "command": "pnpm exec turbo run test --concurrency=1 --force --continue=always",
+          "start": "2026-12-01T06:39:14.904Z",
+          "end": "2026-12-01T06:40:17.255Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "wechat-callback-proxy",
+          "command": "pnpm test:wechat-callback-proxy",
+          "start": "2026-12-01T06:40:17.255Z",
+          "end": "2026-12-01T06:40:17.660Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "wechat-public-key-probe-cli",
+          "command": "pnpm test:wechat-public-key-probe-cli",
+          "start": "2026-12-01T06:40:17.661Z",
+          "end": "2026-12-01T06:40:18.981Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "wallet-reconcile-cli",
+          "command": "pnpm test:wallet-reconcile-cli",
+          "start": "2026-12-01T06:40:18.981Z",
+          "end": "2026-12-01T06:40:20.319Z",
+          "exitCode": 0,
+          "signal": null
+        }
+      ],
+      "ciDatabaseGates": [
+        {
+          "id": "owner-settings-pg16",
+          "command": "pnpm test:postgres:owner-settings",
+          "start": "2026-12-01T06:37:15.206Z",
+          "end": "2026-12-01T06:37:26.374Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "logto-issuer-safe-pg16",
+          "command": "pnpm test:postgres:logto-issuer-safe",
+          "start": "2026-12-01T06:37:26.374Z",
+          "end": "2026-12-01T06:37:33.536Z",
+          "exitCode": 0,
+          "signal": null
+        },
+        {
+          "id": "account-appsession-shadow-pg16",
+          "command": "pnpm test:postgres:account-appsession-shadow",
+          "start": "2026-12-01T06:37:33.537Z",
+          "end": "2026-12-01T06:37:45.385Z",
+          "exitCode": 0,
+          "signal": null
+        }
+      ],
+      "additionalDatabaseFiles": [
+        {
+          "file": "apps/compute-broker/tests/billing-postgres.integration.test.ts",
+          "id": "billing-postgres",
+          "command": "pnpm --filter @delegate/compute-broker exec vitest run --no-file-parallelism tests/billing-postgres.integration.test.ts",
+          "start": "2026-12-01T06:37:28.365Z",
+          "end": "2026-12-01T06:37:29.594Z",
+          "exitCode": 0
+        },
+        {
+          "file": "apps/compute-broker/tests/mcp-binding-health-postgres.integration.test.ts",
+          "id": "mcp-binding-health-postgres",
+          "command": "pnpm --filter @delegate/compute-broker exec vitest run --no-file-parallelism tests/mcp-binding-health-postgres.integration.test.ts",
+          "start": "2026-12-01T06:37:31.770Z",
+          "end": "2026-12-01T06:37:35.080Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-agent-behavior.integration.test.ts",
+          "id": "postgres-agent-behavior",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-agent-behavior.integration.test.ts",
+          "start": "2026-12-01T06:37:35.262Z",
+          "end": "2026-12-01T06:37:39.903Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-agent-context-authorization.integration.test.ts",
+          "id": "postgres-agent-context-authorization",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-agent-context-authorization.integration.test.ts",
+          "start": "2026-12-01T06:37:40.277Z",
+          "end": "2026-12-01T06:37:52.131Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-c008-acceptance.integration.test.ts",
+          "id": "postgres-c008-acceptance",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-c008-acceptance.integration.test.ts",
+          "start": "2026-12-01T06:37:52.497Z",
+          "end": "2026-12-01T06:37:55.084Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-c008-policy-recovery.integration.test.ts",
+          "id": "postgres-c008-policy-recovery",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-c008-policy-recovery.integration.test.ts",
+          "start": "2026-12-01T06:37:55.536Z",
+          "end": "2026-12-01T06:38:00.978Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-c008-review-fixes.integration.test.ts",
+          "id": "postgres-c008-review-fixes",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-c008-review-fixes.integration.test.ts",
+          "start": "2026-12-01T06:38:01.255Z",
+          "end": "2026-12-01T06:38:05.677Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-citation-delivery.integration.test.ts",
+          "id": "postgres-citation-delivery",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-citation-delivery.integration.test.ts",
+          "start": "2026-12-01T06:38:05.914Z",
+          "end": "2026-12-01T06:38:07.795Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-citation-history.integration.test.ts",
+          "id": "postgres-citation-history",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-citation-history.integration.test.ts",
+          "start": "2026-12-01T06:38:08.024Z",
+          "end": "2026-12-01T06:38:11.894Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-citation-persistence.integration.test.ts",
+          "id": "postgres-citation-persistence",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-citation-persistence.integration.test.ts",
+          "start": "2026-12-01T06:38:12.104Z",
+          "end": "2026-12-01T06:38:14.810Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-code-preflight.integration.test.ts",
+          "id": "postgres-code-preflight",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-code-preflight.integration.test.ts",
+          "start": "2026-12-01T06:38:14.972Z",
+          "end": "2026-12-01T06:38:17.140Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-commerce-closure.integration.test.ts",
+          "id": "postgres-commerce-closure",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-commerce-closure.integration.test.ts",
+          "start": "2026-12-01T06:38:17.303Z",
+          "end": "2026-12-01T06:38:20.846Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-contact-memory-sharing-legacy-migration.integration.test.ts",
+          "id": "postgres-contact-memory-sharing-legacy-migration",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-contact-memory-sharing-legacy-migration.integration.test.ts",
+          "start": "2026-12-01T06:38:20.985Z",
+          "end": "2026-12-01T06:38:21.532Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-contact-memory-sharing.integration.test.ts",
+          "id": "postgres-contact-memory-sharing",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-contact-memory-sharing.integration.test.ts",
+          "start": "2026-12-01T06:38:21.694Z",
+          "end": "2026-12-01T06:38:31.878Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-conversation-service-requests.integration.test.ts",
+          "id": "postgres-conversation-service-requests",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-conversation-service-requests.integration.test.ts",
+          "start": "2026-12-01T06:38:32.029Z",
+          "end": "2026-12-01T06:38:34.129Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-handoff-auth.integration.test.ts",
+          "id": "postgres-handoff-auth",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-handoff-auth.integration.test.ts",
+          "start": "2026-12-01T06:38:34.330Z",
+          "end": "2026-12-01T06:38:35.668Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-handoff-entitlements.integration.test.ts",
+          "id": "postgres-handoff-entitlements",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-handoff-entitlements.integration.test.ts",
+          "start": "2026-12-01T06:38:35.826Z",
+          "end": "2026-12-01T06:38:36.493Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-isolated-python.integration.test.ts",
+          "id": "postgres-isolated-python",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-isolated-python.integration.test.ts",
+          "start": "2026-12-01T06:38:36.662Z",
+          "end": "2026-12-01T06:38:44.565Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-mcp-provider-recovery.integration.test.ts",
+          "id": "postgres-mcp-provider-recovery",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-mcp-provider-recovery.integration.test.ts",
+          "start": "2026-12-01T06:38:44.753Z",
+          "end": "2026-12-01T06:38:48.992Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-disclosure-provider-race.integration.test.ts",
+          "id": "postgres-memory-disclosure-provider-race",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-disclosure-provider-race.integration.test.ts",
+          "start": "2026-12-01T06:38:49.188Z",
+          "end": "2026-12-01T06:38:49.814Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-projection-migration.integration.test.ts",
+          "id": "postgres-memory-projection-migration",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-projection-migration.integration.test.ts",
+          "start": "2026-12-01T06:38:49.992Z",
+          "end": "2026-12-01T06:38:50.467Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-reconciliation-execution.integration.test.ts",
+          "id": "postgres-memory-reconciliation-execution",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-reconciliation-execution.integration.test.ts",
+          "start": "2026-12-01T06:38:50.612Z",
+          "end": "2026-12-01T06:38:51.857Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-source-message-guard.integration.test.ts",
+          "id": "postgres-memory-source-message-guard",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-source-message-guard.integration.test.ts",
+          "start": "2026-12-01T06:38:52.093Z",
+          "end": "2026-12-01T06:38:52.963Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-system-authority.integration.test.ts",
+          "id": "postgres-memory-system-authority",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-system-authority.integration.test.ts",
+          "start": "2026-12-01T06:38:53.118Z",
+          "end": "2026-12-01T06:38:53.759Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-use-execution.integration.test.ts",
+          "id": "postgres-memory-use-execution",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-use-execution.integration.test.ts",
+          "start": "2026-12-01T06:38:53.930Z",
+          "end": "2026-12-01T06:38:56.362Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-use-truth-ledger.integration.test.ts",
+          "id": "postgres-memory-use-truth-ledger",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-use-truth-ledger.integration.test.ts",
+          "start": "2026-12-01T06:38:56.498Z",
+          "end": "2026-12-01T06:38:57.191Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-memory-use-truth-migration.integration.test.ts",
+          "id": "postgres-memory-use-truth-migration",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-memory-use-truth-migration.integration.test.ts",
+          "start": "2026-12-01T06:38:57.370Z",
+          "end": "2026-12-01T06:38:57.882Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-openviking-operations.integration.test.ts",
+          "id": "postgres-openviking-operations",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-openviking-operations.integration.test.ts",
+          "start": "2026-12-01T06:38:58.027Z",
+          "end": "2026-12-01T06:38:59.323Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-owner-policy-preservation.integration.test.ts",
+          "id": "postgres-owner-policy-preservation",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-owner-policy-preservation.integration.test.ts",
+          "start": "2026-12-01T06:38:59.503Z",
+          "end": "2026-12-01T06:39:00.351Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-owner-settings.integration.test.ts",
+          "id": "postgres-owner-settings",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-owner-settings.integration.test.ts",
+          "start": "2026-12-01T06:39:00.484Z",
+          "end": "2026-12-01T06:39:02.300Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-private-channel-memory-delivery-extraction-ordering.integration.test.ts",
+          "id": "postgres-private-channel-memory-delivery-extraction-ordering",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-private-channel-memory-delivery-extraction-ordering.integration.test.ts",
+          "start": "2026-12-01T06:39:02.475Z",
+          "end": "2026-12-01T06:39:03.910Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-public-citation-sources.integration.test.ts",
+          "id": "postgres-public-citation-sources",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-public-citation-sources.integration.test.ts",
+          "start": "2026-12-01T06:39:04.091Z",
+          "end": "2026-12-01T06:39:05.612Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-public-task-control.integration.test.ts",
+          "id": "postgres-public-task-control",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-public-task-control.integration.test.ts",
+          "start": "2026-12-01T06:39:05.767Z",
+          "end": "2026-12-01T06:39:06.877Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-runtime-release-pin.integration.test.ts",
+          "id": "postgres-runtime-release-pin",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-runtime-release-pin.integration.test.ts",
+          "start": "2026-12-01T06:39:07.068Z",
+          "end": "2026-12-01T06:39:07.828Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-service-entitlements.integration.test.ts",
+          "id": "postgres-service-entitlements",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-service-entitlements.integration.test.ts",
+          "start": "2026-12-01T06:39:07.974Z",
+          "end": "2026-12-01T06:39:10.866Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-service-requests.integration.test.ts",
+          "id": "postgres-service-requests",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-service-requests.integration.test.ts",
+          "start": "2026-12-01T06:39:11.049Z",
+          "end": "2026-12-01T06:39:13.917Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-skill-concurrency.integration.test.ts",
+          "id": "postgres-skill-concurrency",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-skill-concurrency.integration.test.ts",
+          "start": "2026-12-01T06:39:14.612Z",
+          "end": "2026-12-01T06:39:15.091Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-skill-trust.integration.test.ts",
+          "id": "postgres-skill-trust",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-skill-trust.integration.test.ts",
+          "start": "2026-12-01T06:39:15.985Z",
+          "end": "2026-12-01T06:39:16.545Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-telegram-message-edit-concurrency.integration.test.ts",
+          "id": "postgres-telegram-message-edit-concurrency",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-telegram-message-edit-concurrency.integration.test.ts",
+          "start": "2026-12-01T06:39:16.701Z",
+          "end": "2026-12-01T06:39:17.706Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-telegram-runtime-lease.integration.test.ts",
+          "id": "postgres-telegram-runtime-lease",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-telegram-runtime-lease.integration.test.ts",
+          "start": "2026-12-01T06:39:17.873Z",
+          "end": "2026-12-01T06:39:18.425Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-wallet-business-closure.integration.test.ts",
+          "id": "postgres-wallet-business-closure",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-wallet-business-closure.integration.test.ts",
+          "start": "2026-12-01T06:39:18.579Z",
+          "end": "2026-12-01T06:39:21.631Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-wallet-concurrency.integration.test.ts",
+          "id": "postgres-wallet-concurrency",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-wallet-concurrency.integration.test.ts",
+          "start": "2026-12-01T06:39:21.787Z",
+          "end": "2026-12-01T06:39:24.326Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-wechat-operations.integration.test.ts",
+          "id": "postgres-wechat-operations",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-wechat-operations.integration.test.ts",
+          "start": "2026-12-01T06:39:24.589Z",
+          "end": "2026-12-01T06:39:25.322Z",
+          "exitCode": 0
+        },
+        {
+          "file": "packages/web-data/tests/postgres-workspace-audit.integration.test.ts",
+          "id": "postgres-workspace-audit",
+          "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/postgres-workspace-audit.integration.test.ts",
+          "start": "2026-12-01T06:39:25.533Z",
+          "end": "2026-12-01T06:39:26.156Z",
+          "exitCode": 0
+        }
+      ],
+      "build": {
+        "start": "2026-12-01T06:36:58.251Z",
+        "end": "2026-12-01T06:38:06.048Z",
+        "exitCode": 0
+      },
+      "knowledge": {
+        "command": "pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/knowledge-ingestion-postgres.test.ts",
+        "exitCode": 0,
+        "cleaned": true
+      }
+    },
+    "counts": {
+      "workspacePassed": 4074,
+      "workspaceDefaultSkipped": 399,
+      "extraDatabasePassed": 351,
+      "accountAppSessionPassed": 11,
+      "knowledgePassed": 5,
+      "deduplicatedPassed": 4441,
+      "failed": 0,
+      "deferredMemory": 31,
+      "deferredRealCloud": 1,
+      "turboTypecheckTasks": 21,
+      "turboTestTasks": 30,
+      "buildTasks": 4,
+      "cacheHits": 0
+    },
+    "deferredFiles": [
+      "postgres-memory-namespace-lock.integration.test.ts",
+      "postgres-memory-extraction.integration.test.ts",
+      "postgres-memory-governance.integration.test.ts",
+      "postgres-memory-projection-execution.integration.test.ts",
+      "postgres-memory-settings-concurrency.integration.test.ts"
+    ],
+    "ci": {
+      "url": "https://github.com/BIFNC-TEAM/Delegate/actions/runs/46592443232",
+      "headSha": "f26d9050e3d196439b092200c1d27e4a35015a5d",
+      "status": "completed",
+      "conclusion": "success",
+      "jobs": [
+        {
+          "name": "Account and AppSession shadow PostgreSQL 16",
+          "status": "completed",
+          "conclusion": "success",
+          "startedAt": "2026-12-01T06:41:50Z",
+          "completedAt": "2026-12-01T06:42:34Z",
+          "url": "https://github.com/BIFNC-TEAM/Delegate/actions/runs/46592443232/job/142453333356"
+        },
+        {
+          "name": "Owner Settings PostgreSQL 16",
+          "status": "completed",
+          "conclusion": "success",
+          "startedAt": "2026-12-01T06:41:50Z",
+          "completedAt": "2026-12-01T06:42:36Z",
+          "url": "https://github.com/BIFNC-TEAM/Delegate/actions/runs/46592443232/job/142453333564"
+        },
+        {
+          "name": "Typecheck, test, and build",
+          "status": "completed",
+          "conclusion": "success",
+          "startedAt": "2026-12-01T06:41:50Z",
+          "completedAt": "2026-12-01T06:47:12Z",
+          "url": "https://github.com/BIFNC-TEAM/Delegate/actions/runs/46592443232/job/142453333620"
+        },
+        {
+          "name": "Logto issuer-safe PostgreSQL 16",
+          "status": "completed",
+          "conclusion": "success",
+          "startedAt": "2026-12-01T06:41:50Z",
+          "completedAt": "2026-12-01T06:42:05Z",
+          "url": "https://github.com/BIFNC-TEAM/Delegate/actions/runs/46592443232/job/142453333824"
+        }
+      ]
+    }
+  }
+}

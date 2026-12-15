@@ -368,7 +368,11 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
                 representativeCount={props.representatives.length}
               />
             ) : props.activeView === "knowledge" ? (
-              <DashboardKnowledgeLibrary activeSlug={props.activeSlug} locale={props.locale} />
+              <DashboardKnowledgeLibrary
+                activeSlug={props.activeSlug}
+                locale={props.locale}
+                canManageKnowledgeTasks={Boolean(props.logoutHref)}
+              />
             ) : props.activeView === "inbox" && props.inboxSnapshot ? (
               <DashboardInbox
                 activeSlug={props.activeSlug}

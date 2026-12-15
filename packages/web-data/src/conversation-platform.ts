@@ -1,6 +1,8 @@
 import { recordCommercialLead, feedbackFields, feedbackRecord, visibilityFields, readableMessage } from "./workbench-inbox-actions";
 import { defaultKnowledgeSettings, knowledgeSettingsSchema, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
-import { readPublicAgentProgress, readPublicAnswerSources, readPublicExecution, type PublicExecutionCall, type PublicAnswerSource, type PublicAgentStage } from "./public-agent-presentation";
+import { readRequestInteraction, requestInteractionDisplayText } from "./conversation-service-request-contract";
+import { clarificationRetryRunKey, readClarificationRetryBinding, type ClarificationRetryBinding } from "./clarification-retry-run";
+import { readPublicSuggestedActions, type PublicSuggestedAction, readPublicAgentProgress, readPublicAnswerSources, readPublicExecution, type PublicExecutionCall, type PublicAnswerSource, type PublicAgentStage } from "./public-agent-presentation";
 import { createHash, randomUUID } from "node:crypto";
 import { acquireRepresentativeKnowledgePackLock } from "./knowledge-pack-lock";
 import { getOwnerRepresentativeBillingCatalog } from "./owner-billing-products";
@@ -14,7 +16,7 @@ import {
 } from "@delegate/domain";
 
 import { revalidateAgentContextDeliveryInTransaction } from "./agent-context-authorization";
-import { persistCitationRangesInTransaction, type PersistedCitationRangeInput } from "./citation-persistence";
+import { citationBodyHash, persistCitationRangesInTransaction, type PersistedCitationRangeInput } from "./citation-persistence";
 import { publicCitationRangeProjection, projectPublicCitationRanges } from "./public-citation-sources";
 import {
   ChannelDesiredState,
@@ -43,8 +45,11 @@ import {
   WorkspaceSkillInstallStatus,
   WorkspaceSkillReleaseStatus,
   WorkspaceSkillReviewStatus,
+  type Message,
 } from "@prisma/client";
 import {
+  AgentContextAuthorizationError,
+  AgentContextTemporaryError,
   assertConversationEpisodeTransition,
   buildMessageRetentionExpiry,
   buildRedactionPurgeAt,
@@ -67,7 +72,7 @@ import {
 } from "./agent-wallet-usage-charge";
 import { markPiApprovalContinuationPending } from "./pi-approval-continuation";
 import { prisma } from "./prisma";
-import { runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
+import { isPrismaWriteConflict, POSTGRES_LOCK_NOT_AVAILABLE, runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
 import { isWorkspaceSkillReleaseRuntimeTrusted } from "./workspace-skills";
 import {
   ChannelUnavailableError,
@@ -108,7 +113,9 @@ import {
   cancelMemoryUseRunInTransaction,
   failMemoryUseRunInTransaction,
   finalizeMemoryUseGenerationInTransaction,
+  MemoryUseExecutionError,
   revalidateMemoryUseDeliverySourcesInTransaction,
+  webPublicKnowledgeDeliveryProofSchema,
 } from "./memory-use-execution";
 import {
   lockMatrixRoomSecurityState,
@@ -535,13 +542,14 @@ export function hasGenerationServiceCreditEntitlement(
 
 export function runConversationWriteTransaction<T>(
   operation: (tx: Prisma.TransactionClient) => Promise<T>,
+  additionalRetryableDatabaseCodes: readonly string[] = [],
 ): Promise<T> {
   return runWithPrismaWriteConflictRetry(
     () => prisma.$transaction(
       operation,
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     ),
-    { additionalRetryableCodes: ["P2002"] },
+    { additionalRetryableCodes: ["P2002"], additionalRetryableDatabaseCodes },
   );
 }
 
@@ -1372,7 +1380,9 @@ export async function getConversationDetailSnapshot(
           ...(message.editedAt ? { editedAt: message.editedAt.toISOString() } : {}),
           ...(message.redactedAt ? { redactedAt: message.redactedAt.toISOString() } : {}),
           createdAt: message.createdAt.toISOString(),
-          sources: readPublicAnswerSources(message.content),
+          ...(message.redactedAt ? {} : { serviceRequest: readRequestInteraction(message.content) }),
+          suggestedActions: readPublicSuggestedActions(message.content),
+        sources: readPublicAnswerSources(message.content),
         execution: message.redactedAt ? [] : readPublicExecution(message.content),
         citations: message.citations.map((citation) => ({
             title: citation.title,
@@ -1801,9 +1811,36 @@ export async function getRepresentativeOperationsSnapshot(
   }
 }
 
+/** Called by the clarification transaction after it authorizes and locks the preparation. */
+export async function queueClarificationRetryInTransaction(
+  tx: Prisma.TransactionClient,
+  input: { representativeSlug: string; sourceIdentityLinkId?: string },
+  message: Message,
+  retry: ClarificationRetryBinding,
+) {
+  if (!message.text || message.redactedAt || message.id !== retry.answerMessageId) {
+    throw new Error("Clarification retry requires a visible answer.");
+  }
+  return acceptConversationInput({
+    ...input,
+    conversationId: message.conversationId,
+    text: message.text,
+    clientMessageId: message.clientMessageId ?? message.id,
+    channel: "web",
+  }, tx, { message, retry });
+}
+
 export async function acceptInboundConversationMessage(
   input: AcceptInboundMessageInput,
   existingTransaction?: Prisma.TransactionClient,
+) {
+  return acceptConversationInput(input, existingTransaction);
+}
+
+async function acceptConversationInput(
+  input: AcceptInboundMessageInput,
+  existingTransaction?: Prisma.TransactionClient,
+  reusedAnswer?: { message: Message; retry: ClarificationRetryBinding },
 ) {
   const text = input.text.trim();
   const attachments = validateInboundConversationPayload({ ...input, text });
@@ -1966,23 +2003,25 @@ export async function acceptInboundConversationMessage(
       );
     }
 
+    const runKey = reusedAnswer
+      ? clarificationRetryRunKey(conversation.id, reusedAnswer.retry.preparationId, reusedAnswer.retry.revision - 1)
+      : `reply:${conversation.id}:${input.clientMessageId}`;
+    if (reusedAnswer && !readClarificationRetryBinding({
+      conversationId: conversation.id, inputMessageId: reusedAnswer.message.id,
+      idempotencyKey: runKey, contextSnapshot: { clarificationRetry: reusedAnswer.retry },
+    }, reusedAnswer.message)) throw new Error("Invalid clarification retry binding.");
     const existingRun = await tx.generationRun.findUnique({
-      where: {
-        idempotencyKey: `reply:${conversation.id}:${input.clientMessageId}`,
-      },
+      where: { idempotencyKey: runKey },
       include: { inputMessage: true },
     });
+    const originalMessage = reusedAnswer?.message ?? existingRun?.inputMessage;
+    if (originalMessage && (
+      originalMessage.sourceIdentityLinkId !== (ingressIdentityProvenance?.sourceIdentityLinkId ?? null)
+      || originalMessage.sourceIdentityConnectionProofId !== (ingressIdentityProvenance?.sourceIdentityConnectionProofId ?? null)
+    )) {
+      throw new ChannelUnavailableError("identity_provenance_invalid");
+    }
     if (existingRun) {
-      if (
-        (existingRun.inputMessage.sourceIdentityLinkId ?? null)
-          !== (ingressIdentityProvenance?.sourceIdentityLinkId ?? null)
-        || (existingRun.inputMessage.sourceIdentityConnectionProofId ?? null)
-          !== (ingressIdentityProvenance?.sourceIdentityConnectionProofId ?? null)
-      ) {
-        throw new ChannelUnavailableError(
-          "identity_provenance_invalid",
-        );
-      }
       return {
         message: existingRun.inputMessage,
         run: existingRun,
@@ -1997,6 +2036,9 @@ export async function acceptInboundConversationMessage(
     const action = resolveInboundEpisodeAction(latestState);
     const shouldQueueAi =
       action !== "hold_for_operator" && input.queueGeneration !== false;
+    if (reusedAnswer && !shouldQueueAi) {
+      return { message: reusedAnswer.message, run: null, heldForOperator: true, walletReservation: null, replayed: false };
+    }
     let episode = latestEpisode;
     const shouldAdvancePublishedVersion = Boolean(
       episode
@@ -2131,7 +2173,7 @@ export async function acceptInboundConversationMessage(
       }
     }
     const createdAt = inboundOccurredAt;
-    const message = await tx.message.upsert({
+    const message = reusedAnswer?.message ?? await tx.message.upsert({
       where: {
         conversationId_clientMessageId: {
           conversationId: conversation.id,
@@ -2187,52 +2229,59 @@ export async function acceptInboundConversationMessage(
       update: {},
     });
 
-    if (conversation.representative.id.startsWith("onboarding-") && message.text && !message.redactedAt) {
-      await recordCommercialLead(tx,{representativeId:conversation.representative.id,contactId:conversation.contactId,conversationId:conversation.id,episodeId:message.episodeId,messageId:message.id,text:message.text});
-    }
-
-    if (normalizedChannel === "matrix" || normalizedChannel === "telegram") {
-      await activateCurrentMemoryChannelDisclosureAfterMessage(tx, {
-        representativeId: conversation.representative.id,
-        contactId: conversation.contactId,
-        conversationId: conversation.id,
-        messageId: message.id,
-        channel: normalizedChannel,
-      });
-    }
-
-    if (isDeterministicContactMemoryDeleteCommand(text)) {
-      await requestAutomaticContactChannelMemoryDeletionInTransaction(tx, {
-        representativeId: conversation.representative.id,
-        contactId: conversation.contactId,
-        sourceChannel: channelKind,
-        sourceMessageId: message.id,
-        sourceHash: createHash("sha256").update(text).digest("hex"),
-        occurredAt: new Date(),
-      });
-    } else if (!resolveDeterministicContactMemorySharingCommand(text)) {
-      await enqueueInboundMessageMemoryExtraction(tx, {
-        representativeId: conversation.representative.id,
-        contactId: conversation.contactId,
-        conversationId: conversation.id,
-        messageId: message.id,
-        channel: normalizedChannel,
-      });
+    if (!reusedAnswer) {
+      if (conversation.representative.id.startsWith("onboarding-") && message.text && !message.redactedAt) {
+        await recordCommercialLead(tx, {
+          representativeId: conversation.representative.id,
+          contactId: conversation.contactId,
+          conversationId: conversation.id,
+          episodeId: message.episodeId,
+          messageId: message.id,
+          text: message.text,
+        });
+      }
+      if (normalizedChannel === "matrix" || normalizedChannel === "telegram") {
+        await activateCurrentMemoryChannelDisclosureAfterMessage(tx, {
+          representativeId: conversation.representative.id,
+          contactId: conversation.contactId,
+          conversationId: conversation.id,
+          messageId: message.id,
+          channel: normalizedChannel,
+        });
+      }
+      if (isDeterministicContactMemoryDeleteCommand(text)) {
+        await requestAutomaticContactChannelMemoryDeletionInTransaction(tx, {
+          representativeId: conversation.representative.id,
+          contactId: conversation.contactId,
+          sourceChannel: channelKind,
+          sourceMessageId: message.id,
+          sourceHash: createHash("sha256").update(text).digest("hex"),
+          occurredAt: new Date(),
+        });
+      } else if (!resolveDeterministicContactMemorySharingCommand(text)) {
+        await enqueueInboundMessageMemoryExtraction(tx, {
+          representativeId: conversation.representative.id,
+          contactId: conversation.contactId,
+          conversationId: conversation.id,
+          messageId: message.id,
+          channel: normalizedChannel,
+        });
+      }
     }
 
     let run = shouldQueueAi
       ? await tx.generationRun.upsert({
-          where: { idempotencyKey: `reply:${conversation.id}:${input.clientMessageId}` },
+          where: { idempotencyKey: runKey },
           create: {
             conversationId: conversation.id,
             episodeId: episode.id,
             inputMessageId: message.id,
             representativeVersionId: episode.representativeVersionId,
             status: GenerationRunStatus.QUEUED,
-            idempotencyKey: `reply:${conversation.id}:${input.clientMessageId}`,
+            idempotencyKey: runKey,
             // Select the agent under the worker lease. A PI protocol here would
             // incorrectly make a never-executed request look like pinned PI work.
-            contextSnapshot: {},
+            contextSnapshot: reusedAnswer ? { clarificationRetry: reusedAnswer.retry } : {},
             ...(accessPolicySnapshot
               ? {
                   runtimePolicySnapshot: {
@@ -2332,8 +2381,7 @@ export async function acceptInboundConversationMessage(
         data: {
           activeEpisodeId: episode.id,
           state: "AI_QUEUED",
-          unreadCount: { increment: 1 },
-          lastMessageAt: createdAt,
+          ...(!reusedAnswer ? { unreadCount: { increment: 1 }, lastMessageAt: createdAt } : {}),
         },
       });
 
@@ -2743,10 +2791,12 @@ export async function completeInlineGenerationRun(input: {
   runtimeOutcome?: GenerationRuntimeOutcome;
   /** Operational Pi lifecycle/timing evidence. It contains no hidden reasoning or raw tool payloads. */
   agentTrace?: GenerationAgentTrace;
+  publicKnowledgeIncomplete?: true;
   publicSources?: PublicAnswerSource[];
   /** Final LF Markdown ranges; persisted atomically with the output message. */
   citationRanges?: PersistedCitationRangeInput[];
   publicExecution?: PublicExecutionCall[];
+  suggestedActions?: PublicSuggestedAction[];
   turnTrace?: ConversationTurnTrace;
   completeOutbox?: boolean;
   countUsage: boolean;
@@ -2819,6 +2869,8 @@ export async function completeInlineGenerationRun(input: {
     );
   }
 
+  const queuedV2 = input.intent === "agent_v2" && input.completeOutbox === false && input.memoryUse?.outcome === "completed";
+  const retryableKnowledgeLocks = queuedV2 ? [POSTGRES_LOCK_NOT_AVAILABLE] : [];
   const completedResult = await runConversationWriteTransaction(async (tx) => {
     await tx.$executeRaw`
       SELECT pg_advisory_xact_lock(hashtext(${input.conversationId}))
@@ -2857,6 +2909,7 @@ export async function completeInlineGenerationRun(input: {
             state: true,
             audienceIdentityId: true,
             representativeId: true,
+            sourceChannel: true,
           },
         },
       },
@@ -3195,14 +3248,20 @@ export async function completeInlineGenerationRun(input: {
         ...(input.intent
           || input.citationRanges
           || input.publicSources?.length
+          || input.suggestedActions?.length
           || input.publicExecution?.length
           || input.humanHandoff
           || input.evidenceIndependentSystemFailure
+          || input.agentTrace
+          || input.publicKnowledgeIncomplete
           || input.sourceIndependentPublicRecovery
           ? {
               content: {
+                ...(input.suggestedActions?.length ? { suggestedActions: readPublicSuggestedActions(input) as unknown as Prisma.InputJsonArray } : {}),
                 ...(input.intent ? { intent: input.intent } : {}),
                 ...(input.citationRanges ? { citationProtocol: "reference-v1" } : {}),
+                ...(input.agentTrace ? { requiresGenerationDelivery: true } : {}),
+                ...(input.publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true } : {}),
                 ...(input.publicSources?.length ? { publicSources: readPublicAnswerSources({ publicSources: input.publicSources }) as unknown as Prisma.InputJsonArray } : {}),
                 ...(input.publicExecution?.length ? { publicExecution: readPublicExecution({ publicExecution: input.publicExecution }) as unknown as Prisma.InputJsonArray } : {}),
                 ...(input.humanHandoff
@@ -3259,10 +3318,18 @@ export async function completeInlineGenerationRun(input: {
           : {}),
       },
     });
+    const checkWebEnqueue = queuedV2 && run.conversation.sourceChannel === "web"
+      && input.memoryUse?.outcome === "completed" && input.memoryUse.injectedItemIds.length > 0;
+    const rethrowSourceError = (error: unknown): never => {
+      if (checkWebEnqueue && error instanceof MemoryUseExecutionError && error.code === "memory_use_source_rejected") {
+        throw new AgentContextAuthorizationError();
+      }
+      throw error;
+    };
     if (input.citationRanges) message = await persistCitationRangesInTransaction(tx, {
       runId: run.id, messageId: message.id, text: resolvedReplyText,
       ranges: resolvedReplyText === replyText ? input.citationRanges : [],
-    });
+    }).catch(rethrowSourceError);
     const completed = await tx.generationRun.update({
       where: { id: run.id },
       data: {
@@ -3295,12 +3362,26 @@ export async function completeInlineGenerationRun(input: {
       },
     });
     if (input.memoryUse?.outcome === "completed") {
-      await finalizeMemoryUseGenerationInTransaction(tx, {
+      const delivery = { runId: run.id, conversationId: run.conversationId, outputMessageId: message.id };
+      if (checkWebEnqueue && !await revalidateAgentContextDeliveryInTransaction(tx, delivery)) {
+        throw new AgentContextAuthorizationError();
+      }
+      const finalized = await finalizeMemoryUseGenerationInTransaction(tx, {
         useRunId: input.memoryUse.runId,
         outputMessageId: message.id,
         injectedItemIds: input.memoryUse.injectedItemIds,
         citedItemIds: input.memoryUse.citedItemIds,
-      }, now);
+      }, now, checkWebEnqueue ? { lockPublicKnowledge: true } : {}).catch(rethrowSourceError);
+      if (finalized.webPublicKnowledge) {
+        const content = isJsonRecord(message.content) ? message.content : {};
+        message = await tx.message.update({ where: { id: message.id }, data: { content: {
+          ...content,
+          webPublicKnowledgeDeliveryProof: {
+            version: 1, generationRunId: run.id, conversationId: run.conversationId, outputMessageId: message.id,
+            bodyHash: citationBodyHash(message.text ?? ""), grant: finalized.webPublicKnowledge,
+          },
+        } } });
+      }
     } else if (input.memoryUse?.outcome === "generation_failed") {
       await failMemoryUseRunInTransaction(
         tx,
@@ -3434,6 +3515,9 @@ export async function completeInlineGenerationRun(input: {
       }
     }
     return { run: completed, message };
+  }, retryableKnowledgeLocks).catch(error => {
+    if (queuedV2 && isPrismaWriteConflict(error, retryableKnowledgeLocks)) throw new AgentContextTemporaryError();
+    throw error;
   });
   if ("channelUnavailableCode" in completedResult) {
     throw new ChannelUnavailableError(
@@ -3680,6 +3764,7 @@ export type ClaimedGenerationWorkItem = {
   controlState: string;
   collectorState?: unknown;
   episodeId?: string;
+  clarificationInputFromPreviousEpisode?: true;
   inputMessageId: string;
   userText: string;
   inputAttachments: Array<{
@@ -5119,6 +5204,9 @@ export async function claimNextGenerationWorkItem(
         ? { collectorState: run.conversation.collectorState }
         : {}),
       ...(run.episodeId ? { episodeId: run.episodeId } : {}),
+      ...(run.episodeId !== run.inputMessage.episodeId && readClarificationRetryBinding(run, run.inputMessage)
+        ? { clarificationInputFromPreviousEpisode: true as const }
+        : {}),
       inputMessageId: run.inputMessageId,
       userText: run.inputMessage.text || "",
       inputAttachments: (run.inputMessage.attachments ?? []).map((attachment) => ({
@@ -5776,12 +5864,6 @@ export async function markGenerationDeliveryComplete(input: {
       tx,
       input.outputMessageId,
     );
-    const currentDelivery =
-      await validateGenerationMessageDeliveryCompletionInTransaction(
-        tx,
-        { ...input, conversationId: deliveryConversationId },
-      );
-    if (!currentDelivery) return false;
     const run = await tx.generationRun.findUnique({
       where: { id: input.runId },
       select: {
@@ -5793,10 +5875,23 @@ export async function markGenerationDeliveryComplete(input: {
         provider: true,
         costCents: true,
         conversation: {
-          select: { representativeId: true, contactId: true },
+          select: { representativeId: true, contactId: true, sourceChannel: true },
         },
       },
     });
+    const publishToWeb = run?.conversation.sourceChannel === "web"
+      && run.outputMessageId === input.outputMessageId
+      && run.conversationId === deliveryConversationId;
+    if (publishToWeb) {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${deliveryConversationId}))`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${input.runId}))`;
+    }
+    const currentDelivery = await validateGenerationMessageDeliveryCompletionInTransaction(
+      tx,
+      { ...input, conversationId: deliveryConversationId },
+      publishToWeb,
+    );
+    if (currentDelivery !== true) return currentDelivery;
     if (!run) throw new Error("Generation run not found during delivery completion.");
     if (run.outputMessageId !== input.outputMessageId) {
       throw new Error("Output message does not belong to the generation run.");
@@ -5909,6 +6004,7 @@ export async function markGenerationDeliveryComplete(input: {
     }
     return true;
   });
+  if (outcome === "source_revoked") throw new GenerationMemoryDeliveryBlockedError();
   if (!outcome) throw new GenerationPlanDeliverySupersededError();
 }
 
@@ -6088,6 +6184,7 @@ async function markGenerationMessageProviderResponseReceivedInTransaction(
 async function validateGenerationMessageDeliveryCompletionInTransaction(
   tx: Prisma.TransactionClient,
   input: GenerationMessageDeliveryFenceInput,
+  publishToWeb: boolean,
 ) {
   const attempt = await tx.messageDeliveryAttempt.findUnique({
     where: {
@@ -6115,20 +6212,9 @@ async function validateGenerationMessageDeliveryCompletionInTransaction(
       input.leaseAttempt,
     );
   }
-  if (
-    attempt.status === MessageDeliveryAttemptStatus.PROCESSING
-    && attempt.attemptPhase === MessageDeliveryAttemptPhase.CALL_PREPARED
-  ) {
-    const admitted = await admitGenerationMessageProviderCallInTransaction(
-      tx,
-      input,
-    );
-    if (!admitted) return false;
-    await markGenerationMessageProviderResponseReceivedInTransaction(tx, input);
-    return true;
-  }
-  await fenceGenerationWorkLease(tx, input);
-  return (
+  const awaitingCall = attempt.status === MessageDeliveryAttemptStatus.PROCESSING
+    && attempt.attemptPhase === MessageDeliveryAttemptPhase.CALL_PREPARED;
+  const callAccepted = (
     attempt.status === MessageDeliveryAttemptStatus.PROVIDER_ACCEPTED
     && attempt.attemptPhase
       === MessageDeliveryAttemptPhase.PROVIDER_ACCEPTED
@@ -6137,31 +6223,49 @@ async function validateGenerationMessageDeliveryCompletionInTransaction(
     && attempt.attemptPhase
       === MessageDeliveryAttemptPhase.RESPONSE_RECEIVED
   );
+  if (!awaitingCall || publishToWeb) await fenceGenerationWorkLease(tx, input);
+  // The SENT commit publishes Web replies. A source may be withdrawn
+  // after preparation and must still be valid in this transaction.
+  if (publishToWeb && (awaitingCall || callAccepted)
+    && !await revalidateGenerationMessageMemoryDeliveryInTransaction(tx, input)) return "source_revoked";
+  if (awaitingCall) {
+    const admitted = await admitGenerationMessageProviderCallInTransaction(tx, input);
+    if (!admitted) return false;
+    await markGenerationMessageProviderResponseReceivedInTransaction(tx, input);
+    return true;
+  }
+  return callAccepted;
 }
 
 async function revalidateGenerationMessageMemoryDeliveryInTransaction(
   tx: Prisma.TransactionClient,
   input: GenerationMessageDeliveryCoordinates,
 ) {
-  const sourceIndependentMessage = await tx.message.findFirst({
+  const message = await tx.message.findFirst({
     where: {
       id: input.outputMessageId,
       conversationId: input.conversationId,
     },
-    select: { content: true },
+    select: { content: true, text: true, conversation: { select: { sourceChannel: true } } },
   });
   if (isSourceIndependentDeliveryAuthorized(
-    sourceIndependentMessage?.content,
+    message?.content,
     input.runId,
   )) return true;
-  const contextAuthorized = await revalidateAgentContextDeliveryInTransaction(tx, input);
+  const grant = message?.conversation.sourceChannel === "web" && isJsonRecord(message.content)
+    ? webPublicKnowledgeDeliveryProofSchema.safeParse(message.content.webPublicKnowledgeDeliveryProof).data
+    : undefined;
+  const authorizedWebKnowledge = grant?.generationRunId === input.runId
+    && grant.conversationId === input.conversationId && grant.outputMessageId === input.outputMessageId
+    && grant.bodyHash === citationBodyHash(message?.text ?? "") ? grant.grant : undefined;
+  const contextAuthorized = await revalidateAgentContextDeliveryInTransaction(tx, { ...input, authorizedWebKnowledge });
   const memoryDelivery = contextAuthorized ? await revalidateMemoryUseDeliverySourcesInTransaction(
     tx,
     {
       generationRunId: input.runId,
       conversationId: input.conversationId,
       outputMessageId: input.outputMessageId,
-    },
+    }, undefined, authorizedWebKnowledge,
   ) : { authorized: false as const };
   if (memoryDelivery.authorized) return true;
 
@@ -6399,6 +6503,7 @@ export async function prepareGenerationMessageChannelDelivery(input: {
       preparation: {
         conversationState: conversation.state,
         allowNeedsHumanDelivery,
+        publicKnowledgeIncomplete: hasIncompletePublicKnowledge(run.outputMessage?.content),
         leaseExpiresAt: new Date(
           Date.now() + GENERATION_WORK_LEASE_DURATION_MS,
         ),
@@ -8598,6 +8703,7 @@ export async function getPublicGenerationRunSnapshot(input: {
           deliveryStatus: true,
           failureCode: true,
           createdAt: true,
+          redactedAt: true,
           citations: {
             select: {
               title: true,
@@ -8618,11 +8724,27 @@ export async function getPublicGenerationRunSnapshot(input: {
   const outputMessage = presentationRun.outputMessage;
   const memoryDeliveryBlocked =
     outputMessage?.failureCode === GENERATION_MEMORY_DELIVERY_BLOCKED_ERROR;
+  const generationOutbox = run.conversation.outboxEvents[0];
+  const outputAwaitingDelivery = Boolean(outputMessage && isUnpublishedGenerationOutput(outputMessage));
+  const deliveryCanceled = outputAwaitingDelivery && outputMessage?.deliveryStatus === MessageDeliveryStatus.CANCELED;
+  const retryPending = presentationRun.status === GenerationRunStatus.FAILED
+    && Boolean(
+      generationOutbox
+      && generationOutbox.processedAt === null
+      && ["PENDING", "PROCESSING", "FAILED"].includes(generationOutbox.status),
+    );
+  let status = presentationRun.status.toLowerCase();
+  if (memoryDeliveryBlocked || deliveryCanceled) status = "canceled";
+  else if (outputAwaitingDelivery && generationOutbox?.status === "DEAD_LETTER") status = "failed";
+  else if (outputAwaitingDelivery || retryPending) status = "processing";
+  const statusOnly = Boolean(outputMessage?.redactedAt);
+  const showRunDetails = !statusOnly && !memoryDeliveryBlocked && !retryPending && !outputAwaitingDelivery;
+  const visibleOutput = outputMessage && !statusOnly && !memoryDeliveryBlocked && !outputAwaitingDelivery;
 
   const runtimeOutcome = readConversationGenerationRuntimeOutcome(
     presentationRun.contextSnapshot,
   );
-  const sourceDisclosure = outputMessage && !memoryDeliveryBlocked
+  const sourceDisclosure = visibleOutput
     ? resolvePublicWebAnswerSourceDisclosure({
         modelGenerated: runtimeOutcome?.mode === "model",
         hasAuthorizedCitation: outputMessage.citations.length > 0,
@@ -8640,14 +8762,7 @@ export async function getPublicGenerationRunSnapshot(input: {
     : null;
   let piStream = readGenerationPiStream(run.contextSnapshot);
   const progressSnapshot = isJsonRecord(run.contextSnapshot) && isJsonRecord(run.contextSnapshot.piProgress) ? run.contextSnapshot.piProgress : undefined;
-  const generationOutbox = run.conversation.outboxEvents[0];
-  const retryPending = presentationRun.status === GenerationRunStatus.FAILED
-    && Boolean(
-      generationOutbox
-      && generationOutbox.processedAt === null
-      && ["PENDING", "PROCESSING", "FAILED"].includes(generationOutbox.status),
-    );
-  if (presentationRun.status !== GenerationRunStatus.PROCESSING || memoryDeliveryBlocked || retryPending) piStream = null;
+  if (presentationRun.status !== GenerationRunStatus.PROCESSING || !showRunDetails) piStream = null;
   if (isJsonRecord(run.contextSnapshot) && run.contextSnapshot.piExecutionProtocol === "goal_v2" && !piStream?.phase) piStream = null;
   if (piStream?.phase) {
     const snapshot = isJsonRecord(run.contextSnapshot) ? run.contextSnapshot : {};
@@ -8665,20 +8780,19 @@ export async function getPublicGenerationRunSnapshot(input: {
 
   return {
     id: run.id,
-    status: memoryDeliveryBlocked
-      ? "canceled"
-      : retryPending ? "processing" : presentationRun.status.toLowerCase(),
-    ...(!memoryDeliveryBlocked && !retryPending && presentationRun.errorCode
+    status,
+    ...(statusOnly ? { statusOnly: true as const } : {}),
+    ...(showRunDetails && presentationRun.errorCode
       ? { errorCode: presentationRun.errorCode }
       : {}),
-    ...(!memoryDeliveryBlocked && !retryPending && presentationRun.errorMessage
+    ...(showRunDetails && presentationRun.errorMessage
       ? { errorMessage: presentationRun.errorMessage }
       : {}),
     ...(piStream ? { stream: piStream } : {}),
-    ...(!memoryDeliveryBlocked && !retryPending && presentationRun.status === GenerationRunStatus.PROCESSING
+    ...(showRunDetails && presentationRun.status === GenerationRunStatus.PROCESSING
       && progressSnapshot?.leaseAttempt === generationOutbox?.attemptCount
       && readPublicAgentProgress(progressSnapshot) ? { progress: readPublicAgentProgress(progressSnapshot) } : {}),
-    ...(outputMessage && !memoryDeliveryBlocked
+    ...(visibleOutput
       ? {
           message: {
             id: outputMessage.id,
@@ -8687,6 +8801,9 @@ export async function getPublicGenerationRunSnapshot(input: {
             createdAt: outputMessage.createdAt.toISOString(),
             ...(projectPublicCitationRanges(outputMessage) ? { citationRanges: projectPublicCitationRanges(outputMessage) } : {}),
             ...(sourceDisclosure ? { sourceDisclosure } : {}),
+            ...(hasIncompletePublicKnowledge(outputMessage.content) ? { publicKnowledgeIncomplete: true as const } : {}),
+            serviceRequest: readRequestInteraction(outputMessage.content),
+            suggestedActions: readPublicSuggestedActions(outputMessage.content),
             sources: readPublicAnswerSources(outputMessage.content),
             execution: readPublicExecution(outputMessage.content),
             citations: outputMessage.citations.map((citation) => ({
@@ -8831,6 +8948,15 @@ export async function getPublicConversationHistory(input: {
       messages: [],
     };
   }
+  const interactions = conversation.messages.map(message => readRequestInteraction(message.content));
+  const preparationIds = [...new Set(interactions.flatMap(i => i?.preparationId ? [i.preparationId] : []))];
+  const requestIds = [...new Set(interactions.flatMap(i => i?.requestId ? [i.requestId] : []))];
+  const [preparations, requests] = await Promise.all([
+    preparationIds.length ? prisma.serviceRequestPreparation.findMany({ where: { id: { in: preparationIds }, conversationId: conversation.id, actorRole: "visitor", audienceIdentityId: input.audienceIdentityId }, select: { id: true, status: true, revision: true } }) : Promise.resolve([]),
+    requestIds.length ? prisma.serviceRequest.findMany({ where: { id: { in: requestIds }, conversationId: conversation.id, audienceIdentityId: input.audienceIdentityId }, select: { id: true, direction: true, parentId: true } }) : Promise.resolve([]),
+  ]);
+  const preparationById = new Map(preparations.map(p => [p.id, p]));
+  const requestById = new Map(requests.map(r => [r.id, r]));
   return {
     state: conversation.state.toLowerCase(),
     humanActive: Boolean(conversation.assignments[0]),
@@ -8838,12 +8964,15 @@ export async function getPublicConversationHistory(input: {
     messages: [...conversation.messages]
       .reverse()
       .filter((message) => !(
-        message.senderType === MessageSenderType.REPRESENTATIVE
-        && message.failureCode === GENERATION_MEMORY_DELIVERY_BLOCKED_ERROR
+        message.senderType === MessageSenderType.REPRESENTATIVE && (
+          message.failureCode === GENERATION_MEMORY_DELIVERY_BLOCKED_ERROR
+          || isUnpublishedGenerationOutput(message)
+        )
       ))
       .map((message) => {
       const correction = readableMessage(message) ? message.inboxFeedback?.[0] : undefined;
       const notice = message.feedbackNotice;
+      const interaction = message.redactedAt ? null : readRequestInteraction(message.content);
       const displayRunId = message.citations.find(
         (citation) => Boolean(citation.memoryUseItem),
       )?.memoryUseItem?.useRun.generationRunId;
@@ -8872,7 +9001,7 @@ export async function getPublicConversationHistory(input: {
         role: message.senderType === MessageSenderType.AUDIENCE ? ("user" as const) : ("assistant" as const),
         senderType: normalizeSenderType(message.senderType),
         ...(message.senderDisplayName ? { senderDisplayName: message.senderDisplayName } : {}),
-        text: correction?.after ?? renderPublicConversationMessageText(message),
+        text: correction?.after ?? requestInteractionDisplayText(renderPublicConversationMessageText(message), interaction, preparationById.get(interaction?.preparationId ?? ""), requestById.get(interaction?.requestId ?? "")),
         ...(correction ? {corrected:true} : {}),
         ...(notice?.kind==="correction" && readableMessage(notice.message) && readableMessage(message)?{correctionNotice:feedbackRecord(notice)}:{}),
         ...(!correction && projectPublicCitationRanges(message) ? { citationRanges: projectPublicCitationRanges(message) } : {}),
@@ -8885,6 +9014,9 @@ export async function getPublicConversationHistory(input: {
             }
           : {}),
         ...(!correction && sourceDisclosure ? { sourceDisclosure } : {}),
+        ...(!correction && hasIncompletePublicKnowledge(message.content) ? { publicKnowledgeIncomplete: true as const } : {}),
+        ...(interaction && !correction ? { serviceRequest: interaction } : {}),
+        suggestedActions: correction || message.redactedAt ? [] : readPublicSuggestedActions(message.content),
         sources: correction ? [] : readPublicAnswerSources(message.content),
         execution: correction || message.redactedAt ? [] : readPublicExecution(message.content),
         citations: correction ? [] : message.citations.map((citation) => ({
@@ -8911,6 +9043,16 @@ export async function getPublicConversationHistory(input: {
       };
       }),
   };
+}
+
+function hasIncompletePublicKnowledge(content: unknown) {
+  return isJsonRecord(content) && content.publicKnowledgeIncomplete === true;
+}
+
+function isUnpublishedGenerationOutput(message: { content: unknown; deliveryStatus: MessageDeliveryStatus }) {
+  return message.deliveryStatus !== MessageDeliveryStatus.SENT
+    && isJsonRecord(message.content)
+    && (message.content.requiresGenerationDelivery === true || message.content.citationProtocol === "reference-v1");
 }
 
 export function renderPublicConversationMessageText(message: {
@@ -10498,7 +10640,6 @@ export async function redactConversationMessage(input: {
       select: {
         id: true,
         conversationId: true,
-        episodeId: true,
         inputForGenerationRuns: {
           orderBy: { createdAt: "asc" },
           select: { id: true },
@@ -10522,6 +10663,7 @@ export async function redactConversationMessage(input: {
     }
 
     let canceledRunCount = 0;
+    const canceledEpisodeIds = new Set<string>();
     const releasedWalletReservations = new Set<string>();
     const runIds = message.inputForGenerationRuns
       .map((run) => run.id)
@@ -10533,6 +10675,7 @@ export async function redactConversationMessage(input: {
         select: {
           id: true,
           status: true,
+          episodeId: true,
           outputMessageId: true,
           outputMessage: {
             select: {
@@ -10676,6 +10819,7 @@ export async function redactConversationMessage(input: {
         releasedWalletReservations.add(walletReservation.usageChargeId);
       }
       canceledRunCount += 1;
+      if (run.episodeId) canceledEpisodeIds.add(run.episodeId);
 
       await tx.outboxEvent.updateMany({
         where: {
@@ -10727,10 +10871,11 @@ export async function redactConversationMessage(input: {
         },
         data: { state: "WAITING_USER" },
       });
-      if (message.episodeId) {
+      if (canceledEpisodeIds.size) {
         await tx.conversationEpisode.updateMany({
           where: {
-            id: message.episodeId,
+            id: { in: [...canceledEpisodeIds] },
+            conversationId: message.conversationId,
             status: {
               in: [
                 ConversationEpisodeStatus.ACTIVE,
@@ -11088,7 +11233,7 @@ export async function clearConversationCollectorState(input: {
   });
 }
 
-async function ensureConversationLeadAndHandoffInTransaction(
+export async function ensureConversationLeadAndHandoffInTransaction(
   tx: Prisma.TransactionClient,
   input: {
     conversationId: string;
@@ -11114,6 +11259,7 @@ async function ensureConversationLeadAndHandoffInTransaction(
         handoff: null,
         lead: null,
         skipped: "human_active" as const,
+        handoffOutcome: "human_active" as const,
       };
     }
     const priority = Math.max(0, Math.min(100, Math.round(input.priority || 50)));
@@ -11192,6 +11338,7 @@ async function ensureConversationLeadAndHandoffInTransaction(
     return {
       handoff,
       lead,
+      handoffOutcome: handoffResult?.outcome,
       ...(shouldRequestHandoff && !handoff
         ? { skipped: handoffResult?.outcome ?? "handoff_unavailable" }
         : {}),
@@ -12398,7 +12545,7 @@ function buildRepresentativeSnapshot(representative: {
   computeNetworkMode: string;
   computeNetworkAllowlist: string[];
   computeFilesystemMode: string;
-  knowledgePack: { identitySummary: string; faq: Prisma.JsonValue; materials: Prisma.JsonValue; policies: Prisma.JsonValue } | null;
+  knowledgePack: { identitySummary: string; faq: Prisma.JsonValue; materials: Prisma.JsonValue; policies: Prisma.JsonValue; serviceBoundaries?: Prisma.JsonValue | null } | null;
   knowledgeAssetLinks: Array<{
     assetId: string;
     asset: {
@@ -12574,6 +12721,7 @@ function buildRepresentativeSnapshot(representative: {
           faq: representative.knowledgePack.faq,
           materials: representative.knowledgePack.materials,
           policies: representative.knowledgePack.policies,
+          ...(representative.knowledgePack.serviceBoundaries ? { serviceBoundaries: representative.knowledgePack.serviceBoundaries } : {}),
         }
       : null,
     knowledgeAssets: representative.knowledgeAssetLinks.map((link) => ({

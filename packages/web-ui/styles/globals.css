@@ -5457,9 +5457,10 @@ button.skill-row:hover {
 
 .representative-chat-composer-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: flex-end;
-  gap: 12px;
+  gap: 6px 12px;
 }
 
 .representative-chat-composer-header > span {
@@ -5467,6 +5468,26 @@ button.skill-row:hover {
   font-size: 0.72rem;
   line-height: 1.4;
   text-align: right;
+}
+
+.representative-request-history {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  max-width: 100%;
+  padding: 5px 9px;
+  border: 1px solid var(--marketing-line);
+  border-radius: 8px;
+  color: var(--marketing-ink);
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+
+.representative-request-history:focus-visible {
+  outline: 2px solid var(--marketing-ink);
+  outline-offset: 2px;
 }
 
 .representative-handoff-control-trigger {

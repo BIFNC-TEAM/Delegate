@@ -113,6 +113,8 @@ export async function callRemoteMcpTool(params: {
   requestedToolName?: string | null | undefined;
   toolArguments?: Record<string, unknown> | undefined;
   retrySafe?: boolean | undefined;
+  /** Runs once after local authorization, before the first connection attempt. */
+  onBeforeConnect?: (() => Promise<void>) | undefined;
   onBeforeToolCall?: (() => Promise<void>) | undefined;
   onToolsListed?: ((tools: RemoteMcpToolDefinition[]) => Promise<void>) | undefined;
   providerOperation?: McpProviderOperation | undefined;
@@ -153,10 +155,11 @@ export async function callRemoteMcpTool(params: {
   };
   let queryAttempts = 0;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    await params.authorize?.();
+    assertKeyLive();
+    if (attempt === 1) await params.onBeforeConnect?.();
     let callStarted = false;
     try {
-      await params.authorize?.();
-      assertKeyLive();
       const result = await callRemoteMcpToolOnce({
         binding: params.binding,
         bindingUrl,

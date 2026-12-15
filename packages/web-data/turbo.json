@@ -1,0 +1,8 @@
+{
+  "extends": ["//"],
+  "tasks": {
+    "test": {
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.github/workflows/verify.yml", "$TURBO_ROOT$/package.json"]
+    }
+  }
+}

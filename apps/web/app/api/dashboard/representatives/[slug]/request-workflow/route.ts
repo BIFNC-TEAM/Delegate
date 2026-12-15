@@ -1,0 +1,27 @@
+import { NextResponse } from "next/server";
+import { generateServiceRequestOptions, summarizeServiceRequest } from "@delegate/model-runtime";
+import { getServiceRequestOwnerActor, queryWorkflowRequests, executeConversationRequestOperation, parseRequestWorkflowJson, serviceRequestPublicResult, ServiceRequestError, prisma, withServiceRequestPartyNames } from "@delegate/web-data";
+import { requireDashboardApiOwnerSession, dashboardAuthErrorResponse } from "../../../auth";
+async function handle(request: Request, params: Promise<{ slug: string }>) {
+  try {
+    const session = await requireDashboardApiOwnerSession();
+    if (!session?.ownerId) return response({ error: "authentication_required" }, 401);
+    const ownerId = session.ownerId;
+    const { slug } = await params;
+    const actor = await getServiceRequestOwnerActor(slug, ownerId);
+    if (request.method === "GET") {
+      const [requests, preparations] = await Promise.all([queryWorkflowRequests(actor, new URL(request.url).searchParams),
+        prisma.$transaction(async tx => withServiceRequestPartyNames(tx, await tx.serviceRequestPreparation.findMany({ where: { ownerId, representativeId: actor.representativeId, actorRole: "owner", status: { in: ["draft", "clarifying"] } }, orderBy: { createdAt: "desc" } }))) ]);
+      return response({ requests, preparations });
+    }
+    const value = await parseRequestWorkflowJson(request);
+    return response(await executeConversationRequestOperation({ actor, summarize: summarizeServiceRequest, generateOptions: generateServiceRequestOptions }, value));
+  } catch (error) {
+    const auth = dashboardAuthErrorResponse(error);
+    if (auth) return auth;
+    return response({ error: error instanceof ServiceRequestError ? error.code : "request_workflow_unavailable" }, error instanceof ServiceRequestError ? error.status : 503);
+  }
+}
+function response(value: unknown, status = 200) { return NextResponse.json(serviceRequestPublicResult(value), { status, headers: { "Cache-Control": "private, no-store" } }); }
+export function GET(request: Request, { params }: { params: Promise<{ slug: string }> }) { return handle(request, params); }
+export function POST(request: Request, { params }: { params: Promise<{ slug: string }> }) { return handle(request, params); }

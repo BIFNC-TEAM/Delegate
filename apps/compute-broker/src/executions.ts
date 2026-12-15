@@ -58,6 +58,7 @@ import {
   recordRepresentativeMcpBindingFailure,
   recordRepresentativeMcpBindingSuccess,
   resolveMcpToolName,
+  type RepresentativeMcpBindingHealthObservation,
 } from "./mcp-bindings";
 import {
   callRemoteMcpTool,
@@ -1880,11 +1881,7 @@ async function runMcpExecution(params: {
         && definition.bindingRevision === binding.configRevision,
     );
   const startedAt = new Date();
-  const healthObservation = await beginRepresentativeMcpBindingHealthObservation({
-    bindingId: binding.id,
-    configRevision: binding.configRevision,
-    startedAt,
-  });
+  let healthObservation: RepresentativeMcpBindingHealthObservation | null = null;
   let toolResult: Awaited<ReturnType<typeof callRemoteMcpTool>>;
   let externalCallStarted = false;
   try {
@@ -1906,6 +1903,13 @@ async function runMcpExecution(params: {
       toolArguments: params.input.toolArguments,
       retrySafe: params.input.serverVerifiedReadOnlyMcp ?? false,
       providerOperation: operation,
+      onBeforeConnect: async () => {
+        healthObservation = await beginRepresentativeMcpBindingHealthObservation({
+          bindingId: binding.id,
+          configRevision: binding.configRevision,
+          startedAt: new Date(),
+        });
+      },
       ...(runtimeDefinition
         ? {
             onToolsListed: async (tools: Array<{

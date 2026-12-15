@@ -147,6 +147,7 @@ export function DashboardApprovals({ activeSlug, locale }: { activeSlug: string;
           <span>{zh ? "Compute 请求与工作区技能候选版本共用决策队列；批准后的实际动作仍由各自的治理边界执行。" : "Compute requests and workspace skill candidates share one queue while each domain keeps its own execution boundary."}</span>
         </div>
         <div className="dashboard-v2-page-actions">
+          <a className="dashboard-v2-button-secondary" href={`/dashboard/representatives/${encodeURIComponent(activeSlug)}/requests`}>{zh ? "业务申请审批" : "Service requests"}</a>
           <button className="dashboard-v2-button-secondary" disabled={initialLoading || loading || busy} onClick={() => void refresh().catch((caught) => setError(caught instanceof Error ? caught.message : "Refresh failed."))} type="button">
             {loading && !initialLoading ? (zh ? "刷新中…" : "Refreshing…") : (zh ? "刷新" : "Refresh")}
           </button>

@@ -1,11 +1,10 @@
 import {
-  EventType,
   SkillPackSource,
   WorkspaceSkillInstallStatus,
   WorkspaceSkillReleaseStatus,
   WorkspaceSkillReviewStatus,
 } from "@prisma/client";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 
 import {
   getRepresentativeRuntimeAuthoritySnapshot,
@@ -23,51 +22,48 @@ if (process.env.DELEGATE_POSTGRES_E2E === "1") {
 }
 
 describePostgres("published representative skill release pin", () => {
+  afterAll(async () => { if (process.env.DELEGATE_POSTGRES_E2E === "1") await prisma.$disconnect(); });
   it("does not substitute v2 into a v1 snapshot and restores v1 only after rollback", async () => {
     const fixture = await createReleasePinFixture();
 
-    try {
-      await expectExactV1Authority(fixture);
+    await expectExactV1Authority(fixture);
 
-      await reviewWorkspaceSkillRelease({
-        ownerId: fixture.ownerId,
-        activeRepresentativeSlug: fixture.representativeSlug,
-        installId: fixture.installId,
-        releaseId: fixture.v2ReleaseId,
-        action: "adopt",
-        reviewedBy: fixture.ownerId,
-      });
+    await reviewWorkspaceSkillRelease({
+      ownerId: fixture.ownerId,
+      activeRepresentativeSlug: fixture.representativeSlug,
+      installId: fixture.installId,
+      releaseId: fixture.v2ReleaseId,
+      action: "adopt",
+      reviewedBy: fixture.ownerId,
+    });
 
-      await expectUnavailable(fixture);
+    await expectUnavailable(fixture);
 
-      await reviewWorkspaceSkillRelease({
-        ownerId: fixture.ownerId,
-        activeRepresentativeSlug: fixture.representativeSlug,
-        installId: fixture.installId,
-        releaseId: fixture.v1ReleaseId,
-        action: "rollback",
-        reviewedBy: fixture.ownerId,
-      });
+    await reviewWorkspaceSkillRelease({
+      ownerId: fixture.ownerId,
+      activeRepresentativeSlug: fixture.representativeSlug,
+      installId: fixture.installId,
+      releaseId: fixture.v1ReleaseId,
+      action: "rollback",
+      reviewedBy: fixture.ownerId,
+    });
 
-      await expectExactV1Authority(fixture);
+    await expectExactV1Authority(fixture);
 
-      await prisma.workspaceSkillRelease.update({
-        where: { id: fixture.v1ReleaseId },
-        data: { executesCode: true },
-      });
-      await expectUnavailable(fixture);
+    await prisma.workspaceSkillRelease.update({
+      where: { id: fixture.v1ReleaseId },
+      data: { executesCode: true },
+    });
+    await expectUnavailable(fixture);
 
-      await prisma.workspaceSkillRelease.update({
-        where: { id: fixture.v1ReleaseId },
-        data: {
-          executesCode: false,
-          status: WorkspaceSkillReleaseStatus.SUPERSEDED,
-        },
-      });
-      await expectUnavailable(fixture);
-    } finally {
-      await deleteReleasePinFixture(fixture);
-    }
+    await prisma.workspaceSkillRelease.update({
+      where: { id: fixture.v1ReleaseId },
+      data: {
+        executesCode: false,
+        status: WorkspaceSkillReleaseStatus.SUPERSEDED,
+      },
+    });
+    await expectUnavailable(fixture);
   });
 });
 
@@ -110,21 +106,14 @@ async function expectUnavailable(
 }
 
 async function createReleasePinFixture() {
-  const representative = await prisma.representative.findFirst({
-    orderBy: { createdAt: "asc" },
-    select: {
-      id: true,
-      ownerId: true,
-      slug: true,
-    },
-  });
-  if (!representative) {
-    throw new Error(
-      "PostgreSQL release-pin E2E requires one seeded representative.",
-    );
-  }
-
   const suffix = `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+  const owner = await prisma.owner.create({ data: { displayName: `Release pin owner ${suffix}` } });
+  const representative = await prisma.representative.create({ data: {
+    ownerId: owner.id, slug: `release-pin-${suffix}`, displayName: "Release pin fixture",
+    roleSummary: "Isolated published skill release test", tone: "clear", languages: ["en"],
+    freeScope: [], paywalledIntents: [], handoffPrompt: "Escalate.", allowedSkills: [], actionGate: {},
+    publicMode: true, lifecycleState: "PUBLISHED",
+  } });
   const skillSlug = `postgres-release-pin-${suffix}`;
   const skillPack = await prisma.skillPack.create({
     data: {
@@ -199,15 +188,11 @@ async function createReleasePinFixture() {
       retryBackoffMs: 100,
     },
   });
-  const latestVersion = await prisma.representativeVersion.findFirst({
-    where: { representativeId: representative.id },
-    orderBy: { versionNumber: "desc" },
-    select: { versionNumber: true },
-  });
   const representativeVersion = await prisma.representativeVersion.create({
     data: {
       representativeId: representative.id,
-      versionNumber: (latestVersion?.versionNumber ?? 0) + 1,
+      versionNumber: 1,
+      status: "PUBLISHED",
       publishedBy: representative.ownerId,
       changeSummary: "PostgreSQL release pin probe",
       snapshot: {
@@ -247,6 +232,10 @@ async function createReleasePinFixture() {
     },
   });
 
+  await prisma.representative.update({ where: { id: representative.id }, data: { activeVersionId: representativeVersion.id } });
+  // Published snapshots and audit fixtures stay immutable until the owning
+  // disposable database is destroyed; never clean up seed or shared records.
+
   return {
     representativeId: representative.id,
     representativeSlug: representative.slug,
@@ -261,41 +250,6 @@ async function createReleasePinFixture() {
   };
 }
 
-async function deleteReleasePinFixture(
-  fixture: Awaited<ReturnType<typeof createReleasePinFixture>>,
-) {
-  await prisma.eventAudit.deleteMany({
-    where: {
-      representativeId: fixture.representativeId,
-      type: {
-        in: [
-          EventType.SKILL_VERSION_ADOPTED,
-          EventType.SKILL_VERSION_ROLLED_BACK,
-        ],
-      },
-      payload: {
-        path: ["installId"],
-        equals: fixture.installId,
-      },
-    },
-  });
-  await prisma.representativeVersion.deleteMany({
-    where: { id: fixture.representativeVersionId },
-  });
-  await prisma.representativeMcpBinding.deleteMany({
-    where: { id: fixture.mcpBindingId },
-  });
-  await prisma.representativeSkillPack.deleteMany({
-    where: { id: fixture.representativeSkillLinkId },
-  });
-  await prisma.workspaceSkillInstall.deleteMany({
-    where: { id: fixture.installId },
-  });
-  await prisma.skillPack.deleteMany({
-    where: { id: fixture.skillPackId },
-  });
-}
-
 function assertSafePostgresE2eTarget() {
   const rawUrl = process.env.DATABASE_URL?.trim();
   if (!rawUrl) {
@@ -304,21 +258,8 @@ function assertSafePostgresE2eTarget() {
 
   const url = new URL(rawUrl);
   const hostname = url.hostname.toLowerCase();
-  if (
-    hostname === "localhost"
-    || hostname === "127.0.0.1"
-    || hostname === "::1"
-  ) {
-    return;
-  }
-
-  const databaseName = url.pathname.replace(/^\/+/u, "");
-  if (
-    process.env.DELEGATE_POSTGRES_E2E_ALLOW_REMOTE !== "1"
-    || !/(?:^|[_-])(staging|test|rehearsal)(?:$|[_-])/iu.test(databaseName)
-  ) {
-    throw new Error(
-      "Remote PostgreSQL E2E is blocked. Use an explicitly named staging/test/rehearsal database and set DELEGATE_POSTGRES_E2E_ALLOW_REMOTE=1.",
-    );
+  const databaseName = url.pathname.replace(/^\/+|\/+$/gu, "");
+  if (!["localhost", "127.0.0.1", "::1", "[::1]"].includes(hostname) || !databaseName.endsWith("_test")) {
+    throw new Error("Release-pin tests retain immutable fixtures and require a disposable local *_test database.");
   }
 }

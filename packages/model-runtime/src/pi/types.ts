@@ -154,13 +154,18 @@ export type PiToolContext = {
   logicalAction?: { version: 1; ordinal: number };
 };
 
+type PiKnowledgeResult = PiCapabilityResult & (
+  | Required<Pick<PiCapabilityResult, "sources" | "sourceContents">>
+  | { status: "not_found" | "unavailable"; sources?: never; sourceContents?: never }
+);
+
 export type PiKnowledgeAdapter = {
   retrieve(input: {
     query: string;
     maximumResults: number;
     context: PiToolContext;
     signal: AbortSignal;
-  }): Promise<PiCapabilityResult>;
+  }): Promise<PiKnowledgeResult>;
 };
 
 export type PiWebAdapter = {

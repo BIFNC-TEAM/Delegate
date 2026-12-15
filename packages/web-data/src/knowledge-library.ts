@@ -1,4 +1,4 @@
-import { knowledgeIngestionContext, KnowledgeProcessingPending } from "./knowledge-ingestion-context";
+import { knowledgeIngestionContext, KnowledgeProcessingPending, KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS, lockKnowledgeAssetRows, type IngestionCheckpoint } from "./knowledge-ingestion-context";
 import { readKnowledgeResponse } from "./knowledge-response";
 import { KNOWLEDGE_FILE_BYTES, KNOWLEDGE_TEXT_CHARACTERS, knowledgeTextLimitMessage, requiresKnowledgeSourceChange } from "@delegate/domain/knowledge-limits";
 import { knowledgeTitleSchema, knowledgeOriginalFileNameSchema } from "./knowledge-filenames";
@@ -34,7 +34,9 @@ import {
   deleteKnowledgeSource,
   readKnowledgeSource,
 } from "./knowledge-storage";
-import { indexKnowledgeText, removeKnowledgeTextIndex } from "./knowledge-vector";
+import { buildRepresentativeKnowledgeUri, buildWorkspaceKnowledgeUri, indexKnowledgeText, removeKnowledgeTextIndex } from "./knowledge-vector";
+import { queueKnowledgeIndexCleanup } from "./knowledge-index-cleanup";
+import { knowledgeBindingKey } from "./knowledge-scoped-index";
 
 const MAX_FILE_BYTES = KNOWLEDGE_FILE_BYTES;
 const MAX_SOURCE_CHARACTERS = KNOWLEDGE_TEXT_CHARACTERS;
@@ -368,47 +370,46 @@ export async function setRepresentativeKnowledgeAssetBindings(
   });
   if (!representative) throw new KnowledgeLibraryError("Representative not found.", 404);
 
-  const [selectedAssets, existingLinks] = await Promise.all([
-    prisma.knowledgeAsset.findMany({
+  const changedAssetIds = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(72819413, hashtext(${representative.id}))`;
+    const priorLinks = await tx.knowledgeAssetRepresentative.findMany({
+      where: { representativeId: representative.id }, select: { assetId: true },
+    });
+    const affected = [...new Set([...selectedAssetIds, ...priorLinks.map(({ assetId }) => assetId)])];
+    await lockKnowledgeAssetRows(tx, scopedOwnerId, affected);
+    const selectedAssets = await tx.knowledgeAsset.findMany({
       where: {
         id: { in: selectedAssetIds },
         ownerId: scopedOwnerId,
         status: { not: KnowledgeAssetStatus.ARCHIVED },
       },
       select: { id: true, title: true, status: true, visibility: true },
-    }),
-    prisma.knowledgeAssetRepresentative.findMany({
-      where: { representativeId: representative.id },
-      select: { assetId: true, enabled: true },
-    }),
-  ]);
-  if (selectedAssets.length !== selectedAssetIds.length) {
-    throw new KnowledgeLibraryError("Knowledge asset not found or archived.", 404);
-  }
-
-  const existingEnabledIds = new Set(
-    existingLinks.filter((link) => link.enabled).map((link) => link.assetId),
-  );
-  const additions = selectedAssets.filter((asset) => !existingEnabledIds.has(asset.id));
-  const unavailable = additions.find((asset) => asset.status !== KnowledgeAssetStatus.READY);
-  if (unavailable) {
-    throw new KnowledgeLibraryError(`知识“${unavailable.title}”尚未处理完成，暂时不能关联。`, 409);
-  }
-  const selectedSet = new Set(selectedAssetIds);
-  const removedAssetIds = [...existingEnabledIds].filter((assetId) => !selectedSet.has(assetId));
-  const changedAssetIds = [
-    ...additions.map((asset) => asset.id),
-    ...removedAssetIds,
-  ];
-
-  await prisma.$transaction(async (tx) => {
-    await tx.knowledgeAssetRepresentative.deleteMany({
+    });
+    if (selectedAssets.length !== selectedAssetIds.length) {
+      throw new KnowledgeLibraryError("Knowledge asset not found or archived.", 404);
+    }
+    const existingLinks = await tx.knowledgeAssetRepresentative.findMany({
+      where: { representativeId: representative.id, assetId: { in: affected } },
+      select: { assetId: true, enabled: true, reviewStatus: true },
+    });
+    const approvedIds = new Set(existingLinks.filter((link) => link.enabled
+      && link.reviewStatus === KnowledgeAssetReviewStatus.APPROVED).map((link) => link.assetId));
+    const additions = selectedAssets.filter((asset) => !approvedIds.has(asset.id));
+    const unavailable = additions.find((asset) => asset.status !== KnowledgeAssetStatus.READY);
+    if (unavailable) {
+      throw new KnowledgeLibraryError(`知识“${unavailable.title}”尚未处理完成，暂时不能关联。`, 409);
+    }
+    const selectedSet = new Set(selectedAssetIds);
+    const removedLinks = existingLinks.filter((link) => !selectedSet.has(link.assetId));
+    const removedAssetIds = removedLinks.filter((link) => link.enabled).map(({ assetId }) => assetId);
+    const changed = [...additions.map((asset) => asset.id), ...removedAssetIds];
+    if (removedLinks.length) await tx.knowledgeAssetRepresentative.deleteMany({
       where: {
         representativeId: representative.id,
-        ...(selectedAssetIds.length ? { assetId: { notIn: selectedAssetIds } } : {}),
+        assetId: { in: removedLinks.map(({ assetId }) => assetId) },
       },
     });
-    for (const asset of selectedAssets) {
+    for (const asset of additions) {
       await tx.knowledgeAssetRepresentative.upsert({
         where: {
           assetId_representativeId: {
@@ -440,6 +441,10 @@ export async function setRepresentativeKnowledgeAssetBindings(
       }
     }
     for (const assetId of removedAssetIds) {
+      await queueKnowledgeIndexCleanup(tx, {
+        ownerId: scopedOwnerId, assetId, scopeKeys: [`representative:${representative.id}`],
+        legacyUris: [buildRepresentativeKnowledgeUri(representative.slug, assetId)],
+      });
       const remainingLinks = await tx.knowledgeAssetRepresentative.count({
         where: { assetId, enabled: true },
       });
@@ -453,9 +458,9 @@ export async function setRepresentativeKnowledgeAssetBindings(
         });
       }
     }
-    if (changedAssetIds.length) {
+    if (changed.length) {
       await tx.knowledgeProcessingLog.createMany({
-        data: changedAssetIds.map((assetId) => ({
+        data: changed.map((assetId) => ({
           assetId,
           stage: "representative_binding",
           message: selectedSet.has(assetId)
@@ -463,7 +468,9 @@ export async function setRepresentativeKnowledgeAssetBindings(
             : "知识已从对外代理撤回，等待索引清理。",
         })),
       });
+      for (const assetId of changed) await queueKnowledgeConfigurationRefresh(tx, scopedOwnerId, assetId, true);
     }
+    return changed;
   });
 
   return { changedAssetIds, selectedAssetIds };
@@ -629,6 +636,7 @@ export async function replaceKnowledgeAssetSource(
   ownerId: string | null | undefined,
   assetId: string,
   input: KnowledgeAssetSourceReplacementInput,
+  work?: { leaseToken: string; checkpoint: IngestionCheckpoint; extractedText: string },
 ): Promise<KnowledgeAssetRecord> {
   const parsed = knowledgeAssetSourceReplacementSchema.parse(input);
   if (shouldUseDemoKnowledge(ownerId)) {
@@ -663,21 +671,17 @@ export async function replaceKnowledgeAssetSource(
   const previousObject = asset.sourceObjectBucket && asset.sourceObjectKey
     ? { bucket: asset.sourceObjectBucket, objectKey: asset.sourceObjectKey }
     : null;
-  if (asset.vectorUri) {
-    const links = await prisma.knowledgeAssetRepresentative.findMany({
-      where: { assetId, enabled: true },
-      include: { representative: { select: { slug: true } } },
-    });
-    await removeKnowledgeTextIndex({
-      ownerId: scopedOwnerId,
-      assetId,
-      representativeSlugs: links.map((link) => link.representative.slug),
-      required: asset.vectorBackend === "openviking",
-    });
-  }
-  try {
-    await prisma.knowledgeAsset.update({
-      where: { id: assetId },
+  await prisma.$transaction(async (tx) => {
+    await lockKnowledgeAssetRows(tx, scopedOwnerId, [assetId]);
+    if (work) {
+      const saved = await tx.knowledgeIngestionJob.updateMany({
+        where: { assetId, ownerId: scopedOwnerId, status: "running", leaseToken: work.leaseToken },
+        data: { checkpoint: { ...work.checkpoint, extracted: "yes", replacementApplied: "yes" } },
+      });
+      if (!saved.count) throw new KnowledgeProcessingPending("源文件替换任务已交接，等待继续。");
+    }
+    await tx.knowledgeAsset.update({
+      where: { id: assetId, ownerId: scopedOwnerId, archivedAt: null, processingVersion: asset.processingVersion },
       data: {
         kind: toAssetKind(parsed.kind),
         status: KnowledgeAssetStatus.PROCESSING,
@@ -692,10 +696,11 @@ export async function replaceKnowledgeAssetSource(
         sourceObjectEtag: parsed.sourceObjectEtag ?? null,
         sourceObjectVersion: parsed.sourceObjectVersion ?? null,
         sourceObjectChecksum: parsed.sourceObjectChecksum,
-        extractedText: null,
+        extractedText: work?.extractedText ?? null,
         summary: null,
         autoTags: [],
         checksum: null,
+        processingVersion: { increment: 1 },
         processingError: null,
         vectorBackend: null,
         vectorUri: null,
@@ -708,10 +713,9 @@ export async function replaceKnowledgeAssetSource(
         },
       },
     });
-  } catch (error) {
-    await processKnowledgeAsset(scopedOwnerId, assetId).catch(() => undefined);
-    throw error;
-  }
+    await queueAssetIndexCleanup(tx, scopedOwnerId, assetId);
+  });
+  if (work) Object.assign(work.checkpoint, { extracted: "yes", replacementApplied: "yes" });
   if (previousObject && previousObject.objectKey !== parsed.sourceObjectKey) {
     await deleteKnowledgeSource(previousObject).catch(async () => {
       await prisma.knowledgeProcessingLog.create({
@@ -904,7 +908,6 @@ export async function updateKnowledgeAsset(
   }
   const scopedOwnerId = requireOwnerId(ownerId);
   const existingAsset = await requireDatabaseAsset(scopedOwnerId, assetId);
-  await assertKnowledgeIngestionIdle(assetId);
   const previousLinks = parsed.representativeLinks
     ? await prisma.knowledgeAssetRepresentative.findMany({
         where: { assetId, enabled: true },
@@ -924,6 +927,9 @@ export async function updateKnowledgeAsset(
     await assertRepresentativeLinksBelongToOwner(scopedOwnerId, parsed.representativeLinks);
   }
   await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${assetId}))`;
+    await lockKnowledgeAssetRows(tx, scopedOwnerId, [assetId]);
+    await assertKnowledgeIngestionIdle(assetId, tx);
     await tx.knowledgeAsset.update({
       where: { id: assetId },
       data: {
@@ -946,17 +952,52 @@ export async function updateKnowledgeAsset(
           })),
         });
       }
+      await queueKnowledgeIndexCleanup(tx, {
+        ownerId: scopedOwnerId, assetId,
+        scopeKeys: previousLinks.map((link) => `representative:${link.representativeId}`),
+        legacyUris: previousLinks.map((link) => buildRepresentativeKnowledgeUri(link.representative.slug, assetId)),
+      });
     }
     await tx.knowledgeProcessingLog.create({
       data: { assetId, stage: "configuration", message: "知识标题、标签或权限配置已更新。" },
     });
+    if (parsed.title || parsed.representativeLinks) {
+      await queueKnowledgeConfigurationRefresh(tx, scopedOwnerId, assetId, !parsed.title);
+    }
   });
-  if (parsed.title || parsed.representativeLinks) {
-    return processKnowledgeAsset(scopedOwnerId, assetId, {
-      staleRepresentativeSlugs: previousLinks.map((link) => link.representative.slug),
-    });
-  }
   return getKnowledgeAsset(scopedOwnerId, assetId);
+}
+
+async function queueKnowledgeConfigurationRefresh(
+  tx: Prisma.TransactionClient, ownerId: string, assetId: string, reuseWorkspace: boolean,
+) {
+  // The caller already holds the asset row so a binding change is visible to
+  // the in-flight worker's final check even when an index refresh is in progress.
+  const asset = await tx.knowledgeAsset.findUniqueOrThrow({ where: { id: assetId, ownerId } });
+  if (asset.archivedAt || (asset.status === KnowledgeAssetStatus.PROCESSING && reuseWorkspace)) return;
+  const existing = asset.status === KnowledgeAssetStatus.PROCESSING
+    ? await tx.knowledgeIngestionJob.findUnique({ where: { assetId }, select: { checkpoint: true } })
+    : null;
+  const checkpoint = existing?.checkpoint as IngestionCheckpoint | undefined;
+  const workspace = reuseWorkspace && asset.extractedText && asset.checksum && await tx.knowledgeIndexScope.findFirst({
+    where: { assetId, version: asset.processingVersion, checksum: asset.checksum, scopeKey: "workspace", status: "succeeded" },
+    select: { id: true },
+  });
+  const next = {
+    status: "pending",
+    checkpoint: {
+      indexProtocol: "scoped",
+      ...(checkpoint?.replacement && !checkpoint.replacementApplied ? { replacement: checkpoint.replacement }
+        : workspace ? { extracted: "yes" } : {}),
+    },
+    attempts: 0,
+    availableAt: new Date(), leaseToken: null, leaseExpiresAt: null, error: null,
+  };
+  await tx.knowledgeIngestionJob.upsert({ where: { assetId }, create: { assetId, ownerId, ...next }, update: next });
+  await tx.knowledgeAsset.updateMany({
+    where: { id: assetId, ownerId, archivedAt: null, processingVersion: asset.processingVersion },
+    data: { status: KnowledgeAssetStatus.PROCESSING, processingError: null },
+  });
 }
 
 export async function processKnowledgeAsset(
@@ -972,16 +1013,21 @@ export async function processKnowledgeAsset(
   if (asset.status === KnowledgeAssetStatus.ARCHIVED) {
     throw new KnowledgeLibraryError("Archived knowledge must be restored before reprocessing.", 409);
   }
+  const checkpoint = knowledgeIngestionContext.getStore()?.checkpoint;
+  if (checkpoint?.indexRecovery === "yes" && (!asset.extractedText || !asset.checksum)) {
+    throw new KnowledgeProcessingPending("历史资料缺少可核对的索引版本证据。");
+  }
   const resumed = knowledgeIngestionContext.getStore()?.checkpoint.extracted === "yes" && Boolean(asset.extractedText);
-  if (!resumed) await prisma.knowledgeAsset.update({
-    where: { id: assetId },
+  const version = resumed ? asset.processingVersion : (await prisma.knowledgeAsset.update({
+    where: { id: assetId, ownerId: scopedOwnerId, archivedAt: null, processingVersion: asset.processingVersion },
     data: {
       status: KnowledgeAssetStatus.PROCESSING,
       processingError: null,
       processingVersion: { increment: 1 },
       processingLogs: { create: { stage: "extract", message: "开始提取并规范化知识内容。" } },
     },
-  });
+    select: { processingVersion: true },
+  })).processingVersion;
   try {
     const extraction = knowledgeIngestionContext.getStore()?.checkpoint.extracted === "yes" && asset.extractedText
       ? { text: asset.extractedText, backend: "plain_text" as const }
@@ -1005,8 +1051,8 @@ export async function processKnowledgeAsset(
       where: { assetId, enabled: true, reviewStatus: KnowledgeAssetReviewStatus.APPROVED },
       include: { representative: { select: { slug: true } } },
     });
-    if (!resumed) await prisma.knowledgeAsset.update({
-      where: { id: assetId },
+    if (!resumed || asset.checksum !== checksum) await prisma.knowledgeAsset.update({
+      where: { id: assetId, processingVersion: version, archivedAt: null },
       data: {
         extractedText: normalized,
         summary,
@@ -1021,7 +1067,11 @@ export async function processKnowledgeAsset(
         },
       },
     });
-    await knowledgeIngestionContext.getStore()?.save("extracted", "yes");
+    const ingestion = knowledgeIngestionContext.getStore();
+    await ingestion?.save("extracted", "yes");
+    if (ingestion && checkpoint?.indexRecovery !== "yes" && checkpoint?.indexProtocol !== "scoped") {
+      await ingestion.save("indexProtocol", "scoped");
+    }
     const vector = await indexKnowledgeText({
       ownerId: scopedOwnerId,
       assetId,
@@ -1029,53 +1079,72 @@ export async function processKnowledgeAsset(
       text: normalized,
       checksum,
       representativeSlugs: links.map((link) => link.representative.slug),
+      scoped: {
+        version,
+        bindings: links.map((link) => ({
+          id: link.id, representativeId: link.representativeId, slug: link.representative.slug,
+          updatedAt: link.updatedAt,
+        })),
+      },
       ...(options.staleRepresentativeSlugs
         ? { staleRepresentativeSlugs: options.staleRepresentativeSlugs }
         : {}),
     });
     await knowledgeIngestionContext.getStore()?.save("finalizing", "yes");
-    await prisma.knowledgeAsset.update({
-      where: { id: assetId },
-      data: {
-        status: KnowledgeAssetStatus.READY,
-        extractedText: normalized,
-        summary,
-        autoTags,
-        checksum,
-        vectorBackend: vector.backend,
-        vectorUri: vector.uri,
-        vectorChunkCount: vector.chunkCount,
-        embeddingModel: vector.embeddingModel,
-        indexedAt: vector.indexedAt,
-        processingError: null,
-        processedAt: new Date(),
-        processingLogs: {
-          createMany: {
-            data: [
-              { stage: "index", message: `已规范化 ${normalized.length.toLocaleString()} 个字符，并生成 ${vector.chunkCount} 个检索分块。` },
-              { stage: "complete", message: "原始内容、解析正文和向量索引均已就绪，可供已授权代表使用。" },
-            ],
-          },
+    await prisma.$transaction(async (tx) => {
+      await lockKnowledgeAssetRows(tx, scopedOwnerId, [assetId]);
+      const current = await tx.knowledgeAssetRepresentative.findMany({
+        where: { assetId, enabled: true, reviewStatus: KnowledgeAssetReviewStatus.APPROVED },
+        select: { id: true, updatedAt: true },
+      });
+      const expected = new Set(links.map((link) => knowledgeBindingKey(link.id, link.updatedAt)));
+      if (current.length !== expected.size || current.some((link) =>
+        !expected.has(knowledgeBindingKey(link.id, link.updatedAt))
+      )) throw new KnowledgeProcessingPending("代表授权范围已变化，等待重新核对。");
+      const completed = await tx.knowledgeAsset.updateMany({
+        where: { id: assetId, processingVersion: version, title: asset.title, checksum, archivedAt: null },
+        data: {
+          status: KnowledgeAssetStatus.READY,
+          extractedText: normalized,
+          summary,
+          autoTags,
+          checksum,
+          vectorBackend: vector.backend,
+          vectorUri: vector.uri,
+          vectorChunkCount: vector.chunkCount,
+          embeddingModel: vector.embeddingModel,
+          indexedAt: vector.indexedAt,
+          processingError: null,
+          processedAt: new Date(),
         },
-      },
+      });
+      if (!completed.count) throw new KnowledgeProcessingPending("资料已变化，等待重新核对。");
+      await tx.knowledgeProcessingLog.createMany({
+        data: [
+          { assetId, stage: "index", message: `已规范化 ${normalized.length.toLocaleString()} 个字符，并生成 ${vector.chunkCount} 个检索分块。` },
+          { assetId, stage: "complete", message: "原始内容、解析正文和向量索引均已就绪，可供已授权代表使用。" },
+        ],
+      });
     });
   } catch (error) {
     if (error instanceof KnowledgeProcessingPending) throw error;
     const message = error instanceof Error ? error.message : "知识内容处理失败。";
-    await prisma.knowledgeAsset.update({
-      where: { id: assetId },
-      data: {
-        status: KnowledgeAssetStatus.FAILED,
-        processingError: message,
-        vectorBackend: null,
-        vectorUri: null,
-        vectorChunkCount: 0,
-        embeddingModel: null,
-        indexedAt: null,
-        processingLogs: {
-          create: { stage: "failed", level: KnowledgeProcessingLogLevel.ERROR, message },
+    await prisma.$transaction(async (tx) => {
+      const failed = await tx.knowledgeAsset.updateMany({
+        where: { id: assetId, processingVersion: version, title: asset.title, archivedAt: null },
+        data: {
+          status: KnowledgeAssetStatus.FAILED,
+          processingError: message,
+          vectorBackend: null,
+          vectorUri: null,
+          vectorChunkCount: 0,
+          embeddingModel: null,
+          indexedAt: null,
         },
-      },
+      });
+      if (failed.count) await tx.knowledgeProcessingLog.create({
+        data: { assetId, stage: "failed", level: KnowledgeProcessingLogLevel.ERROR, message },
+      });
     });
   }
   return getKnowledgeAsset(scopedOwnerId, assetId);
@@ -1108,43 +1177,41 @@ export async function archiveKnowledgeAsset(
   }
   const scopedOwnerId = requireOwnerId(ownerId);
   const asset = await requireDatabaseAsset(scopedOwnerId, assetId);
-  await assertKnowledgeIngestionIdle(assetId);
-  const links = await prisma.knowledgeAssetRepresentative.findMany({
-    where: { assetId, enabled: true },
-    include: { representative: { select: { slug: true } } },
-  });
-  if (archived && asset.vectorUri) {
-    await removeKnowledgeTextIndex({
-      ownerId: scopedOwnerId,
-      assetId,
-      representativeSlugs: links.map((link) => link.representative.slug),
-      required: asset.vectorBackend === "openviking" && Boolean(asset.vectorUri),
-    });
-  }
+  if (archived === (asset.status === KnowledgeAssetStatus.ARCHIVED)) return getKnowledgeAsset(scopedOwnerId, assetId);
   const nextStatus = archived ? KnowledgeAssetStatus.ARCHIVED : KnowledgeAssetStatus.FAILED;
-  await prisma.knowledgeAsset.update({
-    where: { id: assetId },
-    data: {
-      status: nextStatus,
-      archivedAt: archived ? new Date() : null,
-      ...(!archived ? { processingError: null } : {}),
-      ...(archived
-        ? {
-            vectorBackend: null,
-            vectorUri: null,
-            vectorChunkCount: 0,
-            embeddingModel: null,
-            indexedAt: null,
-          }
-        : {}),
-      processingLogs: {
-        create: { stage: "archive", message: archived ? "知识资产已归档。" : "知识资产已恢复。" },
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${assetId}))`;
+    await assertKnowledgeIngestionIdle(assetId, tx);
+    await tx.knowledgeAsset.update({
+      where: { id: asset.id, ownerId: scopedOwnerId, processingVersion: asset.processingVersion },
+      data: {
+        status: nextStatus,
+        archivedAt: archived ? new Date() : null,
+        ...(!archived ? { processingError: null } : {}),
+        ...(archived
+          ? {
+              vectorBackend: null,
+              vectorUri: null,
+              vectorChunkCount: 0,
+              embeddingModel: null,
+              indexedAt: null,
+              processingVersion: { increment: 1 },
+            }
+          : {}),
+        processingLogs: {
+          create: { stage: "archive", message: archived ? "知识资产已归档。" : "知识资产已恢复。" },
+        },
       },
-    },
+    });
+    if (archived) {
+      await queueAssetIndexCleanup(tx, scopedOwnerId, assetId);
+      await tx.knowledgeIngestionJob.updateMany({
+        where: { assetId, status: { in: ["running", "pending", "reconciling"] } },
+        data: { status: "cancelled", leaseToken: null, leaseExpiresAt: null },
+      });
+    } else await queueKnowledgeConfigurationRefresh(tx, scopedOwnerId, assetId, false);
   });
-  return archived
-    ? getKnowledgeAsset(scopedOwnerId, assetId)
-    : processKnowledgeAsset(scopedOwnerId, assetId);
+  return getKnowledgeAsset(scopedOwnerId, assetId);
 }
 
 export async function deleteKnowledgeAsset(
@@ -1170,30 +1237,38 @@ export async function deleteKnowledgeAsset(
     return;
   }
   const scopedOwnerId = requireOwnerId(ownerId);
-  const asset = await requireDatabaseAsset(scopedOwnerId, assetId);
-  await assertKnowledgeIngestionIdle(assetId);
-  if (asset.status !== KnowledgeAssetStatus.ARCHIVED) {
-    throw new KnowledgeLibraryError("Archive the knowledge asset before deleting it permanently.", 409);
-  }
-  const links = await prisma.knowledgeAssetRepresentative.findMany({
-    where: { assetId, enabled: true },
-    include: { representative: { select: { slug: true } } },
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${assetId}))`;
+    await lockKnowledgeAssetRows(tx, scopedOwnerId, [assetId]);
+    const asset = await tx.knowledgeAsset.findUnique({ where: { id: assetId, ownerId: scopedOwnerId } });
+    if (!asset) throw new KnowledgeLibraryError("Knowledge asset not found.", 404);
+    await assertKnowledgeIngestionIdle(assetId, tx);
+    if (asset.status !== KnowledgeAssetStatus.ARCHIVED) {
+      throw new KnowledgeLibraryError("Archive the knowledge asset before deleting it permanently.", 409);
+    }
+    await queueAssetIndexCleanup(tx, scopedOwnerId, assetId);
+    await tx.knowledgeIngestionJob.deleteMany({ where: { assetId } });
+    await tx.knowledgeAsset.delete({ where: { id: assetId, status: KnowledgeAssetStatus.ARCHIVED } });
+    if (asset.sourceObjectBucket && asset.sourceObjectKey) {
+      await tx.knowledgeSourceCleanup.createMany({
+        data: [{ ownerId: scopedOwnerId, bucket: asset.sourceObjectBucket, objectKey: asset.sourceObjectKey }],
+        skipDuplicates: true,
+      });
+    }
   });
-  if (asset.vectorUri) {
-    await removeKnowledgeTextIndex({
-      ownerId: scopedOwnerId,
-      assetId,
-      representativeSlugs: links.map((link) => link.representative.slug),
-      required: asset.vectorBackend === "openviking",
-    });
-  }
-  if (asset.sourceObjectBucket && asset.sourceObjectKey) {
-    await deleteKnowledgeSource({ bucket: asset.sourceObjectBucket, objectKey: asset.sourceObjectKey });
-  }
-  await prisma.$transaction([
-    prisma.knowledgeIngestionJob.deleteMany({ where: { assetId } }),
-    prisma.knowledgeAsset.delete({ where: { id: assetId } }),
-  ]);
+}
+
+async function queueAssetIndexCleanup(tx: Prisma.TransactionClient, ownerId: string, assetId: string) {
+  const links = await tx.knowledgeAssetRepresentative.findMany({
+    where: { assetId, enabled: true },
+    select: { representative: { select: { slug: true } } },
+  });
+  await queueKnowledgeIndexCleanup(tx, {
+    ownerId, assetId, legacyUris: [
+      buildWorkspaceKnowledgeUri(ownerId, assetId),
+      ...links.map(({ representative }) => buildRepresentativeKnowledgeUri(representative.slug, assetId)),
+    ],
+  });
 }
 
 export async function extractKnowledgeFile(input: {
@@ -1932,9 +2007,9 @@ function makeSeedAsset(input: {
   };
 }
 
-async function assertKnowledgeIngestionIdle(assetId: string): Promise<void> {
-  const job = await prisma.knowledgeIngestionJob.findUnique({ where: { assetId }, select: { status: true } });
-  if (job && ["pending", "running"].includes(job.status)) {
+async function assertKnowledgeIngestionIdle(assetId: string, tx: Prisma.TransactionClient = prisma): Promise<void> {
+  const job = await tx.knowledgeIngestionJob.findUnique({ where: { assetId }, select: { status: true, attempts: true } });
+  if (job && ["pending", "running"].includes(job.status) && job.attempts < KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS) {
     throw new KnowledgeLibraryError("该文件仍在后台处理中，请处理完成后再修改或归档。", 409);
   }
 }

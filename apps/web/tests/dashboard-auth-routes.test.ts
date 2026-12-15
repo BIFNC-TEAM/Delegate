@@ -53,16 +53,35 @@ const computePolicyMutationRoutes = [
   ),
 ];
 
+const serviceRequestOwnerRoutes = new Map([
+  [fileURLToPath(new URL("../app/api/dashboard/representatives/[slug]/service-requests/route.ts", import.meta.url)),
+    "getServiceRequestOwnerActor(slug, session.ownerId)"],
+  [fileURLToPath(new URL("../app/api/dashboard/representatives/[slug]/request-workflow/route.ts", import.meta.url)),
+    "getServiceRequestOwnerActor(slug, ownerId)"],
+]);
+
 describe("dashboard representative API auth coverage", () => {
-  it("requires owner representative access on every slug-scoped route", () => {
+  it("requires the appropriate owner access contract on every slug-scoped route", () => {
     const routeFiles = collectRouteFiles(fileURLToPath(representativeRoutesRoot));
 
     expect(routeFiles.length).toBeGreaterThan(20);
     for (const routeFile of routeFiles) {
       const source = readFileSync(routeFile, "utf8");
-      expect(source, routeFile).toMatch(
-        /authorizeDashboardRepresentativeAccess|requireDashboardRepresentative(?:Billing)?Access/,
-      );
+      const serviceRequestActorCall = serviceRequestOwnerRoutes.get(routeFile);
+      if (serviceRequestActorCall) {
+        // Service requests retain their original owner even after representative transfer.
+        // Other slug-scoped resources still follow the representative's current owner.
+        expect(source, routeFile).toContain("requireDashboardApiOwnerSession()");
+        expect(source, routeFile).toContain("if (!session?.ownerId)");
+        expect(source, routeFile).toContain(serviceRequestActorCall);
+        if (serviceRequestActorCall.includes("slug, ownerId")) {
+          expect(source, routeFile).toContain("const ownerId = session.ownerId;");
+        }
+      } else {
+        expect(source, routeFile).toMatch(
+          /authorizeDashboardRepresentativeAccess|requireDashboardRepresentative(?:Billing)?Access/,
+        );
+      }
     }
   });
 

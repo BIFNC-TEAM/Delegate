@@ -219,6 +219,7 @@ const appEnv = {
   OPENVIKING_RESOURCE_SYNC_ENABLED: "true",
   OPENVIKING_AUTO_RECALL_DEFAULT: "true",
   OPENVIKING_AUTO_CAPTURE_DEFAULT: "false",
+  OPENVIKING_KNOWLEDGE_MEMORY_DIAGNOSTICS: sourceValue("OPENVIKING_KNOWLEDGE_MEMORY_DIAGNOSTICS", "false"),
   OPENVIKING_PROVIDER: openVikingProvider,
   OPENVIKING_VLM_MODEL: sourceValue("OPENVIKING_VLM_MODEL", "gpt-4o-mini"),
   OPENVIKING_EMBEDDING_MODEL: sourceValue(
@@ -317,6 +318,7 @@ writeEnv(`${values.output}/reps.env`, paymentEnv);
 
 writeEnv(`${values.output}/workflow.env`, {
   ...paymentEnv,
+  ...minerUEnv,
   OWNER_PROFILE_INTERNAL_TOKEN: state.OWNER_PROFILE_INTERNAL_TOKEN,
   WECHAT_PAY_RECONCILIATION_POLL_MS: "5000",
   WECHAT_PAY_RECONCILIATION_BATCH_SIZE: "10",
@@ -406,6 +408,7 @@ const openVikingKeys = [
 writeEnv(`${values.output}/openviking.env`, {
   OPENVIKING_CONFIG_FILE: "/etc/openviking/ov.conf",
   OPENVIKING_ROOT_API_KEY: state.OPENVIKING_ROOT_API_KEY,
+  OPENVIKING_DELEGATE_MEMORY_DEADLINE_SECONDS: sourceValue("OPENVIKING_DELEGATE_MEMORY_DEADLINE_SECONDS", "300"),
   ...sourceSubset(openVikingKeys),
 });
 

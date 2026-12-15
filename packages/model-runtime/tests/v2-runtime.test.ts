@@ -1,6 +1,6 @@
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, Type } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
-import { DelegateAgentV2, V2Error, V2RecoverableToolError, createV2Capabilities, createV2ConversationHistory, V2_SYSTEM_PROMPT, type V2RunInput, type V2Tool } from "../src/v2";
+import { DelegateAgentV2, createServiceRequestTools, V2Error, V2RecoverableToolError, createV2Capabilities, createV2ConversationHistory, V2_SYSTEM_PROMPT, type V2RunInput, type V2Tool } from "../src/v2";
 import { toolExecutionRequestSchema } from "../../compute-protocol/src";
 
 const call = (name: string, args: Record<string, unknown> = {}) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
@@ -25,8 +25,66 @@ const citationAnswer: Responses[number] = context => {
 
 // These are mechanism tests with scripted model decisions, NOT evidence of model autonomy.
 describe("V2 PI native execution mechanisms (scripted model)", () => {
+  it("lets a host correct an unbound generic clarification before it terminates the turn", async () => {
+    const prepare = vi.fn(async () => ({ text: "persisted structured question" }));
+    const result = await new DelegateAgentV2().run(input([
+      call("request_clarification", { question: "商品a还是b？" }),
+      call("prepare", {}), fauxAssistantMessage("请选择面板中的商品。"),
+    ], { userText: "申请八折", tools: [tool("prepare", prepare, "write")], clarificationFeedback: () => "Use prepare to persist the bound question." }));
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(result.status).toBe("completed");
+    expect(result.text).toBe("请选择面板中的商品。");
+  });
+  it.each([
+    { operation: "successor", mode: "answer", text: "10件" },
+    { operation: "successor", mode: "answer", text: "商品a，要10件" },
+    { operation: "successor", mode: "replace", text: "修改商品a申请" },
+    { operation: "resolve", action: "withdraw", text: "撤回商品a申请" },
+  ])("does not dispatch a model-invented existing-request write: %j", async ({ text, ...operation }) => {
+    const query = vi.fn(); const submit = vi.fn();
+    const tools = createServiceRequestTools({ query, submit });
+    const result = await new DelegateAgentV2().run(input([
+      call("change_service_request", { ...operation, id: "a", targetQuote: "10件", reply: { text: "10件" } }),
+      context => {
+        expect(context.messages.some(message => message.role === "toolResult" && message.isError)).toBe(true);
+        return fauxAssistantMessage("当前聊天不能修改已有申请。");
+      },
+    ], { tools, userText: text }));
+    expect(result.text).toBe("当前聊天不能修改已有申请。");
+    expect(query).not.toHaveBeenCalled(); expect(submit).not.toHaveBeenCalled();
+  });
+  it("allows one host receipt correction within the same counters and never repeats a completed write", async () => {
+    const write = vi.fn(async () => ({ text: "saved" }));
+    const feedback = vi.fn((text: string) => text === "unsupported" ? "Read the actual receipt before claiming completion." : undefined);
+    const result = await new DelegateAgentV2().run(input([fauxAssistantMessage("unsupported"), call("save"), fauxAssistantMessage("saved")], {
+      finalFeedback: feedback, tools: [tool("save", write, "write")] }));
+    expect(result.modelCalls).toBe(3); expect(result.toolCalls).toBe(1);
+    expect(write).toHaveBeenCalledOnce(); expect(result.text).toBe("saved");
+    expect(feedback).toHaveBeenCalledTimes(1);
+  });
+  it("does not loop when host correction still yields an unsupported claim", async () => {
+    const feedback = vi.fn(() => "Status unsupported.");
+    const result = await new DelegateAgentV2().run(input([fauxAssistantMessage("unsupported"), fauxAssistantMessage("still unsupported")], { finalFeedback: feedback }));
+    expect(result.modelCalls).toBe(2); expect(feedback).toHaveBeenCalledOnce();
+  });
+  it("does not let the generic clarification tool bypass a host-required structured question", async () => {
+    let prepared = false;
+    const save = vi.fn(async () => { prepared = true; return { text: "Question saved with choices a/b." }; });
+    const result = await new DelegateAgentV2().run(input([
+      call("request_clarification", { question: "Which product?" }),
+      context => {
+        expect(context.messages.some(m => m.role === "toolResult" && m.isError)).toBe(true);
+        return call("prepare_application");
+      },
+      fauxAssistantMessage("Please choose a product in the saved question."),
+    ], { tools: [tool("prepare_application", save, "write")], finalFeedback: () => prepared ? undefined : "Persist the structured clarification through prepare_application." }));
+    expect(save).toHaveBeenCalledOnce(); expect(result.status).toBe("completed");
+    expect(result.text).toBe("Please choose a product in the saved question.");
+    expect(result.session).toBeUndefined();
+  });
   it("executes RAG once, maps real sources and stops without extra search/review", async () => {
-    const rag = vi.fn(async () => ({ text: "12 天", sources: [{ id: "internal-doc", title: "休假制度", channel: "knowledge" as const, version: "2026", dataTime: "2026-01-01" }] }));
+    const rag = vi.fn(async () => ({ text: "12 天", sources: [{ id: "internal-doc", title: "休假制度", channel: "knowledge" as const, version: "2026", dataTime: "2026-01-01" }],
+      sourceContents: [{ sourceId: "internal-doc", text: "12 天" }] }));
     const search = vi.fn(async () => ({ text: "not needed" }));
     const result = await new DelegateAgentV2().run(input([call("retrieve_authorized_knowledge", { query: "年假" }), citationAnswer], {
       tools: [tool("retrieve_authorized_knowledge", rag), tool("search_current_web", search)] }));
@@ -289,12 +347,12 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
   });
   it("enforces permissions before dispatch and stops alternative paths", async () => {
     const execute = vi.fn(async () => ({ text: "secret" }));
-    const result = await new DelegateAgentV2().run(input([call("lookup")], { tools: [tool("lookup", execute)], authorize: async boundary => { if (boundary === "tool") throw new Error("denied secret"); } }));
+    const result = await new DelegateAgentV2().run(input([call("lookup")], { tools: [tool("lookup", execute)], authorize: async boundary => { if (boundary === "tool") throw new V2Error("permission_denied"); } }));
     expect(execute).not.toHaveBeenCalled(); expect(result.status).toBe("failed"); expect(result.error).toBe("permission_denied");
     expect(JSON.stringify(result)).not.toContain("denied secret");
   });
   it("never releases content after authorization revocation", async () => {
-    const result = await new DelegateAgentV2().run(input([fauxAssistantMessage("SECRET")], { authorize: async boundary => { if (boundary === "release") throw new Error("revoked"); } }));
+    const result = await new DelegateAgentV2().run(input([fauxAssistantMessage("SECRET")], { authorize: async boundary => { if (boundary === "release") throw new V2Error("permission_denied"); } }));
     expect(result.text).not.toContain("SECRET"); expect(result.status).toBe("failed");
   });
   it("does not route around a broker policy rejection returned as data", async () => {

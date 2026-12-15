@@ -64,6 +64,34 @@ describe("public request principal revalidation", () => {
     });
   });
 
+  it("keeps identity lookup read-only during authenticated polling and revalidation", async () => {
+    const session = {
+      version: 1, actor: "audience", provider: "logto", issuer: "https://auth.example.com/oidc",
+      subject: "logto-subject", audienceIdentityId: "session-identity", audienceId: "signed-device-audience",
+      issuedAt: 1_700_000_000, expiresAt: 4_102_444_800,
+    };
+    mocks.verifyDelegateAuthSession.mockReturnValue(session);
+    mocks.resolvePublicAudiencePrincipal.mockResolvedValue({
+      mode: "authenticated", audienceId: session.audienceId, audienceIdentityId: session.audienceIdentityId,
+    });
+    const principal = await resolvePublicAudienceRequestPrincipal({
+      representativeSlug: "delegate", authenticatedRead: true, cookieStore: { get: () => undefined },
+    });
+    await principal!.revalidate();
+    expect(mocks.resolvePublicAudiencePrincipal.mock.calls).toEqual([
+      [{ audienceId: session.audienceId, verifiedAuthSession: session, recordActivity: false }],
+      [{ audienceId: session.audienceId, verifiedAuthSession: session, recordActivity: false }],
+    ]);
+  });
+
+  it("returns no authenticated read principal without an auth session or visitor lookup", async () => {
+    mocks.verifyDelegateAuthSession.mockReturnValue(null);
+    expect(await resolvePublicAudienceRequestPrincipal({
+      representativeSlug: "delegate", authenticatedRead: true, cookieStore: { get: () => undefined },
+    })).toBeNull();
+    expect(mocks.resolvePublicAudiencePrincipal).not.toHaveBeenCalled();
+  });
+
   it("reuses the captured verified session to revalidate current canonical identity state", async () => {
     const verifiedSession = {
       version: 1 as const,

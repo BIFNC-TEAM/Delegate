@@ -91,7 +91,8 @@ export function RepresentativeWorkbench({
     `/dashboard?rep=${encodeURIComponent(activeSlug)}&view=${view}&lang=${locale}`;
   const search = useSearchParams();
   const inPublication = workbenchChannels && search.get("repSection") === "setup" && search.get("setupSection") === "publication";
-  const currentItem = inPublication ? "channels" : "representatives";
+  const inbox = search.get("view") === "inbox";
+  const currentItem = inbox ? "inbox" : inPublication ? "channels" : "representatives";
   return (
     <main
       className="representative-workbench"
@@ -123,7 +124,7 @@ export function RepresentativeWorkbench({
                   }
                 >
                   <WorkbenchIcon name={item.id} />
-                  {workbenchChannels && item.id === "channels" && locale === "zh" ? "发布与渠道" : localize(locale, item.label)}
+                  {workbenchChannels && item.id === "inbox" && locale === "zh" ? "会话与待处理" : workbenchChannels && item.id === "channels" && locale === "zh" ? "发布与渠道" : localize(locale, item.label)}
                 </Link>
               ))}
               {index === 0 && <a className="d-side-item" href={representativeBaseUrl+"/plaza"}><Compass size={16} strokeWidth={1.6}/>对外代理广场</a>}
@@ -151,7 +152,7 @@ export function RepresentativeWorkbench({
               {locale === "zh" ? "简体中文" : "English"}
             </span>
           </header>
-          <div className="d-content">{children}</div>
+          <div className={inbox ? "d-content d-inbox-content" : "d-content"}>{children}</div>
         </section>
       </div>
     </main>

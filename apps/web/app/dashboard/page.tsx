@@ -95,6 +95,9 @@ export default async function DashboardPage({
     redirect(`/dashboard?${legacyMemoryParams.toString()}`);
   }
   const settingsSection = parseSettingsSection(params?.settingsSection);
+  if (activeView === "inbox" && !ownerId && process.env.DATABASE_URL?.trim()) {
+    redirect(buildCreatorLoginPathForReturnTo(buildDashboardReturnTo(params)));
+  }
   const settingsTimeZones = listSettingsTimeZones(
     ownerSettings.profile?.timezone ?? "UTC",
   );

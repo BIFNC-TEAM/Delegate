@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { Agent as HttpsAgent } from "node:https";
 
 import {
   DeleteObjectCommand,
@@ -14,6 +15,7 @@ type KnowledgeObjectStoreConfig = {
   bucket: string;
   region: string;
   forcePathStyle: boolean;
+  httpsProxy?: string;
   accessKeyId?: string;
   secretAccessKey?: string;
 };
@@ -43,6 +45,7 @@ export function getKnowledgeObjectStoreConfig(
   const endpoint = normalize(env.KNOWLEDGE_OBJECT_STORE_ENDPOINT)
     ?? normalize(env.ARTIFACT_STORE_ENDPOINT)
     ?? "http://localhost:9000";
+  const httpsProxy = normalize(env.KNOWLEDGE_OBJECT_STORE_HTTPS_PROXY);
   const accessKeyId = normalize(env.KNOWLEDGE_OBJECT_STORE_ACCESS_KEY)
     ?? normalize(env.TENCENTCLOUD_SECRET_ID)
     ?? normalize(env.ARTIFACT_STORE_ACCESS_KEY);
@@ -52,6 +55,7 @@ export function getKnowledgeObjectStoreConfig(
 
   return {
     endpoint,
+    ...(httpsProxy && new URL(endpoint).protocol === "https:" ? { httpsProxy } : {}),
     bucket: normalize(env.KNOWLEDGE_OBJECT_STORE_BUCKET) ?? DEFAULT_KNOWLEDGE_OBJECT_BUCKET,
     region: normalize(env.KNOWLEDGE_OBJECT_STORE_REGION)
       ?? normalize(env.ARTIFACT_STORE_REGION)
@@ -158,6 +162,11 @@ function getClient(config: KnowledgeObjectStoreConfig): S3Client {
   const client = new S3Client({
     region: config.region,
     endpoint: config.endpoint,
+    ...(config.httpsProxy ? {
+      requestHandler: {
+        httpsAgent: new HttpsAgent({ keepAlive: true, proxyEnv: { HTTPS_PROXY: config.httpsProxy } }),
+      },
+    } : {}),
     forcePathStyle: config.forcePathStyle,
     ...(config.accessKeyId && config.secretAccessKey
       ? { credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey } }

@@ -189,7 +189,7 @@ export function InboxThread({
       if (mounted.current) setPaging(false);
     }
   }
-  async function sendDecision(row: Inbox["pending"][number]) {
+  async function sendDecision(row: Inbox["pending"][number], cancel = false) {
     if (!decision || decision.task !== row.id || lock.current) return;
     if (!row.serviceRequest) {
       const result = await inboxAction({ action: "decide", taskId: row.id, outcome: decision.outcome, text: decision.text });
@@ -207,6 +207,11 @@ export function InboxThread({
     setBusy(true);
     setError("");
     try {
+      if (cancel && decision.preview) {
+        await send({ operation: "cancel", id: decision.preview.id, revision: decision.preview.revision });
+        if (mounted.current) setDecision(null);
+        return;
+      }
       if (decision.outcome !== "follow_up") {
         await send({ operation: "select", id: row.serviceRequest.id, selectedOptionId: decision.optionId, text: decision.text });
       } else if (decision.preview) {
@@ -497,10 +502,12 @@ export function InboxThread({
               <div className="d-inbox-request-body">
                 {r.title && r.title !== r.summary && <p>{r.summary}</p>}
                 <dl className="d-inbox-request-grid">
-                  <div>
-                    <dt>触发原因</dt>
-                    <dd>{r.reason}</dd>
-                  </div>
+                  {r.reason !== r.boundary && (
+                    <div>
+                      <dt>触发原因</dt>
+                      <dd>{r.reason}</dd>
+                    </div>
+                  )}
                   <div>
                     <dt>申请时间</dt>
                     <dd>{messageTime(r.createdAt)}</dd>
@@ -525,7 +532,7 @@ export function InboxThread({
                     </div>
                   )}
                 </dl>
-                {r.kind && r.kind !== "handoff" && (
+                {(r.kind === "lead" || r.boundary) && (
                   <div className="d-inbox-boundary">
                     <Shield />
                     {r.kind === "lead"
@@ -556,7 +563,7 @@ export function InboxThread({
                       <div className="d-row">
                         <button
                           className="d-button"
-                          onClick={() => setDecision(null)}
+                          onClick={() => decision.preview ? void sendDecision(r, true) : setDecision(null)}
                           disabled={busy}
                         >
                           返回

@@ -121,7 +121,9 @@ export type PiCapabilityResult = {
   details?: Record<string, unknown>;
   sources?: PiSource[];
   /** Host-authored per-source bodies keep source lists and truncation aligned. */
-  sourceContents?: Array<{ sourceId: string; text: string }>;
+  sourceContents?: Array<{ sourceId: string; text: string; leadingContext?: { start: number; end: number } }>;
+  /** Internal authorization coordinates for discovery. They never become evidence or citation sources. */
+  knowledgeCandidates?: Array<{ candidateId: string; title: string; heading?: string; memoryUseItemId: string }>;
   artifacts?: PiArtifact[];
   resultRef?: string;
   contextSourceRef?: string;
@@ -166,6 +168,11 @@ export type PiKnowledgeAdapter = {
     context: PiToolContext;
     signal: AbortSignal;
   }): Promise<PiKnowledgeResult>;
+};
+
+type PiPublicKnowledgeAdapter = {
+  search: (input: Omit<Parameters<PiKnowledgeAdapter["retrieve"]>[0], "maximumResults">) => Promise<PiCapabilityResult>;
+  read(input: { candidateId: string; query: string; context: PiToolContext; signal: AbortSignal }): Promise<PiKnowledgeResult>;
 };
 
 export type PiWebAdapter = {
@@ -262,6 +269,7 @@ export type PiSandboxAdapter = {
 
 export type PiCapabilityAdapters = {
   knowledge?: PiKnowledgeAdapter;
+  publicKnowledge?: PiPublicKnowledgeAdapter;
   web?: PiWebAdapter;
   mcp?: PiMcpAdapter;
   skills?: PiSkillAdapter;

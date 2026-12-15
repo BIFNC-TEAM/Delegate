@@ -91,6 +91,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}) });
   const adapters = buildAgentCapabilities({ ...input, authority, computeAttachments,
     admitPublicKnowledge: contextAuthorization.admitPublicKnowledge,
+    readPublicKnowledgeCandidate: contextAuthorization.readPublicKnowledgeCandidate,
     registerToolSource: id => contextAuthorization.registerToolResult(id),
     onMemoryUse: (id, items) => { if (id) memoryUseRunId = id; items.forEach(id => memoryItems.add(id)); },
     onPendingApproval: () => { throw new V2Error("unknown_effect"); },
@@ -121,8 +122,10 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     tools = (await createV2Capabilities(adapters, context, catalogAbort.signal)).filter(isToolAvailable);
     if (await contextAuthorization.hasHistoricalPublicKnowledge(item.userText)) {
       const historicalTools = await createV2Capabilities({ knowledge: { retrieve: async ({ query, maximumResults }) => {
-        const entries = await contextAuthorization.readHistoricalPublicKnowledge(maximumResults ?? 4, query, item.userText);
-        if (!entries.length) return { status: "not_found", text: "无法核验所指的旧版公开资料。若继续回答一般问题，请明确实际使用的本轮依据。" };
+        const { matches: entries, authorizedDocumentFound } = await contextAuthorization.readHistoricalPublicKnowledge(maximumResults ?? 4, query, item.userText);
+        if (!entries.length) return { status: "not_found", text: authorizedDocumentFound
+          ? "no_relevant_passage：在获授权的旧版资料中未找到能核实这项问题的段落。"
+          : "无法核验所指的旧版公开资料。若继续回答一般问题，请明确实际使用的本轮依据。" };
         const admitted = await contextAuthorization.admitPublicKnowledge({ hits: entries.map(entry => ({
           sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: entry.projectionId,
         })) }, { historical: true });
@@ -137,12 +140,13 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
           text: matches.length ? matches.map(match => `[S:${match.id}] ${match.title}\n${match.text}`).join("\n\n")
             : "相关历史资料目前无法核验。可依据本轮仍获授权的资料继续。",
           sources: matches.map(match => ({ id: match.id, title: match.title, channel: "knowledge" })),
-          sourceContents: matches.map(match => ({ sourceId: match.id, text: match.text })),
+          sourceContents: matches.map(match => ({ sourceId: match.id, text: match.text,
+            ...(match.leadingContext ? { leadingContext: match.leadingContext } : {}) })),
         };
       } } }, context, catalogAbort.signal);
       const historicalKnowledge = historicalTools.find(tool => tool.name === "retrieve_authorized_knowledge");
       if (historicalKnowledge) tools.push({ ...historicalKnowledge, name: "retrieve_recent_cited_knowledge", label: "曾引用的公开资料",
-        description: "Use when the visitor refers to a source cited earlier in this conversation. For a numbered reference, include the exact displayed number as #N in query even when the answer is missing from the transcript. If the old version cannot be verified, say so and do not reconstruct or substitute its text. If the user also asks a general question, answer it with other currently authorized sources and explicitly identify the basis. If multiple sources match an ambiguous reference, ask which one. Read-only." });
+        description: "Read a publication cited earlier in the current conversation phase. Numbers are local to the phase. If the visitor specifies an earlier phase, explain that its original passage cannot be verified here, even if the same number appears in the current phase. For a current-phase reference include its exact displayed number as #N and the precise clause to verify, even when the earlier answer is missing. On no_relevant_passage, try different focused terms once with the same #N if budget permits. If the old version cannot be verified, say so and do not substitute another version. An independent general question may use other currently authorized sources with the actual basis identified. If multiple sources match an ambiguous reference, ask which one. Read-only." });
     }
   }
   finally { clearTimeout(catalogTimer); }

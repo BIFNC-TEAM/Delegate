@@ -1,5 +1,5 @@
 import { localTraceEvent } from "@delegate/runtime/local-trace";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import {
   type PiCapabilityAdapters,
@@ -24,7 +24,10 @@ import {
   loadGenerationInputAttachments,
   projectMcpModelInputSchema,
   recallRepresentativeContext,
-  resolveServerOwnedMcpCapabilityPolicy
+  resolveServerOwnedMcpCapabilityPolicy,
+  type PublicKnowledgeCandidate,
+  type PublishedKnowledgePassage,
+  type RepresentativeRecallContext,
 } from "@delegate/web-data";
 
 import { AgentContextAuthorizationError, AgentContextTemporaryError, AgentContextUnavailableError } from "@delegate/runtime";
@@ -54,6 +57,7 @@ export function buildAgentCapabilities(input: {
   onMemoryUse(runId: string | undefined, itemIds: string[]): void;
   registerKnowledgeSources?(runId: string, itemIds: string[]): Promise<void>;
   admitPublicKnowledge?: Parameters<typeof recallRepresentativeContext>[0]["admitPublicKnowledge"];
+  readPublicKnowledgeCandidate?(candidate: PublicKnowledgeCandidate, query: string): Promise<Pick<PublishedKnowledgePassage, "title" | "text" | "leadingContext"> | undefined>;
   registerToolSource?(executionId: string): Promise<string | undefined>;
   onPendingApproval(approvalId: string): void;
 }): PiCapabilityAdapters {
@@ -530,59 +534,98 @@ export function buildAgentCapabilities(input: {
     };
   };
 
-  return {
-    ...(isKnowledgeRetrievalServiceConfigured() ? {
-      knowledge: {
-        retrieve: async ({ query }: { query: string }) => {
-          const retrievalQuery = query;
-          localTraceEvent("knowledge.recall_started", { query: retrievalQuery });
-          const recalled = await recallRepresentativeContext({
-            representativeSlug: input.item.representativeSlug,
-            conversationId: input.item.conversationId,
-            contactId: input.item.contactId,
-            sourceChannel: input.item.channel,
-            generationRunId: input.item.runId,
-            queryText: retrievalQuery,
-            allowedSourceKinds: ["PUBLIC_KNOWLEDGE"],
-            ...(input.admitPublicKnowledge ? { admitPublicKnowledge: input.admitPublicKnowledge } : {}),
-          }).catch(error => {
-            localTraceEvent("knowledge.recall_failed", { error });
-            if (error instanceof AgentContextTemporaryError || error instanceof AgentContextAuthorizationError
-              || error instanceof AgentContextUnavailableError) throw error;
-            return { items: [], citations: [], memoryUseRunId: undefined, searchIncomplete: true };
-          });
-          localTraceEvent("knowledge.recall_result", recalled);
-          if (recalled.items.length && (!recalled.memoryUseRunId || !(input.admitPublicKnowledge || input.registerKnowledgeSources))) throw new AgentContextAuthorizationError();
-          if (!input.admitPublicKnowledge && recalled.memoryUseRunId && input.registerKnowledgeSources) {
-            await input.registerKnowledgeSources(recalled.memoryUseRunId, recalled.items.map(item => item.memoryUseItemId));
-          }
-          input.onMemoryUse(
-            recalled.memoryUseRunId,
-            recalled.memoryUseRunId && !input.admitPublicKnowledge ? recalled.items.map((entry) => entry.memoryUseItemId) : [],
-          );
-          const matches = recalled.items.map((entry, index) => ({
-            source: {
-              id: entry.memoryUseItemId,
-              title: entry.internalSource.publicTitle
-                ?? recalled.citations[index]?.title
-                ?? `知识资料 ${index + 1}`,
-              channel: "knowledge" as const,
-            },
-            text: entry.content || entry.abstract,
-          }));
-          // Only live authorized ledger entries may supply evidence.
-          return {
-            status: recalled.items.length ? "found" : recalled.searchIncomplete || !recalled.memoryUseRunId ? "unavailable" : "not_found",
-            text: recalled.items.length
-              ? `${recalled.searchIncomplete ? "部分知识搜索失败，以下结果可能不完整。\n\n" : ""}${matches.map(({ source, text }) => `[S:${source.id}] ${source.title}\n${text}`).join("\n\n")}`
-              : recalled.searchIncomplete || !recalled.memoryUseRunId ? "授权知识检索当前不可用。" : "授权知识库没有找到支持该问题的资料。",
-            details: { allowedCitationTitles: matches.map(({ source }) => source.title), ...(recalled.searchIncomplete ? { searchIncomplete: true } : {}) },
-            sourceContents: matches.map(({ source, text }) => ({ sourceId: source.id, text })),
-            sources: matches.map(({ source }) => source),
-          };
-        },
+  const recall = async (query: string, discoverPublicKnowledge = false): Promise<RepresentativeRecallContext> => {
+    localTraceEvent("knowledge.recall_started", { query });
+    const recalled = await recallRepresentativeContext({
+      representativeSlug: input.item.representativeSlug,
+      conversationId: input.item.conversationId,
+      contactId: input.item.contactId,
+      sourceChannel: input.item.channel,
+      generationRunId: input.item.runId,
+      queryText: query,
+      allowedSourceKinds: ["PUBLIC_KNOWLEDGE"],
+      ...(discoverPublicKnowledge ? { discoverPublicKnowledge } : {}),
+      ...(input.admitPublicKnowledge ? { admitPublicKnowledge: input.admitPublicKnowledge } : {}),
+    }).catch(error => {
+      localTraceEvent("knowledge.recall_failed", { error });
+      if (error instanceof AgentContextTemporaryError || error instanceof AgentContextAuthorizationError
+        || error instanceof AgentContextUnavailableError) throw error;
+      return { items: [], citations: [], searchIncomplete: true };
+    });
+    localTraceEvent("knowledge.recall_result", recalled);
+    return recalled;
+  };
+
+  const candidates = new Map<string, PublicKnowledgeCandidate>();
+  const candidateIdsByEvidence = new Map<string, string>();
+  const publicKnowledge: NonNullable<PiCapabilityAdapters["publicKnowledge"]> = {
+    search: async ({ query }) => {
+      const recalled = await recall(query, true);
+      input.onMemoryUse(recalled.memoryUseRunId, []);
+      const searchIncomplete = recalled.searchIncomplete === true;
+      const offered = (recalled.publicKnowledgeCandidates ?? []).map(candidate => {
+        const evidenceKey = `${candidate.memoryUseItemId}:${candidate.contentHash}`;
+        const candidateId = candidateIdsByEvidence.get(evidenceKey) ?? randomUUID();
+        candidateIdsByEvidence.set(evidenceKey, candidateId);
+        candidates.set(candidateId, candidate);
+        return { candidateId, title: candidate.title, memoryUseItemId: candidate.memoryUseItemId,
+          ...(candidate.heading ? { heading: candidate.heading } : {}) };
+      });
+      if (!offered.length) return searchIncomplete || !recalled.memoryUseRunId
+        ? { status: "unavailable", text: "授权知识检索当前不可用。" }
+        : { status: "not_found", text: "授权知识库没有找到相关候选资料。" };
+      return { status: "completed", text: "授权资料候选待复核。", knowledgeCandidates: offered, details: { searchIncomplete } };
+    },
+    read: async ({ candidateId, query }) => {
+      const candidate = candidates.get(candidateId);
+      const passage = candidate && await input.readPublicKnowledgeCandidate?.(candidate, query);
+      if (!candidate || !passage) return { status: "not_found", text: "candidate_unavailable：该候选当前不可读取。" };
+      if (!passage.text) return { status: "not_found", text: "no_relevant_passage：在该资料中未找到能核实这项问题的段落。" };
+      const id = candidate.memoryUseItemId;
+      return {
+        status: "found", text: `[S:${id}] ${passage.title}\n${passage.text}`,
+        sources: [{ id, title: passage.title, channel: "knowledge" }],
+        sourceContents: [{ sourceId: id, text: passage.text, ...(passage.leadingContext ? { leadingContext: passage.leadingContext } : {}) }],
+      };
+    },
+  };
+  const legacyKnowledge: NonNullable<PiCapabilityAdapters["knowledge"]> = {
+    retrieve: async ({ query }: { query: string }) => {
+      const recalled = await recall(query);
+      if (recalled.items.length && (!recalled.memoryUseRunId || !(input.admitPublicKnowledge || input.registerKnowledgeSources))) throw new AgentContextAuthorizationError();
+      if (!input.admitPublicKnowledge && recalled.memoryUseRunId && input.registerKnowledgeSources) {
+        await input.registerKnowledgeSources(recalled.memoryUseRunId, recalled.items.map(item => item.memoryUseItemId));
       }
-    } : {}),
+      input.onMemoryUse(
+        recalled.memoryUseRunId,
+        recalled.memoryUseRunId && !input.admitPublicKnowledge ? recalled.items.map((entry) => entry.memoryUseItemId) : [],
+      );
+      const matches = recalled.items.map((entry, index) => ({
+        source: {
+          id: entry.memoryUseItemId,
+          title: entry.internalSource.publicTitle
+            ?? recalled.citations[index]?.title
+            ?? `知识资料 ${index + 1}`,
+          channel: "knowledge" as const,
+        },
+        text: entry.content || entry.abstract,
+      }));
+      // Only live authorized ledger entries may supply evidence.
+      return {
+        status: recalled.items.length ? "found" : recalled.searchIncomplete || !recalled.memoryUseRunId ? "unavailable" : "not_found",
+        text: recalled.items.length
+          ? `${recalled.searchIncomplete ? "部分知识搜索失败，以下结果可能不完整。\n\n" : ""}${matches.map(({ source, text }) => `[S:${source.id}] ${source.title}\n${text}`).join("\n\n")}`
+          : recalled.searchIncomplete || !recalled.memoryUseRunId ? "授权知识检索当前不可用。" : "授权知识库没有找到支持该问题的资料。",
+        details: { allowedCitationTitles: matches.map(({ source }) => source.title), ...(recalled.searchIncomplete ? { searchIncomplete: true } : {}) },
+        sourceContents: matches.map(({ source, text }) => ({ sourceId: source.id, text })),
+        sources: matches.map(({ source }) => source),
+      };
+    },
+  };
+  const knowledge = input.admitPublicKnowledge && input.readPublicKnowledgeCandidate ? { publicKnowledge } : { knowledge: legacyKnowledge };
+
+  return {
+    ...(isKnowledgeRetrievalServiceConfigured() ? knowledge : {}),
     ...(input.authority?.mcpBindings.length
       ? {
         mcp: {

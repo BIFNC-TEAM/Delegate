@@ -186,10 +186,10 @@ describe("V2 worker integration", () => {
     ["web", true], ["telegram", true], ["matrix", true], ["web", false],
   ] as const)("looks up the displayed source number with an empty transcript on %s (verified: %s)", async (channel, verified) => {
     const guard = await mocks.contextAuthorization();
-    const readHistoricalPublicKnowledge = vi.fn(async () => verified ? [
+    const readHistoricalPublicKnowledge = vi.fn(async () => ({ authorizedDocumentFound: verified, matches: verified ? [
       { projectionId: "public-old", title: "仍公开的指南", text: "获准的原文" },
       { projectionId: "withdrawn", title: "已撤回", text: "不可用于回答的原文" },
-    ] : []);
+    ] : [] }));
     const admitPublicKnowledge = vi.fn(async () => ({ run: { id: "memory-run" }, eligibleItems: [
       { sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: "public-old", memoryUseItemId: "current-use" },
     ] }));
@@ -203,7 +203,7 @@ describe("V2 worker integration", () => {
     const runInput: V2RunInput = mocks.run.mock.calls[0]![0];
     expect(runInput.history).toEqual([]);
     const tool = runInput.tools.find(tool => tool.name === "retrieve_recent_cited_knowledge");
-    expect(tool?.description).toContain("do not reconstruct or substitute its text");
+    expect(tool?.description).toContain("do not substitute another version");
     const result = await tool!.execute("read-1", { query: "#4" }, new AbortController().signal, runInput.context);
     expect(readHistoricalPublicKnowledge).toHaveBeenCalledExactlyOnceWith(4, "#4", host.item.userText);
     if (!verified) {

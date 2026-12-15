@@ -112,13 +112,13 @@ function generationItem(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
-async function capabilitiesFixture() {
+async function capabilitiesFixture(overrides: Partial<Parameters<typeof buildAgentCapabilities>[0]> = {}) {
   return buildAgentCapabilities({ config, item: generationItem({ audienceIdentityId: "audience-pi" }) as any,
     setup: await mocks.getSetup(), authority: await mocks.getAuthority(),
     leaseGuard: { assertOwned() {}, confirmOwned: async () => undefined } as any,
     workLease: { outboxId: "outbox-pi", leaseAttempt: 1 }, computeAttachments: [],
     onMemoryUse() {}, registerKnowledgeSources: mocks.registerKnowledge, registerToolSource: mocks.registerToolResult,
-    onPendingApproval() {},
+    onPendingApproval() {}, ...overrides,
   });
 }
 
@@ -168,6 +168,20 @@ describe("governed V2 host capabilities", () => {
     mocks.getArtifactDetail.mockResolvedValue({
       contentText: "# 欢迎使用示例服务\n示例服务帮助访客整理公开资料。",
     });
+  });
+
+  it("keeps candidate handles stable for the same evidence within a turn", async () => {
+    mocks.recallContext.mockResolvedValue({ items: [], citations: [], memoryUseRunId: "use-run",
+      publicKnowledgeCandidates: [{ projectionId: "published", contentHash: "a".repeat(64), memoryUseItemId: "ledger-entry", title: "Refund policy" }] });
+    const overrides = { admitPublicKnowledge: vi.fn(), readPublicKnowledgeCandidate: vi.fn() };
+    const firstTurn = (await capabilitiesFixture(overrides)).publicKnowledge!;
+    const secondTurn = (await capabilitiesFixture(overrides)).publicKnowledge!;
+    const args = { query: "refunds", context: toolContext, signal: new AbortController().signal };
+    const first = (await firstTurn.search(args)).knowledgeCandidates![0]!;
+    expect((await firstTurn.search(args)).knowledgeCandidates).toEqual([first]);
+    expect((await secondTurn.search(args)).knowledgeCandidates?.[0]?.candidateId).not.toBe(first.candidateId);
+    expect(await secondTurn.read({ ...args, candidateId: first.candidateId })).toMatchObject({ status: "not_found" });
+    expect(overrides.readPublicKnowledgeCandidate).not.toHaveBeenCalled();
   });
 
   it("对照知识检索空结果和异常", async () => {

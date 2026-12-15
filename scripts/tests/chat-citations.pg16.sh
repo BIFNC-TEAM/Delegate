@@ -35,6 +35,7 @@ node "$REPO_ROOT/scripts/tests/postgres-test-gate.mjs" "Chat citations and deliv
   tests/postgres-citation-persistence.integration.test.ts \
   tests/postgres-citation-history.integration.test.ts \
   tests/postgres-citation-identity-merge.integration.test.ts \
+  tests/postgres-knowledge-passages.integration.test.ts \
   tests/postgres-public-citation-sources.integration.test.ts \
   tests/postgres-citation-delivery.integration.test.ts \
   tests/postgres-private-channel-memory-delivery-extraction-ordering.integration.test.ts \

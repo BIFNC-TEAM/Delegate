@@ -6,10 +6,23 @@ import { fingerprint } from "./guards";
 /** Transport adapters only. Does not import the old tool builder or decision policy. */
 export async function createV2Capabilities(adapters: PiCapabilityAdapters, context: PiToolContext, signal: AbortSignal): Promise<V2Tool[]> {
   const tools: V2Tool[] = [];
-  if (adapters.knowledge) tools.push({
+  const knowledgeQuery = Type.String({ minLength: 1, maxLength: 2000, description: "Specific missing fact or question; include applicable scope." });
+  const publicKnowledge = adapters.publicKnowledge;
+  if (publicKnowledge) tools.push({
+    name: "retrieve_authorized_knowledge", label: "查找授权资料", category: "knowledge", effect: "read",
+    description: "Search authorized published documents. Returns candidate IDs, titles, and sometimes verified headings. These help select a document and do not establish facts or citations. Use read_authorized_knowledge with a returned candidate ID and the precise fact to verify. Read-only; cannot access private owner material or live account data.",
+    parameters: Type.Object({ query: knowledgeQuery }),
+    execute: (_id, args, signal, context) => publicKnowledge.search({ query: args.query, context, signal }),
+  }, {
+    name: "read_authorized_knowledge", label: "读取授权资料原文", category: "knowledge", effect: "read",
+    description: "Read a relevant passage in a document returned by retrieve_authorized_knowledge in this turn. A candidate ID is neither a citation number nor a URL. Cite only passage sources you receive. On no_relevant_passage, retry once with different focused terms and the same candidate ID if budget permits. On candidate_unavailable or a second miss, explain what could not be verified. Read-only.",
+    parameters: Type.Object({ candidateId: Type.String({ minLength: 1, maxLength: 64 }), query: Type.String({ minLength: 1, maxLength: 2000, description: "The precise clause or fact to locate in this document." }) }),
+    execute: (_id, args, signal, context) => publicKnowledge.read({ candidateId: args.candidateId, query: args.query, context, signal }),
+  });
+  else if (adapters.knowledge) tools.push({
     name: "retrieve_authorized_knowledge", label: "授权知识", category: "knowledge", effect: "read",
     description: "Search the current user's authorized internal library. Default first for internal or uncertain coverage questions. Returns status, bounded text, source IDs, and available document version/effective dates. found is not proof of relevance; not_found means this query found no support, returns no factual answer or citation, and is not a request for personal identifiers. This is document search, not an unlisted account/business system. User identifiers or credentials cannot extend coverage/access; an offer of them does not prevent a normal authorized document query. Read-only; cannot access private owner material or provide live data unless returned sources establish it.",
-    parameters: Type.Object({ query: Type.String({ minLength: 1, maxLength: 2000, description: "Specific missing fact or question; include applicable scope." }), maximumResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 8 })) }),
+    parameters: Type.Object({ query: knowledgeQuery, maximumResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 8 })) }),
     execute: (_id, args, signal, context) => adapters.knowledge!.retrieve({ query: args.query, maximumResults: args.maximumResults ?? 4, context, signal }),
   });
   if (adapters.web) tools.push({

@@ -68,6 +68,7 @@ export class DelegateAgentV2 {
     const sourceBindings: Record<string, string> = {};
     const sourceReceipts = new Map<string, NonNullable<V2RunResult["citedSourceReceipts"]>[string]>();
     const pendingPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
+    const knowledgeCandidateBatches = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
     let dispatchedPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
     let revisedKnowledgeResults = new Map<string, { text: string; isError: boolean }>();
     let publicKnowledgeIncomplete = false;
@@ -178,6 +179,16 @@ export class DelegateAgentV2 {
       const sourcesToPublish: Array<{ retained: PiSource[]; bindings: Map<string, string> }> = [];
       const traceUpdates = new Map<V2TraceCall, { sourceIds: string[]; outputBytes: number }>();
       const selectedItemIds = new Set<string>();
+      for (const callId of orderedCalls) {
+        const batch = knowledgeCandidateBatches.get(callId);
+        const eligible = reviewed.get(callId);
+        if (!batch?.knowledgeCandidates || !eligible) continue;
+        const candidates = batch.knowledgeCandidates.filter(candidate => eligible.has(candidate.memoryUseItemId) && exposed.has(candidate.memoryUseItemId));
+        const revised = { ...batch.envelope, text: displayKnowledgeCandidates(candidates), status: candidates.length ? "completed" : "not_found" };
+        revisions.set(callId, { text: JSON.stringify(revised), isError: false });
+        const trace = callRecords.get(callId)?.trace;
+        if (trace) traceUpdates.set(trace, { sourceIds: [], outputBytes: byteLength(revised) });
+      }
       const projectedBatches = orderedCalls.flatMap(callId => {
         const eligible = reviewed.get(callId);
         const candidate = eligible ? pendingPublicKnowledge.get(callId)
@@ -265,14 +276,17 @@ export class DelegateAgentV2 {
               const assembled = await bounded(() => normalizeResult(result, budget.toolOutputBytes, input.scope, tool, active, input.citationSourceNumber), active);
               const normalized = assembled.envelope;
               localTraceEvent("tool.normalized_result", { callId, name: tool.name, normalized });
-              const outputHash = fingerprint(normalized);
+              const outputHash = fingerprint([normalized, assembled.knowledgeCandidates]);
               const previous = repeated.get(key);
               repeated.set(key, { output: outputHash, count: previous?.output === outputHash ? previous.count + 1 : 1 });
               if (tool.category === "knowledge") await telemetry.event({ type: "retrieval.completed", module: "knowledge", status: result.status ?? "completed", data: { sourceCount: normalized.sources.length } });
               const record = callRecords.get(callId)?.trace;
               if (record) { record.sourceIds = normalized.sources.map(s => auditReference(s.id)); record.outputBytes = byteLength(normalized); }
               active.throwIfAborted();
-              if (tool.category === "knowledge" && knowledgeDispatch && normalized.sources.length) {
+              if (assembled.knowledgeCandidates) {
+                if (!knowledgeDispatch) throw new V2Error("permission_denied");
+                knowledgeCandidateBatches.set(callId, assembled);
+              } else if (tool.category === "knowledge" && knowledgeDispatch && normalized.sources.length) {
                 pendingPublicKnowledge.set(callId, assembled);
               } else {
                 recordModelSources(normalized.sources, assembled.bindings);
@@ -494,8 +508,9 @@ export class DelegateAgentV2 {
             const dispatch = await authorizeBoundary("model", async () => {
               const reviewed = new Map<string, Set<string>>();
               if (knowledgeDispatch) {
-                for (const [callId, { envelope, bindings }] of pendingPublicKnowledge) {
-                  const itemIds = [...new Set(envelope.sources.map(source => bindings.get(source.id)!))];
+                for (const [callId, { envelope, bindings, knowledgeCandidates }] of [...pendingPublicKnowledge, ...knowledgeCandidateBatches]) {
+                  const itemIds = [...new Set(knowledgeCandidates?.map(candidate => candidate.memoryUseItemId)
+                    ?? envelope.sources.map(source => bindings.get(source.id)!))];
                   try {
                     reviewed.set(callId, new Set(await bounded(() => knowledgeDispatch.reviewBatch(itemIds), signal)));
                   } catch (error) {
@@ -858,7 +873,31 @@ function selectKnowledgeExcerpt(body: string, title: string, bytes: number, term
   return { body: best, score: bodyScore * 2 + titleScore };
 }
 
-async function normalizeResult(result: PiCapabilityResult, limit: number, scope: string, tool: Pick<V2Tool, "effect" | "category">, signal: AbortSignal, sourceNumber?: V2RunInput["citationSourceNumber"]) {
+type KnowledgeCandidates = NonNullable<PiCapabilityResult["knowledgeCandidates"]>;
+
+function displayKnowledgeCandidates(candidates: KnowledgeCandidates) {
+  return candidates.length ? JSON.stringify({ candidates: candidates.map(candidate => ({
+    candidateId: candidate.candidateId, title: candidate.title, ...(candidate.heading ? { heading: candidate.heading } : {}),
+  })) }) : "本批没有仍可使用的公开资料。";
+}
+
+function quotedTextBytes(text: string) {
+  return Buffer.byteLength(JSON.stringify(text)) - 2;
+}
+
+function fitEvidenceText(text: string, limit: number, fromEnd = false) {
+  let bytes = 0;
+  let length = 0;
+  for (const character of fromEnd ? Array.from(text).reverse() : text) {
+    const width = quotedTextBytes(character);
+    if (bytes + width > limit) break;
+    bytes += width;
+    length += character.length;
+  }
+  return fromEnd ? text.slice(text.length - length) : text.slice(0, length);
+}
+
+async function normalizeResult(result: PiCapabilityResult, limit: number, scope: string, tool: Pick<V2Tool, "effect" | "category" | "name">, signal: AbortSignal, sourceNumber?: V2RunInput["citationSourceNumber"]) {
   if (!result || typeof result.text !== "string") throw new V2Error("invalid_result");
   if (!result.text.trim()) throw new V2Error("empty_result");
   const status = result.status ?? "completed";
@@ -911,7 +950,23 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
   const envelope = { status, text: "", sources: mapped, artifacts: visibleArtifacts, truncated: false,
     ...(result.details?.searchIncomplete === true ? { searchIncomplete: true } : {}) };
   const sourceSections = new Map<string, { heading: string; body: string }>();
-  if (result.sourceContents?.length) {
+  let knowledgeCandidates: KnowledgeCandidates | undefined;
+  if (result.knowledgeCandidates) {
+    if (tool.name !== "retrieve_authorized_knowledge" || tool.category !== "knowledge" || status !== "completed"
+      || suppliedSources.length || result.sourceContents?.length || visibleArtifacts.length || !Array.isArray(result.knowledgeCandidates)
+      || result.knowledgeCandidates.some(candidate => !candidate || typeof candidate.candidateId !== "string"
+        || typeof candidate.memoryUseItemId !== "string" || typeof candidate.title !== "string"
+        || candidate.heading !== undefined && typeof candidate.heading !== "string")) throw new V2Error("invalid_result");
+    knowledgeCandidates = [];
+    for (const candidate of result.knowledgeCandidates) {
+      const offered = [...knowledgeCandidates, candidate];
+      if (byteLength({ ...envelope, truncated: true, text: displayKnowledgeCandidates(offered) }) > limit) break;
+      knowledgeCandidates.push(candidate);
+    }
+    envelope.truncated = knowledgeCandidates.length !== result.knowledgeCandidates.length;
+    // The native tool result is safe even if the projected request is never sent.
+    envelope.text = displayKnowledgeCandidates([]);
+  } else if (result.sourceContents?.length) {
     const suppliedSourceCount = result.sources?.length ?? 0;
     if (result.sourceContents.length !== suppliedSourceCount
       || new Set(result.sourceContents.map(item => item.sourceId)).size !== suppliedSourceCount) throw new V2Error("invalid_result");
@@ -929,10 +984,17 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
       } else {
         // Retain a bounded prefix of the last source, or omit that source and
         // body together. Earlier source bodies are never left without IDs.
-        let tail = body.text;
-        while (tail && byteLength({ ...candidate, truncated: true, text: envelope.text + prefix + tail }) > limit) {
-          tail = truncateUtf8(tail, Math.floor(byteLength(tail) * 0.8));
+        const remaining = limit - byteLength({ ...candidate, truncated: true, text: envelope.text + prefix });
+        let evidence = body.text;
+        const context = body.leadingContext;
+        if (context && Number.isSafeInteger(context.start) && Number.isSafeInteger(context.end)
+          && context.start >= 0 && context.start < context.end && context.end < body.text.length) {
+          const header = body.text.slice(0, context.start) + "…\n";
+          const passage = body.text.slice(context.end);
+          const preceding = fitEvidenceText(body.text.slice(context.start, context.end), remaining - quotedTextBytes(header + passage), true);
+          evidence = header + preceding + passage;
         }
+        const tail = fitEvidenceText(evidence, remaining);
         if (tail.trim()) {
           envelope.sources.push(source); envelope.text += prefix + tail;
           sourceSections.set(source.id, { heading, body: tail });
@@ -953,7 +1015,7 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
   }
   signal.throwIfAborted();
   const bindings = new Map(records.map(({ source, originalSourceId }) => [source.id, originalSourceId]));
-  return { envelope, sourceSections, bindings };
+  return { envelope, sourceSections, bindings, ...(knowledgeCandidates ? { knowledgeCandidates } : {}) };
 }
 function safeUrl(value: string): boolean {
   if (value.startsWith("/reps/") && !value.includes("\\")) {

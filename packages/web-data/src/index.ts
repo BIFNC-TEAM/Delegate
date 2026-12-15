@@ -157,6 +157,7 @@ export * from "./knowledge-web-capture";
 export * from "./agent-context-authorization";
 
 export * from "./public-agent-presentation";
+export { performInboxAction, inboxActionSchema, InboxActionError, recordWorkbenchApproval } from "./workbench-inbox-actions";
 
 export { enqueueKnowledgeIngestion, runKnowledgeIngestionTick, getKnowledgeIngestionProgress } from "./knowledge-ingestion";
 

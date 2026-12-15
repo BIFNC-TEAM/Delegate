@@ -2925,6 +2925,7 @@ model Contact {
 }
 
 model Conversation {
+  inboxTasks InboxTask[]
   id                            String                            @id @default(cuid())
   representativeId              String
   contactId                     String
@@ -3095,6 +3096,10 @@ model ConversationChannelBinding {
 }
 
 model Message {
+  inboxFeedback InboxFeedback[] @relation("feedbackTarget")
+  feedbackNotice InboxFeedback? @relation("feedbackNotice")
+  identifiedLead Lead? @relation("leadEvidence")
+  inboxTasks InboxTask[]
   id                                 String                              @id @default(cuid())
   conversationId                     String
   episodeId                          String?
@@ -3767,6 +3772,9 @@ model HandoffRequest {
   recommendedPriority         Int                                 @default(0)
   recommendedOwnerAction      String
   status                      HandoffStatus                       @default(OPEN)
+  /// Creator workflow is independent of the handoff service/entitlement lifecycle.
+  inboxCompleted              Boolean?
+  inboxCompletedAt            DateTime?
   entitlementReservationState HandoffEntitlementReservationState?
   serviceLevelSnapshot        BillingHandoffServiceLevel?
   entitlementReservedAt       DateTime?
@@ -3792,6 +3800,10 @@ model HandoffRequest {
 }
 
 model Lead {
+  evidenceMessageId String? @unique
+  evidenceMessage Message? @relation("leadEvidence", fields: [evidenceMessageId], references: [id], onDelete: SetNull)
+  ignoredAt DateTime?
+  inboxTask InboxTask?
   id                   String               @id @default(cuid())
   representativeId     String
   contactId            String
@@ -3826,6 +3838,46 @@ model Lead {
   @@index([contactId, status, updatedAt])
   @@index([conversationId, status, updatedAt])
   @@index([assignedOperatorId, status, nextFollowUpAt])
+}
+
+model InboxTask {
+  id String @id @default(cuid())
+  conversationId String
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  kind String
+  sourceKey String
+  messageId String?
+  message Message? @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  leadId String? @unique
+  lead Lead? @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  title String
+  summary String
+  boundary String?
+  versionId String?
+  outcome String?
+  reply String?
+  decidedBy String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([conversationId, sourceKey])
+}
+
+model InboxFeedback {
+  id String @id @default(cuid())
+  messageId String
+  message Message @relation("feedbackTarget", fields: [messageId], references: [id], onDelete: Cascade)
+  noticeId String? @unique
+  notice Message? @relation("feedbackNotice", fields: [noticeId], references: [id], onDelete: SetNull)
+  kind String
+  sequence Int
+  requestKey String
+  before String
+  after String
+  note String
+  author String
+  createdAt DateTime @default(now())
+  @@unique([messageId, kind, sequence])
+  @@unique([messageId, requestKey])
 }
 
 model Invoice {

@@ -37,6 +37,8 @@ import {
 type Citation = PublicSourceCitation & { uri?: string };
 type ChatAttachment = { id: string; fileName: string; mimeType?: string; sizeBytes?: number; url?: string };
 type ChatMessage = {
+  corrected?: boolean;
+  correctionNotice?: {sequence:number;before:string;after:string;note:string};
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -329,6 +331,8 @@ export function RepresentativeChatPanel(props: {
           setMessages(payload.messages.map((message) => ({
             id: message.id,
             role: message.role,
+            ...(message.corrected ? {corrected:true} : {}),
+            ...(message.correctionNotice ? {correctionNotice:message.correctionNotice} : {}),
             text: message.text,
             createdAt: message.createdAt,
             senderType: message.senderType,
@@ -386,6 +390,8 @@ export function RepresentativeChatPanel(props: {
           setMessages(payload.messages.map((message) => ({
             id: message.id,
             role: message.role,
+            ...(message.corrected ? {corrected:true} : {}),
+            ...(message.correctionNotice ? {correctionNotice:message.correctionNotice} : {}),
             text: message.text,
             createdAt: message.createdAt,
             senderType: message.senderType,
@@ -1178,6 +1184,7 @@ export function RepresentativeChatPanel(props: {
                       <time dateTime={message.createdAt} title={displayDateTime}>{displayTime}</time>
                     </header>
                     <p>{displayText}</p>
+                    {message.correctionNotice && <details><summary>{props.locale==="zh"?"查看修正详情":"View correction"}</summary><p>{props.locale==="zh"?"修正前":"Before"} · {message.correctionNotice.before}</p><p>{props.locale==="zh"?"修正后":"After"} · {message.correctionNotice.after}</p>{message.correctionNotice.note && <p>{message.correctionNotice.note}</p>}</details>}
                     {message.attachments?.length ? (
                       <div className="representative-chat-artifacts">
                         <strong>{t.artifactsLabel}</strong>
@@ -1213,6 +1220,7 @@ export function RepresentativeChatPanel(props: {
                   </div>
                   <div className="representative-message-content">
                     <div className="representative-message-bubble">
+                      {message.corrected && <small>{props.locale==="zh"?"委托人已纠正":"Corrected by owner"}</small>}
                       <PublicChatText text={message.text} ranges={message.citationRanges} messageId={message.id} representativeSlug={props.representativeSlug} locale={props.locale} />
                   {message.role === "assistant" && !isOperator ? <>{message.citationRanges === undefined ? <PublicAnswerSources sources={message.sources} citations={message.citations} locale={props.locale} /> : null}<PublicExecution calls={message.execution} locale={props.locale} /></> : null}
                   {message.role === "assistant"

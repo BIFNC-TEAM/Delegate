@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 const panelSource = readFileSync(
   resolve(__dirname, "../app/reps/[slug]/representative-chat-panel.tsx"),
   "utf8",
-);
+).replace(/\r\n/g, "\n");
 
 describe("public chat presentation", () => {
   it("keeps the responder label tied to authoritative conversation state", () => {

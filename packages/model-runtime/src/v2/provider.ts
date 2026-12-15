@@ -10,7 +10,11 @@ export function createV2ModelBindingFromEnv(env: NodeJS.ProcessEnv = process.env
   // Explicit deployment capability, never inferred from a question or model name.
   const profile = z.enum(["auto", "qwen-chat-template"]).parse(env.DELEGATE_V2_REASONING_PROFILE ?? "auto");
   const modelEnv = resolveV2ModelEnv(env);
-  const created = createPiModelBindingFromEnv({ ...modelEnv, DELEGATE_PI_MODEL_MAX_RETRIES: "0", DELEGATE_PI_MAX_OUTPUT_TOKENS: String(budget.outputTokens) });
+  const configuredContextWindow = env.DELEGATE_PI_CONTEXT_WINDOW_TOKENS?.trim();
+  const contextWindow = z.coerce.number().int().positive().parse(configuredContextWindow || 32_768);
+  const created = createPiModelBindingFromEnv({
+    ...modelEnv, DELEGATE_PI_MODEL_MAX_RETRIES: "0", DELEGATE_PI_MAX_OUTPUT_TOKENS: String(budget.outputTokens),
+  }, undefined, contextWindow);
   if (!created.ok) return created;
   const result = { ...created, binding: withV2TransportCompatibility(created.binding) };
   const model = result.binding.model;

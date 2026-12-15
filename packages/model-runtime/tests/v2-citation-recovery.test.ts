@@ -15,7 +15,7 @@ const prepareExposure = (findEligible = retainKnowledgeIds, commit?: (eligibleId
   async ({ itemIds, prepare }) => {
     const eligible = await findEligible(itemIds);
     const decision = prepare(eligible);
-    if (decision.accepted) commit?.(eligible);
+    if (decision.accepted) commit?.(decision.selectedItemIds ?? eligible);
     return decision;
   };
 
@@ -31,6 +31,38 @@ const answer = '<reference source="1">**结论😀**</reference>';
 
 // Scripted provider decisions: mechanism evidence, not real-model/HTTP tests.
 describe("reference recovery within the native PI loop", () => {
+  it.each(["web", "private"])("checks citation presence on the only short response for %s", async channel => {
+    const referenceProtocol = channel === "web";
+    const citedText = referenceProtocol ? '<reference source="1">Cited statement</reference>' : "Cited statement [S:SOURCE_ID]";
+    for (const withCitation of [false, true]) {
+      let sourceId = "";
+      const request = input([call(), context => {
+        const result = context.messages.find(message => message.role === "toolResult");
+        if (result?.content[0]?.type !== "text") throw new Error("Expected the first lookup result");
+        sourceId = JSON.parse(result.content[0].text).sources[0].id;
+        return fauxAssistantMessage(withCitation ? citedText.replace("SOURCE_ID", sourceId) : "Unsupported statement");
+      }]);
+      if (!referenceProtocol) delete request.citationSourceNumber;
+      const stream = vi.fn(request.model.streamFn);
+      request.model.streamFn = (model, context, options) => {
+        // Only the final response is constrained to the short-answer range.
+        request.model.model.maxTokens = 180;
+        return stream(model, context, options);
+      };
+      const result = await new DelegateAgentV2().run(request);
+      expect(stream).toHaveBeenCalledTimes(2);
+      expect(stream.mock.calls[1]?.[1].tools).toEqual([]);
+      expect(stream.mock.calls[1]?.[2]?.maxTokens).toBe(180);
+      if (withCitation) {
+        expect(result.text).toContain("Cited statement");
+        expect(result.sources.map(source => source.id)).toEqual([sourceId]);
+      } else {
+        expect(result.text).toBe(CITATION_FAILURE_TEXT);
+        expect(result.sources).toEqual([]);
+      }
+    }
+  });
+
   it.each([
     { publicKnowledgeDispatch: { reviewBatch: retainKnowledgeIds } },
     { publicKnowledgeDispatch: { expose: retainKnowledgeIds } },
@@ -207,14 +239,14 @@ describe("reference recovery within the native PI loop", () => {
     ["context_limit", true],
     ["budget_exhausted", false],
     ["budget_exhausted", true],
-  ] as const)("rechecks active evidence at %s without exposing the oversized candidate (withdrawn: %s)", async (limit, withdrawn) => {
+  ] as const)("rechecks active evidence before shrinking an oversized candidate (%s, withdrawn: %s)", async (limit, withdrawn) => {
     let menuRetrieved = false;
     const authorization = vi.fn(async (boundary: string) => {
       if (boundary === "model" && menuRetrieved && withdrawn) throw new AgentContextAuthorizationError();
     });
     const reviewPublicKnowledgeBatch = vi.fn(async (ids: string[]) => ids);
     const exposePublicKnowledge = vi.fn(async (ids: string[]) => ids);
-    const thirdModelTurn = vi.fn(() => fauxAssistantMessage("This request must not reach the model."));
+    const thirdModelTurn = vi.fn(() => fauxAssistantMessage('<reference source="2">Recovered answer</reference>'));
     const result = await new DelegateAgentV2().run(input([
       call(),
       call("menu"),
@@ -231,15 +263,21 @@ describe("reference recovery within the native PI loop", () => {
     }));
     expect(menuRetrieved, `expected lookup before ${result.error}, after ${result.modelCalls} model calls`).toBe(true);
     expect(authorization.mock.calls.filter(([boundary]) => boundary === "model")).toHaveLength(3);
-    expect(reviewPublicKnowledgeBatch).toHaveBeenCalledExactlyOnceWith(["memory-item"]);
-    expect(exposePublicKnowledge).toHaveBeenCalledExactlyOnceWith(["memory-item"]);
-    expect(thirdModelTurn).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ modelCalls: 2, sources: [], citationRanges: [],
-      status: withdrawn ? "failed" : "partial", error: withdrawn ? "permission_denied" : limit });
-    expect(result.sourceBindings).not.toHaveProperty("2");
+    expect(reviewPublicKnowledgeBatch.mock.calls.filter(([ids]) => ids.includes("memory-item"))).toEqual([[["memory-item"]]]);
+    expect(exposePublicKnowledge.mock.calls.filter(([ids]) => ids.includes("memory-item"))).toEqual([[["memory-item"]]]);
+    if (withdrawn) {
+      expect(exposePublicKnowledge).not.toHaveBeenCalledWith(["long-menu"]);
+      expect(thirdModelTurn).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ modelCalls: 2, sources: [], citationRanges: [], status: "failed", error: "permission_denied" });
+      expect(result.sourceBindings).not.toHaveProperty("2");
+    } else {
+      expect(thirdModelTurn).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ modelCalls: 3, status: "completed", text: "Recovered answer" });
+      expect(result.sourceBindings).toHaveProperty("2", "long-menu");
+    }
   });
 
-  it("does not commit reviewed sources if the rewritten request exceeds its context limit", async () => {
+  it("commits only the sources that fit after a wider authorized rewrite", async () => {
     const lookup = (id: string): V2Tool => ({ ...tool, name: id, execute: async () => knowledgeItem(id, "x") });
     async function run(contextBytes: number, failFirstReview: boolean) {
       const committed = vi.fn();
@@ -251,6 +289,7 @@ describe("reference recovery within the native PI loop", () => {
       const request = input([
         fauxAssistantMessage([fauxToolCall("first", {}), fauxToolCall("second", {})], { stopReason: "toolUse" }),
         fauxAssistantMessage('<reference source="2">Result</reference>'),
+        fauxAssistantMessage("No verified source fits this request."),
       ], {
         tools: [lookup("first"), lookup("second")],
         citationSourceNumber: async source => source.id === "first" ? "1" : "2",
@@ -278,14 +317,81 @@ describe("reference recovery within the native PI loop", () => {
     const originalBytes = original.requests[1]!.bytes;
     const revisedBytes = control.requests[1]!.bytes;
     expect(revisedBytes).toBeGreaterThan(originalBytes);
-    const limited = await run(Math.floor((originalBytes + revisedBytes) / 2), true);
+    const limit = Math.floor((originalBytes + revisedBytes) / 2);
+    const limited = await run(limit, true);
     expect(limited.reviewBatch).toHaveBeenCalledTimes(2);
     expect(limited.reviewBatch).toHaveBeenCalledWith(["first"]);
     expect(limited.reviewBatch).toHaveBeenCalledWith(["second"]);
-    expect(limited.requests).toHaveLength(1);
-    expect(limited.result).toMatchObject({ error: "context_limit", modelCalls: 1, publicKnowledgeIncomplete: true, sources: [] });
+    // The second response refers to a dropped source. Permit one citation correction.
+    expect(limited.requests).toHaveLength(3);
+    for (const request of limited.requests.slice(1)) expect(request.bytes).toBeLessThanOrEqual(limit);
+    expect(limited.result).toMatchObject({ status: "completed", modelCalls: 3, toolCalls: 2,
+      text: "No verified source fits this request.", publicKnowledgeIncomplete: true, sources: [],
+      citationDiagnostics: { recoveryCount: 1 },
+    });
     expect(limited.result.sourceBindings).toEqual({});
-    expect(limited.committed).not.toHaveBeenCalled();
+    expect(limited.committed).toHaveBeenCalledOnce();
+    expect(limited.committed).toHaveBeenCalledWith([]);
+  });
+
+  it("keeps a relevant passage near the end when a knowledge result is too large", async () => {
+    const relevant = "冷藏时间以食品标签为准。";
+    const prefix = "无关的背景资料。".repeat(2_000);
+    let toolText: string | undefined;
+    const result = await new DelegateAgentV2().run(input([
+      call(),
+      context => {
+        const message = context.messages.find(entry => entry.role === "toolResult");
+        if (message?.content[0]?.type === "text") toolText = JSON.parse(message.content[0].text).text;
+        return fauxAssistantMessage('<reference source="1">冷藏时间见食品标签。</reference>');
+      },
+    ], {
+      userText: "冷藏时间怎么看？",
+      tools: [{ ...tool, execute: async () => knowledgeItem("guide", `${prefix}\n${relevant}`) }],
+      budget: { contextBytes: 32_000, toolOutputBytes: 72_000 },
+      publicKnowledgeDispatch: { reviewBatch: retainKnowledgeIds, expose: prepareExposure() },
+    }));
+
+    expect(result).toMatchObject({ status: "completed", modelCalls: 2, sourceBindings: { "1": "guide" } });
+    expect(toolText?.includes(relevant)).toBe(true);
+    expect(toolText?.includes(prefix)).toBe(false);
+  });
+
+  it("keeps the more relevant later batch when only one source fits", async () => {
+    const relevant = "冷藏时间以食品标签为准。";
+    async function run(contextBytes: number, selectGuideOnly = false) {
+      const committed = vi.fn();
+      const request = input([
+        fauxAssistantMessage([fauxToolCall("lookup", {}), fauxToolCall("guide", {})], { stopReason: "toolUse" }),
+        fauxAssistantMessage('<reference source="2">冷藏时间见食品标签。</reference>'),
+      ], {
+        userText: "冷藏时间怎么看？",
+        tools: [
+          { ...tool, execute: async () => knowledgeItem("background", "无关的背景资料。".repeat(500)) },
+          { ...tool, name: "guide", execute: async () => knowledgeItem("guide", relevant) },
+        ],
+        budget: { contextBytes, toolOutputBytes: 16_000 },
+        citationSourceNumber: async source => source.id === "guide" ? "2" : "1",
+        publicKnowledgeDispatch: {
+          reviewBatch: async ids => selectGuideOnly ? ids.filter(id => id === "guide") : ids,
+          expose: prepareExposure(retainKnowledgeIds, committed),
+        },
+      });
+      const sizes: number[] = [];
+      const stream = request.model.streamFn;
+      request.model.streamFn = (model, context, options) => {
+        sizes.push(Buffer.byteLength(JSON.stringify(context), "utf8") + 128);
+        return stream(model, context, options);
+      };
+      return { result: await new DelegateAgentV2().run(request), committed, sizes };
+    }
+
+    const control = await run(64_000, true);
+    expect(control.sizes).toHaveLength(2);
+    const limited = await run(control.sizes[1]! + 80);
+
+    expect(limited.result).toMatchObject({ status: "completed", modelCalls: 2, sourceBindings: { "2": "guide" } });
+    expect(limited.committed).toHaveBeenCalledExactlyOnceWith(["guide"]);
   });
 
   it("excludes a newly reviewed source withdrawn between batches without losing earlier evidence", async () => {

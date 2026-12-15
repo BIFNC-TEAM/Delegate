@@ -19,8 +19,10 @@ import {
 import { isPrismaWriteConflict, POSTGRES_LOCK_NOT_AVAILABLE, runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
 import { resolveServerOwnedMcpCapabilityPolicy } from "./mcp-server-policy";
 import { derivedCitationHistorySchema, type CitationHistoryMessage, type DerivedCitationHistoryProof } from "./citation-history-types";
-import { revalidateDerivedCitationHistoryInTransaction } from "./citation-history";
+import { loadHistoricalPublicProjectionIdsInTransaction, revalidateDerivedCitationHistoryInTransaction } from "./citation-history";
 import { readClarificationRetryBinding } from "./clarification-retry-run";
+import { readPublishedKnowledgeByProjectionInTransaction } from "./openviking";
+import { readRequestInteraction } from "./conversation-service-request-contract";
 
 const scopeSchema = z.object({
   runId: z.string(), representativeId: z.string(), ownerId: z.string(), representativeVersionId: z.string().nullable(),
@@ -30,15 +32,26 @@ const scopeSchema = z.object({
 }).strict();
 const remoteSchema = z.object({ executionId: z.string(), revision: z.string().regex(/^[a-f0-9]{64}$/u), toolName: z.string() }).strict();
 const memoryGrantSchema = z.object({ useRunId: z.string(), itemIds: z.array(z.string()).max(256) }).strict();
+const messageStampsSchema = z.array(z.object({ id: z.string(), hash: z.string() }).strict()).max(32);
 const stateSchema = z.object({
   version: z.literal(1), scope: scopeSchema,
-  messages: z.array(z.object({ id: z.string(), hash: z.string() }).strict()).max(32),
+  messages: messageStampsSchema,
   attachmentsHash: z.string(),
   memory: z.array(memoryGrantSchema).max(1),
   // Optional preserves the proof of existing v1 manifests without remote data.
   remote: z.array(remoteSchema).max(64).optional(),
   derivedHistory: derivedCitationHistorySchema.optional(),
+  historyDispatch: z.object({
+    availablePairs: z.number().int().min(0).max(8),
+    potentiallySentPairs: z.number().int().min(0).max(8),
+  }).strict().optional(),
 }).strict();
+type ModelDispatchSelection = { accepted: boolean; selectedItemIds?: string[]; historyPairCount?: number };
+const modelDispatchSchema = z.object({
+  leaseAttempt: z.number().int().positive(),
+  calls: z.number().int().positive(),
+}).strict();
+const modelDispatchKey = "v2ModelDispatch";
 const accessSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("anonymous_browser") }).strict(),
   z.object({ kind: z.literal("derived_python") }).strict(),
@@ -52,6 +65,8 @@ type State = z.infer<typeof stateSchema>;
 type Tx = Prisma.TransactionClient;
 const key = "agentContextAuthorization";
 const candidateKey = "agentPublicKnowledgeCandidates";
+const historicalCandidateKey = "agentHistoricalPublicKnowledgeCandidates";
+const supportedHistoryChannels = new Set(["web", "telegram", "matrix"]);
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const record = (value: unknown): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
 const fail = (): never => { throw new AgentContextAuthorizationError(); };
@@ -111,13 +126,15 @@ async function validate(tx: Tx, state: State, delivery = false, graph: Graph = {
   const current = await frame(tx, state.scope.runId, delivery || historical);
   // Compare recipient/scope before reading any message body for its fingerprint.
   if (hash(current.scope) !== hash(state.scope)) return fail();
-  if (state.messages.length > 1 || state.derivedHistory?.pairs.length) {
+  const sentPairs = state.historyDispatch?.potentiallySentPairs ?? state.derivedHistory?.pairs.length ?? 0;
+  if (state.messages.length > 1 || sentPairs > 0) {
     const policy = await tx.representativeMemoryPolicy.findUnique({ where: { representativeId: state.scope.representativeId }, select: { shortTermMemoryEnabled: true } });
     if (policy?.shortTermMemoryEnabled === false) return fail();
   }
   const messages = await messageStamps(tx, state.scope, state.messages.map(item => item.id));
   if (hash(messages) !== hash(state.messages) || await attachmentStamp(tx, state.scope.inputMessageId) !== state.attachmentsHash) return fail();
-  if (state.derivedHistory) await revalidateDerivedCitationHistoryInTransaction(tx, state.scope, state.derivedHistory, delivery, modelTime);
+  if (state.derivedHistory) await revalidateDerivedCitationHistoryInTransaction(tx, state.scope, state.derivedHistory, delivery, modelTime,
+    sentPairs, directKnowledge?.lockPublicKnowledge);
   for (const memory of state.memory) await revalidateMemoryUseContextSourcesInTransaction(tx, {
     generationRunId: state.scope.runId, conversationId: state.scope.conversationId, ...memory,
   }, directKnowledge);
@@ -213,12 +230,20 @@ function snapshotWithState(snapshot: Record<string, any>, previous: State, next:
   return { ...snapshot, [key]: next };
 }
 const connectionRetryDelaysMs = [100, 200, 400] as const;
-const connectionErrorCodes = new Set(["P1001", "P1002", "P1017"]);
+const connectionErrorCodes = new Set(["P1001", "P1002", "P1017", "P2024"]);
 
 function isDatabaseConnectionFailure(error: unknown) {
   const code = error instanceof Prisma.PrismaClientInitializationError ? error.errorCode
     : error instanceof Prisma.PrismaClientKnownRequestError ? error.code : undefined;
   return code !== undefined && connectionErrorCodes.has(code);
+}
+
+function historicalCitationOrdinal(value: string, toolQuery = false): number | undefined {
+  const text = value.normalize("NFKC");
+  const recentReference = /刚才|之前|上一[条轮]|\b(?:previous|earlier|last)\b/iu.test(text);
+  const match = /(?:来源|引用|\bsource)\s*(?:(?:编号|number)\s*)?[:#]?\s*([1-9]\d*)\b|第\s*([1-9]\d*)\s*(?:条|个|项)?\s*(?:来源|引用)/iu.exec(text)
+    ?? (toolQuery || recentReference ? /#([1-9]\d*)\b|^\s*([1-9]\d*)\s*$/u.exec(text) : null);
+  return match ? Number(match[1] ?? match[2]) : undefined;
 }
 
 async function retryAuthorizationConnection<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -265,14 +290,17 @@ export async function createAgentContextAuthorization(input: {
   checkpointProof?: unknown; restoring: boolean; signal?: AbortSignal;
 }): Promise<AgentContextAuthorization & {
   registerKnowledge(useRunId: string, itemIds: string[]): Promise<void>;
-  admitPublicKnowledge(batch: PublicKnowledgeBatchInput): Promise<RecordMemoryUseSearchHitsResult>;
+  admitPublicKnowledge(batch: PublicKnowledgeBatchInput, options?: { historical?: boolean }): Promise<RecordMemoryUseSearchHitsResult>;
+  hasHistoricalPublicKnowledge(requestText?: string): Promise<boolean>;
+  readHistoricalPublicKnowledge(maximumResults: number, query?: string, requestText?: string): ReturnType<typeof readPublishedKnowledgeByProjectionInTransaction>;
   reviewPublicKnowledgeBatch(itemIds: string[]): Promise<string[]>;
   exposePublicKnowledge(itemIds: string[]): Promise<string[]>;
-  preparePublicKnowledgeDispatch<T extends { accepted: boolean }>(itemIds: string[], prepare: (eligibleIds: string[]) => T):
+  preparePublicKnowledgeDispatch<T extends ModelDispatchSelection>(itemIds: string[], prepare: (eligibleIds: string[]) => T):
     Promise<{ eligible: string[]; prepared: T }>;
   registerToolResult(executionId: string): Promise<string | undefined>;
-  registerDerivedHistory(history: { messages: CitationHistoryMessage[]; proof: DerivedCitationHistoryProof }): Promise<void>;
+  registerDerivedHistory(history: { messages: CitationHistoryMessage[]; proof: DerivedCitationHistoryProof }, options?: { trackDispatch?: boolean }): Promise<void>;
   memorySources(): { useRunId?: string; itemIds: string[] };
+  recordModelUsage(usage: { inputTokens: number; outputTokens: number; costUsd: number }): Promise<void>;
 }> {
   let state = await safe(() => prisma.$transaction(async tx => {
     await fenceGenerationWorkLease(tx, input);
@@ -317,31 +345,67 @@ export async function createAgentContextAuthorization(input: {
     }] });
   }
 
-  function checkPublicKnowledge<T extends { accepted: boolean }>(itemIds: string[], expose: boolean, prepare: (eligibleIds: string[]) => T) {
+  function checkPublicKnowledge<T extends ModelDispatchSelection>(itemIds: string[], expose: boolean, prepare: (eligibleIds: string[]) => T, trackDispatch = false) {
     return serialize(async () => {
-      if (!itemIds.length) return { eligible: [], prepared: prepare([]) };
+      if (!itemIds.length && !trackDispatch) return { eligible: [], prepared: prepare([]) };
       const { next, eligible, prepared } = await safe(() => prisma.$transaction(async tx => {
         await fenceGenerationWorkLease(tx, input);
         await tx.$queryRaw`SELECT "id" FROM "GenerationRun" WHERE "id" = ${input.runId} FOR UPDATE`;
         const current = await frame(tx, input.runId);
         const latest = stateSchema.parse(current.snapshot[key]);
-        if (hash(latest) !== hash(state) || current.snapshot[candidateKey] === undefined) return fail();
-        const candidates = memoryGrantSchema.parse(current.snapshot[candidateKey]);
-        if (itemIds.some(itemId => !candidates.itemIds.includes(itemId))) return fail();
+        if (hash(latest) !== hash(state)) return fail();
+        const candidates = itemIds.length ? memoryGrantSchema.parse(current.snapshot[candidateKey]) : undefined;
+        if (itemIds.some(itemId => !candidates?.itemIds.includes(itemId))) return fail();
         const lock = expose ? { lockPublicKnowledge: true as const } : undefined;
         await validate(tx, latest, false, undefined, false, undefined, lock);
-        const eligible = await revalidateMemoryUseContextSourcesInTransaction(tx, {
+        let available = candidates ? await revalidateMemoryUseContextSourcesInTransaction(tx, {
           generationRunId: input.runId,
           conversationId: latest.scope.conversationId,
           useRunId: candidates.useRunId,
           itemIds,
-        }, { ...lock, skipWithdrawnPublicKnowledge: true });
-        const prepared = prepare(eligible);
-        if (!expose || !prepared.accepted || !eligible.length) return { next: latest, eligible, prepared };
+        }, { ...lock, skipWithdrawnPublicKnowledge: true }) : [];
+        const historicalIds = new Set(z.array(z.string()).parse(current.snapshot[historicalCandidateKey] ?? []));
+        const historical = available.filter(id => historicalIds.has(id));
+        if (historical.length && latest.scope.representativeVersionId) {
+          const projections = await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope);
+          const valid = await readPublishedKnowledgeByProjectionInTransaction(tx, latest.scope.representativeId,
+            latest.scope.representativeVersionId, projections);
+          const items = await tx.memoryUseItem.findMany({
+            where: { id: { in: historical }, publicKnowledgeProjectionId: { in: valid.map(entry => entry.projectionId) } },
+            select: { id: true },
+          });
+          const validIds = new Set(items.map(item => item.id));
+          available = available.filter(id => !historicalIds.has(id) || validIds.has(id));
+        }
+        const prepared = prepare(available);
+        if (!expose || !prepared.accepted) return { next: latest, eligible: available, prepared };
+        const eligible = prepared.selectedItemIds ?? available;
+        if (eligible.some(id => !available.includes(id))) return fail();
+        const historyDispatch = latest.historyDispatch;
+        const previousDispatch = current.snapshot[modelDispatchKey] === undefined
+          ? undefined
+          : modelDispatchSchema.parse(current.snapshot[modelDispatchKey]);
+        let updated = candidates && eligible.length ? addKnowledgeToState(latest, candidates.useRunId, eligible) : latest;
+        if (historyDispatch && trackDispatch) {
+          const count = prepared.historyPairCount;
+          if (!latest.derivedHistory || count === undefined || !Number.isInteger(count)
+            || count < 0 || count > historyDispatch.availablePairs || (previousDispatch && previousDispatch.leaseAttempt !== input.leaseAttempt)) return fail();
+          if (count > historyDispatch.potentiallySentPairs) {
+            await revalidateDerivedCitationHistoryInTransaction(tx, latest.scope, latest.derivedHistory, false, Date.now(), count, lock?.lockPublicKnowledge);
+          }
+          updated = stateSchema.parse({ ...updated, historyDispatch: {
+            availablePairs: count, potentiallySentPairs: Math.max(count, historyDispatch.potentiallySentPairs),
+          } });
+        } else if (!candidates || !eligible.length) {
+          return { next: latest, eligible, prepared };
+        }
         input.signal?.throwIfAborted();
-        const updated = addKnowledgeToState(latest, candidates.useRunId, eligible);
+        const nextSnapshot = snapshotWithState(current.snapshot, latest, updated);
         await tx.generationRun.update({ where: { id: input.runId }, data: {
-          contextSnapshot: snapshotWithState(current.snapshot, latest, updated) as Prisma.InputJsonObject,
+          contextSnapshot: {
+            ...nextSnapshot,
+            ...(historyDispatch && trackDispatch ? { [modelDispatchKey]: { leaseAttempt: input.leaseAttempt, calls: (previousDispatch?.calls ?? 0) + 1 } } : {}),
+          } as Prisma.InputJsonObject,
         } });
         return { next: updated, eligible, prepared };
       }), { retryConflicts: true, signal: input.signal,
@@ -354,25 +418,40 @@ export async function createAgentContextAuthorization(input: {
   return {
     snapshot: () => proof(state),
     hasResultSource: (reference, toolName) => (state.remote ?? []).some(item => `${item.executionId}:${item.revision}` === reference && item.toolName === toolName),
-    registerDerivedHistory: (history) => serialize(async () => {
+    registerDerivedHistory: (history, options) => serialize(async () => {
       state = await safe(() => prisma.$transaction(async tx => {
         await fenceGenerationWorkLease(tx, input);
         await tx.$queryRaw`SELECT "id" FROM "GenerationRun" WHERE "id" = ${input.runId} FOR UPDATE`;
         const current = await frame(tx, input.runId);
         const latest = stateSchema.parse(current.snapshot[key]);
-        if (hash(latest) !== hash(state) || latest.scope.sourceChannel !== "web") return fail();
+        if (hash(latest) !== hash(state) || !supportedHistoryChannels.has(latest.scope.sourceChannel)) return fail();
         await validate(tx, latest);
         const candidate = derivedCitationHistorySchema.parse(history.proof);
         if (candidate.formedAt > Date.now()) return fail();
         if (fingerprint(history.messages) !== candidate.transcriptHash || history.messages.some(message => latest.messages.some(original => original.id === message.id))) return fail();
-        await revalidateDerivedCitationHistoryInTransaction(tx, latest.scope, candidate);
+        if (!options?.trackDispatch) await revalidateDerivedCitationHistoryInTransaction(tx, latest.scope, candidate);
         if (latest.derivedHistory && fingerprint(latest.derivedHistory) !== fingerprint(candidate)) return fail();
-        const updated = stateSchema.parse({ ...latest, derivedHistory: candidate });
+        const updated = stateSchema.parse({
+          ...latest, derivedHistory: candidate,
+          ...(options?.trackDispatch && !latest.historyDispatch
+            ? { historyDispatch: { availablePairs: candidate.pairs.length, potentiallySentPairs: 0 } } : {}),
+        });
         await tx.generationRun.update({ where: { id: input.runId }, data: { contextSnapshot: snapshotWithState(current.snapshot, latest, updated) as Prisma.InputJsonObject } });
         return updated;
       }));
     }),
     memorySources: () => ({ ...(state.memory[0] ? { useRunId: state.memory[0].useRunId } : {}), itemIds: [...(state.memory[0]?.itemIds ?? [])] }),
+    recordModelUsage: usage => serialize(() => safe(() => prisma.$transaction(async tx => {
+      await fenceGenerationWorkLease(tx, input);
+      const current = await frame(tx, input.runId);
+      const dispatch = modelDispatchSchema.parse(current.snapshot[modelDispatchKey]);
+      if (dispatch.leaseAttempt !== input.leaseAttempt) return fail();
+      await tx.generationRun.update({ where: { id: input.runId }, data: {
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        costCents: Math.ceil(usage.costUsd * 100),
+      } });
+    }), { retryConflicts: true, retryConnection: true, signal: input.signal })),
     check: (_boundary, expected) => serialize(async () => {
       await safe(() => prisma.$transaction(async tx => {
         await fenceGenerationWorkLease(tx, input);
@@ -394,7 +473,38 @@ export async function createAgentContextAuthorization(input: {
         return updated;
       }));
     }),
-    admitPublicKnowledge: (batch) => serialize(() => safe(() => prisma.$transaction(async tx => {
+    hasHistoricalPublicKnowledge: (requestText = "") => serialize(() => safe(() => prisma.$transaction(async tx => {
+      await fenceGenerationWorkLease(tx, input);
+      const current = await frame(tx, input.runId);
+      const latest = stateSchema.parse(current.snapshot[key]);
+      if (hash(latest) !== hash(state)) return fail();
+      return historicalCitationOrdinal(requestText) !== undefined
+        || (await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope)).length > 0;
+    }), { retryConflicts: true })),
+    readHistoricalPublicKnowledge: (maximumResults, query = "", requestText = "") => serialize(() => safe(() => prisma.$transaction(async tx => {
+      await fenceGenerationWorkLease(tx, input);
+      const current = await frame(tx, input.runId);
+      const latest = stateSchema.parse(current.snapshot[key]);
+      if (hash(latest) !== hash(state)) return fail();
+      await validate(tx, latest);
+      const version = latest.scope.representativeVersionId;
+      if (!version) return [];
+      const ordinal = historicalCitationOrdinal(requestText) ?? historicalCitationOrdinal(query, true);
+      const ids = await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope, ordinal);
+      const entries = await readPublishedKnowledgeByProjectionInTransaction(tx, latest.scope.representativeId, version, ids);
+      const normalized = query.normalize("NFKC").toLowerCase();
+      const segments = new Intl.Segmenter(undefined, { granularity: "word" }).segment(normalized);
+      const words = [...new Set([...segments].filter(segment => segment.isWordLike && segment.segment.length > 1).map(segment => segment.segment))];
+      return entries.map(entry => {
+        const title = entry.title.normalize("NFKC").toLowerCase();
+        const body = entry.text.normalize("NFKC").toLowerCase();
+        const titleMatch = title.length > 1 && normalized.includes(title) ? words.length * 4 + 1 : 0;
+        const score = words.reduce((total, word) => total + (title.includes(word) ? 3 : body.includes(word) ? 1 : 0), titleMatch);
+        return { entry, score };
+      }).sort((a, b) => b.score - a.score).map(({ entry }) => entry)
+        .slice(0, Math.min(8, Math.max(0, maximumResults)));
+    }), { retryConflicts: true })),
+    admitPublicKnowledge: (batch, options) => serialize(() => safe(() => prisma.$transaction(async tx => {
       // Completion takes the advisory run lock before the lease. Starting the
       // ledger inside this transaction must follow that order as well.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${input.runId}))`;
@@ -406,10 +516,12 @@ export async function createAgentContextAuthorization(input: {
       await validate(tx, latest);
       const channel = latest.scope.sourceChannel;
       if (channel !== "web" && channel !== "matrix" && channel !== "telegram") return fail();
+      const historicalProjections = options?.historical ? new Set(await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope)) : undefined;
       const started = await startOrReuseMemoryUseRunInTransaction(tx, { generationRunId: input.runId, sourceChannel: channel });
       const useRunId = started.run.id;
       const result = await recordMemoryUseSearchHitsInTransaction(tx, {
-        useRunId, hits: batch.hits,
+        useRunId, hits: historicalProjections
+          ? batch.hits.filter(hit => hit.sourceKind === "PUBLIC_KNOWLEDGE" && historicalProjections.has(hit.publicKnowledgeProjectionId)) : batch.hits,
         ...(batch.observedUnmappedCandidateCount !== undefined ? { observedUnmappedCandidateCount: batch.observedUnmappedCandidateCount } : {}),
       }, undefined, { checkCurrentPublicAssets: true });
       if (batch.degradationReason && !started.run.reasonCode) {
@@ -419,14 +531,19 @@ export async function createAgentContextAuthorization(input: {
       if (previous && previous.useRunId !== useRunId) return fail();
       const itemIds = [...new Set([...(previous?.itemIds ?? []), ...result.eligibleItems.map(item => item.memoryUseItemId)])].sort();
       const grant = memoryGrantSchema.parse({ useRunId, itemIds });
+      const historicalIds = new Set(z.array(z.string()).parse(current.snapshot[historicalCandidateKey] ?? []));
+      for (const item of result.eligibleItems) {
+        if (historicalProjections) historicalIds.add(item.memoryUseItemId);
+        else historicalIds.delete(item.memoryUseItemId);
+      }
       await tx.generationRun.update({ where: { id: input.runId }, data: {
-        contextSnapshot: { ...current.snapshot, [candidateKey]: grant } as Prisma.InputJsonObject,
+        contextSnapshot: { ...current.snapshot, [candidateKey]: grant, [historicalCandidateKey]: [...historicalIds] } as Prisma.InputJsonObject,
       } });
       return result;
     }), { retryConflicts: true })),
     reviewPublicKnowledgeBatch: async itemIds => (await checkPublicKnowledge(itemIds, false, () => ({ accepted: true }))).eligible,
     exposePublicKnowledge: async itemIds => (await checkPublicKnowledge(itemIds, true, () => ({ accepted: true }))).eligible,
-    preparePublicKnowledgeDispatch: (itemIds, prepare) => checkPublicKnowledge(itemIds, true, prepare),
+    preparePublicKnowledgeDispatch: (itemIds, prepare) => checkPublicKnowledge(itemIds, true, prepare, !!state.historyDispatch),
     registerToolResult: (executionId) => serialize(async () => {
       let reference: string | undefined;
       state = await safe(() => prisma.$transaction(async tx => {
@@ -483,10 +600,57 @@ export async function citationAuthorityInTransaction(tx: Tx, generationRunId: st
 }
 
 export type CitationHistoryScope = State["scope"];
+
+export async function readInterruptedV2Generation(input: { runId: string; outboxId: string; leaseAttempt: number; signal?: AbortSignal }) {
+  if (input.leaseAttempt < 2) return null;
+  return safe(() => prisma.$transaction(async tx => {
+    await fenceGenerationWorkLease(tx, input);
+    const current = await frame(tx, input.runId);
+    if (current.snapshot[modelDispatchKey] === undefined) return null;
+    const dispatch = modelDispatchSchema.parse(current.snapshot[modelDispatchKey]);
+    if (dispatch.leaseAttempt === input.leaseAttempt) return null;
+    const state = stateSchema.parse(current.snapshot[key]);
+    if (hash(current.scope) !== hash(state.scope)) return fail();
+    let canUseRunEvidence = true;
+    try {
+      await validate(tx, state);
+    } catch (error) {
+      if (!(error instanceof AgentContextAuthorizationError)) throw error;
+      canUseRunEvidence = false;
+    }
+    const scope = state.scope;
+    const message = await tx.message.findUnique({ where: { id: scope.inputMessageId }, select: { content: true } });
+    const interaction = readRequestInteraction(message?.content);
+    const revision = interaction?.type === "clarification_answer" ? interaction.revision : undefined;
+    const boundDraft = revision && interaction?.preparationId ? [{ id: interaction.preparationId, revision: revision + 1 }] : [];
+    const preparation = scope.contactId && scope.representativeVersionId ? await tx.serviceRequestPreparation.findFirst({
+      where: {
+        conversationId: scope.conversationId, contactId: scope.contactId, audienceIdentityId: scope.audienceIdentityId,
+        representativeId: scope.representativeId, representativeVersionId: scope.representativeVersionId, actorRole: "visitor",
+        OR: [{ sourceMessageId: scope.inputMessageId }, { confirmationMessageId: scope.inputMessageId }, ...boundDraft],
+        status: { in: ["draft", "clarifying", "published"] },
+      },
+      select: { id: true, revision: true, status: true, result: true },
+    }) : null;
+    return { preparation: preparation ? { id: preparation.id, revision: preparation.revision, status: preparation.status } : null,
+      canUseRunEvidence, ...(preparation?.status === "published" && preparation.result !== null ? { publicationReceipt: preparation.result } : {}) };
+  }), { retryConflicts: true, retryConnection: true, signal: input.signal });
+}
+
+export function readStoredCitationScope(snapshot: unknown): CitationHistoryScope | null {
+  const parsed = scopeSchema.safeParse(record(record(snapshot)[key]).scope);
+  return parsed.success ? parsed.data : null;
+}
+
+export function matchesStoredCitationInput(snapshot: unknown, inputMessageId: string, text: string) {
+  const parsed = messageStampsSchema.safeParse(record(record(snapshot)[key]).messages);
+  return parsed.success && parsed.data.some(message => message.id === inputMessageId && message.hash === hash(text));
+}
+
 /** Scope resolution precedes loading any candidate historical answer. */
 export async function citationHistoryScopeInTransaction(tx: Tx, runId: string, completedRead = false) {
   const current = await frame(tx, runId, completedRead);
-  if (current.scope.sourceChannel !== "web" || !current.scope.episodeId
+  if (!supportedHistoryChannels.has(current.scope.sourceChannel) || !current.scope.episodeId
     || (!current.scope.clarificationInputFromPreviousEpisode && current.scope.episodeId !== current.scope.messageEpisodeId)) return fail();
   return current.scope;
 }
@@ -495,14 +659,16 @@ export async function citationHistoryScopeInTransaction(tx: Tx, runId: string, c
  * input checks: the one-hour window is not bypassed by reading an origin run.
  */
 export async function revalidateCitationHistoryAcquisitionInTransaction(tx: Tx, scope: CitationHistoryScope, originRunId: string,
-  acquisition: { kind: "memory"; useRunId: string; itemId: string } | { kind: "remote"; executionId: string; revision: string; toolName: string }, options: { modelTime?: number; delivery?: boolean } = {}) {
+  acquisition: { kind: "memory"; useRunId: string; itemId: string } | { kind: "remote"; executionId: string; revision: string; toolName: string },
+  options: { modelTime?: number; delivery?: boolean; lockPublicKnowledge?: true } = {}) {
   const origin = await frame(tx, originRunId, true);
   for (const field of ["representativeId", "ownerId", "representativeVersionId", "conversationId", "contactId", "audienceIdentityId", "episodeId", "messageEpisodeId", "sourceChannel", "channel"] as const) {
     if (origin.scope[field] !== scope[field]) return fail();
   }
   if (acquisition.kind === "memory") {
     await revalidateMemoryUseContextSourcesInTransaction(tx, { generationRunId: originRunId, conversationId: scope.conversationId,
-      useRunId: acquisition.useRunId, itemIds: [acquisition.itemId] });
+      useRunId: acquisition.useRunId, itemIds: [acquisition.itemId] },
+      options.lockPublicKnowledge ? { lockPublicKnowledge: true } : undefined);
   } else {
     await validateRemote(tx, origin.scope, remoteSchema.parse({ executionId: acquisition.executionId, revision: acquisition.revision, toolName: acquisition.toolName }), options.delivery ?? false,
       { visiting: new Set(), checked: new Set() }, true, options.modelTime ?? Date.now());

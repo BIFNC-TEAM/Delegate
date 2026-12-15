@@ -1,7 +1,8 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentContextTemporaryError } from "@delegate/runtime";
-import type { V2RunInput } from "@delegate/model-runtime/v2";
+import { DelegateAgentV2, type V2RunInput } from "@delegate/model-runtime/v2";
+import { createModels, fauxAssistantMessage, fauxProvider } from "../../../packages/model-runtime/tests/faux-source-fixture";
 const mocks = vi.hoisted(() => ({ run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
@@ -15,16 +16,19 @@ vi.mock("@delegate/web-data", async () => ({
   buildRepresentativeRuntimeProfile: () => ({ contract: { freeReplyLimit: 2 } }), buildSandboxAttachmentPath: () => "/attachments/a",
   createAgentContextAuthorization: mocks.contextAuthorization,
   loadSafeCitationHistory: mocks.safeHistory, allocateEpisodeCitationSource: mocks.allocate,
+  readInterruptedV2Generation: vi.fn(async () => null),
   authorizeGenerationRunFreeUsage: mocks.authorizeUsage, reserveGenerationConversationWalletUsage: async () => false,
   completeInlineGenerationRun: mocks.complete, getRepresentativeRuntimeAuthoritySnapshot: mocks.authority,
   loadGenerationRecentTurns: mocks.history, loadGenerationV2Task: mocks.prior,
   projectPublicAnswerSources: (sources: unknown) => sources, readPublicExecution: () => [], updateGenerationPiProgress: async () => undefined, updateGenerationPiStream: mocks.stream,
 }));
 import { processV2ConversationTurn } from "../src/processor-v2";
+import { readInterruptedV2Generation } from "@delegate/web-data";
 const makeHost = () => ({ config: {}, item: { runId: "run", conversationId: "conv", inputMessageId: "message", representativeSlug: "test", representativeName: "Test", representativeVersionId: "version", contactId: "contact", audienceIdentityId: "audience", channel: "web", userText: "test", accessMode: "FREE", inputAttachments: [] },
   setup: { id: "rep", ownerName: "Owner", name: "Test", tagline: "Assistant", tone: "concise", languages: ["zh-CN", "en"], skillPacks: [], knowledgePack: { faq: [], materials: [], policies: [] }, compute: { enabled: true } }, leaseGuard: { confirmOwned: vi.fn(async () => undefined) }, workLease: { outboxId: "outbox", leaseAttempt: 1 } });
 const usage = { modelTurns: 1, toolCalls: 0, attempts: 0, tokens: 10, inputTokens: 8, outputTokens: 2, costUsd: 0, activeMs: 5 };
 beforeEach(() => {
+  vi.mocked(readInterruptedV2Generation).mockResolvedValue(null);
   mocks.serviceBinding.mockResolvedValue(null);
   mocks.servicePrepare.mockResolvedValue({ status: "draft" });
   mocks.servicePublish.mockResolvedValue({ results: [] });
@@ -37,12 +41,50 @@ beforeEach(() => {
   mocks.allocate.mockResolvedValue("1");
   mocks.contextAuthorization.mockResolvedValue({ check: mocks.gate, reviewPublicKnowledgeBatch: vi.fn(async (itemIds: string[]) => itemIds),
     preparePublicKnowledgeDispatch: vi.fn(async (eligible: string[], prepare: (ids: string[]) => { accepted: boolean }) =>
-      ({ eligible, prepared: prepare(eligible) })), registerToolResult: vi.fn(), registerDerivedHistory: mocks.registerHistory });
+      ({ eligible, prepared: prepare(eligible) })), registerToolResult: vi.fn(), registerDerivedHistory: mocks.registerHistory,
+    hasHistoricalPublicKnowledge: vi.fn(async () => false) });
   mocks.complete.mockResolvedValue({ message: { id: "reply", text: "answer" } });
   mocks.run.mockResolvedValue({ runtime: "delegate-agent-v2", traceId: "trace", status: "completed", text: "answer", sources: [], artifacts: [], sourceBindings: {},
     events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
 });
 describe("V2 worker integration", () => {
+  it.each(["web", "telegram", "matrix"])("does not bill only the context-limit notice on %s", async channel => {
+    const normalResult = await mocks.run();
+    mocks.run.mockClear();
+    mocks.run.mockResolvedValueOnce({ ...normalResult, status: "partial", error: "context_limit", text: "本次输入内容过长。" });
+    const host = makeHost(); host.item.channel = channel;
+    await processV2ConversationTurn(host as any);
+    expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+      replyText: "本次输入内容过长。", countUsage: false, deliveryKind: "context_limit_notice",
+    }));
+    expect(mocks.deliver).toHaveBeenCalledOnce();
+  });
+  it.each([
+    [null, true, "other_notice", false],
+    [{ id: "draft", revision: 2, status: "draft" }, true, "business_receipt", true],
+    [{ id: "application", revision: 1, status: "published" }, true, "business_receipt", true],
+    [{ id: "draft", revision: 2, status: "draft" }, false, "business_receipt", false],
+  ] as const)("recovers saved operation %j without rerunning the model", async (preparation, canUseRunEvidence, deliveryKind, countUsage) => {
+    const publicationReceipt = preparation?.status === "published"
+      ? { results: [{ request: { id: "original-request", direction: "visitor_to_owner", status: "pending" } }] } : undefined;
+    vi.mocked(readInterruptedV2Generation).mockResolvedValue({ preparation, canUseRunEvidence,
+      ...(publicationReceipt ? { publicationReceipt } : {}),
+    });
+    const host = makeHost(); host.workLease.leaseAttempt = 2;
+    host.item.channel = "telegram";
+    await processV2ConversationTurn(host as any);
+    expect(mocks.run).not.toHaveBeenCalled();
+    expect(mocks.contextAuthorization).not.toHaveBeenCalled();
+    expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({ deliveryKind, countUsage,
+      runtimeOutcome: expect.objectContaining({ mode: "fallback" }),
+    }));
+    if (preparation?.status === "published") expect(mocks.complete.mock.calls[0]![0].replyText).toContain("original-request");
+    if (preparation?.status === "draft") expect(mocks.complete.mock.calls[0]![0].replyText).toContain("第 2 版");
+    if (!countUsage) expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+      sourceIndependentPublicRecovery: { reasonCode: "worker_interrupted" },
+    }));
+    expect(mocks.deliver).toHaveBeenCalledOnce();
+  });
   it.each([
     ["web", "browse_in_sandbox", true],
     ["mcp", "mcp__published_lookup", true],
@@ -94,11 +136,11 @@ describe("V2 worker integration", () => {
   });
   it("passes Web paired history through a separate derived proof and binds the current source grant", async () => {
     const safe = { messages: [{ id: "old-user", role: "user", text: "旧问题", timestamp: 1 }, { id: "old-reply", role: "assistant", text: "安全历史回答", timestamp: 2 }],
-      proof: { version: 1, byteBudget: 20000, transcriptHash: "a".repeat(64), pairs: [] } };
+      proof: { version: 1, byteBudget: 20000, transcriptHash: "a".repeat(64), pairs: [{}] } };
     mocks.safeHistory.mockResolvedValue(safe);
     await processV2ConversationTurn(makeHost() as any);
     expect(mocks.contextAuthorization).toHaveBeenCalledWith(expect.objectContaining({ history: [] }));
-    expect(mocks.registerHistory).toHaveBeenCalledWith(safe);
+    expect(mocks.registerHistory).toHaveBeenCalledWith(safe, { trackDispatch: true });
     expect(mocks.stream).not.toHaveBeenCalled();
     expect(mocks.registerHistory.mock.invocationCallOrder[0]).toBeLessThan(mocks.run.mock.invocationCallOrder[0]!);
     const args = mocks.run.mock.calls[0]![0];
@@ -110,7 +152,7 @@ describe("V2 worker integration", () => {
       source: { id: "artifact", title: "Web", channel: "web" }, receiptReference: "execution:revision" });
   });
   it("merges resumed Web task inputs with paired history without resetting writes or usage", async () => {
-    mocks.safeHistory.mockResolvedValue({ messages: [{ id: "old-user", role: "user", text: "旧问题", timestamp: 1 }, { id: "old-reply", role: "assistant", text: "安全历史回答", timestamp: 2 }], proof: {} });
+    mocks.safeHistory.mockResolvedValue({ messages: [{ id: "old-user", role: "user", text: "旧问题", timestamp: 1 }, { id: "old-reply", role: "assistant", text: "安全历史回答", timestamp: 2 }], proof: { pairs: [{}] } });
     mocks.prior.mockResolvedValue({ record: { taskId: "active-task", inputMessageIds: ["active-input"], usage, attemptedWrites: ["a".repeat(64)] },
       messages: [{ id: "active-input", text: "原待补充问题", createdAt: new Date(3) }] });
     await processV2ConversationTurn(makeHost() as any);
@@ -127,13 +169,82 @@ describe("V2 worker integration", () => {
     expect(mocks.contextAuthorization).toHaveBeenCalledWith(expect.objectContaining({ userText: host.item.userText, history: [] }));
     expect(mocks.run.mock.calls[0]![0].session).toBeUndefined();
   });
-  it.each(["telegram", "matrix"])("keeps the old history and citation contract on %s", async channel => {
+  it.each(["telegram", "matrix"])("saves exact ranges before the delivery adapter on %s", async channel => {
+    const citationRanges = [{ start: 0, end: 6, sourceIds: ["1"] }];
+    mocks.run.mockResolvedValue({ ...await mocks.run(), citationRanges });
+    mocks.run.mockClear();
     const host = makeHost(); host.item.channel = channel;
     await processV2ConversationTurn(host as any);
-    expect(mocks.run.mock.calls[0]![0].citationSourceNumber).toBeUndefined();
-    expect(mocks.safeHistory).not.toHaveBeenCalled(); expect(mocks.registerHistory).not.toHaveBeenCalled();
-    expect(mocks.complete.mock.calls[0]![0].citationRanges).toBeUndefined();
-    expect(mocks.history).toHaveBeenCalledOnce();
+    expect(mocks.run.mock.calls[0]![0].citationSourceNumber).toBeTypeOf("function");
+    expect(mocks.safeHistory).toHaveBeenCalledOnce();
+    expect(mocks.registerHistory).toHaveBeenCalledWith(expect.anything(), { trackDispatch: true });
+    expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({ replyText: "answer", citationRanges }));
+    expect(mocks.deliver).toHaveBeenCalledWith(expect.objectContaining({ text: "answer", outputMessageId: "reply" }));
+    expect(mocks.history).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["web", true], ["telegram", true], ["matrix", true], ["web", false],
+  ] as const)("looks up the displayed source number with an empty transcript on %s (verified: %s)", async (channel, verified) => {
+    const guard = await mocks.contextAuthorization();
+    const readHistoricalPublicKnowledge = vi.fn(async () => verified ? [
+      { projectionId: "public-old", title: "仍公开的指南", text: "获准的原文" },
+      { projectionId: "withdrawn", title: "已撤回", text: "不可用于回答的原文" },
+    ] : []);
+    const admitPublicKnowledge = vi.fn(async () => ({ run: { id: "memory-run" }, eligibleItems: [
+      { sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: "public-old", memoryUseItemId: "current-use" },
+    ] }));
+    mocks.contextAuthorization.mockResolvedValueOnce({
+      ...guard, hasHistoricalPublicKnowledge: async () => true, readHistoricalPublicKnowledge, admitPublicKnowledge,
+    });
+    const host = makeHost();
+    host.item.channel = channel;
+    host.item.userText = "刚才第 4 条来源原文怎么说？";
+    await processV2ConversationTurn(host as any);
+    const runInput: V2RunInput = mocks.run.mock.calls[0]![0];
+    expect(runInput.history).toEqual([]);
+    const tool = runInput.tools.find(tool => tool.name === "retrieve_recent_cited_knowledge");
+    expect(tool?.description).toContain("do not reconstruct or substitute its text");
+    const result = await tool!.execute("read-1", { query: "#4" }, new AbortController().signal, runInput.context);
+    expect(readHistoricalPublicKnowledge).toHaveBeenCalledExactlyOnceWith(4, "#4", host.item.userText);
+    if (!verified) {
+      expect(result).toMatchObject({ status: "not_found", text: expect.stringContaining("无法核验所指的旧版公开资料") });
+      expect(admitPublicKnowledge).not.toHaveBeenCalled();
+      return;
+    }
+    expect(admitPublicKnowledge).toHaveBeenCalledExactlyOnceWith({ hits: [
+      { sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: "public-old" },
+      { sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: "withdrawn" },
+    ] }, { historical: true });
+    expect(result).toMatchObject({ status: "found", text: "[S:current-use] 仍公开的指南\n获准的原文",
+      sources: [{ id: "current-use", title: "仍公开的指南", channel: "knowledge" }],
+      sourceContents: [{ sourceId: "current-use", text: "获准的原文" }],
+    });
+  });
+  it.each(["web", "telegram", "matrix"])("delivers a single-question consultation reply on %s", async channel => {
+    const question = "请问你想查哪个城市？";
+    mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [{ id: "appointment", request: "预约会面", action: "approve" }] });
+    const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+    faux.setResponses([fauxAssistantMessage(`<waiting_user kind="consultation">${question}</waiting_user>`)]);
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const stream = vi.fn(models.streamSimple.bind(models));
+    const model = { provider: faux.provider.id, modelId: "faux", model: { ...faux.getModel(), maxTokens: 180 }, streamFn: stream };
+    mocks.run.mockImplementationOnce((input: V2RunInput) => new DelegateAgentV2().run({ ...input, model }));
+    mocks.complete.mockResolvedValue({ message: { id: "reply", text: question } });
+    const host = makeHost();
+    host.item.channel = channel;
+    host.item.userText = "今天当地天气怎么样？";
+    await expect(processV2ConversationTurn(host as any)).resolves.toMatchObject({ status: "waiting_user" });
+    expect(mocks.run).toHaveBeenCalledOnce();
+    expect(stream).toHaveBeenCalledOnce();
+    expect(stream.mock.calls[0]![1].tools).toEqual([]);
+    expect(stream.mock.calls[0]![2]?.maxTokens).toBe(180);
+    expect(mocks.servicePrepare).not.toHaveBeenCalled();
+    expect(mocks.servicePublish).not.toHaveBeenCalled();
+    expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+      replyText: question, countUsage: true, agentTrace: expect.objectContaining({ status: "waiting_user", modelCalls: 1, toolCalls: 0 }),
+    }));
+    expect(mocks.deliver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: question }));
   });
   it("preserves reference body offsets and stores independent diagnostics without post-parse title replacement", async () => {
     mocks.run.mockResolvedValue({ ...await mocks.run(), text: '`[S:example]`', status: "partial", citationStatus: "invalid",
@@ -160,19 +271,22 @@ describe("V2 worker integration", () => {
       v2Task: expect.objectContaining({ taskId: "first-run", status: "completed", inputMessageIds: ["prior", "message"] }),
     }) }));
   });
-  it("passes prior user turns as status-tagged reference data, while authorizing the original messages", async () => {
-    mocks.history.mockResolvedValue([{ id: "prior-weather", messageText: "深圳天气", createdAt: new Date(0).toISOString(), requestState: "completed" }]);
+  it("passes an authorized previous answer into a private-channel follow-up", async () => {
+    const safe = { messages: [
+      { id: "prior-weather", role: "user", text: "深圳天气", timestamp: 1 },
+      { id: "prior-answer", role: "assistant", text: "刚才的已交付回答", timestamp: 2 },
+    ], proof: { pairs: [{}] } };
+    mocks.safeHistory.mockResolvedValue(safe);
     const host = makeHost(); host.item.userText = "你好";
     host.item.channel = "telegram";
     await processV2ConversationTurn(host as any);
-    expect(mocks.history).toHaveBeenCalledWith(expect.objectContaining({ includeRequestState: true }));
-    expect(mocks.contextAuthorization).toHaveBeenCalledWith(expect.objectContaining({ history: [{ id: "prior-weather", text: "深圳天气" }] }));
+    expect(mocks.registerHistory).toHaveBeenCalledWith(safe, { trackDispatch: true });
+    expect(mocks.contextAuthorization).toHaveBeenCalledWith(expect.objectContaining({ history: [] }));
     const run = mocks.run.mock.calls[0]![0];
     expect(run.userText).toBe("你好"); expect(run.session).toBeUndefined();
-    expect(run.history).toHaveLength(1);
-    expect(run.history[0].content).toContain('"kind":"conversation_reference"');
-    expect(run.history[0].content).toContain('"requestState":"completed"');
-    expect(run.history[0].content).not.toContain("prior-weather");
+    expect(run.history.map((message: { role: string }) => message.role)).toEqual(["user", "assistant"]);
+    expect(run.historyPairCount).toBe(1);
+    expect(JSON.stringify(run.history)).toContain("刚才的已交付回答");
   });
   it("grounds self-description in the published identity, knowledge, skills, tools and language", async () => {
     const host = makeHost() as any;
@@ -224,11 +338,12 @@ describe("V2 worker integration", () => {
     });
   });
   it("fails closed if history and the resumed task disagree on the same message", async () => {
-    mocks.history.mockResolvedValue([{ id: "prior", messageText: "edited" }]);
-    mocks.prior.mockResolvedValue({ messages: [{ id: "prior", text: "original" }] });
+    mocks.safeHistory.mockResolvedValue({ messages: [{ id: "prior", role: "user", text: "edited" }], proof: { pairs: [{}] } });
+    mocks.prior.mockResolvedValue({ record: { taskId: "original", usage, attemptedWrites: [] },
+      messages: [{ id: "prior", text: "original", createdAt: new Date(0) }] });
     const host = makeHost(); host.item.channel = "telegram";
     await expect(processV2ConversationTurn(host as any)).rejects.toThrow();
-    expect(mocks.contextAuthorization).not.toHaveBeenCalled();
+    expect(mocks.registerHistory).not.toHaveBeenCalled();
     expect(mocks.run).not.toHaveBeenCalled();
   });
   it("blocks unclassified or approval-required operations at the host gate", async () => {
@@ -441,6 +556,45 @@ it("asks the existing model to persist service clarification even without an int
   expect(input.clarificationFeedback("哪座城市？")).toContain("unrelated ordinary consultation");
   expect(input.finalFeedback("<waiting_user>哪个商品？")).toContain("prepare_service_requests");
 });
+it.each([false, true])("distinguishes a short consultation question from a linked application (linked: %s)", async linked => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.serviceBinding.mockResolvedValue(linked ? { type: "intake", id: "", revision: 0, payload: null } : null);
+  await processV2ConversationTurn(makeHost() as any);
+  const input = mocks.run.mock.calls[0]![0];
+  const feedback = input.finalFeedback("<waiting_user>请问哪个城市？", { shortAnswer: true });
+  if (linked) expect(feedback).toContain("prepare_service_requests");
+  else expect(feedback).toBeUndefined();
+  expect(input.finalFeedback("<waiting_user>申请已成功提交，请问哪个城市？", { shortAnswer: true })).toBeDefined();
+});
+it("still requires structured preparation for unbound chat when an approval service may apply", async () => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [{ id: "appointment", request: "预约会面", action: "approve" }] });
+  const host = makeHost();
+  host.item.userText = "我想申请预约会面。";
+  await processV2ConversationTurn(host as any);
+  const feedback = mocks.run.mock.calls[0]![0].finalFeedback("<waiting_user>请问申请哪个城市？", { shortAnswer: true });
+  expect(feedback).toContain("prepare_service_requests");
+});
+it.each(["web", "telegram", "matrix"])("allows short ordinary consultation on %s when an approval service is published", async channel => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [{ id: "appointment", request: "预约会面", action: "approve" }] });
+  const host = makeHost();
+  host.item.channel = channel;
+  host.item.userText = "问一下当地的天气。";
+  await processV2ConversationTurn(host as any);
+  const input: V2RunInput = mocks.run.mock.calls[0]![0];
+  expect(input.finalFeedback!("<waiting_user>请问哪个城市？", { shortAnswer: true, intent: "consultation" })).toBeUndefined();
+  expect(input.finalFeedback!("<waiting_user>申请已成功提交，请问哪个城市？", { shortAnswer: true, intent: "consultation" })).toBeDefined();
+  expect(mocks.servicePrepare).not.toHaveBeenCalled();
+  expect(mocks.servicePublish).not.toHaveBeenCalled();
+});
+it("accepts the short application deferral while keeping a bound draft behind the existing receipt guard", async () => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [{ id: "appointment", request: "预约会面", action: "approve" }] });
+  mocks.serviceBinding.mockResolvedValue({ type: "intake", id: "original-draft", revision: 2, payload: null });
+  await processV2ConversationTurn(makeHost() as any);
+  const input: V2RunInput = mocks.run.mock.calls[0]![0];
+  expect(input.finalFeedback!("<partial>本次无法继续准备申请。", { shortAnswer: true, intent: "application_deferred" })).toBeUndefined();
+  expect(input.finalFeedback!("<waiting_user>请问哪个城市？", { shortAnswer: true, intent: "consultation" })).toContain("prepare_service_requests");
+  expect(input.finalFeedback!("<partial>申请已成功提交。", { shortAnswer: true, intent: "application_deferred" })).toBeDefined();
+});
 it("executes a bound confirmation without asking the model to choose a tool or invent a receipt", async () => {
   mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
   mocks.serviceBinding.mockResolvedValue({ type: "confirmation", id: "bound-draft", revision: 3, payload: {} });
@@ -504,7 +658,7 @@ describe("trusted confirmations independent of the task's service catalog", () =
   it("withholds the fallback when release authorization fails", async () => {
     mocks.serviceBinding.mockResolvedValue(binding);
     mocks.servicePublish.mockResolvedValue({ results: [] });
-    mocks.contextAuthorization.mockResolvedValueOnce({ check: async (stage: string) => {
+    mocks.contextAuthorization.mockResolvedValueOnce({ hasHistoricalPublicKnowledge: async () => false, check: async (stage: string) => {
       if (stage === "release") throw new Error("release revoked");
     } });
     await expect(processV2ConversationTurn(makeHost() as never)).rejects.toThrow("release revoked");

@@ -25,6 +25,7 @@ export async function sendMatrixRepresentativeMessage(input: {
     outputMessageId: string;
     deliveryAdmission: GenerationMessageDeliveryAdmission;
   };
+  onProviderRequestStart?: () => void;
   text: string;
 }) {
   if (!input.config.matrixHomeserverUrl || !input.config.matrixApplicationServiceToken) {
@@ -68,27 +69,34 @@ export async function sendMatrixRepresentativeMessage(input: {
       },
       async (tx) => {
         const send = async () => {
+          const request = {
+            method: "PUT",
+            headers: {
+              Authorization:
+                `Bearer ${input.config.matrixApplicationServiceToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              msgtype: "m.text",
+              body: input.text,
+              "com.delegate.sender_mode": input.senderMode,
+              ...(input.generationRunId
+                ? { "com.delegate.generation_run_id": input.generationRunId }
+                : {}),
+              ...(input.generationDelivery
+                ? { "com.delegate.generation_delivery_attempt": input.generationDelivery.leaseAttempt }
+                : {}),
+            }),
+            signal: AbortSignal.timeout(15_000),
+          };
+          input.onProviderRequestStart?.();
+          let response: Response;
           try {
-            return await fetch(url, {
-              method: "PUT",
-              headers: {
-                Authorization:
-                  `Bearer ${input.config.matrixApplicationServiceToken}`,
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify({
-                msgtype: "m.text",
-                body: input.text,
-                "com.delegate.sender_mode": input.senderMode,
-                ...(input.generationRunId
-                  ? { "com.delegate.generation_run_id": input.generationRunId }
-                  : {}),
-              }),
-              signal: AbortSignal.timeout(15_000),
-            });
+            response = await fetch(url, request);
           } catch (error) {
             throw new MatrixProviderOutcomeUnknownError(error);
           }
+          return readMatrixDeliveryResponse(response);
         };
         if (!input.generationDelivery) {
           return { executed: true as const, value: await send() };
@@ -100,6 +108,7 @@ export async function sendMatrixRepresentativeMessage(input: {
             ...input.generationDelivery,
           },
           send,
+          externalMessageId => externalMessageId,
         );
       },
     );
@@ -126,23 +135,51 @@ export async function sendMatrixRepresentativeMessage(input: {
     }
     throw new GenerationMemoryDeliveryBlockedError();
   }
-  const response = providerDelivery.value;
-  let payload: { event_id?: string; error?: string };
+  return providerDelivery.value;
+}
+
+async function readMatrixDeliveryResponse(response: Response) {
+  let payload: unknown;
   try {
-    payload = await response.json() as typeof payload;
+    payload = await response.json();
   } catch (error) {
     if (response.ok) throw new MatrixProviderOutcomeUnknownError(error);
-    payload = {};
   }
+  const data = isRecord(payload) ? payload : {};
   if (!response.ok) {
-    throw new Error(payload.error || `Matrix delivery failed with HTTP ${response.status}.`);
+    const isRateLimited = response.status === 429;
+    const errorMessage = typeof data.error === "string" ? data.error : undefined;
+    const error = new Error(errorMessage || `Matrix delivery failed with HTTP ${response.status}.`);
+    if (response.status < 500 && response.status !== 408 &&
+      (errorMessage || (isRateLimited && data.errcode === "M_LIMIT_EXCEEDED"))) {
+      const retryAfterMs = isRateLimited ? matrixRetryAfterMs(response, data.retry_after_ms) : undefined;
+      throw new MatrixProviderConfirmedRejectionError(error, retryAfterMs);
+    }
+    throw new MatrixProviderOutcomeUnknownError(error);
   }
-  if (!payload.event_id) {
+  if (typeof data.event_id !== "string" || !data.event_id) {
     throw new MatrixProviderOutcomeUnknownError(
       new Error("Matrix accepted the request without returning an event id."),
     );
   }
-  return payload.event_id;
+  return data.event_id;
+}
+
+function matrixRetryAfterMs(response: Response, legacyDelay: unknown) {
+  const retryAfter = response.headers.get("Retry-After");
+  if (retryAfter !== null) {
+    // RFC 9110 allows either delay-seconds or an HTTP-date.
+    const headerDelay = /^\d+$/.test(retryAfter)
+      ? Number(retryAfter) * 1_000
+      : /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)/.test(retryAfter)
+        ? Date.parse(retryAfter.endsWith(" GMT") ? retryAfter : `${retryAfter} GMT`) - Date.now()
+        : NaN;
+    if (Number.isSafeInteger(headerDelay)) return Math.max(0, headerDelay);
+  }
+  if (typeof legacyDelay === "number" && Number.isSafeInteger(legacyDelay) && legacyDelay >= 0) {
+    return legacyDelay;
+  }
+  return undefined;
 }
 
 export class MatrixProviderOutcomeUnknownError extends Error {
@@ -154,6 +191,13 @@ export class MatrixProviderOutcomeUnknownError extends Error {
       { cause },
     );
     this.name = "MatrixProviderOutcomeUnknownError";
+  }
+}
+
+class MatrixProviderConfirmedRejectionError extends Error {
+  readonly code = "matrix_provider_confirmed_rejection";
+  constructor(cause: Error, readonly retryAfterMs?: number) {
+    super(cause.message, { cause });
   }
 }
 

@@ -7,14 +7,18 @@ import {
   TelegramBotConnectionScope,
   TelegramBotConnectionStatus,
 } from "@prisma/client";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import {
   admitGenerationMessageProviderDelivery,
+  completeInlineGenerationRun,
   markGenerationDeliveryComplete,
   prepareGenerationMessageChannelDelivery,
+  recordGenerationMessageProviderAcceptance,
   withGenerationMessageProviderDeliveryFence,
 } from "../src/conversation-platform";
+import { createAgentContextAuthorization } from "../src/agent-context-authorization";
+import { loadSafeCitationHistory } from "../src/citation-history";
 import {
   enqueueInboundMessageMemoryExtraction,
   processMemoryExtractionRunInTransaction,
@@ -31,6 +35,8 @@ import {
 import { withActiveMatrixRepresentativeChannelFence } from "../src/matrix-room-security";
 import { prisma } from "../src/prisma";
 import { withActiveTelegramRepresentativeChannelFence } from "../src/telegram-channel-security";
+import { createV2PairedConversationHistory, DelegateAgentV2 } from "../../model-runtime/src/v2";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, Type } from "../../model-runtime/tests/faux-source-fixture";
 
 const describePostgres = process.env.DELEGATE_POSTGRES_E2E === "1"
   ? describe
@@ -46,6 +52,122 @@ describePostgres("private-channel extraction and final provider delivery lock or
   });
 
   for (const channel of ["matrix", "telegram"] as const) {
+    it(`answers the fifth ${channel} turn and delivers it after trimming PostgreSQL conversation history`, async () => {
+      const fixture = await createPrivateChannelFixture(channel);
+      const { conversationId, episodeId, versionId, representativeId, contactId, channelBindingId } = fixture;
+      async function createTurn(userText: string) {
+        const inputMessage = await prisma.message.create({ data: {
+          conversationId, episodeId, channelBindingId,
+          ...(channel === "matrix" ? { channelLifecycleRevision: 1 } : {}),
+          senderType: "AUDIENCE", text: userText,
+        } });
+        const run = await prisma.generationRun.create({ data: {
+          conversationId, episodeId, representativeVersionId: versionId,
+          inputMessageId: inputMessage.id, status: "PROCESSING", idempotencyKey: randomUUID(),
+          contextSnapshot: { piExecutionProtocol: "goal_v2" }, runtimePolicySnapshot: { billingMode: "free" },
+        } });
+        const outbox = await prisma.outboxEvent.create({ data: {
+          conversationId, aggregateType: "generation_run", aggregateId: run.id,
+          eventType: "generation.requested", payload: {}, status: "PROCESSING",
+          attemptCount: 1, availableAt: new Date(Date.now() + 300_000), idempotencyKey: randomUUID(),
+        } });
+        return {
+          conversationId, representativeId, representativeVersionId: versionId, contactId,
+          audienceIdentityId: null,
+          sourceChannel: channel, runId: run.id, outboxId: outbox.id, leaseAttempt: 1,
+          userText, history: [], restoring: false,
+        };
+      }
+      for (let turn = 1; turn <= 4; turn++) {
+        const input = await createTurn(`旧问题${turn}：历史上下文。`);
+        await createAgentContextAuthorization(input);
+        await completeInlineGenerationRun({
+          ...input, replyText: `旧回答${turn}：${"史".repeat(2_450)}`,
+          countUsage: false, completeOutbox: true, senderDisplayName: "Synthetic",
+        });
+      }
+
+      const current = await createTurn("第五问：请核对三项当前资料。");
+      const guard = await createAgentContextAuthorization(current);
+      const history = await loadSafeCitationHistory({ ...current, byteBudget: 45_000 });
+      expect(history.proof.pairs).toHaveLength(4);
+      await guard.registerDerivedHistory(history, { trackDispatch: true });
+      const reads = Array.from({ length: 3 }, (_, i) => ({
+        name: `read_${i + 1}`,
+        text: `本轮资料${i + 1}：${"料".repeat(2_500)}`,
+      }));
+      const answer = "第五问正常回答。";
+      const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+      faux.setResponses([
+        fauxAssistantMessage(reads.map(read => fauxToolCall(read.name, {})), { stopReason: "toolUse" }),
+        fauxAssistantMessage(answer),
+      ]);
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const stream = vi.fn(models.streamSimple.bind(models));
+      const model = { provider: "faux", modelId: "faux", model: { ...faux.getModel(), contextWindow: 128_000 }, streamFn: stream };
+      const tools = reads.map(read => ({
+        name: read.name, label: read.name, description: "Read fixture evidence",
+        category: "knowledge" as const, effect: "read" as const, parameters: Type.Object({}),
+        execute: vi.fn(async () => ({ text: read.text })),
+      }));
+      const result = await new DelegateAgentV2().run({
+        requestId: current.runId, sessionId: conversationId, scope: episodeId,
+        userText: current.userText, timezone: "Asia/Shanghai", model, tools,
+        history: createV2PairedConversationHistory(history.messages, model),
+        historyPairCount: history.proof.pairs.length,
+        context: { traceId: current.runId, runId: current.runId, sessionId: conversationId,
+          timezone: "Asia/Shanghai", attachments: [], idempotencyKey: current.runId },
+        authorize: boundary => guard.check(boundary),
+        recordModelUsage: guard.recordModelUsage,
+        publicKnowledgeDispatch: {
+          reviewBatch: guard.reviewPublicKnowledgeBatch,
+          expose: async ({ itemIds, prepare }) => (await guard.preparePublicKnowledgeDispatch(itemIds, prepare)).prepared,
+        },
+      });
+      expect(result, result.error ?? result.text).toMatchObject({ status: "completed", modelCalls: 2, toolCalls: 3, text: answer });
+      const firstRequest = JSON.stringify(stream.mock.calls[0]![1].messages);
+      const secondRequest = JSON.stringify(stream.mock.calls[1]![1].messages);
+      expect(firstRequest).toContain("旧回答1");
+      expect(secondRequest).not.toContain("旧问题1");
+      expect(secondRequest).not.toContain("旧回答1");
+      for (const turn of [2, 3, 4]) expect(secondRequest).toContain(`旧回答${turn}`);
+      for (const [index, read] of reads.entries()) {
+        expect(secondRequest).toContain(read.text);
+        expect(tools[index]!.execute).toHaveBeenCalledOnce();
+      }
+      expect(secondRequest).toContain(current.userText);
+
+      const reply = await completeInlineGenerationRun({
+        ...current, replyText: result.text, countUsage: true, completeOutbox: false,
+        senderDisplayName: "Synthetic", deliveryKind: "answer",
+      });
+      const delivery = { ...current, outputMessageId: reply.message.id };
+      const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(delivery);
+      const admitted = { ...delivery, deliveryAdmission };
+      await admitGenerationMessageProviderDelivery({ ...admitted, deliveryText: answer });
+      const provider = vi.fn(async () => (channel === "matrix" ? "$fifth-response" : "90001"));
+      const dispatch = (tx: Prisma.TransactionClient) => withGenerationMessageProviderDeliveryFence(tx, admitted, provider);
+      const accepted = channel === "matrix"
+        ? await withActiveMatrixRepresentativeChannelFence({
+          representativeId, representativeMatrixUserId: fixture.representativeMatrixUserId!, expectedEndpointLifecycleRevision: 1,
+        }, dispatch)
+        : await withActiveTelegramRepresentativeChannelFence({
+          conversationId, expectedConnectionId: fixture.connectionId,
+        }, dispatch);
+      if (!accepted.executed || !accepted.value.executed) throw new Error(`${channel} delivery was not admitted`);
+      const externalMessageId = accepted.value.value;
+      await recordGenerationMessageProviderAcceptance({ ...admitted, externalMessageId });
+      await markGenerationDeliveryComplete({ ...admitted, externalMessageId });
+      const final = await prisma.message.findUniqueOrThrow({ where: { id: reply.message.id } });
+      expect(final).toMatchObject({
+        text: answer, deliveryStatus: "SENT", externalMessageId,
+        content: { generationDeliveryResult: { kind: "answer" } },
+      });
+      expect(provider).toHaveBeenCalledOnce();
+      expect((await prisma.conversation.findUniqueOrThrow({ where: { id: conversationId } })).freeRepliesUsed).toBe(1);
+    }, 30_000);
+
     it(`does not deadlock or fail ${channel} delivery while extracting the same contact-channel memory`, async () => {
       const fixture = await createPrivateChannelFixture(channel);
       const queued = await prisma.$transaction((tx) =>
@@ -346,6 +468,14 @@ async function createPrivateChannelFixture(
       interactionMode: "PRIVATE_CHAT",
       connectionId,
       externalConversationId,
+      ...(representativeMatrixUserId ? { metadata: {
+        directMessageOnly: true,
+        encrypted: false,
+        securityState: "ACTIVE",
+        audienceMatrixUserId: `@audience_${suffix.replaceAll("-", "_")}:example.test`,
+        representativeMatrixUserId,
+        representativeAssignmentRevision: 1,
+      } } : {}),
     },
   });
 
@@ -483,6 +613,9 @@ async function createPrivateChannelFixture(
     representativeId: representative.id,
     contactId: contact.id,
     conversationId: conversation.id,
+    episodeId: episode.id,
+    versionId: version.id,
+    channelBindingId: channelBinding.id,
     inputMessageId: inputMessage.id,
     generationRunId: generationRun.id,
     outputMessageId: outputMessage.id,

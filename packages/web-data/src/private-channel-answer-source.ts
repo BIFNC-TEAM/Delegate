@@ -1,5 +1,6 @@
-import { MemoryUseSourceKind } from "@prisma/client";
+import { MemoryUseSourceKind, type EpisodeCitationSource, type Prisma } from "@prisma/client";
 
+import { readCitationOutputOriginInTransaction, readCitationRangesInTransaction, readHistoricalCitationAcquisition } from "./citation-persistence";
 import { prisma } from "./prisma";
 
 export const generalModelAnswerSourceStatement =
@@ -24,9 +25,8 @@ type PrivateChannelCitationFact = {
  * Build the transport-only text for a Matrix or Telegram generation reply.
  *
  * The persisted Message remains the source-of-truth response body. This
- * function deliberately recomputes its footer from the finalized GenerationRun
- * and MessageCitation ledger on every delivery attempt, so retries cannot
- * inherit a stale or client-provided source claim.
+ * function recomputes its footer from the finalized GenerationRun and its
+ * exact citation ranges or legacy MessageCitation ledger on each attempt.
  */
 export async function renderPrivateChannelGenerationDeliveryText(input: {
   generationRunId: string;
@@ -78,6 +78,12 @@ export async function renderPrivateChannelGenerationDeliveryText(input: {
       return privateChannelSourceVerificationUnavailableStatement;
     }
 
+    if (isRecord(run.outputMessage.content) && run.outputMessage.content.citationProtocol === "reference-v1") {
+      const numbered = await prisma.$transaction(tx => renderNumberedPrivateChannelCitationsInTransaction(tx, input));
+      if (numbered === null) return privateChannelSourceVerificationUnavailableStatement;
+      if (numbered !== input.text) return numbered;
+    }
+
     return renderPrivateChannelAnswerSourceFooter({
       text: run.outputMessage.text,
       modelGenerated: runtimeOutcome === "model",
@@ -93,6 +99,42 @@ export async function renderPrivateChannelGenerationDeliveryText(input: {
     });
   } catch {
     return privateChannelSourceVerificationUnavailableStatement;
+  }
+}
+
+export async function renderNumberedPrivateChannelCitationsInTransaction(tx: Prisma.TransactionClient, input: {
+  generationRunId: string;
+  outputMessageId: string;
+  text: string;
+}) {
+  const origin = await readCitationOutputOriginInTransaction(tx, input.generationRunId, input.outputMessageId, "PROCESSING");
+  if (!origin || origin.merged || !["matrix", "telegram"].includes(origin.scope.sourceChannel)) return null;
+  const ranges = await readCitationRangesInTransaction(tx, input.outputMessageId, input.text);
+  if (!ranges) return null;
+  const sources = new Map<number, EpisodeCitationSource>();
+  for (const range of ranges) {
+    for (const item of range.sources) {
+      if (!readHistoricalCitationAcquisition(origin, item.source, item.acquisition)) return null;
+      sources.set(item.source.ordinal, item.source);
+    }
+  }
+  if (!sources.size) return input.text;
+  const footer = [...sources.values()].sort((a, b) => a.ordinal - b.ordinal)
+    .map(source => `[来源 ${source.ordinal}] ${privateCitationLabel(source)}`).join("\n");
+  return `${input.text}\n\n——\n${footer}`;
+}
+
+function privateCitationLabel(source: EpisodeCitationSource) {
+  const title = isRecord(source.metadata) && typeof source.metadata.title === "string"
+    ? safePrivateChannelSourceTitle(source.metadata.title) : undefined;
+  switch (source.sourceKind) {
+    case "public_knowledge": return `公开知识：${title ?? "已发布知识"}`;
+    case "web": return title ?? "公开网页";
+    case "mcp": return title ?? "外部工具结果";
+    case "governed_memory":
+      return isRecord(source.coordinate) && source.coordinate.sourceKind === MemoryUseSourceKind.CONTACT_MEMORY
+        ? "本人历史信息" : "代表经验";
+    default: return "已核验资料";
   }
 }
 
@@ -116,7 +158,7 @@ export function renderPrivateChannelAnswerSourceFooter(input: {
         return ["代表经验"];
       }
       if (memoryUseItem.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE) {
-        return [`公开知识：${safePrivateChannelKnowledgeTitle(citation.title)}`];
+        return [`公开知识：${safePrivateChannelSourceTitle(citation.title) ?? "已发布知识"}`];
       }
       return [];
     }),
@@ -145,7 +187,7 @@ function readVerifiedRuntimeOutcome(value: unknown): "model" | "fallback" | null
   return outcome.mode;
 }
 
-function safePrivateChannelKnowledgeTitle(value: string) {
+function safePrivateChannelSourceTitle(value: string) {
   const normalized = value
     .normalize("NFKC")
     .replace(/[\u0000-\u001f\u007f]/gu, " ")
@@ -159,7 +201,7 @@ function safePrivateChannelKnowledgeTitle(value: string) {
       normalized,
     )
   ) {
-    return "已发布知识";
+    return undefined;
   }
   return normalized;
 }

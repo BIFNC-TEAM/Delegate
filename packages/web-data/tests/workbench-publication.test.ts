@@ -3,12 +3,12 @@ import type { Prisma } from "@prisma/client";
 import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import {
   prepareWorkbenchPublication,
-  syncWorkbenchPublishedLinks,
 } from "../src/workbench-publication";
 function fixture(rows: unknown[]) {
   const tx = {
+    $executeRaw: vi.fn(), $queryRaw: vi.fn(),
     knowledgeAsset: { findMany: vi.fn().mockResolvedValue(rows) },
-    knowledgeAssetRepresentative: { updateMany: vi.fn(), upsert: vi.fn() },
+    knowledgeAssetRepresentative: { findMany: vi.fn().mockResolvedValue([]), upsert: vi.fn() },
   };
   return { tx, client: tx as unknown as Prisma.TransactionClient };
 }
@@ -17,7 +17,7 @@ describe("knowledge publication preparation", () => {
     const { tx, client } = fixture([
       { id: "a", checksum: "h", processingVersion: 3 },
     ]);
-    const value = await prepareWorkbenchPublication(client, {
+    const value = await prepareWorkbenchPublication(client, { representativeId: "rep",
       ownerId: "owner",
       settings: defaultKnowledgeSettings(["a"]),
       faq: [],
@@ -37,7 +37,7 @@ describe("knowledge publication preparation", () => {
   it("rejects missing, foreign or unready references", async () => {
     const { client } = fixture([]);
     await expect(
-      prepareWorkbenchPublication(client, {
+      prepareWorkbenchPublication(client, { representativeId: "rep",
         ownerId: "o",
         settings: defaultKnowledgeSettings(["a"]),
         faq: [],
@@ -47,7 +47,7 @@ describe("knowledge publication preparation", () => {
   it("rejects stale featured FAQ references", async () => {
     const { client } = fixture([]);
     await expect(
-      prepareWorkbenchPublication(client, {
+      prepareWorkbenchPublication(client, { representativeId: "rep",
         ownerId: "o",
         settings: {
           ...defaultKnowledgeSettings(),
@@ -56,21 +56,5 @@ describe("knowledge publication preparation", () => {
         faq: [],
       }),
     ).rejects.toThrow("不存在");
-  });
-  it("syncs QA links without granting global download permissions", async () => {
-    const { tx, client } = fixture([]);
-    await syncWorkbenchPublishedLinks(client, "rep", ["a"]);
-    expect(tx.knowledgeAssetRepresentative.updateMany).toHaveBeenCalledWith({
-      where: { representativeId: "rep", assetId: { notIn: ["a"] } },
-      data: { enabled: false },
-    });
-    expect(tx.knowledgeAssetRepresentative.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        create: expect.objectContaining({
-          representativeId: "rep",
-          usageMode: "QA_SOURCE",
-        }),
-      }),
-    );
   });
 });

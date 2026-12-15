@@ -1,3 +1,5 @@
+import { defaultKnowledgeSettings, knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
+import { acquireRepresentativeKnowledgePackLock } from "./knowledge-pack-lock";
 import { runServiceRequestTransaction } from "./service-request-transaction";
 import { createHash } from "node:crypto";
 import { Prisma, type ServiceRequest } from "@prisma/client";
@@ -249,6 +251,19 @@ export async function setServiceBoundaryDraft(actor: ServiceRequestActor, value:
   return prisma.$transaction(async tx => {
     await authorizeServiceRequestActor(tx, actor);
     const representative = await tx.representative.findUniqueOrThrow({ where: { id: actor.representativeId }, select: { roleSummary: true } });
+    if (actor.representativeId.startsWith("onboarding-")) {
+      await acquireRepresentativeKnowledgePackLock(tx, actor.representativeId, { required: true });
+      const pack = await tx.knowledgePack.findUniqueOrThrow({ where: { representativeId: actor.representativeId } });
+      const settings = pack.workbenchSettings ? knowledgeSettingsSchema.parse(pack.workbenchSettings)
+        : defaultKnowledgeSettings((await tx.knowledgeAssetRepresentative.findMany({
+            where: { representativeId: actor.representativeId, enabled: true, reviewStatus: "APPROVED" },
+            select: { assetId: true },
+          })).map(link => link.assetId));
+      const next = knowledgeSettingsSchema.parse({ ...settings, boundaries: parsed.data.boundaries });
+      return tx.knowledgePack.update({ where: { representativeId: actor.representativeId },
+        data: { workbenchSettings: next, serviceBoundaries: json(parsed.data), revision: { increment: 1 } },
+        select: { serviceBoundaries: true } });
+    }
     return tx.knowledgePack.upsert({ where: { representativeId: actor.representativeId },
       update: { serviceBoundaries: json(parsed.data) },
       create: { representativeId: actor.representativeId, identitySummary: representative.roleSummary, faq: [], materials: [], policies: [], serviceBoundaries: json(parsed.data) },
@@ -309,7 +324,9 @@ export async function getServiceBoundaryDraft(actor: ServiceRequestActor) {
   if (actor.role !== "owner") throw new ServiceRequestError("forbidden", 403);
   return prisma.$transaction(async tx => {
     await authorizeServiceRequestActor(tx, actor);
-    const pack = await tx.knowledgePack.findUnique({ where: { representativeId: actor.representativeId }, select: { serviceBoundaries: true } });
+    const pack = await tx.knowledgePack.findUnique({ where: { representativeId: actor.representativeId }, select: { serviceBoundaries: true, workbenchSettings: true } });
+    if (pack?.workbenchSettings)
+      return { serviceBoundaries: { version: 1, boundaries: knowledgeSettingsSchema.parse(pack.workbenchSettings).boundaries } };
     return { serviceBoundaries: pack?.serviceBoundaries ?? null };
   });
 }

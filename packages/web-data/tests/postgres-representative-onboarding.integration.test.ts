@@ -1,4 +1,3 @@
-import * as publication from "../src/workbench-publication";
 import { listPublicWorkbenchRepresentatives } from "../src/public-representative-directory";
 import { getPublicRepresentativeRuntime } from "../src/representative-setup";
 import { randomUUID } from "node:crypto";
@@ -62,7 +61,7 @@ if (enabled) {
     expect(await prisma.knowledgeAssetRepresentative.count({where:{representativeId:a.id}})).toBe(0);
     await expect(updateRepresentativeSetup({representativeSlug:a.slug,input:{...staged,knowledgeSettings:{...settings,files:[{id:"foreign-or-missing",allowDownload:true}]}},syncOpenViking:false})).rejects.toThrow("不可用");
     await expect(updateRepresentativeSetup({representativeSlug:a.slug,input:{...staged,knowledgeSettings:{...settings,featuredFaqIds:["missing-faq"]}},syncOpenViking:false})).rejects.toThrow("展示项");
-    await expect(publishRepresentativeVersion({representativeSlug:a.slug,publishedBy:owner.id,ownerId:owner.id})).rejects.toThrow("尚未接通");
+    await expect(publishRepresentativeVersion({representativeSlug:a.slug,publishedBy:owner.id,ownerId:owner.id})).rejects.toThrow("尚未启用");
     const channels = {publicMode: true, groupActivation: "always" as const};
     const beforeChannels = await prisma.representative.findUniqueOrThrow({where: {id: a.id}});
     const channelDraft = await saveRepresentativeChannelDraft(a.slug, staged.knowledgePackRevision, channels);
@@ -73,9 +72,9 @@ if (enabled) {
     expect((await getRepresentativeSetupSnapshot(a.slug))?.knowledgeSettings?.channels).toEqual(channels);
     // Exercise the future publication transaction without bypassing the runtime release gate.
     await expect(prisma.$transaction(async tx=>{
-      const prepared=await prepareWorkbenchPublication(tx,{ownerId:owner.id,settings,faq:staged.knowledgePack.faq});
+      const prepared=await prepareWorkbenchPublication(tx,{representativeId:a.id,ownerId:owner.id,settings,faq:staged.knowledgePack.faq});
       expect(prepared.links[0]?.asset.checksum).toBe("test-checksum");
-      await syncWorkbenchPublishedLinks(tx,a.id,prepared.settings.files.map(f=>f.id));
+      await syncWorkbenchPublishedLinks(tx,{id:a.id,slug:a.slug,ownerId:owner.id},prepared);
       expect(await tx.knowledgeAssetRepresentative.count({where:{representativeId:a.id,enabled:true,usageMode:"QA_SOURCE"}})).toBe(1);
       throw new Error("test rollback");
     })).rejects.toThrow("test rollback");
@@ -207,10 +206,10 @@ if (enabled) {
     const publicState = async () => (await getPublicRepresentativeRuntime(rep.slug)).status;
     const draft = await saveRepresentativeChannelDraft(rep.slug,rep.knowledgePackRevision,{publicMode:true,groupActivation:"always"});
     const first = {...args,expectedRevision:draft.knowledgePackRevision,expectedLatestVersion:0};
-    await expect(publishRepresentativeVersion(first)).rejects.toThrow("尚未接通");
+    await expect(publishRepresentativeVersion(first)).rejects.toThrow("尚未启用");
     expect(await visible()).toBeUndefined();
     // Exercise the post-signoff transaction only inside this isolated test.
-    const gate = vi.spyOn(publication, "workbenchPublicationRestriction").mockReturnValue(null);
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
     try {
       const concurrent = await Promise.allSettled([publishRepresentativeVersion(first),publishRepresentativeVersion(first)]);
       const v1 = concurrent.find(result=>result.status==="fulfilled");
@@ -236,10 +235,10 @@ if (enabled) {
       expect(await publicState()).toBe("private");
       expect((await prisma.representative.findUniqueOrThrow({where:{id:rep.id}})).groupActivation).toBe("MENTION_ONLY");
       const activate = {...scope,versionId:v1.value.id,activatedBy:owner.id};
-      gate.mockRestore();
-      await expect(activateRepresentativeVersion(activate)).rejects.toThrow("尚未接通");
+      vi.unstubAllEnvs();
+      await expect(activateRepresentativeVersion(activate)).rejects.toThrow("尚未启用");
       expect(await publicState()).toBe("private");
-      vi.spyOn(publication,"workbenchPublicationRestriction").mockReturnValue(null);
+      vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
       await activateRepresentativeVersion(activate);
       expect(await publicState()).toBe("available");
       expect(await visible()).toBeDefined();
@@ -251,7 +250,7 @@ if (enabled) {
       expect(await publicState()).toBe("paused");
       expect((await getRepresentativeOperationsSnapshot({...scope,includePublicationPreview:true}))?.publicWebAvailable).toBe(false);
     } finally {
-      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
     }
   });
 });

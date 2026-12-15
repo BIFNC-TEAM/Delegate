@@ -1,3 +1,5 @@
+import { refreshKnowledgeBindings } from "./knowledge-library";
+import { isDeepStrictEqual } from "node:util";
 import { recordCommercialLead, feedbackFields, feedbackRecord, visibilityFields, readableMessage } from "./workbench-inbox-actions";
 import { defaultKnowledgeSettings, knowledgeSettingsSchema, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import { readRequestInteraction, requestInteractionDisplayText } from "./conversation-service-request-contract";
@@ -12185,6 +12187,7 @@ export async function publishRepresentativeVersion(input: {
     }
     const workbench = hasWorkbenchSettings
       ? await prepareWorkbenchPublication(tx, {
+          representativeId: representative.id,
           ownerId: representative.ownerId,
           settings:
             representative.knowledgePack?.workbenchSettings ??
@@ -12259,6 +12262,12 @@ export async function publishRepresentativeVersion(input: {
     const snapshot = {
       ...buildRepresentativeSnapshot({
         ...representative,
+        ...(workbench && representative.knowledgePack ? {
+          knowledgePack: {
+            ...representative.knowledgePack,
+            serviceBoundaries: { version: 1, boundaries: workbench.settings.boundaries },
+          },
+        } : {}),
         publicMode,
         groupActivation,
         knowledgeAssetLinks:
@@ -12271,13 +12280,9 @@ export async function publishRepresentativeVersion(input: {
           }
         : {}),
     };
-    if (workbench) {
-      await syncWorkbenchPublishedLinks(
-        tx,
-        representative.id,
-        workbench.settings.files.map((f) => f.id),
-      );
-    }
+    const changedBindings = workbench
+      ? await syncWorkbenchPublishedLinks(tx, representative, workbench)
+      : [];
     const version = await tx.representativeVersion.create({
       data: {
         representativeId: representative.id,
@@ -12287,6 +12292,9 @@ export async function publishRepresentativeVersion(input: {
         publishedBy: input.publishedBy,
       },
     });
+    // The version trigger snapshots approved READY bytes. A binding refresh
+    // changes status to PROCESSING, so enqueue it only after snapshot creation.
+    await refreshKnowledgeBindings(tx, representative.ownerId, changedBindings);
     const syncRequestedAt = new Date();
     const syncJob = await tx.representativeContextSync.create({
       data: {
@@ -12411,8 +12419,12 @@ export async function activateRepresentativeVersion(input: {
       )
         throw new WorkbenchPublicationConflict("此版本缺少有效的渠道配置。");
       const settings = knowledgeSettingsSchema.parse(pinned.knowledgeSettings);
+      const rules = isJsonRecord(pinned.knowledge) ? pinned.knowledge.serviceBoundaries : null;
+      if (!isDeepStrictEqual(rules, { version: 1, boundaries: settings.boundaries }))
+        throw new WorkbenchPublicationConflict("此版本缺少匹配的服务边界，请重新发布。");
       // A restored file must still match the checksum originally approved for this version.
       const checked = await prepareWorkbenchPublication(tx, {
+        representativeId: target.id,
         ownerId: version.representative.ownerId,
         settings,
         faq: isJsonRecord(pinned.knowledge) ? pinned.knowledge.faq : [],
@@ -12445,11 +12457,12 @@ export async function activateRepresentativeVersion(input: {
           displayName: name,
         });
       }
-      await syncWorkbenchPublishedLinks(
+      const changedBindings = await syncWorkbenchPublishedLinks(
         tx,
-        target.id,
-        settings.files.map((f) => f.id),
+        { id: target.id, slug: input.representativeSlug, ownerId: version.representative.ownerId },
+        checked,
       );
+      await refreshKnowledgeBindings(tx, version.representative.ownerId, changedBindings);
       await tx.representative.update({
         where: { id: target.id },
         data: {

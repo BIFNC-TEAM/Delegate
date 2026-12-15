@@ -1,3 +1,4 @@
+import { lockKnowledgeBindings, syncKnowledgeBindings } from "./knowledge-library";
 import type { Prisma } from "@prisma/client";
 import { knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
 
@@ -6,6 +7,7 @@ export async function prepareWorkbenchPublication(
   tx: Prisma.TransactionClient,
   input: {
     ownerId: string;
+    representativeId: string;
     settings: unknown;
     faq: unknown;
   },
@@ -16,6 +18,7 @@ export async function prepareWorkbenchPublication(
     : [];
   if (settings.featuredFaqIds.some((id) => !faq.some((item) => item.id === id)))
     throw new Error("常见问题展示项已不存在，请重新选择。");
+  const affected = await lockKnowledgeBindings(tx, input.ownerId, input.representativeId, settings.files.map(f => f.id));
   const rows = await tx.knowledgeAsset.findMany({
     where: {
       id: { in: settings.files.map((f) => f.id) },
@@ -29,7 +32,7 @@ export async function prepareWorkbenchPublication(
   if (rows.length !== settings.files.length)
     throw new Error("部分知识文件未就绪或已不可用，请处理后再发布。");
   return {
-    settings,
+    settings, affected,
     links: settings.files.map((file) => ({
       assetId: file.id,
       asset: rows.find((row) => row.id === file.id)!,
@@ -39,34 +42,16 @@ export async function prepareWorkbenchPublication(
 
 export async function syncWorkbenchPublishedLinks(
   tx: Prisma.TransactionClient,
-  representativeId: string,
-  assetIds: string[],
+  representative: { id: string; slug: string; ownerId: string },
+  prepared: Awaited<ReturnType<typeof prepareWorkbenchPublication>>,
 ) {
-  await tx.knowledgeAssetRepresentative.updateMany({
-    where: { representativeId, assetId: { notIn: assetIds } },
-    data: { enabled: false },
-  });
-  for (const assetId of assetIds)
-    await tx.knowledgeAssetRepresentative.upsert({
-      where: { assetId_representativeId: { assetId, representativeId } },
-      create: {
-        assetId,
-        representativeId,
-        enabled: true,
-        reviewStatus: "APPROVED",
-        usageMode: "QA_SOURCE",
-      },
-      update: {
-        enabled: true,
-        reviewStatus: "APPROVED",
-        usageMode: "QA_SOURCE",
-      },
-    });
+  return syncKnowledgeBindings(tx, representative.ownerId, representative,
+    prepared.settings.files.map(file => file.id), prepared.affected, true);
 }
 
-// Release remains gated until the live agent can execute all configured service boundaries.
 export function workbenchPublicationRestriction(): string | null {
-  return "新版服务边界执行尚未接通，暂不能发布或启用此版本。";
+  return process.env.DELEGATE_WORKBENCH_PUBLICATION === "true"
+    ? null : "当前环境尚未启用新版对外代理发布。";
 }
 
 export class WorkbenchPublicationConflict extends Error {

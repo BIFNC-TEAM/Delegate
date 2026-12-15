@@ -1311,7 +1311,7 @@ export async function applyOwnerDialogChange(input: {
           [change.id]: "创建者对话整理",
         };
       }
-      patch.workbenchSettings = knowledgeSettingsSchema.parse(settings);
+      Object.assign(patch, workbenchDraftFields(knowledgeSettingsSchema.parse(settings)));
     }
     await tx.knowledgePack.update({ where: { id: pack.id }, data: patch });
     return serializeRepresentativeSetup(
@@ -1321,6 +1321,10 @@ export async function applyOwnerDialogChange(input: {
       }),
     );
   });
+}
+
+function workbenchDraftFields(settings: KnowledgeSettings) {
+  return { workbenchSettings: settings, serviceBoundaries: { version: 1, boundaries: settings.boundaries } };
 }
 
 export async function saveRepresentativeChannelDraft(slug: string, revision: number, channels: NonNullable<KnowledgeSettings["channels"]>) {
@@ -1340,7 +1344,7 @@ export async function saveRepresentativeChannelDraft(slug: string, revision: num
         })).map(link => link.assetId));
     await tx.knowledgePack.update({
       where: {id: pack.id},
-      data: {workbenchSettings: {...settings, channels}, revision: {increment: 1}},
+      data: {...workbenchDraftFields({...settings, channels}), revision: {increment: 1}},
     });
     return serializeRepresentativeSetup(await tx.representative.findUniqueOrThrow({
       where: {id: representative.id}, include: representativeSetupInclude,
@@ -1457,7 +1461,7 @@ export async function updateRepresentativeSetup(
         create: {
           representativeId: representative.id,
           revision: 1,
-          ...(input.knowledgeSettings ? {workbenchSettings:input.knowledgeSettings} : {}),
+          ...(input.knowledgeSettings ? workbenchDraftFields(input.knowledgeSettings) : {}),
           identitySummary: input.knowledgePack.identitySummary,
           faq: normalizeKnowledgeDocuments(input.knowledgePack.faq, "faq"),
           materials: normalizeKnowledgeDocuments(input.knowledgePack.materials, "materials"),
@@ -1465,7 +1469,7 @@ export async function updateRepresentativeSetup(
         },
         update: {
           revision: { increment: 1 },
-          ...(input.knowledgeSettings ? {workbenchSettings:input.knowledgeSettings} : {}),
+          ...(input.knowledgeSettings ? workbenchDraftFields(input.knowledgeSettings) : {}),
           identitySummary: input.knowledgePack.identitySummary,
           faq: normalizeKnowledgeDocuments(input.knowledgePack.faq, "faq"),
           materials: normalizeKnowledgeDocuments(input.knowledgePack.materials, "materials"),

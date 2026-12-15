@@ -86,7 +86,10 @@ export function InboxThread({
     [banner, setBanner] = useState("");
   const [decision, setDecision] = useState<{
     task: string;
-    outcome: "accept" | "decline";
+    outcome: "accept" | "decline" | "follow_up";
+    optionId?: string;
+    key?: string;
+    preview?: { id: string; revision: number; payload: { items: { options: { label: string }[] }[] } };
     text: string;
   } | null>(null);
   const [highlight, setHighlight] = useState("");
@@ -184,6 +187,51 @@ export function InboxThread({
     } finally {
       pageLock.current = false;
       if (mounted.current) setPaging(false);
+    }
+  }
+  async function sendDecision(row: Inbox["pending"][number]) {
+    if (!decision || decision.task !== row.id || lock.current) return;
+    if (!row.serviceRequest) {
+      const result = await inboxAction({ action: "decide", taskId: row.id, outcome: decision.outcome, text: decision.text });
+      if (result) {
+        setDecision(null);
+        onTask(row.id, true);
+      }
+      return;
+    }
+    const endpoint = base.replace(/\/conversations$/, "/request-workflow");
+    const send = <T,>(data: object) => inboxRequest<T>(endpoint, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+    });
+    lock.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      if (decision.outcome !== "follow_up") {
+        await send({ operation: "select", id: row.serviceRequest.id, selectedOptionId: decision.optionId, text: decision.text });
+      } else if (decision.preview) {
+        await send({ operation: "confirm", id: decision.preview.id, revision: decision.preview.revision });
+      } else {
+        const preview = await send<NonNullable<typeof decision.preview>>({
+          operation: "preview", parentId: row.serviceRequest.id, key: decision.key, text: decision.text,
+        });
+        if (mounted.current) setDecision({ ...decision, preview });
+        return;
+      }
+      if (mounted.current) {
+        setDecision(null);
+        refresh();
+        onTask(row.id, true);
+      }
+    } catch (e) {
+      if (mounted.current) {
+        const conflict = e instanceof Error && ["state_conflict", "revision_conflict"].includes(e.message);
+        setError(conflict ? "这条申请刚刚有更新，请查看最新状态。" : "申请处理失败，请重试。");
+        refresh();
+      }
+    } finally {
+      lock.current = false;
+      if (mounted.current) setBusy(false);
     }
   }
   async function inboxAction(data: object) {
@@ -447,7 +495,7 @@ export function InboxThread({
             </button>
             {expanded.includes(r.id) && (
               <div className="d-inbox-request-body">
-                {r.title && <p>{r.summary}</p>}
+                {r.title && r.title !== r.summary && <p>{r.summary}</p>}
                 <dl className="d-inbox-request-grid">
                   <div>
                     <dt>触发原因</dt>
@@ -490,19 +538,21 @@ export function InboxThread({
                     <div className="d-inbox-decision">
                       <label className="d-field">
                         <span className="d-label">
-                          {decision.outcome === "accept"
+                          {decision.outcome === "follow_up" ? "请访客补充的信息" : decision.outcome === "accept"
                             ? "确认后发送给用户"
                             : "向用户说明原因"}
                         </span>
                         <textarea
                           rows={3}
                           maxLength={1200}
+                          readOnly={!!decision.preview || busy}
                           value={decision.text}
                           onChange={(e) =>
-                            setDecision({ ...decision, text: e.target.value })
+                            setDecision({ ...decision, key: crypto.randomUUID(), text: e.target.value })
                           }
                         />
                       </label>
+                      {decision.preview && <p>访客可选项 · {decision.preview.payload.items[0]?.options.map(o => o.label).join("、")}</p>}
                       <div className="d-row">
                         <button
                           className="d-button"
@@ -514,52 +564,37 @@ export function InboxThread({
                         <button
                           className="d-button d-primary"
                           disabled={busy || !decision.text.trim()}
-                          onClick={async () => {
-                            if (
-                              await inboxAction({
-                                action: "decide",
-                                taskId: r.id,
-                                outcome: decision.outcome,
-                                text: decision.text,
-                              })
-                            ) {
-                              setDecision(null);
-                              onTask(r.id, true);
-                            }
-                          }}
+                          onClick={() => void sendDecision(r)}
                         >
-                          {decision.outcome === "accept"
-                            ? "确认并回复"
-                            : "拒绝并回复"}
+                          {decision.outcome === "follow_up" ? (decision.preview ? "确认发送" : "预览补问")
+                            : decision.outcome === "accept" ? "确认并回复" : "拒绝并回复"}
                         </button>
                       </div>
                     </div>
                   ) : (
                     <div className="d-row">
-                      <button
-                        className="d-button d-primary"
-                        onClick={() =>
-                          setDecision({
-                            task: r.id,
-                            outcome: "accept",
-                            text: "已同意你的申请。",
-                          })
-                        }
-                      >
-                        同意申请
-                      </button>
-                      <button
-                        className="d-button"
-                        onClick={() =>
-                          setDecision({
-                            task: r.id,
-                            outcome: "decline",
-                            text: "暂时无法接受这项申请。",
-                          })
-                        }
-                      >
-                        暂不接受
-                      </button>
+                      {(r.serviceRequest?.options ?? [
+                        { id: "accept", label: "同意", action: "accept" },
+                        { id: "reject", label: "拒绝", action: "reject" },
+                      ]).map(option => {
+                        const decline = option.action === "reject";
+                        const ask = option.action === "other";
+                        const accept = option.label === "同意";
+                        return (
+                          <button
+                            key={option.id}
+                            className={decline || ask ? "d-button" : "d-button d-primary"}
+                            disabled={busy}
+                            onClick={() => setDecision({
+                              task: r.id, optionId: option.id, key: crypto.randomUUID(),
+                              outcome: ask ? "follow_up" : decline ? "decline" : "accept",
+                              text: ask ? "" : decline ? "暂时无法接受这项申请。" : accept ? "已同意你的申请。" : option.label,
+                            })}
+                          >
+                            {ask ? "请访客补充" : decline ? "暂不接受" : accept ? "同意申请" : option.label}
+                          </button>
+                        );
+                      })}
                       {!human && (
                         <button
                           className="d-button d-ghost"
@@ -618,7 +653,10 @@ export function InboxThread({
             <CircleCheck />
             <span>
               <strong>
-                {r.status === "accept"
+                {r.status === "withdrawn" ? "已撤回"
+                  : r.status === "superseded" ? "已替换"
+                  : r.status === "follow_up" ? "已补问"
+                  : r.status === "accept"
                   ? "已同意"
                   : r.status === "decline"
                     ? "已拒绝"

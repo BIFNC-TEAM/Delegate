@@ -320,7 +320,7 @@ export async function requestServiceHandoffs(context: PreparationContext, source
       results.push({ itemId: item.itemId, status: outcome.handoffOutcome ?? outcome.skipped ?? "handoff_unavailable", handoffId: outcome.handoff?.id ?? null });
     }
     if (results.some(result => result.handoffId)) await writeInteractionMessage(tx, conversation.id,
-      "已登记人工接待，请等待owner回复。已有申请草稿已保留，可明确检查、编辑或确认发送。", { version: 1, type: "reply" }, "SYSTEM", `service-handoff:${sourceMessageId}`);
+      "已登记人工接待，请等待委托人回复。", { version: 1, type: "reply" }, "SYSTEM", `service-handoff:${sourceMessageId}`);
     return { results };
   });
 }

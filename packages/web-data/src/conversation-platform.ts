@@ -1,4 +1,7 @@
 import { refreshKnowledgeBindings } from "./knowledge-library";
+import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
+import { boundaryPresets } from "@delegate/domain/representative-knowledge-settings";
+import { readRequestOptions, type RequestOption } from "./conversation-service-request-contract";
 import { isDeepStrictEqual } from "node:util";
 import { recordCommercialLead, feedbackFields, feedbackRecord, visibilityFields, readableMessage } from "./workbench-inbox-actions";
 import { defaultKnowledgeSettings, knowledgeSettingsSchema, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
@@ -598,6 +601,7 @@ export type ConversationPendingItem = {
   id: string;
   conversationId?: string;
   kind?: "handoff" | "approval" | "lead";
+  serviceRequest?: { id: string; options: RequestOption[] };
   boundary?: string;
   title?: string;
   reply?: string;
@@ -1113,7 +1117,7 @@ export async function listConversationInboxSnapshot(
     if (!representative) return null;
 
     const workbench = representative.id.startsWith("onboarding-");
-    const [conversations, handoffs, leads, tasks] = await Promise.all([
+    const [conversations, handoffs, leads, requests, tasks] = await Promise.all([
       prisma.conversation.findMany({
       where: { representativeId: representative.id },
       select: {
@@ -1172,6 +1176,12 @@ export async function listConversationInboxSnapshot(
         orderBy: [{ priority: "desc" }, { updatedAt: "desc" }],
         ...(workbench ? {} : { take: 100 }),
       }),
+      workbench && scopedOwnerId ? prisma.serviceRequest.findMany({
+        where: { ownerId: scopedOwnerId, representativeId: representative.id, direction: "visitor_to_owner" },
+        select: { id: true, conversationId: true, representativeVersionId: true, status: true, disabledReason: true, content: true, summary: true,
+          ruleIds: true, options: true, reply: true, createdAt: true, resolvedAt: true },
+        orderBy: { createdAt: "desc" },
+      }) : [],
       workbench ? prisma.inboxTask.findMany({where:{conversation:{representativeId:representative.id}},include:{message:{select:{...visibilityFields,id:true,text:true,attachments:{select:{fileName:true}}}}},orderBy:{createdAt:"desc"}}) : [],
     ]);
 
@@ -1213,6 +1223,43 @@ export async function listConversationInboxSnapshot(
     const pending: ConversationPendingItem[] = [];
     const handled: ConversationPendingItem[] = [];
     const names = new Map(items.map(c=>[c.id,c.contactName]));
+    // Preparations are private drafts. Only a submitted visitor request is actionable.
+    const customVersions = requests.filter(row => Array.isArray(row.ruleIds)
+      && row.ruleIds.some(id => !boundaryPresets.some(p => p.id === id))).map(r => r.representativeVersionId);
+    const customLabels = new Map<string, string>();
+    if (customVersions.length) {
+      const versions = await prisma.$queryRaw<Array<{ id: string; rules: unknown }>>`
+        SELECT id, snapshot->'knowledge'->'serviceBoundaries'->'boundaries' AS rules
+        FROM "RepresentativeVersion" WHERE "representativeId" = ${representative.id}
+          AND id IN (${Prisma.join([...new Set(customVersions)])})`;
+      for (const { id, rules } of versions) {
+        if (!Array.isArray(rules)) continue;
+        for (const rule of rules) {
+          if (isJsonRecord(rule) && typeof rule.id === "string" && typeof rule.request === "string")
+            customLabels.set(id + ":" + rule.id, rule.request);
+        }
+      }
+    }
+    for (const row of requests) {
+      if (!names.has(row.conversationId)) continue;
+      const open = row.status === "pending";
+      const reply = isJsonRecord(row.reply) ? row.reply : {};
+      const boundary = (Array.isArray(row.ruleIds) ? row.ruleIds : [])
+        .map(id => boundaryPresets.find(p => p.id === id)?.name
+          ?? customLabels.get(row.representativeVersionId + ":" + id) ?? "自定义服务边界").join("、");
+      const status = row.status === "rejected" ? "decline"
+        : row.status === "accepted" || (row.status === "completed" && reply.selectedOptionLabel === "同意") ? "accept"
+        : row.disabledReason ?? row.status;
+      (open ? pending : handled).push({
+        id: "service:" + row.id, conversationId: row.conversationId, kind: "approval",
+        title: serviceRequestBusinessText(row.summary), summary: serviceRequestBusinessText(row.content), reason: boundary || "业务申请", boundary,
+        contactName: names.get(row.conversationId)!, priority: 0, status, createdAt: row.createdAt.toISOString(),
+        ...(open ? { serviceRequest: { id: row.id, options: readRequestOptions(row.options, "visitor_to_owner") } } : {}),
+        ...(row.resolvedAt && status !== "withdrawn" && status !== "superseded" ? { decidedAt: row.resolvedAt.toISOString() } : {}),
+        ...(typeof reply.text === "string" && reply.text ? { reply: reply.text }
+          : typeof reply.selectedOptionLabel === "string" ? { reply: reply.selectedOptionLabel } : {}),
+      });
+    }
     for (const task of tasks) {
       const evidence = task.message && readableMessage(task.message) ? task.message : null;
       (task.outcome ? handled : pending).push({
@@ -1235,7 +1282,8 @@ export async function listConversationInboxSnapshot(
         kind: "handoff" as const,
         ...(item.inboxCompletedAt ? {decidedAt:item.inboxCompletedAt.toISOString()} : {}),
         contactName: item.contact.displayName || item.contact.username || `Visitor ${item.contact.id.slice(-5)}`,
-        reason: item.reason,
+        reason: workbench ? item.reason.split(",").map(key =>
+          boundaryPresets.find(p => p.id === key)?.name ?? key).join("、") : item.reason,
         summary: item.summary,
         priority: item.recommendedPriority,
         status: item.status.toLowerCase(),

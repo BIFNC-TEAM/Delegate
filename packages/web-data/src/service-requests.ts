@@ -95,7 +95,7 @@ export async function createServiceRequest(input: {
         idempotencyKey: input.idempotencyKey, payloadHash },
     });
     if (row.payloadHash !== payloadHash) throw new ServiceRequestError("idempotency_conflict", 409);
-    await writeRequestEvent(tx, row, `你的申请已提交，等待owner回复：${row.summary}`);
+    await writeRequestEvent(tx, row, `你的申请已提交，等待委托人回复：${row.summary}`);
     return row;
   };
   return transaction ? write(transaction) : runServiceRequestTransaction(write);
@@ -115,7 +115,8 @@ export async function resolveServiceRequest(actor: ServiceRequestActor, id: stri
       resolvedAt: new Date(), ...(withdrawing ? {} : { reply: { action: state, text, ...(selected ? { selectedOptionId: selected.id, selectedOptionLabel: selected.label } : {}) } }),
     } });
     if (result.count !== 1) throw new ServiceRequestError("state_conflict", 409);
-    if (!withdrawing && row.direction === "visitor_to_owner") await tx.serviceRequestNotification.create({ data: { requestId: row.id, conversationId: row.conversationId, text: `你的服务申请（${row.summary.slice(0, 80)}）：${state === "completed" ? `已选择${selected?.label ?? "普通选项"}` : state === "accepted" ? "owner已接受" : "接收方已拒绝"}${text ? `。${text}` : ""}` } });
+    if (withdrawing) await tx.conversation.update({ where: { id: row.conversationId }, data: { updatedAt: new Date() } });
+    if (!withdrawing && row.direction === "visitor_to_owner") await tx.serviceRequestNotification.create({ data: { requestId: row.id, conversationId: row.conversationId, text: `你的服务申请（${row.summary.slice(0, 80)}）：${state === "completed" ? `已选择${selected?.label ?? "普通选项"}` : state === "accepted" ? "委托人已接受" : "接收方已拒绝"}${text ? `。${text}` : ""}` } });
     const updated = await tx.serviceRequest.findUniqueOrThrow({ where: { id } });
     if (!withdrawing) await writeRequestEvent(tx, updated, `申请处理结果：${selected?.label ?? (action === "accepted" ? "同意" : "拒绝")}。${text}`);
     return { ...updated, notification: withdrawing ? null : { status: "pending" } };
@@ -180,8 +181,8 @@ export async function createServiceRequestSuccessor(input: {
       options: json(input.mode === "follow_up" ? normalizeRequestOptions(input.options, "continue") : input.options.length ? input.options : readRequestOptions([], "visitor_to_owner")), idempotencyKey: input.idempotencyKey, payloadHash,
     } });
     if (input.mode === "follow_up") await tx.serviceRequestNotification.create({ data: { requestId: successor.id, conversationId: parent.conversationId,
-      text: `owner请求补充信息：${input.content}\n${input.options.map(option => `${option.id}: ${option.label}`).join("\n")}` } });
-    await writeRequestEvent(tx, successor, input.mode === "follow_up" ? `owner请求补充信息：${successor.content}` : "补充后的申请已提交给 owner，提交步骤已完成，无需再次确认。");
+      text: `委托人请求补充信息：${input.content}\n${input.options.map(option => `${option.id}: ${option.label}`).join("\n")}` } });
+    await writeRequestEvent(tx, successor, input.mode === "follow_up" ? `委托人请求补充信息：${successor.content}` : "补充后的申请已提交给委托人，提交步骤已完成，无需再次确认。");
     return { ...successor, notification: input.mode === "follow_up" ? { status: "pending" } : null };
   };
   return transaction ? write(transaction) : runServiceRequestTransaction(write);

@@ -292,7 +292,7 @@ describe("durable OpenViking sync jobs", () => {
       status: "PUBLISHED",
       snapshot,
     });
-    mockPrisma.representativeVersionResource.findMany.mockResolvedValue([{
+    const pinnedAsset = {
       publishedVersionId: "version-1",
       representativeId: "rep-1",
       sourceKind: "KNOWLEDGE_ASSET",
@@ -301,7 +301,12 @@ describe("durable OpenViking sync jobs", () => {
       contentHash: assetChecksum,
       safeText: assetText,
       citationTitle: "Pinned asset",
-    }]);
+    };
+    mockPrisma.representativeVersionResource.findMany.mockResolvedValue([pinnedAsset]);
+    mockPrisma.representativeVersionResource.createMany.mockImplementationOnce(async ({ data }) => {
+      mockPrisma.representativeVersionResource.findMany.mockResolvedValue([pinnedAsset, ...data]);
+      return { count: data.length };
+    });
     mockPrisma.knowledgeAsset.findMany.mockResolvedValue([{
       id: "asset-1",
       ownerId: "owner-1",
@@ -334,17 +339,14 @@ describe("durable OpenViking sync jobs", () => {
           sourceKind: "REPRESENTATIVE_VERSION_RESOURCE",
           contentHash: expect.stringMatching(/^[0-9a-f]{64}$/u),
         }),
-        expect.objectContaining({
-          publishedVersionId: "version-1",
-          resourceKey: "knowledge/asset-1.md",
-          sourceKind: "KNOWLEDGE_ASSET",
-          contentHash: assetChecksum,
-          safeText: assetText,
-          citationTitle: "Pinned asset",
-        }),
       ]),
       skipDuplicates: true,
     });
+    expect(mockPrisma.representativeVersionResource.createMany).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.arrayContaining([expect.objectContaining({ resourceKey: pinnedAsset.resourceKey })]),
+      }),
+    );
     expect(mockPrisma.publicKnowledgeProjectionItem.create).toHaveBeenCalledTimes(5);
     expect(mockPrisma.publicKnowledgeProjectionItem.create.mock.calls.map(
       (call) => call[0].data.resourceKey,

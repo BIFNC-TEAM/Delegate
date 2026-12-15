@@ -113,6 +113,7 @@ type PublishedResourceProjectionSpec = {
   sourceKind: PublicKnowledgeProjectionSourceKind;
   resourceKey: string;
   knowledgeAssetId?: string;
+  hasPublishedManifest?: boolean;
   citationTitle?: string;
 };
 
@@ -499,6 +500,7 @@ async function buildPublishedResourceProjectionSpecs(params: {
         sourceKind: PublicKnowledgeProjectionSourceKind.KNOWLEDGE_ASSET,
         resourceKey: expectedResourceKey,
         knowledgeAssetId: pin.assetId,
+        hasPublishedManifest: true,
         citationTitle: sanitizePublicSafeText(stored.citationTitle ?? "", 200)
           ?? "Published knowledge",
       }];
@@ -617,10 +619,17 @@ async function ensurePublishedResourceManifest(params: {
       ?? resolveRecallTitle(spec.document.content, spec.document.uri),
   }));
   await prisma.$transaction(async (tx) => {
-    await tx.representativeVersionResource.createMany({
-      data: expected,
-      skipDuplicates: true,
-    });
+    // Postgres runs BEFORE INSERT guards even for ON CONFLICT DO NOTHING.
+    // Published bytes already exist for pinned files. Re-inserting them while
+    // their live binding is indexing would incorrectly require READY again.
+    // Recheck every stored field below, including rows we did not insert.
+    const missing = expected.filter((_, index) => !params.specs[index]?.hasPublishedManifest);
+    if (missing.length) {
+      await tx.representativeVersionResource.createMany({
+        data: missing,
+        skipDuplicates: true,
+      });
+    }
     const stored = await tx.representativeVersionResource.findMany({
       where: {
         publishedVersionId: params.publishedVersionId,

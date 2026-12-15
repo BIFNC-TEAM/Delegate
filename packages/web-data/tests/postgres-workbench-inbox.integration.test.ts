@@ -7,6 +7,7 @@ import { prepareInitialRequestTool, confirmInitialPreparation, publishConfirmedI
 import { executeConversationRequestOperation } from "../src/conversation-service-request-api";
 import { registeredRequestVisitor } from "./c008-postgres-fixture";
 import { prisma } from "../src/prisma";
+import { processRepresentativeOpenVikingSyncJob } from "../src/openviking";
 import { createRepresentative, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
 import {
   acceptInboundConversationMessage, publishRepresentativeVersion, inboxListRevision,
@@ -96,6 +97,27 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
       .toMatchObject({ status: "pending", checkpoint: { indexProtocol: "scoped", extracted: "yes" } });
     expect(await prisma.knowledgeAsset.findUnique({ where: { id: assetId } }))
       .toMatchObject({ status: "PROCESSING", processingVersion: 3 });
+
+    // Exercise the real BEFORE INSERT guard while the live file is still
+    // indexing. Only the external store is replaced with a receipt here.
+    const job = await prisma.representativeContextSync.findFirstOrThrow({
+      where: { representativeId: rep.id, requestedVersionId: version.id },
+    });
+    vi.stubEnv("OPENVIKING_ENABLED", "true");
+    vi.stubEnv("OPENVIKING_RESOURCE_SYNC_ENABLED", "true");
+    vi.stubEnv("OPENVIKING_PROVIDER", "openai");
+    vi.stubEnv("OPENAI_API_KEY", "test-model-key");
+    const result = await processRepresentativeOpenVikingSyncJob({
+      jobId: job.id,
+      syncDocument: async ({ document }) => ({
+        remoteUri: document.uri,
+        contentHash: createHash("sha256").update(document.content).digest("hex"),
+      }),
+    }).finally(() => vi.unstubAllEnvs());
+    expect(result).toEqual({ processed: true, status: "succeeded" });
+    expect(await prisma.publicKnowledgeProjectionItem.findFirst({
+      where: { publishedVersionId: version.id, knowledgeAssetId: assetId },
+    })).toMatchObject({ contentHash: asset!.checksum });
   });
   it("only shows a handoff with a real receipt and keeps repeated requests in one thread", async () => {
     const { owner, rep } = await publish();

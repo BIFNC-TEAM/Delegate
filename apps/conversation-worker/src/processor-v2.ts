@@ -149,6 +149,9 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   const serviceReceipts = createServiceRequestReceiptGuard();
   let preparedServiceRequest = false;
   let serviceHandoffAttempted = false;
+  const invalidLimitExplanation = (text: string) => suggestionCodes.has("too_many_requests")
+    && !suggestionCodes.has("authentication_required")
+    && /登[录陆]|匿名|sign[ -]?in|log[ -]?in|anonymous|too_many_requests/iu.test(text);
   const observeServiceReceipt = async (value: Promise<unknown>, write = false) => { try { const result = await value; serviceReceipts.observe(result); return result; }
     catch (error) {
       if (error instanceof ServiceRequestError) {
@@ -156,7 +159,10 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
         // Business validation failures roll back the transaction. Infrastructure
         // failures remain unknown; never turn them into a safe write retry.
         if (error.status >= 400 && error.status < 500) throw new V2RecoverableToolError(write ? "not_dispatched" : "read_failed", error.code,
-          `Service request rejected without committing this operation: ${error.code}. Existing requests are read-only in this chat. Do not retry through another write operation; authentication_required requires login first.`);
+          error.code === "too_many_requests"
+            ? `Count independent requests only (limit ${readServiceRequestLimit()} per message). A discount on many units is ONE request. If you miscounted, retry the same tool with all items and overflow=false. If truly over the limit, ask the visitor to split the requests. Never truncate or suggest login for this error.`
+            : `Service request rejected without committing this operation: ${error.code}. Existing requests are read-only in this chat. Do not retry through another write operation.`
+              + (error.code === "authentication_required" ? " Ask the visitor to sign in and try again." : ""));
       }
       throw error;
     } };
@@ -266,6 +272,8 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     finalFeedback: (draft, mode) => /<waiting_user>/.test(draft)
       && (!mode?.shortAnswer || linkedApplication || mayRequireStructuredClarification && mode.intent !== "consultation") && clarificationFeedback()
       ? clarificationFeedback()
+      : invalidLimitExplanation(draft)
+      ? "The request count check did not require login. Correct the explanation without repeating completed operations. Preserve unrelated results."
       : serviceReceipts.invalidHandoffExplanation(draft)
       ? "Explain that no human service allowance is available. Do not mention login or internal codes, invent contact details or promise service. Preserve unrelated answers. Do not retry the handoff."
       : serviceRules && serviceReceipts.needsPreparation(draft, linkedApplication)
@@ -284,9 +292,12 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     },
   });
   const invalidHandoff = serviceReceipts.invalidHandoffExplanation(result.text);
-  if (serviceRules && (invalidHandoff || !serviceReceipts.permits(result.text, linkedApplication))) {
+  const invalidLimit = invalidLimitExplanation(result.text);
+  if (serviceRules && (invalidHandoff || invalidLimit || !serviceReceipts.permits(result.text, linkedApplication))) {
     result.text = invalidHandoff
       ? "当前没有可用的人工服务次数，未能转接。你可以在服务与订单中查看剩余额度。"
+      : invalidLimit
+      ? `每条消息最多可申请 ${readServiceRequestLimit()} 件独立事项。同一笔订单的多件商品算一项。请查看当前申请状态，再分开发送未处理的事项。`
       : serviceReceipts.needsPreparation(result.text, linkedApplication)
       ? "本次尚未保存申请草稿。"
       : "本次尚未取得能够确认该申请状态的业务回执，请查询申请状态后再确认。";

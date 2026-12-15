@@ -461,6 +461,26 @@ it("binds service tools to the published version and host input message rather t
   expect(mocks.servicePrepare.mock.calls[0]![0].actor.role).toBe("visitor");
 });
 
+it("separates a multi-unit quote from a login failure when the model flags overflow", async () => {
+  const { ServiceRequestError } = await import("../../../packages/web-data/src/service-request-contract");
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.servicePrepare.mockRejectedValueOnce(new ServiceRequestError("too_many_requests", 422));
+  const result = await mocks.run();
+  mocks.run.mockImplementationOnce(async args => {
+    const prepare = args.tools.find((tool: { name: string }) => tool.name === "prepare_service_requests");
+    await expect(prepare.execute("call", { overflow: true, items: [{ content: "十盏灯八折" }] }))
+      .rejects.toMatchObject({ disposition: "not_dispatched", feedback: expect.stringContaining("ONE request") });
+    const text = "当前申请需要登录验证身份后才能提交。";
+    expect(args.finalFeedback(text)).toContain("did not require login");
+    return { ...result, text };
+  });
+  await processV2ConversationTurn(makeHost() as any);
+  const response = mocks.complete.mock.calls.at(-1)![0];
+  expect(response.replyText).toContain("5 件独立事项");
+  expect(response.replyText).not.toContain("登录");
+  expect(response.suggestedActions).not.toContainEqual({ type: "login" });
+});
+
 it("attaches host login suggestions without adding them to the model history", async () => {
   const { ServiceRequestError } = await import("../../../packages/web-data/src/service-request-contract");
   mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });

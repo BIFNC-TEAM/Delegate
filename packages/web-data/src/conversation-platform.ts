@@ -1109,6 +1109,17 @@ function markGenerationWalletSettled(
   } as Prisma.InputJsonObject;
 }
 
+// writeInteractionMessage assigns service:draft:<preparation>:<revision>.
+// Exclude these visitor-only events before pagination, including historical
+// drafts. A missing client id is normal for other system messages.
+const ownerMessageFilter: Prisma.MessageWhereInput = {
+  OR: [
+    { clientMessageId: null },
+    { clientMessageId: { not: { startsWith: "service:draft:" } } },
+    { senderType: { notIn: ["SYSTEM", "REPRESENTATIVE"] } },
+  ],
+};
+
 export async function listConversationInboxSnapshot(
   representativeSlug: string,
   operatorId = "local-owner",
@@ -1156,6 +1167,7 @@ export async function listConversationInboxSnapshot(
           take: 1,
         },
         messages: {
+          where: ownerMessageFilter,
           select: {text:true,redactedAt:true,senderType:true,createdAt:true},
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: 1,
@@ -1397,8 +1409,11 @@ export async function getConversationDetailSnapshot(
           take: 1,
         },
         messages: {
-          ...(messageId ? {where:{id:messageId}} : {}),
-          ...(before ? { where: { OR: [{ createdAt: { lt: before.at } }, { createdAt: before.at, id: { lt: before.id } }] } } : {}),
+          where: {
+            AND: [ownerMessageFilter],
+            ...(messageId ? { id: messageId } : {}),
+            ...(before ? { OR: [{ createdAt: { lt: before.at } }, { createdAt: before.at, id: { lt: before.id } }] } : {}),
+          },
           include: {
             inboxFeedback:{select:{...feedbackFields,author:true},orderBy:{createdAt:"desc"}},
             feedbackNotice:{select:{...feedbackFields,message:{select:visibilityFields}}},

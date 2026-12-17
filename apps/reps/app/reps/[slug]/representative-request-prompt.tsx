@@ -247,7 +247,11 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
       const acknowledged = acknowledgeRequestPrompt(snapshot, body, result);
       setSnapshot(acknowledged);
       if (["clarify", "retry_clarification", "preview", "confirm", "select", "cancel"].includes(String(body.operation))) {
-        setExpandedVersion(null);
+        // A visitor who just requested a preview needs to review the new draft now.
+        const preview = body.operation === "preview" && result.status === "draft"
+          ? requestPromptTargets(acknowledged, locale).find(t => t.preparation?.id === result.id)
+          : undefined;
+        setExpandedVersion(preview?.versionKey ?? null);
         // Also keep an older unrelated draft from popping up as this one ends.
         setCollapsedVersions(current => new Set([...current, ...targets.map(t => t.versionKey), ...requestPromptTargets(acknowledged, locale).map(t => t.versionKey)]));
       }

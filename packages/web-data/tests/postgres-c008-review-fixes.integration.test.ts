@@ -8,13 +8,14 @@ import { c008Fixture, serviceRequestPostgresEnabled } from "./c008-postgres-fixt
 import { readWebServiceRequestContext, prepareWebServiceRequestContext, prepareInitialRequestTool, editPreparation, confirmInitialPreparation, publishConfirmedInitial, requestServiceHandoffs, beginRequestIntake, submitServiceRequestForm, previewRequestSuccessor, confirmRequestSuccessor, listPreparations } from "../src/service-request-preparations";
 import { normalizeRequestOptions } from "../src/conversation-service-request-contract";
 import { queryWorkflowRequests, executeConversationRequestOperation } from "../src/conversation-service-request-api";
-import { acceptInboundConversationMessage, getPublicConversationHistory, getPublicGenerationRunSnapshot, redactConversationMessage } from "../src/conversation-platform";
+import { acceptInboundConversationMessage, getPublicConversationHistory, getPublicGenerationRunSnapshot, redactConversationMessage, getConversationDetailSnapshot, listConversationInboxSnapshot } from "../src/conversation-platform";
 const enabled = serviceRequestPostgresEnabled();
 afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 const options = async () => [{ id: "a", label: "商品a" }];
 const summarize = async () => ({ content: "Q: 商品a八折\n\nA: 哪个商品？\n\nQ: 商品a八折", summary: "商品a八折", ruleIds: ["discount"] });
 describe.skipIf(!enabled)("c008 reviewed boundaries", () => {
-  it("previews and sends an answer for only the follow-up explicitly selected by the visitor", async () => {
+  // Includes two independent visitors, two approval chains and both owner inbox reads.
+  it("previews and sends an answer for only the follow-up explicitly selected by the visitor", { timeout: 15_000 }, async () => {
     const f = await c008Fixture();
     const ownerQuestion = async (text: string) => {
       const parent = (await submitServiceRequestForm(f.context, { key: randomUUID(), payload: { items: [{ ...f.item, options: [] }] } })).results[0]!.request;
@@ -29,6 +30,19 @@ describe.skipIf(!enabled)("c008 reviewed boundaries", () => {
     const outsider = await c008Fixture();
     await expect(previewRequestSuccessor(outsider.context.actor, reply, summarize, options)).rejects.toThrow("not_found");
     const draft = await previewRequestSuccessor(f.context.actor, reply, summarize, options);
+    const conversationId = f.context.conversationId;
+    const notice = await prisma.message.findFirstOrThrow({ where: { conversationId, clientMessageId: { startsWith: "service:draft:" + draft.id } } });
+    expect(notice.text).not.toContain("商品a八折");
+    // Reproduce the historical record format, which stored the full draft.
+    const secretDraft = "补充后申请草稿待确认：尚未发送的访客补充内容";
+    await prisma.message.update({ where: { id: notice.id }, data: { text: secretDraft } });
+    const list = await listConversationInboxSnapshot(f.rep.slug, f.owner.id, f.owner.id);
+    expect(list?.conversations[0]?.lastMessage).toContain("商品b需要多少件");
+    const detail = await getConversationDetailSnapshot(f.rep.slug, conversationId, f.owner.id);
+    expect(detail?.messages.some(m => m.id === notice.id)).toBe(false);
+    const direct = await getConversationDetailSnapshot(f.rep.slug, conversationId, f.owner.id, undefined, notice.id);
+    expect(direct?.messages).toEqual([]);
+    expect((await listPreparations(f.context)).some(row => row.id === draft.id)).toBe(true);
     expect(await prisma.serviceRequest.count({ where: { parentId: { in: [chosen.id, other.id] } } })).toBe(0);
     expect(await confirmRequestSuccessor(f.context.actor, { id: draft.id, revision: draft.revision })).toMatchObject({ parentId: chosen.id });
     expect(await prisma.serviceRequest.findUniqueOrThrow({ where: { id: other.id } })).toMatchObject({ status: "pending" });

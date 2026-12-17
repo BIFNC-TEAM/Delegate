@@ -13,6 +13,7 @@ import { currentServiceRequestVersion, authorizeServiceRequestActor, createServi
 import { publishedServiceBoundariesSchema, resolveServiceBoundaryAction, readServiceRequestLimit, ServiceRequestError } from "./service-request-contract";
 import { normalizeRequestOptions, preparationPayloadSchema, clarificationChoiceSchema, readRequestInteraction, readRequestOptions, type PreparationPayload } from "./conversation-service-request-contract";
 import { writeInteractionMessage } from "./service-request-events";
+import { alignAppointmentDate, mentionsDate } from "./appointment-date";
 import { serviceRequestItemSchema } from "./service-request-contract";
 
 type Tx = Prisma.TransactionClient;
@@ -259,16 +260,29 @@ async function validateInitialItems(tx: Tx, context: PreparationContext, payload
 }
 export async function prepareInitialRequests(context: PreparationContext, input: { sourceMessageId: string; payload: PreparationPayload; binding?: { id: string; revision: number } }) {
   const original = preparationPayloadSchema.parse(input.payload);
-  const payload = preparationPayloadSchema.parse({ ...original, items: original.items.map(item => ({ ...item, content: serviceRequestBusinessText(item.content), summary: serviceRequestBusinessText(item.summary) })) });
+  const cleaned = preparationPayloadSchema.parse({ ...original, items: original.items.map(item => ({ ...item, content: serviceRequestBusinessText(item.content), summary: serviceRequestBusinessText(item.summary) })) });
   return runServiceRequestTransaction(async tx => {
     await authorize(tx, context);
     if (context.actor.role !== "visitor") throw new ServiceRequestError("forbidden", 403);
     const source = await tx.message.findFirst({ where: { id: input.sourceMessageId, conversationId: context.conversationId, senderType: "AUDIENCE" } });
     if (!source) throw new ServiceRequestError("invalid_source_message", 403);
-    await validateInitialItems(tx, context, payload);
+    await validateInitialItems(tx, context, cleaned);
     const key = `agent:${input.sourceMessageId}`;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${context.conversationId + key}))`;
     const old = input.binding ? await owned(tx, context.actor, input.binding.id) : await tx.serviceRequestPreparation.findUnique({ where: { conversationId_actorRole_idempotencyKey: { conversationId: context.conversationId, actorRole: "visitor", idempotencyKey: key } } });
+    // A clarification about headcount can arrive days later. Use the original
+    // timestamp unless the visitor supplied a new date in a clarification.
+    const answer = readRequestInteraction(source.content);
+    const useOriginal = input.binding && old?.sourceMessageId && answer?.type === "clarification_answer"
+      && !preparationPayloadSchema.parse(old.payload).answers?.some(entry => mentionsDate(entry.answer));
+    const originalMessage = useOriginal ? await tx.message.findFirst({
+      where: { id: old.sourceMessageId!, conversationId: context.conversationId, senderType: "AUDIENCE" },
+      select: { text: true, createdAt: true },
+    }) : null;
+    const payload = preparationPayloadSchema.parse(alignAppointmentDate(
+      cleaned, originalMessage?.text ?? answer?.text ?? source.text ?? "",
+      originalMessage?.createdAt ?? source.createdAt, process.env.DELEGATE_V2_TIMEZONE ?? "Asia/Shanghai",
+    ));
     if (old && !input.binding) {
       if (old.payloadHash !== digest(payload)) throw new ServiceRequestError("idempotency_conflict", 409);
       return old;
@@ -548,7 +562,8 @@ export async function previewRequestSuccessor(actor: ServiceRequestActor, input:
         idempotencyKey: `successor:${input.key}`, payloadHash, expiresAt: null } });
     if (row.payloadHash !== payloadHash) throw new ServiceRequestError("idempotency_conflict", 409);
     // Owner-only preview must not be published into the visitor's conversation.
-    if (actor.role === "visitor") await writeInteractionMessage(tx, row.conversationId, `补充后申请草稿待确认：${item.content}`, { version: 1, type: "draft", preparationId: row.id, revision: row.revision });
+    // Only the visitor's editable preparation needs the unconfirmed answer.
+    if (actor.role === "visitor") await writeInteractionMessage(tx, row.conversationId, "补充后的申请草稿待确认。", { version: 1, type: "draft", preparationId: row.id, revision: row.revision });
     return row;
   });
 }

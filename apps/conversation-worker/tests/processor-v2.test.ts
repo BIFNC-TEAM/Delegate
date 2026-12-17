@@ -461,6 +461,62 @@ it("binds service tools to the published version and host input message rather t
   expect(mocks.servicePrepare.mock.calls[0]![0].actor.role).toBe("visitor");
 });
 
+it("uses the actual handoff receipt when another conversation is already active", async () => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.serviceHandoff.mockResolvedValueOnce({ results: [{ status: "active_request_exists", handoffId: null }] });
+  const result = await mocks.run();
+  mocks.run.mockImplementationOnce(async args => {
+    await args.tools.find((t: {name: string}) => t.name === "request_service_handoff").execute("call", {});
+    return { ...result, text: "请到服务与订单查看 handoff_human_1。",
+      calls: [{ toolName: "request_service_handoff", status: "ok" }] };
+  });
+  const host = makeHost();
+  host.item.userText = "帮我转人工";
+  await processV2ConversationTurn(host as never);
+  expect(mocks.complete.mock.calls.at(-1)![0].replyText).toContain("另一段会话");
+});
+
+it.each([
+  ["整机保修2年，客服电话400-xxx-xxxx。", false],
+  ["提交维修申请后会自动触发备用设备借用流程。", false],
+  ["可以先从每天散步开始，根据体力逐渐增加时间。", true],
+  ["可以用定时器自动触发提醒。", true],
+  ["暂时无法核实保修期限。", true],
+] as const)("checks claims after an empty knowledge lookup: %s", async (text, keep) => {
+  const result = await mocks.run();
+  mocks.run.mockImplementationOnce(async () => {
+    mocks.adapters.mock.calls[0]![0].onMemoryUse(undefined, []);
+    return { ...result, text, calls: [{ toolName: "retrieve_authorized_knowledge", status: "error" }] };
+  });
+  const host = makeHost();
+  host.item.userText = "请帮我了解一下";
+  await processV2ConversationTurn(host as never);
+  expect(mocks.complete.mock.calls.at(-1)![0].replyText).toBe(keep ? text : "暂时无法核实这项具体服务政策。");
+});
+
+it.each(["draft", "clarifying"])("only renders confirmation instructions for a saved web draft (%s)", async status => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.servicePrepare.mockResolvedValueOnce({ id: "draft", mode: "initial", status, payload: { items: [] } });
+  const result = await mocks.run();
+  const text = status === "draft" ? "点击确认预约，负责人将在24小时内确认。" : "我们将为您预留会议室。";
+  mocks.run.mockImplementationOnce(async args => {
+    await args.tools.find((tool: { name: string }) => tool.name === "prepare_service_requests").execute("call", {});
+    return { ...result, text };
+  });
+  const host = makeHost();
+  host.item.userText = "下周三约会议";
+  await processV2ConversationTurn(host as never);
+  const reply = mocks.complete.mock.calls.at(-1)![0].replyText;
+  if (status === "clarifying") {
+    expect(reply).toContain("补充信息");
+    expect(reply).not.toMatch(/会议室|确认并发送/);
+  }
+  else {
+    expect(reply).toContain("确认并发送申请");
+    expect(reply).not.toMatch(/确认预约|24小时/);
+  }
+});
+
 it("separates a multi-unit quote from a login failure when the model flags overflow", async () => {
   const { ServiceRequestError } = await import("../../../packages/web-data/src/service-request-contract");
   mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });

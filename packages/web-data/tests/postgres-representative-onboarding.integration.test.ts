@@ -37,11 +37,21 @@ if (enabled) {
     expect(pro.activePriceVersion).toMatchObject({handoffUnits:2,handoffValidityDays:30,handoffServiceLevel:"PRIORITY"});
     const changed=await publishOwnerBillingPriceVersion({...metadata(),productId:pro.id,priceVersion:{expectedRevision:pro.revision,expectedActivePriceVersionId:pro.activePriceVersion!.id,price:{amountMinor:5100,entitlementUnits:5000,handoffAllowance:"NONE"}}});
     const archived=await archiveOwnerBillingProduct({...metadata(),productId:pro.id,archive:{expectedRevision:changed.revision}});
+    await expect(prisma.billingProduct.update({
+      where: { id: pro.id },
+      data: { status: "ACTIVE", revision: { increment: 1 } },
+    })).rejects.toThrow("without a new active price");
     const restore={...metadata(),productId:pro.id,restore:{expectedRevision:archived.revision}};
     const active=await restoreOwnerBillingProduct(restore);
-    expect(active.activePriceVersion).toMatchObject({version:2,amountMinor:5100});
-    expect(active.priceVersions[1]).toMatchObject({amountMinor:4900,status:"RETIRED",handoffUnits:2});
-    expect((await restoreOwnerBillingProduct(restore)).revision).toBe(active.revision);
+    expect(active.activePriceVersion).toMatchObject({
+      version: 3, amountMinor: 5100, entitlementUnits: 5000, handoffAllowance: "NONE", status: "ACTIVE",
+    });
+    expect(active.activePriceVersion!.id).not.toBe(changed.activePriceVersion!.id);
+    expect(active.priceVersions.slice(1)).toEqual(archived.priceVersions);
+    expect(active.priceVersions[2]).toMatchObject({amountMinor:4900,status:"RETIRED",handoffUnits:2});
+    const replay = await restoreOwnerBillingProduct(restore);
+    expect(replay.revision).toBe(active.revision);
+    expect(replay.priceVersions).toEqual(active.priceVersions);
     const row = await prisma.representative.findUniqueOrThrow({ where: { id: a.id } });
     expect(row.lifecycleState).toBe("DRAFT"); expect(row.activeVersionId).toBeNull();
     expect(await prisma.representative.count({ where: { ownerId: owner.id } })).toBe(1);

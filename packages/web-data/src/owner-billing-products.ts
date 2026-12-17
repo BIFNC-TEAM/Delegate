@@ -847,12 +847,36 @@ export async function restoreOwnerBillingProduct(
     assertProductCanBePublished(representative, product.kind, previous.handoffAllowance);
     const duplicate = await tx.billingProduct.findFirst({where:{ representativeId: scoped.id, kind:product.kind, name:product.name, status:"ACTIVE" }, select:{id:true}});
     if (duplicate) throw billingProductConflict("已有同名在售商品。");
-    const price = await tx.billingPriceVersion.update({
-      where: { id: previous.id },
-      data: { status: "ACTIVE", retiredAt: null },
+    // Retired versions are immutable and may still be referenced by prior orders.
+    const price = await tx.billingPriceVersion.create({
+      data: {
+        billingProductId: productId,
+        version: previous.version + 1,
+        status: BillingPriceVersionStatus.DRAFT,
+        currency: previous.currency,
+        amountMinor: previous.amountMinor,
+        unitName: previous.unitName,
+        entitlementUnits: previous.entitlementUnits,
+        creatorRevenueShareBps: previous.creatorRevenueShareBps,
+        platformRevenueShareBps: previous.platformRevenueShareBps,
+        refundPolicy: previous.refundPolicy,
+        expiryPolicy: previous.expiryPolicy,
+        entitlementValidityDays: previous.entitlementValidityDays,
+        handoffAllowance: previous.handoffAllowance,
+        handoffUnits: previous.handoffUnits,
+        handoffServiceLevel: previous.handoffServiceLevel,
+        handoffValidityDays: previous.handoffValidityDays,
+      },
       select: { id: true },
     });
-    await tx.billingProduct.update({where:{id:productId},data:{status:"ACTIVE",revision:{increment:1}}});
+    await tx.billingPriceVersion.update({
+      where: { id: price.id },
+      data: { status: BillingPriceVersionStatus.ACTIVE, publishedAt: new Date() },
+    });
+    await tx.billingProduct.update({
+      where: { id: productId },
+      data: { status: BillingProductStatus.ACTIVE, revision: { increment: 1 } },
+    });
     await createBillingAudit(tx,{metadata,representativeId:scoped.id,type,requestHash,payload:{
       operation:"restore_product",productId,priceVersionId:price.id,previousPriceVersionId:previous.id,
       expectedRevision,resultingRevision:expectedRevision+1,

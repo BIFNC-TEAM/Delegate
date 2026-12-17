@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createV2ModelBindingFromEnv } from "../src/v2/provider";
+import { createV2ModelBindingFromEnv, resolveV2ModelEnv } from "../src/v2/provider";
 import { createPiModelBindingFromEnv } from "../src/pi/provider";
 
 const env = { DELEGATE_MODEL_PROVIDER: "bailian", DELEGATE_BAILIAN_API_KEY: "fixture-not-a-real-key",
@@ -86,6 +86,12 @@ describe("V2 verified Qwen native reasoning wire contract", () => {
       } });
     expect((await stream.result()).stopReason).toBe("stop");
     expect(settings).toEqual(unchanged);
+  });
+  it("uses the configured default provider when Compose passes blank V2 overrides", () => {
+    const settings = { ...env, DELEGATE_V2_MODEL_BASE_URL: "", DELEGATE_V2_MODEL_ID: " ", DELEGATE_V2_MODEL_API_KEY: "" };
+    expect(resolveV2ModelEnv(settings)).toBe(settings);
+    expect(createV2ModelBindingFromEnv(settings).ok).toBe(true);
+    expect(() => resolveV2ModelEnv({ ...settings, DELEGATE_V2_MODEL_ID: "partial" })).toThrow();
   });
   it("rejects incomplete V2 endpoint overrides instead of inheriting an unrelated key", () => {
     expect(() => createV2ModelBindingFromEnv({ ...env, DELEGATE_V2_MODEL_BASE_URL: "https://v2.fixture.invalid/v1" })).toThrow();

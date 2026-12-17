@@ -41,7 +41,9 @@ export function createV2ModelBindingFromEnv(env: NodeJS.ProcessEnv = process.env
 /** Shared endpoint resolution for the worker readiness probe and the V2 client. */
 export function resolveV2ModelEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   if (env.DELEGATE_AGENT_VERSION && env.DELEGATE_AGENT_VERSION !== "v2") throw new Error("Only Agent V2 is supported; the legacy runtime is retired.");
-  const hasEndpointOverride = [env.DELEGATE_V2_MODEL_BASE_URL, env.DELEGATE_V2_MODEL_ID, env.DELEGATE_V2_MODEL_API_KEY].some(value => value !== undefined);
+  // Compose supplies empty strings for unset overrides. Any non-empty field
+  // still requires the full connection, never a mix of two providers.
+  const hasEndpointOverride = [env.DELEGATE_V2_MODEL_BASE_URL, env.DELEGATE_V2_MODEL_ID, env.DELEGATE_V2_MODEL_API_KEY].some(value => value?.trim());
   // A complete chat connection keeps document-generation settings separate and
   // prevents sending inherited credentials to a new URL.
   const endpoint = hasEndpointOverride ? z.object({ baseUrl: z.string().url(), id: z.string().trim().min(1), apiKey: z.string().trim().min(1) })

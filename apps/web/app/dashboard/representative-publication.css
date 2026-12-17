@@ -1,6 +1,13 @@
-.representative-workbench .d-publication {
-  display: grid;
-  gap: 16px;
+.representative-workbench .d-publication > .d-panel svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.6;
+}
+.representative-workbench .d-publication .d-basic-fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
 }
 .representative-workbench .d-publication hr {
   border: 0;
@@ -30,46 +37,6 @@
   padding: 15px 0;
   border-top: 1px solid var(--d-line);
 }
-.representative-workbench .d-publication .d-switch {
-  display: flex;
-  gap: 9px;
-  align-items: center;
-  font-size: 12px;
-  position: relative;
-  min-height: 32px;
-}
-.representative-workbench .d-publication .d-switch input {
-  appearance: none;
-  border: 0 !important;
-  padding: 0 !important;
-  width: 32px !important;
-  height: 18px !important;
-  min-height: 0 !important;
-  background: light-dark(#a4afbb, #596773) !important;
-  border-radius: 12px !important;
-  position: relative;
-  flex: none;
-  margin: 0;
-  transition: background 0.12s;
-}
-.representative-workbench .d-publication .d-switch input:before {
-  content: "";
-  position: absolute;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: #fff;
-  top: 2px;
-  left: 2px;
-  transition: transform 0.12s;
-}
-.representative-workbench .d-publication .d-switch input:checked {
-  background: var(--d-accent) !important;
-}
-.representative-workbench .d-publication .d-switch input:checked:before {
-  transform: translateX(14px);
-}
-
 .representative-workbench .d-preview-dialog[open] {
   position: fixed;
   inset: 0;

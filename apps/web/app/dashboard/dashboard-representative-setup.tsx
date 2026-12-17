@@ -6,7 +6,7 @@ import type { RepresentativeOperationsSnapshot } from "@delegate/web-data";
 import { OwnerDialog, type OwnerConversation, type OwnerEntry } from "./representative-owner-dialog";
 import type { Suggestion } from "./representative-owner-commands";
 import { RepresentativeId } from "./representative-id";
-import { WorkbenchIcon } from "./representative-workbench";
+import { DraftStatus, WorkbenchIcon, WorkbenchNotice } from "./representative-workbench";
 import { RepresentativeAvatar } from "./representative-avatar-editor";
 import { RepresentativeBasicFields } from "./representative-basic-fields";
 import { RepresentativePublication } from "./representative-publication";
@@ -26,7 +26,7 @@ import {
 
 import { DashboardRepresentativeBillingProducts } from "./dashboard-representative-billing-products";
 import { DashboardRepresentativeMemorySettings } from "./dashboard-representative-memory-settings";
-import { saveRepresentativeSetupRequests } from "./representative-setup-save";
+import { saveRepresentativeSetupRequests, withDraftChannels } from "./representative-setup-save";
 import { ComputePolicyStatus } from "./compute-policy-status";
 import { AgentBehaviorFields } from "./agent-behavior-fields";
 import type { AgentBehavior } from "@delegate/domain";
@@ -676,6 +676,7 @@ export function DashboardRepresentativeSetup({
   }
 
   if ((activeSection === "basics" || activeSection === "knowledge" || activeSection === "pricing" || activeSection === "publication") && draft.id.startsWith("onboarding-")) {
+    const draftDirty = JSON.stringify(draft) !== JSON.stringify(snapshot);
     return (
       <section className="d-basic-setup">
         <OwnerDialog
@@ -700,9 +701,9 @@ export function DashboardRepresentativeSetup({
           <div className="d-agent-heading"><RepresentativeAvatar url={draft.avatarUrl} name={draft.name} className="d-agent-portrait"/><div className="d-agent-heading-body"><div className="d-agent-title-line"><h1>{draft.name}</h1><span className={`d-badge${activeVersion ? " teal" : ""}`}>{activeVersion ? `已发布 v${activeVersion}` : "未发布"}</span></div><RepresentativeId slug={representativeSlug} name={draft.name} result={copiedId?.slug === representativeSlug ? copiedId.ok : null} onCopy={ok => setCopiedId({slug: representativeSlug, ok})}/><p className="d-agent-description">{draft.tagline}</p><div className="d-agent-metadata"><span><WorkbenchIcon name="files"/>知识文件 {draft.knowledgeSettings?.files.length ?? knowledgeAssetIds.length} 份</span>{draft.accessMode && <span><WorkbenchIcon name="wallet"/>{{FREE:"免费使用",TRIAL_THEN_CREDITS:"免费试用后购买额度",CREDITS_ONLY:"购买额度后使用"}[draft.accessMode]}</span>}</div></div><div className="d-agent-heading-action"><button type="button" disabled={basicSaving || avatarBusy} className="d-button d-owner-entry" onClick={()=>setEntry({})}><WorkbenchIcon name="inbox"/> 与我的对外代理对话</button><Link className="d-button" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=setup&setupSection=${activeSection === "publication" ? "basics" : "publication"}&lang=${locale}`}>{activeSection === "publication" ? <><WorkbenchIcon name="back"/> 返回配置</> : <>发布与渠道 <WorkbenchIcon name="external"/></>}</Link></div></div>
           {activeSection === "publication" ? <div className="d-workflow-location">发布与渠道</div> : <nav className="d-workflow-steps" aria-label="配置步骤">{([{id:"basics",label:"基本信息"},{id:"knowledge",label:"知识与规则"},{id:"pricing",label:"价格"}] as const).map((step,index) => <button className={step.id === activeSection ? "active" : ""} type="button" disabled={basicSaving || avatarBusy} key={step.id} aria-current={step.id === activeSection ? "step" : undefined} onClick={() => setActiveSection(step.id)}><span className="d-workflow-number">0{index+1}</span>{step.label}</button>)}</nav>}
         </header>
-        {error ? <p className="status-banner status-error" role="alert">{error}</p> : null}
+        {error && <WorkbenchNotice kind="error">{error}</WorkbenchNotice>}
         {message ? <p className="status-banner status-success" role="status">{message}</p> : null}
-        <div hidden={activeSection !== "pricing"}><RepresentativePricing visible={activeSection === "pricing"} key={representativeSlug} slug={representativeSlug} locale={locale} onBack={() => setActiveSection("knowledge")} onSaved={settings => {
+        <div hidden={activeSection !== "pricing"}><RepresentativePricing visible={activeSection === "pricing"} draftDirty={draftDirty} key={representativeSlug} slug={representativeSlug} locale={locale} onBack={() => setActiveSection("knowledge")} onSaved={settings => {
           const sync = (value: RepresentativeSetupSnapshot | null) => value && ({...value, accessMode: settings.accessMode, humanInLoop: settings.humanInLoop, handoffAccessMode: settings.handoffAccessMode, contract: {...value.contract, freeReplyLimit: settings.freeReplyLimit}});
           setDraft(sync);
           setSnapshot(sync);
@@ -718,7 +719,7 @@ export function DashboardRepresentativeSetup({
           loadingAssets={knowledgeAssetsLoading}
           assetReadError={assetReadError}
           saving={basicSaving}
-          dirty={JSON.stringify(draft) !== JSON.stringify(snapshot)}
+          dirty={draftDirty}
           onNavigate={section => {
             const url = new URL(window.location.href);
             url.searchParams.set("setupSection", section);
@@ -728,9 +729,12 @@ export function DashboardRepresentativeSetup({
           ownerPreview={ownerPreview}
           onReturnToOwner={()=>{setOwnerPreview(false);navigateSetup(previewOrigin);setEntry({})}}
           onAdoptFaq={(question,answer,fingerprint)=>{if(ownerPreview)navigateSetup(previewOrigin);setOwnerPreview(false);setEntry({faq:{question,answer,fingerprint}})}}
-          onChange={channels => updateDraft(current => ({
-            ...current, knowledgeSettings: {...(current.knowledgeSettings ?? defaultKnowledgeSettings(savedKnowledgeAssetIds)), channels},
-          }))}
+          onChange={channels => updateDraft(current => {
+            const settings = withDraftChannels(current.knowledgeSettings, snapshot, savedKnowledgeAssetIds, channels);
+            if (settings) current.knowledgeSettings = settings;
+            else delete current.knowledgeSettings;
+            return current;
+          })}
           onSave={() => { setBasicSaving(true); void persistRepresentativeSetup().finally(() => setBasicSaving(false)); }}
         />}
         {activeSection !== "pricing" && activeSection !== "publication" && <form onSubmit={event => {
@@ -761,7 +765,7 @@ export function DashboardRepresentativeSetup({
             />}
           </fieldset>
           <footer className="d-footer">
-            <span className="d-status">修改保存在草稿中</span>
+            <DraftStatus dirty={draftDirty} />
             <div className="d-row"><button type="button" className="d-button" disabled={activeSection === "basics" || basicSaving || avatarBusy} onClick={() => setActiveSection("basics")}>上一步</button>
               <button type="submit" className="d-button" disabled={basicSaving || avatarBusy}>
                 {basicSaving ? "正在保存…" : "保存草稿"}

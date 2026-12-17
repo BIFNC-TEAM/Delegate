@@ -22,7 +22,7 @@ import {
   type ProductKind,
   type PriceTerms,
 } from "./dashboard-representative-billing-products-logic";
-import { WorkbenchIcon } from "./representative-workbench";
+import { DraftStatus, WorkbenchIcon, WorkbenchNotice } from "./representative-workbench";
 import { Modal } from "./representative-knowledge-rules";
 
 type Settings = OwnerBillingCatalog["representative"];
@@ -45,9 +45,6 @@ function rights(price: PriceTerms) {
     price.handoffServiceLevel === "PRIORITY" ? "优先服务" : "标准服务",
     price.handoffValidityDays + " 天有效",
   ].join(" · ");
-}
-function PriceNotice({ children }: { children: ReactNode }) {
-  return <div className="d-price-notice"><WorkbenchIcon name="info" /><span>{children}</span></div>;
 }
 
 function Field({ name, children }: { name: string; children: ReactNode }) {
@@ -84,12 +81,14 @@ function Panel({
 }
 export function RepresentativePricing({
   visible,
+  draftDirty,
   slug,
   locale,
   onSaved,
   onBack,
 }: {
   visible: boolean;
+  draftDirty: boolean;
   slug: string;
   locale: Locale;
   onSaved: (s: Settings) => void;
@@ -132,17 +131,22 @@ export function RepresentativePricing({
     return () => abort.abort();
   }, [base, reload]);
   if (!settings || !catalog)
-    return (
-      <p role="status">
-        {error || "正在读取价格配置…"}{" "}
-        {error && <button onClick={() => setReload((n) => n + 1)}>重试</button>}
-      </p>
-    );
+    return error ? (
+      <WorkbenchNotice kind="error">
+        {error}{" "}
+        <button className="d-price-link" onClick={() => setReload((n) => n + 1)}>重试</button>
+      </WorkbenchNotice>
+    ) : <p role="status">正在读取价格配置…</p>;
   const products = catalog.products;
   const packages = products.filter(
     (p) => p.kind === "SERVICE_PACKAGE" && p.status === "ACTIVE",
   );
   const tips = products.filter((p) => p.kind === "TIP");
+  const activeTips = tips.filter((tip) => tip.status === "ACTIVE");
+  const conflictingPackages = settings.handoffAccessMode === "FREE"
+    ? packages.filter(({ activePriceVersion: price }) =>
+        price && price.amountMinor > 0 && price.handoffAllowance !== "NONE")
+    : [];
   const archived = products.filter(
     (p) => p.kind === "SERVICE_PACKAGE" && p.status === "ARCHIVED",
   );
@@ -377,11 +381,7 @@ export function RepresentativePricing({
       open(item.kind === "TIP" ? "tips" : action === "restore" ? "archived" : null);
     });
   }
-  const alert = error && (
-    <p role="alert" className="d-notice">
-      {error}
-    </p>
-  );
+  const alert = error && <WorkbenchNotice kind="error">{error}</WorkbenchNotice>;
   const oldPrice = item?.activePriceVersion;
   const name = editor?.mode === "price" ? editor.productName : editor?.name;
   const isTip = editor?.productKind === "TIP";
@@ -464,17 +464,18 @@ export function RepresentativePricing({
             </select>
           </Field>
           <div>
-            <label>
+            <label className="d-switch">
               <input
                 type="checkbox"
+                role="switch"
                 checked={settings.tipsEnabled}
                 onChange={(e) => change({ tipsEnabled: e.target.checked })}
-              />{" "}
-              允许访客打赏
+              />
+              <span>允许访客打赏</span>
             </label>
             <div className="d-row">
               <small>
-                {tips
+                {activeTips
                   .filter((t) => t.activePriceVersion)
                   .map((t) => money(t.activePriceVersion!.amountMinor))
                   .join(" / ") || "暂无在售档位"}
@@ -483,6 +484,16 @@ export function RepresentativePricing({
             </div>
           </div>
         </div>
+        {conflictingPackages.length > 0 && (
+          <WorkbenchNotice kind="warning">
+            “所有访客免费申请”与 {conflictingPackages.map((pkg) => `「${pkg.name}」`).join("、")} 的付费人工权益冲突。请将人工服务收费方式改为“凭套餐人工权益申请”，或先发布不含人工权益的新价格版本。
+          </WorkbenchNotice>
+        )}
+        {!settings.tipsEnabled && activeTips.length > 0 && (
+          <WorkbenchNotice kind="warning">
+            仍有在售打赏档位。请先在“管理打赏档位”中归档全部在售档位，再保存关闭打赏。
+          </WorkbenchNotice>
+        )}
         {!view && alert}
         <hr />
         <div className="d-between">
@@ -562,7 +573,7 @@ export function RepresentativePricing({
             </table>
           </div>
         ) : (
-          <p>暂无在售套餐。</p>
+          <WorkbenchNotice>暂无在售套餐。添加一个套餐后，访客才可以购买服务额度。</WorkbenchNotice>
         )}
         <div className="d-between">
           <small>
@@ -572,18 +583,21 @@ export function RepresentativePricing({
         </div>
       </Panel>
       <footer className="d-footer">
-        {btn("上一步", onBack)}
-        <Link
-          className="d-button d-primary"
-          href={
-            "/dashboard?view=representatives&repSection=setup&setupSection=publication&rep=" +
-            encodeURIComponent(slug) +
-            "&lang=" +
-            locale
-          }
-        >
-          前往发布检查
-        </Link>
+        <DraftStatus dirty={draftDirty} />
+        <div className="d-row">
+          {btn("上一步", onBack)}
+          <Link
+            className="d-button d-primary"
+            href={
+              "/dashboard?view=representatives&repSection=setup&setupSection=publication&rep=" +
+              encodeURIComponent(slug) +
+              "&lang=" +
+              locale
+            }
+          >
+            前往发布检查
+          </Link>
+        </div>
       </footer>
       {view && (
         <Modal
@@ -642,9 +656,9 @@ export function RepresentativePricing({
           {view !== "archive" && alert}
           {(view === "tips" || view === "archived") && (
             <div className="d-price-list">
-              {view === "tips" && <PriceNotice>打赏档位独立于服务套餐。调价生成新的价格版本，关闭打赏前需先归档全部在售档位。</PriceNotice>}
+              {view === "tips" && <WorkbenchNotice>打赏档位独立于服务套餐。调价生成新的价格版本，关闭打赏前需先归档全部在售档位。</WorkbenchNotice>}
               {(view === "tips" ? tips : archived).length === 0 && (
-                <PriceNotice>暂无{view === "tips" ? "打赏档位" : "已归档套餐"}。</PriceNotice>
+                <WorkbenchNotice>暂无{view === "tips" ? "打赏档位" : "已归档套餐"}。</WorkbenchNotice>
               )}
               {(view === "tips" ? tips : archived).map((product) => {
                 const price = product.activePriceVersion ?? product.priceVersions[0];
@@ -799,10 +813,13 @@ export function RepresentativePricing({
                 </div>
               )}
               {editor.mode === "metadata" && item && (
-                <div className="d-between">
-                  {link("查看历史价格记录", () => open("history", item))}
-                  {link("归档套餐", () => open("archive", item))}
-                </div>
+                <>
+                  <div className="d-between">
+                    {link("查看历史价格记录", () => open("history", item))}
+                    {link("归档套餐", () => open("archive", item))}
+                  </div>
+                  <WorkbenchNotice>这里只修改公开说明和展示方式。金额与权益请通过“调价”发布新版本。</WorkbenchNotice>
+                </>
               )}
             </>
           )}
@@ -810,7 +827,7 @@ export function RepresentativePricing({
             editor &&
             editor.mode !== "metadata" &&
             (isTip ? (
-              <>
+              <div>
                 <p>
                   <strong>{name}</strong> · {money(editor.price.amountMinor)}
                 </p>
@@ -820,8 +837,8 @@ export function RepresentativePricing({
                     {money(editor.price.amountMinor)}
                   </p>
                 )}
-                <p className="d-notice">确认后为该档位发布新的价格快照。</p>
-              </>
+                <WorkbenchNotice>确认后为该档位发布新的价格快照。</WorkbenchNotice>
+              </div>
             ) : (
               <>
                 <p>
@@ -859,25 +876,25 @@ export function RepresentativePricing({
                     </tbody>
                   </table>
                 </div>
-                <p className="d-notice">
+                <WorkbenchNotice>
                   确认后，新订单使用此价格版本；已购买订单的金额、额度和人工权益保持原快照。
-                </p>
+                </WorkbenchNotice>
               </>
             ))}
           {view === "archive" && (
-            <>
+            <div>
               <p>归档「{item?.name}」后，将停止新订单购买。</p>
-              <p className="d-notice">
+              <WorkbenchNotice>
                 {item?.kind === "TIP"
                   ? "历史打赏订单和价格记录保留。"
                   : "已购订单及其价格快照保留；可在“已归档”中重新启用套餐。"}
-              </p>
+              </WorkbenchNotice>
               {error && (
-                <p role="alert" className="status-error">
+                <p role="alert" className="d-error">
                   {error}
                 </p>
               )}
-            </>
+            </div>
           )}
         </Modal>
       )}

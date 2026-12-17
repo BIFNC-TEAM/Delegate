@@ -7,7 +7,7 @@ import { dashboardNavigation, localize } from "./dashboard-ui-data";
 import type { Locale } from "@delegate/web-ui";
 import "./representative-basic-info.css";
 
-import { Compass, FolderOpen, FileText, Files, ShieldCheck, LockKeyhole, Sparkles, Upload, Bot, UserRound, ArrowLeft, Plus, Copy, LayoutDashboard, BookOpen, MessagesSquare, CircleCheck, Blocks, Wallet, Send, ScrollText, Settings, Settings2, ChartNoAxesCombined, ArrowUpRight, Info, X } from "lucide-react";
+import { Compass, FolderOpen, FileText, Files, ShieldCheck, LockKeyhole, Sparkles, Upload, Bot, UserRound, ArrowLeft, Plus, Copy, LayoutDashboard, BookOpen, MessagesSquare, CircleAlert, CircleCheck, CircleDot, Blocks, Wallet, Send, ScrollText, Settings, Settings2, ChartNoAxesCombined, ArrowUpRight, Info, X } from "lucide-react";
 
 const icons = {
   folder: FolderOpen,
@@ -36,12 +36,47 @@ const icons = {
   analytics: ChartNoAxesCombined,
   external: ArrowUpRight,
   info: Info,
+  alert: CircleAlert,
+  dirty: CircleDot,
+  saved: CircleCheck,
   close: X,
 };
 
 export function WorkbenchIcon({ name = "bot" }: { name?: string }) {
   const Icon = icons[name as keyof typeof icons] ?? Bot;
   return <Icon size={16} strokeWidth={1.6} aria-hidden="true" />;
+}
+
+export function WorkbenchNotice({
+  kind = "info",
+  children,
+}: {
+  kind?: "info" | "warning" | "error";
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className={`d-notice ${kind}`}
+      role={kind === "error" ? "alert" : kind === "warning" ? "status" : undefined}
+    >
+      <WorkbenchIcon name={kind === "error" ? "alert" : "info"} />
+      <span>{children}</span>
+    </div>
+  );
+}
+
+export function DraftStatus({ dirty }: { dirty: boolean }) {
+  return (
+    <span className="d-status">
+      <span className="d-exec-save-state">
+        <WorkbenchIcon name={dirty ? "dirty" : "saved"} />
+        <span>
+          {dirty ? "草稿尚未保存" : "草稿已保存"}
+          <small>发布后生效</small>
+        </span>
+      </span>
+    </span>
+  );
 }
 
 export function WorkbenchPanelHeading({

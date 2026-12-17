@@ -3,7 +3,7 @@
   border-top: 1px solid var(--d-line);
   margin: 16px 0;
 }
-.representative-workbench .d-pricing small {
+.representative-workbench .d-pricing .d-panel small {
   font-size: 12px;
   color: var(--d-muted);
 }
@@ -50,7 +50,7 @@
 }
 .representative-workbench .d-pricing .d-modal-body {
   display: grid;
-  gap: 12px;
+  gap: 14px;
 }
 .representative-workbench .d-pricing .d-modal-body label > span {
   display: block;
@@ -60,5 +60,3 @@
 }
 .representative-workbench .d-price-list { display: grid; gap: 14px; }
 .representative-workbench .d-price-list .d-price-link { padding: 5px 0; }
-.representative-workbench .d-price-notice { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; padding: 11px 13px; background: var(--d-soft); border-radius: 7px; color: var(--d-accent); margin-bottom: 14px; }
-.representative-workbench .d-price-notice svg { flex-shrink: 0; }

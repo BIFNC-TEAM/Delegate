@@ -418,6 +418,73 @@
   color: light-dark(#af4040, #ffb1b1);
   border-color: transparent;
 }
+.representative-workbench .d-switch {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  font-size: 12px;
+  position: relative;
+  min-height: 32px;
+}
+.representative-workbench .d-switch input {
+  appearance: none;
+  border: 0 !important;
+  padding: 0 !important;
+  width: 32px !important;
+  height: 18px !important;
+  min-height: 0 !important;
+  background: light-dark(#a4afbb, #596773) !important;
+  border-radius: 12px !important;
+  position: relative;
+  flex: none;
+  margin: 0;
+  transition: background 0.12s;
+}
+.representative-workbench .d-switch input:before {
+  content: "";
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  top: 2px;
+  left: 2px;
+  transition: transform 0.12s;
+}
+.representative-workbench .d-switch input:checked {
+  background: var(--d-accent) !important;
+}
+.representative-workbench .d-switch input:checked:before {
+  transform: translateX(14px);
+}
+
+.representative-workbench .d-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  padding: 11px 13px;
+  background: var(--d-soft);
+  border-radius: 7px;
+  color: var(--d-accent);
+  margin-bottom: 14px;
+}
+.representative-workbench .d-notice.warning {
+  background: light-dark(#fff7e9, #3d3020);
+  color: var(--d-warn);
+}
+.representative-workbench .d-notice.error {
+  background: light-dark(#fff1f0, #40282a);
+  color: light-dark(#af4040, #ffb1b1);
+}
+.representative-workbench .d-notice svg,
+.representative-workbench .d-exec-save-state svg {
+  width: 16px;
+  height: 16px;
+}
+.representative-workbench .d-notice svg {
+  margin-top: 1px;
+}
 .representative-workbench .d-footer {
   padding: 14px 17px;
   border: 1px solid var(--d-line);
@@ -436,6 +503,22 @@
 .representative-workbench .d-status {
   font-size: 11px;
   color: var(--d-muted);
+}
+.representative-workbench .d-exec-save-state {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-right: 20px;
+  color: var(--d-muted);
+}
+.representative-workbench .d-exec-save-state svg {
+  margin-top: 2px;
+}
+.representative-workbench .d-exec-save-state small {
+  display: block;
+  font-size: 10px;
+  font-weight: 400;
+  opacity: .9;
 }
 .representative-workbench details {
   min-width: 0;
@@ -545,6 +628,9 @@
   .representative-workbench .d-footer {
     flex-direction: column;
     align-items: stretch;
+  }
+  .representative-workbench .d-exec-save-state {
+    margin-top: 4px;
   }
   .representative-workbench .d-footer .d-row {
     justify-content: space-between;

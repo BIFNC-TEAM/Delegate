@@ -29,6 +29,7 @@ import {
   localizedError,
 } from "./dashboard-representative-billing-products";
 import { RepresentativeId } from "./representative-id";
+import { DraftStatus, WorkbenchNotice } from "./representative-workbench";
 import { PublicationPreview } from "./representative-publication-preview";
 import "./representative-publication.css";
 
@@ -150,7 +151,7 @@ export function RepresentativePublication(p: Props) {
           : missing
             ? missing + " 份关联文件尚未就绪，请等待解析、重试或移除关联。"
             : ids.length || faqCount
-              ? ids.length + " 份文件，" + faqCount + " 条常见问题"
+              ? ids.length + " 份文件，" + faqCount + " 条常见问题；下载与边界随版本生效"
               : "暂未添加资料，将依据基本信息提供服务。"),
     },
     {
@@ -346,12 +347,12 @@ export function RepresentativePublication(p: Props) {
                   </option>
                 ))}
               </select>
-              <small>用于已接入的群聊渠道。</small>
+              <span className="d-help">用于已接入的群聊渠道。</span>
             </label>
           </fieldset>
           <hr />
           <div className="d-between">
-            <span>公开页面</span>
+            <span className="d-muted d-small">公开页面</span>
             <span className="d-badge">{publicStatus}</span>
           </div>
           <p className="d-help">保存草稿不会立即改变访客可见范围。</p>
@@ -376,7 +377,9 @@ export function RepresentativePublication(p: Props) {
         </header>
         <div className="d-panel-body">
           {p.dirty && (
-            <p role="status">有未保存的草稿修改，请先保存，再检查和发布。</p>
+            <WorkbenchNotice kind="warning">
+              有未保存的草稿修改，请先保存，再检查和发布。
+            </WorkbenchNotice>
           )}
           {rows.map((row) => (
             <div className="d-check-row" key={row.section}>
@@ -395,7 +398,7 @@ export function RepresentativePublication(p: Props) {
               </button>
             </div>
           ))}
-          {opsError && <p role="alert">{opsError}</p>}
+          {opsError && <WorkbenchNotice kind="error">{opsError}</WorkbenchNotice>}
           {(opsError || priceError) && (
             <button
               className="d-button"
@@ -428,14 +431,16 @@ export function RepresentativePublication(p: Props) {
             </button>
           </div>
           <p className="d-help">
-            {ops?.publicationRestriction} 套餐金额与权益按价格版本独立生效。
+            记忆、访问与人工请求权限、打赏独立保存；套餐金额与权益通过价格版本生效。
           </p>
+          {ops?.publicationRestriction && (
+            <WorkbenchNotice kind="warning">{ops.publicationRestriction}</WorkbenchNotice>
+          )}
+          {publishError && <WorkbenchNotice kind="error">{publishError}</WorkbenchNotice>}
         </div>
       </section>
       <footer className="d-footer">
-        <span className="d-status">
-          {p.dirty ? "有未保存的草稿修改" : "草稿已保存"}
-        </span>
+        <DraftStatus dirty={p.dirty} />
         <div className="d-row">
           <button
             className="d-button"
@@ -452,7 +457,6 @@ export function RepresentativePublication(p: Props) {
           </button>
         </div>
       </footer>
-      {publishError && <p role="alert">{publishError}</p>}
       {modal === "confirm" && (
         <Modal
           title="确认发布新版本"

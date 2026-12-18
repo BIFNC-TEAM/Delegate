@@ -12,6 +12,13 @@ import { V2_REFERENCE_SYSTEM_PROMPT, V2_SYSTEM_PROMPT } from "./prompt";
 import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type CitationDiagnostics, type CitationParseResult } from "./citations";
 import { emptyV2Usage, V2ContextLimitError, V2Error, V2RecoverableToolError, type V2RunInput, type V2RunResult, type V2Session, type V2Tool, type V2TraceCall } from "./types";
 
+function isEmptyFaqAnswer(raw: string) {
+  // Tolerate leading blank lines and up to three spaces on a state tag.
+  // Four spaces introduce Markdown code. Never shift the actual answer or its citation offsets.
+  const draft = raw.replace(/^(?:[ \t]*\r?\n)* {0,3}(?=<(?:answer|partial)>)/u, "");
+  return !readCitationAnswer(draft).text.trim();
+}
+
 const FAQ_LINK_TOOL = "show_faq_link";
 const MIN_OUTPUT_TOKENS = 256;
 const MIN_SHORT_OUTPUT_TOKENS = 64;
@@ -618,7 +625,7 @@ export class DelegateAgentV2 {
           if (shortAnswerMode) {
             const draft = message.content.filter(item => item.type === "text").map(item => item.text).join("");
             const hasToolCall = message.content.some(item => item.type === "toolCall");
-            if (message.stopReason === "length" && faqLink && !hasToolCall && !readCitationAnswer(draft).text.trim()) return true;
+            if (message.stopReason === "length" && faqLink && !hasToolCall && isEmptyFaqAnswer(draft)) return true;
             if (message.stopReason === "length" || hasToolCall) {
               stopped = "context_limit";
               contextLimitReason = "output_space";
@@ -757,7 +764,7 @@ export class DelegateAgentV2 {
       const faqOnly = faqNavigation && faqLink?.browseOnly;
       // Allow the normal truncation retry to finish first. Protocol tags alone are not a visible answer.
       const faqPartial = faqNavigation && faqLink && !faqOnly && !clarification && !recoveringClarification
-        && (finishReason === "stop" || finishReason === "length") && !readCitationAnswer(answer).text.trim();
+        && (finishReason === "stop" || finishReason === "length") && isEmptyFaqAnswer(answer);
       if (faqOnly) answer = faqLink?.available ? faqNavigation.browse : faqNavigation.empty;
       if (faqPartial) answer = faqNavigation.unanswered;
       if (referenceProtocol) {

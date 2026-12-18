@@ -103,6 +103,10 @@ describe("public FAQ navigation", () => {
     ["length", "   ", true],
     ["stop", "<partial></partial>", true],
     ["length", "<answer>  </answer>", true],
+    ["stop", "\n<answer> </answer>", true],
+    ["length", "\n<answer> </answer>", true],
+    ["stop", "  <partial></partial>", true],
+    ["length", "  <partial></partial>", true],
     ["length", "", false],
     ["stop", "", false],
   ] as const)("handles final %s with body %j and FAQ availability %s", async (stopReason, body, available) => {
@@ -121,9 +125,23 @@ describe("public FAQ navigation", () => {
     expect(Boolean(result.publicFaqLink)).toBe(available);
   });
 
-  it("preserves the FAQ notice even when the last response has only short-answer space", async () => {
+  it("keeps an indented protocol example as visible Markdown code", async () => {
+    const code = "    <answer> </answer>";
+    const result = await new DelegateAgentV2().run(input([
+      call("show_faq_link", { intent: "also_answer" }), fauxAssistantMessage(code),
+    ], { faqNavigation: { hasPublishedEntries: async () => true, ...messages } }));
+    expect(result.text).toBe(code);
+  });
+
+  it.each([
+    ["length", ""],
+    ["stop", "\n<answer> </answer>"],
+    ["length", "\n<answer> </answer>"],
+    ["stop", "  <partial></partial>"],
+    ["length", "  <partial></partial>"],
+  ] as const)("preserves the FAQ notice in short-answer mode for %s and %j", async (stopReason, body) => {
     const request = input([
-      call("show_faq_link", { intent: "also_answer" }), call(), fauxAssistantMessage([], { stopReason: "length" }),
+      call("show_faq_link", { intent: "also_answer" }), call(), fauxAssistantMessage(body || [], { stopReason }),
     ], { faqNavigation: { hasPublishedEntries: async () => true, ...messages } });
     const stream = vi.fn(request.model.streamFn);
     request.model.streamFn = (model, context, options) => {

@@ -112,6 +112,8 @@ export type ClawHubRegistryTrust = {
    * requirement diffs, and public-runtime execution boundaries.
    */
   metadataOnlyAutoUpdateEligible: boolean;
+  scanCheckedAt?: number;
+  verdictObservedAt?: number;
   reasons: string[];
   checkedAt?: number;
   provenance?: "server-resolved-github-import" | "unavailable";
@@ -551,7 +553,7 @@ export async function fetchClawHubRepresentativeSkillVersionTrust(params: {
   };
 }
 
-function buildUrl(params: Pick<RequestParams, "baseUrl" | "path" | "search">): URL {
+export function buildUrl(params: Pick<RequestParams, "baseUrl" | "path" | "search">): URL {
   const url = new URL(params.path, `${resolveClawHubBaseUrl(params.baseUrl)}/`);
   for (const [key, value] of Object.entries(params.search ?? {})) {
     if (!value) {
@@ -562,7 +564,7 @@ function buildUrl(params: Pick<RequestParams, "baseUrl" | "path" | "search">): U
   return url;
 }
 
-async function fetchJson(params: RequestParams): Promise<unknown> {
+export async function fetchJson(params: RequestParams & { post?: unknown }): Promise<unknown> {
   const controller = new AbortController();
   const url = buildUrl(params);
   const timeout = setTimeout(
@@ -573,6 +575,8 @@ async function fetchJson(params: RequestParams): Promise<unknown> {
   try {
     const response = await (params.fetchImpl ?? fetch)(url, {
       redirect: "error",
+      cache: "no-store",
+      ...(params.post ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(params.post) } : {}),
       signal: controller.signal,
     });
 
@@ -764,7 +768,7 @@ function normalizeListItem(
   };
 }
 
-function normalizeSkillDetail(value: unknown, path: string): ClawHubSkillDetail {
+export function normalizeSkillDetail(value: unknown, path: string): ClawHubSkillDetail {
   const response = requireRecord(value, path);
   if (response.skill === null) return { skill: null };
   const skill = requireRecord(response.skill, path);
@@ -801,7 +805,7 @@ function normalizeSkillDetail(value: unknown, path: string): ClawHubSkillDetail 
   };
 }
 
-function normalizeVerification(value: unknown, path: string): ClawHubSkillVerification {
+export function normalizeVerification(value: unknown, path: string): ClawHubSkillVerification {
   const response = requireRecord(value, path);
   if (typeof response.ok !== "boolean") {
     throw contractError(path, "ok must be a boolean");
@@ -845,7 +849,7 @@ function normalizeVerificationSecurity(
   };
 }
 
-function buildRegistryTrust(input: {
+export function buildRegistryTrust(input: {
   detail: ClawHubSkillDetail;
   version: string | undefined;
   verification: ClawHubSkillVerification | undefined;
@@ -1098,7 +1102,7 @@ function normalizeSecurityStatus(
     : "unknown";
 }
 
-function requireRecord(value: unknown, path: string): Record<string, unknown> {
+export function requireRecord(value: unknown, path: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw contractError(path, "expected an object");
   }
@@ -1120,7 +1124,7 @@ function requireSlug(value: string): string {
   return normalized;
 }
 
-function requireSkillReference(value: string): {
+export function requireSkillReference(value: string): {
   reference: string;
   slug: string;
   ownerHandle?: string;
@@ -1165,7 +1169,7 @@ function optionalOwnerHandle(value: unknown, path: string): string | undefined {
   return normalized;
 }
 
-function requireVersion(value: string): string {
+export function requireVersion(value: string): string {
   const normalized = normalizeVersion(value);
   if (!normalized) {
     throw new ClawHubContractError({ path: "request", message: "version is invalid" });
@@ -1262,7 +1266,7 @@ function normalizeLimit(value: number | undefined, max: number): number {
   return Math.min(value, max);
 }
 
-function buildCanonicalSkillUrl(params: {
+export function buildCanonicalSkillUrl(params: {
   baseUrl?: string | undefined;
   slug: string;
   ownerHandle?: string | undefined;

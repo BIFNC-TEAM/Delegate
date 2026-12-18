@@ -1,0 +1,141 @@
+import { createHash } from "node:crypto";
+import { describe, it, expect, vi } from "vitest";
+import { fetchClawHubTextRelease, fetchClawHubVerdicts } from "../src";
+
+const slug = "humanize-text-skill";
+const version = "0.1.1";
+const ownerHandle = "fendouai";
+const checkedAt = 1789552809323;
+const identity = { slug, publisherHandle: ownerHandle, version };
+const security = { status: "clean", passed: true, checkedAt };
+const verdict = { schema: "clawhub.skill.verify.v1", ...identity, ok: true, decision: "pass", reasons: [], security };
+const input = { slug: "@fendouai/" + slug, version };
+const root = "---\nname: humanize-text-skill\n---\n# Rewrite\nRead [guide](references/zh.md).";
+const texts: Record<string, string> = { "SKILL.md": root, "references/zh.md": "保留金额与姓名。" };
+function fixture(options: {
+  verify?: Record<string, unknown>; files?: Record<string, string>; versionOverride?: string;
+  status?: number; replace?: string; separateCard?: boolean;
+} = {}) {
+  const sources = options.files ?? texts;
+  const files = Object.entries(sources).map(([path, text]) => ({
+    path, contentType: path.endsWith(".js") ? "application/javascript" : "text/markdown",
+    sha256: createHash("sha256").update(text).digest("hex"), size: Buffer.byteLength(text),
+  }));
+  const fetchImpl: typeof fetch = async (url) => {
+    const u = new URL(String(url));
+    expect(u.searchParams.get("ownerHandle")).toBe(ownerHandle);
+    if (options.status) return new Response("private", { status: options.status });
+    if (u.pathname.endsWith("/verify")) {
+      expect(u.searchParams.get("version")).toBe(version);
+      return Response.json({ ...verdict, artifact: { files: options.separateCard ?
+        files.filter(f => f.path !== "skill-card.md") : files },
+        card: { ...files.find(f => f.path === "skill-card.md"), available: true, contentType: "text/markdown; charset=utf-8" }, ...options.verify });
+    }
+    if (u.pathname.endsWith("/versions/" + version)) {
+      return Response.json({ skill: { slug }, version: { version: options.versionOverride ?? version, files } });
+    }
+    if (u.pathname.endsWith("/file")) {
+      expect(u.searchParams.has("preview")).toBe(false);
+      expect(u.searchParams.get("version")).toBe(version);
+      const path = u.searchParams.get("path")!;
+      expect(path.endsWith(".js")).toBe(false);
+      return new Response(options.replace ?? sources[path], { headers: { "content-type": "text/markdown" } });
+    }
+    return Response.json({ skill: { slug, displayName: "Humanize Text Skill", createdAt: 1, updatedAt: 2 },
+      owner: { handle: ownerHandle }, latestVersion: { version: "0.2.0", createdAt: 2 } });
+  };
+  return fetchClawHubTextRelease({ ...input, fetchImpl });
+}
+
+describe("exact ClawHub text releases", () => {
+  it.each([verdict, { checkedAt, security: { status: "clean", passed: true } }])("separates scan and observation times, pins older version", async verify => {
+    const start = Date.now();
+    const result = await fixture({ verify });
+    expect(result).toMatchObject({ version, ownerHandle, scanCheckedAt: checkedAt, instructions: root,
+      textResources: [{ path: "references/zh.md", text: texts["references/zh.md"] }] });
+    expect(result.verdictObservedAt).toBeGreaterThanOrEqual(start);
+    expect(result.registryTrust.checkedAt).toBe(checkedAt);
+    expect(result.contentDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+  });
+  it.each([
+    { publisherHandle: "wrong" }, { slug: "wrong" }, { version: "0.1.0" },
+    { checkedAt: checkedAt + 10 }, { security: { ...security, checkedAt: null } },
+    { security: { ...security, checkedAt: Date.now() + 500000 } }, { stale: true },
+    { security: { ...security, expired: true } }, { security: { ...security, passed: false } },
+    { decision: "fail" }, { reasons: ["security.pending"] }, { ok: false },
+  ])("rejects mismatches and stale evidence %j", async verify => {
+    await expect(fixture({ verify })).rejects.toThrow();
+  });
+  it("preserves throttling and rejects mismatched release manifests", async () => {
+    await expect(fixture({ status: 429 })).rejects.toMatchObject({ status: 429 });
+    await expect(fixture({ versionOverride: "0.2.0" })).rejects.toThrow();
+  });
+  it("joins compact verdicts by qualified request, not by position", async () => {
+    const results = await fetchClawHubVerdicts({ items: [input, { ...input, version: "0.2.0" }],
+      fetchImpl: async (_url, init) => {
+        expect(JSON.parse(String(init?.body)).items[0]).toEqual({ slug, ownerHandle, version });
+        const requested = { requestedOwnerHandle: ownerHandle, requestedSlug: slug };
+        return Response.json({ schema: "clawhub.skill.security-verdicts.v1", items: [
+          { ...requested, requestedVersion: "0.2.0", ok: false, decision: "fail", security: null },
+          { ...requested, ...verdict, checkedAt, requestedVersion: version },
+        ] });
+      } });
+    expect(results).toMatchObject([{ trusted: true, scanCheckedAt: checkedAt }, { trusted: false, knownBlocked: true }]);
+  });
+});
+describe("read-only file admission", () => {
+  it("validates generated card separately and never imports it or optional code", async () => {
+    const r = await fixture({ files: { ...texts, "skill-card.md": "generated", "scripts/tool.js": "ignored" }, separateCard: true });
+    expect(r.excluded).toEqual(["skill-card.md", "scripts/tool.js"]);
+    expect(r.contentIndex.required).toEqual(["references/zh.md"]);
+  });
+  it("locates an explicitly required non-text policy in the package index", async () => {
+    await expect(fixture({ files: { ...texts, "policy/voice.toml": "voice", "README.md": "# Setup\n`policy/` is a required runtime dependency." } }))
+      .rejects.toMatchObject({ code: "clawhub_unsupported_file", path: "policy/voice.toml", source: "README.md", line: 2 });
+  });
+  it("does not accept partial, escaped or altered content", async () => {
+    await expect(fixture({ replace: "&lt;previous&gt;" })).rejects.toMatchObject({ code: "clawhub_integrity" });
+    await expect(fixture({ files: { "SKILL.md": root } })).rejects.toMatchObject({ code: "clawhub_file_missing", line: 5 });
+    await expect(fixture({ files: { ...texts, "SKILL.md": "You must run python detector.py" } })).rejects.toMatchObject({ code: "clawhub_execution_required" });
+  });
+  it("imports supported folders, handles cycles and binds the index evidence", async () => {
+    const files = { "SKILL.md": "load the matching scene pack", "references/scene-packs.md": "[more](b.md)",
+      "references/b.md": "[back](scene-packs.md)", "examples/demo.md": "unlinked", "README.md": "map", "private/note.md": "unrelated" };
+    const a = await fixture({ files });
+    const b = await fixture({ files: { ...files, "README.md": "new map" } });
+    expect(a.textResources.map(f => f.path)).toEqual(["references/scene-packs.md", "references/b.md", "examples/demo.md"]);
+    expect(a.contentIndex.scenes).toEqual({ "scene pack": ["references/scene-packs.md"] });
+    expect(a.contentDigest).not.toBe(b.contentDigest);
+    await expect(fixture({ files: { ...files, "guides/scene-packs.md": "duplicate" } }))
+      .rejects.toMatchObject({ code: "clawhub_dependency_unclear" });
+  });
+  it("rejects oversized sets before opening any files", async () => {
+    const files = Object.fromEntries(Array.from({ length: 65 }, (_, i) => ["guides/g"+i+".md", "x"]));
+    await expect(fixture({ files: { ...texts, ...files } })).rejects.toMatchObject({ code: "clawhub_size_limit" });
+    const large = Object.fromEntries(Array.from({ length: 6 }, (_, i) => ["guides/large"+i+".md", "x".repeat(180000)]));
+    await expect(fixture({ files: { ...texts, ...large } })).rejects.toMatchObject({ code: "clawhub_size_limit" });
+  });
+  it.each([
+    ["references/../outside.md", "x", "clawhub_unsafe_path"],
+    ["references/ZH.md", "x", "clawhub_duplicate_path"],
+    ["examples/hidden.md", "ok\0binary", "clawhub_unsupported_file"],
+    ["SKILL.md", "x".repeat(64000), "clawhub_trial_budget"],
+    ["guides/big.md", "x".repeat(205000), "clawhub_size_limit"],
+  ])("rejects %s", async (path, text, code) => {
+    await expect(fixture({ files: { ...texts, [path]: text } })).rejects.toMatchObject({ code });
+  });
+  it("uses the verified README index, checks unquoted paths and rejects computed paths", async () => {
+    const files = { "SKILL.md": "Read the release checklist.", "README.md": "[Release checklist](guides/a.md)", "guides/a.md": "Steps" };
+    expect((await fixture({ files })).contentIndex.scenes).toEqual({ "release checklist": ["guides/a.md"] });
+    await expect(fixture({ files: { "SKILL.md": "Read references/no.md." } })).rejects.toMatchObject({ code: "clawhub_file_missing" });
+    await expect(fixture({ files: { "SKILL.md": "Read guides/{topic}.md" } })).rejects.toMatchObject({ code: "clawhub_dependency_unclear" });
+  });
+  it("checks configured encoded trial capacity without charging every unrelated scene", async () => {
+    try {
+      vi.stubEnv("DELEGATE_V2_CONTEXT_BYTES", "19000");
+      const files = { "SKILL.md": "For notices: read [guide](guides/a.md)", "guides/a.md": "text".repeat(3000) };
+      expect((await fixture({ files })).contentIndex.scenes).toEqual({ "when:notices": ["guides/a.md"] });
+      await expect(fixture({ files: { ...files, "SKILL.md": "Read [guide](guides/a.md)" } })).rejects.toMatchObject({ code: "clawhub_trial_budget" });
+    } finally { vi.unstubAllEnvs(); }
+  });
+});

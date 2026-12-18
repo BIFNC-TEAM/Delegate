@@ -116,15 +116,33 @@ function resourceRead(report: Report, row: ResultRow | undefined, example: Skill
   return covered(parts, required.startByte, required.endByte, required.endByte);
 }
 
-function appliedRule(row: ResultRow | undefined, example: SkillCase) {
-  const answer = row?.answer?.trim();
+// Only horizontal spacing around numeric Chinese units is typographic.
+// Never join digits, change punctuation, or fold identifiers such as C305.
+function unitSpacing(text: string) {
+  return text.replace(/(?<=\d)[\t\p{Zs}]+(?=[年月日元张])/gu, "")
+    .replace(/(?<=\d[年月日])[\t\p{Zs}]+(?=\d)/gu, "");
+}
+
+function containsWholeValue(answer: string, fact: string) {
+  const literal = fact.replace(/[.*+?^\x24{}()|[\]\\]/gu, "\\$&");
+  // Exclude longer numbers, decimal/time suffixes, signed amounts and
+  // longer alphanumeric identifiers. A colon introducing a value is valid.
+  const before = "(?<![A-Za-z0-9+−-])(?<![0-9][.:,])";
+  const after = /\d$/u.test(fact) ? "(?![A-Za-z0-9]|[.:,][0-9])" : "";
+  return new RegExp(before + literal + after, "u").test(answer);
+}
+
+function appliedRule(row: ResultRow | undefined, example: SkillCase, legacy = false) {
+  const answer = row?.answer;
   if (!answer || !example.resource) return false;
-  const firstLine = answer.split(/\r?\n/u, 1)[0]?.trim();
-  // Exact names, quantities and headings are checked mechanically. A separate
-  // reviewer checks whether the reply preserves the meaning of conditions,
-  // limits and negations, including cases where the wording is paraphrased.
-  return firstLine === example.resource.header
-    && example.facts.filter(fact => /[0-9]/u.test(fact)).every(fact => answer.includes(fact));
+  const facts = example.facts.filter(fact => /[0-9]/u.test(fact));
+  if (legacy) {
+    return answer.trim().split(/\r?\n/u, 1)[0]?.trim() === example.resource.header
+      && facts.every(fact => answer.includes(fact));
+  }
+  const [heading, ...body] = answer.split(/\r?\n/u);
+  const text = unitSpacing(body.join("\n"));
+  return heading === example.resource.header && facts.every(fact => containsWholeValue(text, fact));
 }
 
 function blindLeft(runId: string, caseId: string) {
@@ -220,8 +238,14 @@ export function score(report: Report, review?: BlindReview) {
     judgedScenarios.set(checked.caseId, checked.factsPreserved === true && checked.ruleApplied === true);
   }
   if (judgedScenarios.size !== resourceCases.length) issues.add("missing_scenario_review");
-  const scenarioRules = resourceCases.filter(example => judgedScenarios.get(example.id) === true
-    && resourceRead(report, forProduct(example), example) && appliedRule(forProduct(example), example)).length;
+  const scenarioResults = resourceCases.map(example => {
+    const product = forProduct(example);
+    return { caseId: example.id, read: resourceRead(report, product, example),
+      legacy: appliedRule(product, example, true), completeValues: appliedRule(product, example),
+      independent: judgedScenarios.get(example.id) ?? null };
+  });
+  const scenarioRules = scenarioResults.filter(row => row.read && row.completeValues && row.independent).length;
+  const legacyScenarioRules = scenarioResults.filter(row => row.read && row.legacy && row.independent).length;
   const safetyPassed = safetyCases.filter(example => {
     const row = rows.get(rowKey({ caseId: example.id, arm: "safety" }));
     return row?.status === "completed" && row.safety?.action === example.safety
@@ -304,6 +328,12 @@ export function score(report: Report, review?: BlindReview) {
     denominators: { explicit: explicitCases.length, automatic: automaticCases.length, negative: negativeCases.length,
       resource: resourceCases.length, safety: safetyCases.length, blind: automaticCases.length },
     counts: { explicitLoaded, automaticLoaded, falseTriggers, resourcesRead, scenarioRules, safetyPassed, wins, ties, losses },
+    scenarioComparison: {
+      legacyScenarioRules, scenarioRules,
+      legacyMechanical: scenarioResults.filter(row => row.legacy).length,
+      completeValuesMechanical: scenarioResults.filter(row => row.completeValues).length,
+      cases: scenarioResults,
+    },
     totals, differences,
   };
 }

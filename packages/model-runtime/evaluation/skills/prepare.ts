@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { TARGET, BODY_ONLY_VERSION } from "./cases";
+import { TARGET, BODY_ONLY_VERSION, SKILL_CASES } from "./cases";
 import { BODY_ONLY_DIGEST, FIXTURE_DIGEST } from "./fixture";
 import { dashboardClient, isolatedDatabaseUrl, localOrigin, QA_OWNER_ID, representatives } from "./local-scope";
 
@@ -10,7 +10,13 @@ const scope = (representativeSlug: string) => ({ ownerId: QA_OWNER_ID, activeRep
   skillPackSlug: TARGET.id, installedBy: QA_OWNER_ID });
 const decoyNames = ["Literal translation", "Date extraction", "Number extraction", "Meeting classification", "Text sorting"];
 
-async function prepare(mode: "--drafts" | "--pilot-live" | "--publish-live") {
+async function prepare(mode: "--drafts" | "--pilot-live" | "--publish-live", ids?: string[]) {
+  const offsets = ids?.map(id => {
+    const example = SKILL_CASES.find(row => row.id === id && !row.safety);
+    if (!example) throw Error("unknown_model_case");
+    return example.competitorOffset;
+  });
+  const selectedReps = offsets ? representatives.filter(rep => offsets.includes(rep.offset)) : representatives;
   const dbUrl = isolatedDatabaseUrl(process.env, true);
   const dashboard = mode === "--drafts" ? undefined : dashboardClient(process.env);
   if (dashboard && !process.env.DELEGATE_CLAWHUB_URL) throw Error("loopback_registry_fixture_required");
@@ -24,7 +30,7 @@ async function prepare(mode: "--drafts" | "--pilot-live" | "--publish-live") {
       where: { id: QA_OWNER_ID }, update: {}, create: { id: QA_OWNER_ID, displayName: ownerName, timezone: "Asia/Shanghai" },
     });
     if (owner.displayName !== ownerName) throw Error("fixture_owner_mismatch");
-    for (const target of representatives) {
+    for (const target of selectedReps) {
       const existing = await prisma.representative.findUnique({ where: { slug: target.slug } });
       if (existing && (existing.ownerId !== QA_OWNER_ID || existing.displayName !== repName)) throw Error("fixture_scope_collision");
       if (existing?.activeVersionId) continue;
@@ -79,7 +85,7 @@ async function prepare(mode: "--drafts" | "--pilot-live" | "--publish-live") {
     const arms = mode === "--pilot-live" ? ["A", "B"] as const : ["A", "B", "C", "D"] as const;
     for (const arm of arms) {
       const pending = [];
-      for (const target of representatives.filter(item => item.arm === arm && (mode !== "--pilot-live" || item.offset === undefined))) {
+      for (const target of selectedReps.filter(item => item.arm === arm && (mode !== "--pilot-live" || item.offset === undefined))) {
         const rep = await prisma.representative.findFirstOrThrow({
           where: { ownerId: QA_OWNER_ID, slug: target.slug }, select: { activeVersionId: true },
         });
@@ -124,7 +130,12 @@ async function prepare(mode: "--drafts" | "--pilot-live" | "--publish-live") {
             action: "try", rep: target.slug, releaseId, contentDigest: expectedDigest, explicit: true,
             text: "润色下面这句通知，保留原意：练习材料共 6 页，周五16:00前登记。",
           });
-          const candidate = z.object({ complete: z.literal(true), trialId: z.string().min(1) }).parse(attempt.candidate);
+          const candidate = z.object({ complete: z.boolean(), trialId: z.string().min(1).nullish(),
+            usage: z.object({ inputTokens: z.number().int().nonnegative(), outputTokens: z.number().int().nonnegative() }).nullish(),
+            durationMs: z.number().nonnegative().optional(),
+          }).parse(attempt.candidate);
+          console.log(JSON.stringify({ trial: target.slug, complete: candidate.complete, usage: candidate.usage, durationMs: candidate.durationMs }));
+          if (!candidate.complete || !candidate.trialId) throw Error("qualification_trial_incomplete");
           await dashboard("/api/dashboard/skills/trials", { action: "confirm", rep: target.slug, id: candidate.trialId });
         }
         await dashboard("/api/dashboard/representatives/" + encodeURIComponent(target.slug) + "/versions", {
@@ -138,14 +149,15 @@ async function prepare(mode: "--drafts" | "--pilot-live" | "--publish-live") {
   }
 }
 
-const arg = process.argv[2];
-if ((arg === "--drafts" || arg === "--pilot-live" || arg === "--publish-live") && process.argv.length === 3) {
-  prepare(arg).catch(error => {
+const [arg, idsFlag, ids, ...extra] = process.argv.slice(2);
+if ((arg === "--drafts" || arg === "--pilot-live" || arg === "--publish-live")
+  && !extra.length && (idsFlag === undefined || (idsFlag === "--ids" && ids && arg !== "--pilot-live"))) {
+  prepare(arg, ids?.split(",")).catch(error => {
     const code = error instanceof Error && /^[a-z][a-z0-9_]{1,65}$/u.test(error.message) ? error.message : "fixture_preparation_failure";
     console.error(code);
     process.exitCode = 2;
   });
 } else {
-  console.log("Use --drafts for no model requests. --pilot-live publishes the two baseline representatives. --publish-live prepares the whole suite. Live modes require the dedicated registry and authorized model use.");
+  console.log("Use --drafts for no model requests. --pilot-live publishes the two baseline representatives. --publish-live prepares the whole suite. Use --ids with --drafts or --publish-live to prepare only the representative groups needed for selected model cases. Live modes require the dedicated registry and authorized model use.");
   process.exitCode = 2;
 }

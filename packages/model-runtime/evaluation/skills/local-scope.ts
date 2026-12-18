@@ -42,6 +42,7 @@ export function dashboardClient(env: NodeJS.ProcessEnv) {
       headers: { Accept: "application/json", "Content-Type": "application/json", Cookie: cookie },
       ...(input ? { method: "POST", body: JSON.stringify(input) } : {}),
     });
+    if (result.status === 429 || result.status === 402) throw Error("evaluation_rate_or_quota_limit");
     const text = await result.text();
     if (Buffer.byteLength(text) > 2_000_000 || !result.ok) throw Error("qa_dashboard_request_failed");
     return z.record(z.string(), z.unknown()).parse(JSON.parse(text));

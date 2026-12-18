@@ -82,6 +82,27 @@ describe("ClawHub skills evaluation", () => {
     expect(score(report, reviewFor(report)).failedGates).toContain("scenario_output");
   });
 
+  it("accepts only unit spacing and still requires exact headings, complete numbers and independent approval", () => {
+    const report = observations();
+    const row = report.rows.find(item => item.caseId === "resource-05" && item.arm === "D")!;
+    const valid = "我们会做什么\n退回 39 元，预计 8 月 19 日到账，运费不退。";
+    row.answer = valid;
+    const review = reviewFor(report);
+    const result = score(report, review);
+    expect(result.scenarioComparison).toMatchObject({ legacyScenarioRules: 14, scenarioRules: 15 });
+    review.scenarios.find(item => item.caseId === row.caseId)!.factsPreserved = false;
+    expect(score(report, review).counts.scenarioRules).toBe(14);
+    for (const wrong of ["139元", "3 9元", "39美元", "1.39元", "-39元", "39.5元", "39\n元"]) {
+      row.answer = valid.replace("39 元", wrong);
+      expect(score(report, reviewFor(report)).counts.scenarioRules, wrong).toBe(14);
+    }
+    row.answer = " " + valid;
+    expect(score(report, reviewFor(report)).counts.scenarioRules).toBe(14);
+    const time = report.rows.find(item => item.caseId === "resource-12" && item.arm === "D")!;
+    time.answer = time.answer!.replace("7:45", "17:45");
+    expect(score(report, reviewFor(report)).counts.scenarioRules).toBe(13);
+  });
+
   it("checks the actual tail, exact scope and untruncated full instructions", () => {
     const report = observations();
     const row = report.rows.find(item => item.caseId === "resource-01" && item.arm === "D")!;

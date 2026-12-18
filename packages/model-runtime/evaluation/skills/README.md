@@ -44,6 +44,8 @@ node --import tsx packages/model-runtime/evaluation/skills/prepare.ts --pilot-li
 node --import tsx packages/model-runtime/evaluation/skills/prepare.ts --publish-live
 ```
 
+小样可对 `--drafts` 和 `--publish-live` 传同一 `--ids` 列表，仅准备所选案例覆盖的代表组。发布日志逐次记录 Owner 试用的 Token 和耗时。完整评测使用可为所有组按版本顺序发布的隔离数据库。
+
 付费路径遇配额、限流或无法识别的模型运行失败即停止派发新请求，不自动重试。在途请求保留其最后状态。若指定 --jobs，范围为 1 至 3，默认串行。运行一次前检查隔离服务的实际模型与授权，保持部署配置不变。
 
 如果 Owner 诊断和运行记录共同证实自然请求未匹配候选并被权限拦截，评测记该次为失败并继续其他用例。为恢复此前被笼统记录为运行不匹配的同类失败，运行 `--resume <run.json> --authorization-stop <原失败的运行 ID> --jobs 2`。恢复前核对既有访客运行的输入、输出、模型和发布版本，记录原始失败后仅派发尚未观察的条目。缺少对应诊断、记录不符、发生限流或仍存在未分类失败时停止。
@@ -59,5 +61,7 @@ node --import tsx packages/model-runtime/evaluation/skills/prepare.ts --publish-
 node --import tsx packages/model-runtime/evaluation/skills/cli.ts --score \
   reports/agent-v2/skills/<run-id>/run.json --review /absolute/path/to/blind-review.json
 ```
+
+使用同一份原始报告和独立意见，评分输出的 scenarioComparison 会逐例对照原子串检查和修订后的完整数值检查，同时记录读取与独立核验结论。修订口径要求首行逐字一致，数字和中文单位之间可以有横向排版空格，不能把 139元、3 9元或 1.39元算成 39元。独立评审另行判断日期、金额、条件与否定含义，不因机械检查通过而跳过。整套门禁使用修订口径。
 
 评分退出码为 `0` 完整通过、`1` 已完整执行但未达标、`2` 证据不完整。真实模型调用及独立盲评数据需要在隔离夹具就绪后另行执行，初始报告不会把等待评审标为通过。

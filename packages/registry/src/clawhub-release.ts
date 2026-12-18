@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { skillPackSchema } from "@delegate/domain";
 import {
   buildCanonicalSkillUrl, buildRegistryTrust, buildUrl, ClawHubRequestError,
-  fetchJson, normalizeSkillDetail, normalizeVerification, requireRecord,
+  fetchJson, normalizeRegistryProvenance, normalizeSkillDetail, normalizeVerification, requireRecord,
   requireSkillReference, requireVersion, type ClawHubRepresentativeSkill,
 } from "./clawhub";
 import { parseClawHubSkillManifest } from "./clawhub-manifest";
@@ -350,7 +350,11 @@ export async function fetchClawHubTextRelease(params: Connection & { slug: strin
       sourceUrl: buildCanonicalSkillUrl({ baseUrl: params.baseUrl, slug: ref.slug, ownerHandle }),
       verificationTier: "clawhub-verified", capabilityTags: parsed.capabilityTags,
       executesCode: false, enabled: false, installStatus: "available" });
+    // An unversioned extension on the detail endpoint belongs only to its latest release.
+    const registryProvenance = normalizeRegistryProvenance(releaseVersion.provenance ??
+      (detail.latestVersion?.version === version ? detail.provenance : undefined));
     return { ...pack, ...content, version, ownerHandle, scanCheckedAt, verdictObservedAt,
+      ...(registryProvenance ? { registryProvenance } : {}),
       registryTrust: { ...trust, scanCheckedAt, verdictObservedAt }, runtimeRequirements: req,
       contentDigest: clawHubContentDigest(content) };
   }

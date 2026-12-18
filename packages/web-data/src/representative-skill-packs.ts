@@ -3,7 +3,6 @@ import {
   type GroupActivation as DomainGroupActivation,
   type SkillPack as DomainSkillPack,
 } from "@delegate/domain";
-import { fetchClawHubRepresentativeSkill } from "@delegate/registry";
 import {
   GroupActivation,
   SkillPackSource,
@@ -12,7 +11,6 @@ import {
 
 import { prisma } from "./prisma";
 import {
-  installClawHubSkillForWorkspace,
   setWorkspaceSkillRepresentativeBinding,
 } from "./workspace-skills";
 
@@ -87,56 +85,6 @@ export async function getRepresentativeSkillPackSnapshot(
   } catch (error) {
     if (shouldUseDemoFallback(error, representativeSlug)) {
       return cloneRepresentativeSnapshot(getOrCreateDemoFallbackSnapshot());
-    }
-    throw error;
-  }
-}
-
-export async function installClawHubSkillPackForRepresentative(params: {
-  representativeSlug: string;
-  skillPackSlug: string;
-}): Promise<DashboardRepresentativeSkillPack> {
-  if (shouldUseStaticFallbackMode(params.representativeSlug)) {
-    const discovered = await fetchClawHubRepresentativeSkill({ slug: params.skillPackSlug });
-    if (!discovered) throw new Error(`ClawHub skill "${params.skillPackSlug}" was not found.`);
-    return installClawHubSkillPackInDemoFallback(discovered);
-  }
-
-  try {
-    const representative = await prisma.representative.findUnique({
-      where: { slug: params.representativeSlug },
-      select: {
-        ownerId: true,
-        skillPackLinks: {
-          where: { skillPack: { source: SkillPackSource.CLAWHUB, slug: params.skillPackSlug } },
-          select: { enabled: true },
-          take: 1,
-        },
-      },
-    });
-    if (!representative) throw new Error(`Representative "${params.representativeSlug}" not found.`);
-    const install = await installClawHubSkillForWorkspace({
-      ownerId: representative.ownerId,
-      activeRepresentativeSlug: params.representativeSlug,
-      skillPackSlug: params.skillPackSlug,
-      installedBy: representative.ownerId,
-    });
-    await setWorkspaceSkillRepresentativeBinding({
-      ownerId: representative.ownerId,
-      installId: install.installId,
-      representativeSlug: params.representativeSlug,
-      enabled: representative.skillPackLinks[0]?.enabled ?? false,
-      changedBy: representative.ownerId,
-    });
-    const snapshot = await getRepresentativeSkillPackSnapshot(params.representativeSlug);
-    const linked = snapshot?.skillPacks.find((pack) => pack.slug === params.skillPackSlug);
-    if (!linked) throw new Error("Installed skill could not be resolved after workspace binding.");
-    return linked;
-  } catch (error) {
-    if (shouldUseDemoFallback(error, params.representativeSlug)) {
-      const discovered = await fetchClawHubRepresentativeSkill({ slug: params.skillPackSlug });
-      if (!discovered) throw new Error(`ClawHub skill "${params.skillPackSlug}" was not found.`);
-      return installClawHubSkillPackInDemoFallback(discovered);
     }
     throw error;
   }
@@ -232,42 +180,6 @@ function getOrCreateDemoFallbackSnapshot(): RepresentativeSkillPackSnapshot {
   }
 
   return demoFallbackSnapshot;
-}
-
-function installClawHubSkillPackInDemoFallback(
-  discovered: DomainSkillPack,
-): DashboardRepresentativeSkillPack {
-  const state = getOrCreateDemoFallbackSnapshot();
-  const existing = state.skillPacks.find(
-    (skillPack) =>
-      skillPack.source === discovered.source && skillPack.slug === discovered.slug,
-  );
-  const installedAt = new Date().toISOString();
-
-  if (existing) {
-    existing.displayName = discovered.displayName;
-    existing.summary = discovered.summary;
-    existing.version = discovered.version;
-    existing.sourceUrl = discovered.sourceUrl;
-    existing.ownerHandle = discovered.ownerHandle;
-    existing.verificationTier = discovered.verificationTier;
-    existing.capabilityTags = [...discovered.capabilityTags];
-    existing.executesCode = discovered.executesCode;
-    existing.installStatus = "installed";
-    existing.installedAt = existing.installedAt ?? installedAt;
-    return cloneDashboardSkillPack(existing);
-  }
-
-  const installed: DashboardRepresentativeSkillPack = {
-    linkId: buildDemoFallbackLinkId(discovered.slug, state.skillPacks.length),
-    ...discovered,
-    enabled: false,
-    installStatus: "installed",
-    installedAt,
-  };
-
-  state.skillPacks.push(installed);
-  return cloneDashboardSkillPack(installed);
 }
 
 function setDemoFallbackSkillPackEnabled(

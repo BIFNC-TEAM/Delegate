@@ -54,6 +54,10 @@ import { resolveChannelAvailability } from "./channel-availability";
 import { acquireRepresentativeKnowledgePackLock } from "./knowledge-pack-lock";
 import { isWorkspaceSkillReleaseRuntimeTrusted } from "./workspace-skills";
 import { buildBuiltinWorkspaceSkillReleaseData } from "./builtin-skill-releases";
+import { verifyWorkspaceClawHubTextContent } from "./workspace-skill-content";
+import { inspectClawHubRuntimeRelease } from "./clawhub-runtime-release";
+
+export { inspectClawHubRuntimeRelease, resolveClawHubRuntimeRelease } from "./clawhub-runtime-release";
 
 const defaultCnyServicePackages = [
   {
@@ -208,6 +212,7 @@ export type RepresentativeSetupSnapshot = Pick<
   | "handoffPrompt"
 > & {
   knowledgePackRevision: number;
+  clawHubCatalogIncomplete?: boolean;
   publicMode: boolean;
   humanInLoop: boolean;
   handoffAccessMode: "FREE" | "PACKAGE_REQUIRED";
@@ -931,9 +936,34 @@ export async function getRepresentativeRuntimeSetupSnapshot(
     : representative.activeVersion;
   if (!version) return null;
 
+  const permittedClawHubReleases = new Set<string>();
+  let clawHubCatalogIncomplete = false;
+  const publishedSkills = asJsonRecord(version.snapshot)?.skills;
+  if (Array.isArray(publishedSkills)) {
+    const pinnedClawHubReleases = publishedSkills.flatMap((value) => {
+      const result = skillPackSchema.safeParse(value);
+      if (!result.success || result.data.source !== "clawhub" || !result.data.enabled) return [];
+      const { releaseId, contentDigest } = result.data;
+      return releaseId && contentDigest ? [{ releaseId, contentDigest }] : [];
+    });
+    for (let index = 0; index < pinnedClawHubReleases.length; index += 4) {
+      await Promise.all(pinnedClawHubReleases.slice(index, index + 4).map(async (pin) => {
+        const inspection = await inspectClawHubRuntimeRelease({
+          representativeId: representative.id,
+          publishedVersionId: version.id,
+          ...pin,
+        }).catch(() => ({ status: "unavailable" as const }));
+        if (inspection.status === "unavailable") clawHubCatalogIncomplete = true;
+        if (inspection.status === "available") {
+          permittedClawHubReleases.add(skillReleasePinKey(pin.releaseId, pin.contentDigest));
+        }
+      }));
+    }
+  }
   return applyRepresentativeVersionSnapshot(
-    serializeRepresentativeSetup(representative),
+    { ...serializeRepresentativeSetup(representative), ...(clawHubCatalogIncomplete ? { clawHubCatalogIncomplete } : {}) },
     version.snapshot,
+    permittedClawHubReleases,
   );
 }
 
@@ -1479,6 +1509,8 @@ function serializeRepresentativeSetup(
         return [];
       }
 
+      const content = release.contentDigest ? verifyWorkspaceClawHubTextContent(release) : null;
+      if (release.contentDigest && !content) return [];
       const parsed = skillPackSchema.safeParse({
         id: link.skillPack.id,
         slug: link.skillPack.slug,
@@ -1493,7 +1525,9 @@ function serializeRepresentativeSetup(
           : {}),
         capabilityTags: parseStringArray(release.capabilityTags, []),
         executesCode: release.executesCode,
-        ...resolveVerifiedSkillInstructions(release),
+        ...(content
+          ? { releaseId: release.id, contentDigest: content.contentDigest }
+          : link.skillPack.source === SkillPackSource.CLAWHUB ? {} : resolveVerifiedSkillInstructions(release)),
         enabled: true,
         installStatus: "installed",
       });
@@ -1553,6 +1587,7 @@ export function resolveVerifiedSkillInstructions(release: {
 export function applyRepresentativeVersionSnapshot(
   current: RepresentativeSetupSnapshot,
   value: unknown,
+  permittedClawHubReleases: ReadonlySet<string> = new Set(),
 ): RepresentativeSetupSnapshot {
   const snapshot = asJsonRecord(value);
   const { agentBehavior: _draftBehavior, ...currentWithoutBehavior } = current;
@@ -1586,11 +1621,25 @@ export function applyRepresentativeVersionSnapshot(
         if (!parsed.success || !parsed.data.enabled) {
           return [];
         }
+        if (parsed.data.source === "clawhub" && (parsed.data.releaseId || parsed.data.contentDigest)) {
+          const { releaseId, contentDigest, instructions, instructionsSha256, resources, ...skill } = parsed.data;
+          if (
+            !releaseId || !contentDigest || skill.executesCode
+            || !permittedClawHubReleases.has(skillReleasePinKey(releaseId, contentDigest))
+          ) {
+            return [];
+          }
+          return [{ ...skill, releaseId, contentDigest }];
+        }
         const available = currentlyAvailableSkillPacks.get(
           buildSkillPackAvailabilityKey(parsed.data),
         );
         if (!available || (parsed.data.executesCode && !available.executesCode)) {
           return [];
+        }
+        if (parsed.data.source === "clawhub") {
+          const { instructions, instructionsSha256, resources, ...metadata } = parsed.data;
+          return [metadata];
         }
         return [parsed.data];
       })
@@ -1648,6 +1697,10 @@ export function applyRepresentativeVersionSnapshot(
     ),
     compute: effectiveCompute,
   };
+}
+
+function skillReleasePinKey(releaseId: string, contentDigest: string): string {
+  return JSON.stringify([releaseId, contentDigest]);
 }
 
 function buildSkillPackAvailabilityKey(

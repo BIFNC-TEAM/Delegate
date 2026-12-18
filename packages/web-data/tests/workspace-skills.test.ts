@@ -542,7 +542,11 @@ describe("workspace skill governance", () => {
 
   it("routes legacy representative skill actions through workspace governance", () => {
     const source = readFileSync(new URL("../src/representative-skill-packs.ts", import.meta.url), "utf8");
-    expect(source).toContain("installClawHubSkillForWorkspace");
+    const legacyRoute = readFileSync(
+      new URL("../../../apps/web/app/api/dashboard/representatives/[slug]/skill-packs/route.ts", import.meta.url),
+      "utf8",
+    );
+    expect(legacyRoute).toContain("installClawHubSkillForWorkspace");
     expect(source).toContain("setWorkspaceSkillRepresentativeBinding");
     expect(source).not.toContain("workspaceSkillRelease.updateMany");
   });
@@ -752,12 +756,10 @@ describe("workspace skill governance", () => {
 
   it("requires complete official Registry evidence before first install or binding", () => {
     const source = readFileSync(new URL("../src/workspace-skills.ts", import.meta.url), "utf8");
-    expect(source).toContain("assertClawHubInitialInstallTrust({");
-    expect(source).toContain("requestedSkillReference: input.skillPackSlug");
+    expect(source).toContain("assertClawHubTextReleaseTrust(discovered, requestedReference)");
     expect(source).toContain("evaluateClawHubInitialInstallTrust({");
-    expect(source).toMatch(
-      /if \(!current\) \{\s+assertClawHubInitialInstallTrust\(\{/,
-    );
+    expect(source.indexOf("assertClawHubTextReleaseTrust(discovered, requestedReference)"))
+      .toBeLessThan(source.indexOf("const persisted = await runWithPrismaWriteConflictRetry"));
     expect(source).toContain("does not have sufficient runtime trust evidence and cannot be enabled");
   });
 

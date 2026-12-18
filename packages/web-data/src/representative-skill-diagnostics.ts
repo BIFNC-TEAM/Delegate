@@ -1,0 +1,109 @@
+import { Prisma } from "@prisma/client";
+import { prisma } from "./prisma";
+import { runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
+
+type SkillDiagnosticMode = "public" | "trial" | "comparison_baseline" | "comparison_target";
+type Selection = "explicit" | "automatic";
+type SkillIdentity = { id: string; version: string; contentDigest: string };
+type SkillDelivery = SkillIdentity & {
+  kind: "instructions" | "directory" | "resource";
+  resourceId?: string;
+  startByte: number;
+  endByte: number;
+  totalBytes: number;
+  complete: boolean;
+};
+
+type SkillRunEvidence = {
+  status: string;
+  skillDiscovery?: "matched" | "no_match" | "partial";
+  requiredDeliveryIncomplete?: boolean;
+  skillDeliveryIssue?: "permission_denied" | "budget_exhausted";
+  deliveredSkillContent?: SkillDelivery[];
+  calls: Array<{ toolName: string; status: string; error?: string }>;
+  usage: { inputTokens: number; outputTokens: number };
+  totalDurationMs: number;
+};
+
+function safeIdentity(identity: SkillIdentity) {
+  if (!/^[a-zA-Z0-9@._/-]{1,256}$/u.test(identity.id)
+    || !/^[a-zA-Z0-9.+-]{1,128}$/u.test(identity.version)
+    || !/^(?:sha256:)?[0-9a-f]{64}$/u.test(identity.contentDigest)) return null;
+  return { id: identity.id, version: identity.version, contentDigest: identity.contentDigest };
+}
+
+function safeDelivery(delivery: SkillDelivery) {
+  const identity = safeIdentity(delivery);
+  if (!identity || !["instructions", "directory", "resource"].includes(delivery.kind)
+    || ![delivery.startByte, delivery.endByte, delivery.totalBytes].every(Number.isSafeInteger)
+    || delivery.startByte < 0 || delivery.endByte <= delivery.startByte || delivery.endByte > delivery.totalBytes
+    || delivery.complete !== (delivery.endByte === delivery.totalBytes)
+    || delivery.kind === "resource" && (!delivery.resourceId || !/^[0-9a-f]{64}$/u.test(delivery.resourceId))) return [];
+  return [{
+    ...identity, kind: delivery.kind,
+    ...(delivery.kind === "resource" ? { resourceId: delivery.resourceId! } : {}),
+    startByte: delivery.startByte, endByte: delivery.endByte, totalBytes: delivery.totalBytes, complete: delivery.complete,
+  }];
+}
+
+function safeCount(value: number) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+export function summarizeRepresentativeSkillDiagnostic(input: {
+  selection: Selection;
+  target?: SkillIdentity;
+  result: SkillRunEvidence;
+}) {
+  const { result } = input;
+  const target = input.target ? safeIdentity(input.target) : null;
+  const delivered = (result.deliveredSkillContent ?? []).slice(0, 100).flatMap(safeDelivery);
+  const skillReadAttempts = result.calls.filter(call => call.toolName === "load_skill" || call.toolName === "read_skill_resource");
+  const hadReadError = skillReadAttempts.some(call => call.status !== "ok");
+  const targetDeliveries = target ? delivered.filter(delivery =>
+    delivery.id === target.id && delivery.version === target.version && delivery.contentDigest === target.contentDigest)
+    : delivered;
+  const partiallyReadResource = targetDeliveries.some(item => item.kind === "resource" && !targetDeliveries.some(other =>
+    other.kind === "resource" && other.resourceId === item.resourceId && other.id === item.id
+      && other.contentDigest === item.contentDigest && other.complete));
+  const stage = result.skillDeliveryIssue === "permission_denied" ? "denied"
+    : result.skillDeliveryIssue === "budget_exhausted" || result.requiredDeliveryIncomplete || hadReadError || partiallyReadResource || result.status === "failed" ? "incomplete"
+    : targetDeliveries.some(delivery => delivery.kind === "instructions" && delivery.complete) ? "loaded"
+    : targetDeliveries.length ? "incomplete"
+    : result.skillDiscovery === "no_match" ? "no_match"
+    : result.skillDiscovery === "matched" || result.skillDiscovery === "partial" ? "candidate_only" : "not_searched";
+  return {
+    selection: input.selection,
+    ...(target ? { target } : {}),
+    stage,
+    ...(result.skillDiscovery ? { discovery: result.skillDiscovery } : {}),
+    ...(result.skillDeliveryIssue ? { issue: result.skillDeliveryIssue } : {}),
+    delivered,
+    usage: { inputTokens: safeCount(result.usage.inputTokens), outputTokens: safeCount(result.usage.outputTokens) },
+    durationMs: Number.isFinite(result.totalDurationMs) && result.totalDurationMs >= 0 ? Math.round(result.totalDurationMs) : 0,
+  };
+}
+
+export async function recordRepresentativeSkillDiagnostic(input: {
+  representativeId: string;
+  ownerId?: string;
+  runId: string;
+  mode: SkillDiagnosticMode;
+  selection: Selection;
+  target?: SkillIdentity;
+  result: SkillRunEvidence;
+}) {
+  const evidence = summarizeRepresentativeSkillDiagnostic(input);
+  return runWithPrismaWriteConflictRetry(() => prisma.$transaction(async tx => {
+    const representative = await tx.representative.findFirst({
+      where: { id: input.representativeId, ...(input.ownerId ? { ownerId: input.ownerId } : {}) },
+      select: { ownerId: true },
+    });
+    if (!representative || !input.ownerId && input.mode !== "public") return null;
+    const scope = { representativeId: input.representativeId, ownerId: representative.ownerId, runId: input.runId, mode: input.mode };
+    const existing = await tx.representativeSkillDiagnostic.findFirst({ where: scope, orderBy: { createdAt: "desc" }, select: { id: true } });
+    return existing
+      ? tx.representativeSkillDiagnostic.update({ where: { id: existing.id }, data: { evidence } })
+      : tx.representativeSkillDiagnostic.create({ data: { ...scope, evidence } });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+}

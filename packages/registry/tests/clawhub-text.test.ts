@@ -14,6 +14,7 @@ const root = "---\nname: humanize-text-skill\n---\n# Rewrite\nRead [guide](refer
 const texts: Record<string, string> = { "SKILL.md": root, "references/zh.md": "保留金额与姓名。" };
 function fixture(options: {
   verify?: Record<string, unknown>; files?: Record<string, string>; versionOverride?: string;
+  provenance?: object; exactProvenance?: object;
   status?: number; replace?: string; separateCard?: boolean;
 } = {}) {
   const sources = options.files ?? texts;
@@ -32,7 +33,7 @@ function fixture(options: {
         card: { ...files.find(f => f.path === "skill-card.md"), available: true, contentType: "text/markdown; charset=utf-8" }, ...options.verify });
     }
     if (u.pathname.endsWith("/versions/" + version)) {
-      return Response.json({ skill: { slug }, version: { version: options.versionOverride ?? version, files } });
+      return Response.json({ skill: { slug }, version: { version: options.versionOverride ?? version, files, provenance: options.exactProvenance } });
     }
     if (u.pathname.endsWith("/file")) {
       expect(u.searchParams.has("preview")).toBe(false);
@@ -42,7 +43,7 @@ function fixture(options: {
       return new Response(options.replace ?? sources[path], { headers: { "content-type": "text/markdown" } });
     }
     return Response.json({ skill: { slug, displayName: "Humanize Text Skill", createdAt: 1, updatedAt: 2 },
-      owner: { handle: ownerHandle }, latestVersion: { version: "0.2.0", createdAt: 2 } });
+      owner: { handle: ownerHandle }, provenance: options.provenance, latestVersion: { version: "0.2.0", createdAt: 2 } });
   };
   return fetchClawHubTextRelease({ ...input, fetchImpl });
 }
@@ -65,6 +66,11 @@ describe("exact ClawHub text releases", () => {
     { decision: "fail" }, { reasons: ["security.pending"] }, { ok: false },
   ])("rejects mismatches and stale evidence %j", async verify => {
     await expect(fixture({ verify })).rejects.toThrow();
+  });
+  it("passes through only the provenance of the exact release for signature review", async () => {
+    const provenance = { signature: { algorithm: "ed25519", keyId: "publisher-1", value: "c2ln" } };
+    expect((await fixture({ provenance })).registryProvenance).toBeUndefined();
+    expect((await fixture({ exactProvenance: provenance })).registryProvenance).toEqual(provenance);
   });
   it("preserves throttling and rejects mismatched release manifests", async () => {
     await expect(fixture({ status: 429 })).rejects.toMatchObject({ status: 429 });

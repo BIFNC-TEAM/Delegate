@@ -220,6 +220,7 @@ enum EventType {
   WORKFLOW_COMPLETED
   WORKFLOW_FAILED
   SKILL_INSTALLED
+  SKILL_CONTENT_COMPLETED
   SKILL_BINDING_CHANGED
   SKILL_UPDATE_DISCOVERED
   SKILL_VERSION_ADOPTED
@@ -1291,6 +1292,8 @@ model Owner {
   knowledgeAssets              KnowledgeAsset[]
   matrixVirtualUsers           MatrixVirtualUserBinding[]
   workspaceSkillInstalls       WorkspaceSkillInstall[]
+  representativeSkillTrials    RepresentativeSkillTrial[]
+  representativeSkillDiagnostics RepresentativeSkillDiagnostic[]
   rechargeRefundRequests       RechargeRefund[]
   walletExceptionCases         WalletExceptionCase[]      @relation("WalletExceptionOwner")
   claimedWalletExceptions      WalletExceptionCase[]      @relation("WalletExceptionClaimedBy")
@@ -2390,6 +2393,8 @@ model Representative {
   memoryRecords                         OpenVikingMemoryRecord[]
   billingProducts                       BillingProduct[]
   skillPackLinks                        RepresentativeSkillPack[]
+  skillTrials                           RepresentativeSkillTrial[]
+  skillDiagnostics                      RepresentativeSkillDiagnostic[]
   mcpBindings                           RepresentativeMcpBinding[]
   chatSessions                          ChatSession[]
   workflowRuns                          WorkflowRun[]
@@ -2777,6 +2782,9 @@ model WorkspaceSkillRelease {
   instructions          String?                        @db.Text
   instructionsSha256    String?                        @db.Char(64)
   resources             Json?
+  contentDigest         String?
+  textResources         Json?
+  contentIndex          Json?
   reviewedBy            String?
   reviewedAt            DateTime?
   reviewNote            String?
@@ -2786,9 +2794,44 @@ model WorkspaceSkillRelease {
   updatedAt             DateTime                      @updatedAt
   install               WorkspaceSkillInstall         @relation(fields: [installId], references: [id], onDelete: Cascade)
   approvalRequest       ApprovalRequest?
+  trials                RepresentativeSkillTrial[]
 
   @@unique([installId, version])
   @@index([installId, status, discoveredAt])
+}
+
+model RepresentativeSkillTrial {
+  id                       String                @id @default(cuid())
+  ownerId                  String
+  representativeId         String
+  releaseId                String
+  contentDigest            String
+  configurationFingerprint String
+  evidenceDigest           String
+  confirmedAt              DateTime?
+  consumedAt               DateTime?
+  createdAt                DateTime              @default(now())
+  owner                    Owner                 @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  representative           Representative        @relation(fields: [representativeId], references: [id], onDelete: Cascade)
+  release                  WorkspaceSkillRelease @relation(fields: [releaseId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, representativeId, createdAt])
+  @@index([releaseId])
+}
+
+model RepresentativeSkillDiagnostic {
+  id               String         @id @default(cuid())
+  ownerId          String
+  representativeId String
+  runId            String
+  mode             String
+  evidence         Json
+  createdAt        DateTime       @default(now())
+  owner            Owner          @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  representative   Representative @relation(fields: [representativeId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, representativeId, createdAt])
+  @@index([runId])
 }
 
 model RepresentativeSkillPack {

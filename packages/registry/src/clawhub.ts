@@ -1296,7 +1296,7 @@ function emptyRuntimeRequirements(): ClawHubRuntimeRequirements {
   };
 }
 
-function normalizeRegistryProvenance(
+export function normalizeRegistryProvenance(
   value: unknown,
 ): ClawHubRegistryProvenance | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;

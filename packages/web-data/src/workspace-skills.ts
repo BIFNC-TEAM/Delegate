@@ -6,7 +6,8 @@ import {
   type RepresentativeSkill,
 } from "@delegate/domain";
 import {
-  fetchClawHubRepresentativeSkill,
+  fetchClawHubTextRelease,
+  type ClawHubTextRelease,
   fetchClawHubRepresentativeSkillVersionTrust,
   type ClawHubRegistryTrust,
   type ClawHubRuntimeRequirements,
@@ -25,6 +26,13 @@ import {
 import { prisma } from "./prisma";
 import { runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
 import { buildBuiltinWorkspaceSkillReleaseData } from "./builtin-skill-releases";
+import {
+  verifyWorkspaceClawHubTextContent,
+  workspaceSkillApprovalDigest,
+  workspaceSkillInstructionsDigest,
+} from "./workspace-skill-content";
+
+export { verifyWorkspaceClawHubTextContent } from "./workspace-skill-content";
 
 export type WorkspaceSkillRisk = "low" | "medium" | "high";
 
@@ -183,6 +191,10 @@ export type WorkspaceSkillSnapshot = {
       capabilityTags: string[];
       executesCode: boolean;
       provenanceDigest: string | null;
+      contentDigest?: string | null;
+      contentState?: "complete" | "metadata_only";
+      contentChanged?: boolean;
+      textResources?: Array<{ path: string; size: number; sha256: string }>;
       signatureStatus: "unavailable" | "unverified" | "verified" | "invalid";
       signatureAlgorithm: string | null;
       signatureKeyId: string | null;
@@ -201,6 +213,8 @@ export type WorkspaceSkillSnapshot = {
         skillManifestDigest: string | null;
         reasons: string[];
         checkedAt: number | null;
+        scanCheckedAt?: number | null;
+        verdictObservedAt?: number | null;
       } | null;
       runtimeRequirements: ClawHubRuntimeRequirements | null;
       runtimeRequirementDiff: {
@@ -221,7 +235,7 @@ export type WorkspaceSkillSnapshot = {
     }>;
     impact: {
       enabledBindings: number;
-      publishedRepresentatives: Array<{ slug: string; displayName: string; versionNumber: number }>;
+      publishedRepresentatives: Array<{ slug: string; displayName: string; versionNumber: number; usesInstalledVersion?: boolean }>;
     };
     bindings: Array<{
       linkId: string;
@@ -362,6 +376,7 @@ const workspaceSkillInclude = {
 
 const skillAuditEventTypes = [
   EventType.SKILL_INSTALLED,
+  EventType.SKILL_CONTENT_COMPLETED,
   EventType.SKILL_BINDING_CHANGED,
   EventType.SKILL_UPDATE_DISCOVERED,
   EventType.SKILL_VERSION_ADOPTED,
@@ -704,153 +719,59 @@ export async function installBuiltinSkillForWorkspace(input: {
   }));
 }
 
-export async function installClawHubSkillForWorkspace(input: {
+type WorkspaceClawHubOperationInput = {
   ownerId?: string | null;
   activeRepresentativeSlug: string;
   skillPackSlug: string;
   installedBy?: string;
-}): Promise<{ installId: string; status: "installed" | "update_available" }> {
-  const discovered = await fetchClawHubRepresentativeSkill({ slug: input.skillPackSlug });
-  if (!discovered) {
-    throw workspaceSkillNotFound(
-      `ClawHub skill "${input.skillPackSlug}" was not found.`,
-    );
-  }
-  if (discovered.executesCode) {
-    throw workspaceSkillRejected(
-      "Executable registry packages cannot be installed into Delegate.",
-    );
-  }
-  const discoveredVersion = discovered.version?.trim() || "unversioned";
-  const provenanceDigest = buildSkillReleaseDigest({
-    ...discovered,
-    manifestDigest: discovered.registryTrust.skillManifestDigest,
-  });
-  const registryProvenance = discovered.registryProvenance;
-  const registryTrustEvidence = serializeRegistryTrustEvidence(discovered.registryTrust);
-  const runtimeRequirements = serializeRuntimeRequirements(discovered.runtimeRequirements);
-  const signatureVerification = verifyWorkspaceSkillSignature({
-    provenanceDigest,
-    signature: registryProvenance?.signature,
-  });
-  if (signatureVerification.status === WorkspaceSkillSignatureStatus.INVALID) {
-    throw workspaceSkillRejected(
-      "The registry release signature is invalid. The workspace installation was not changed.",
-    );
-  }
+  registryTextFetch?: typeof fetchClawHubTextRelease;
+};
 
-  if (!process.env.DATABASE_URL?.trim()) {
-    const snapshot = getDemoWorkspaceSkillSnapshot(input.activeRepresentativeSlug);
-    if (!snapshot) throw workspaceSkillNotFound("Representative not found.");
-    const existing = snapshot.skills.find((skill) => skill.slug === discovered.slug && skill.source === "clawhub");
-    if (existing) {
-      if (existing.status === "archived") {
-        throw workspaceSkillConflict(
-          "Restore this archived workspace skill before checking for updates.",
-        );
-      }
-      const recordedRelease = existing.releases.find((release) => release.version === discoveredVersion);
-      const installedRelease = existing.releases.find((release) => release.status === "installed");
-      if (!installedRelease) {
-        throw workspaceSkillConflict(
-          "Workspace skill state is invalid: no installed release is recorded.",
-        );
-      }
-      const releaseStatus = resolveDiscoveredWorkspaceSkillReleaseStatus({
-        installedVersion: existing.installedVersion,
-        discoveredVersion,
-        existingStatus: recordedRelease
-          ? mapReleaseStatus(recordedRelease.status)
-          : null,
-      });
-      if (recordedRelease) {
-        if (recordedRelease.provenanceDigest !== provenanceDigest) {
-          throw workspaceSkillConflict(
-            "Registry metadata or manifest requirements changed without a version bump. The recorded release was preserved; wait for a new version before reviewing the update.",
-          );
-        }
-        recordedRelease.status = releaseStatus.toLowerCase() as WorkspaceSkillSnapshot["skills"][number]["releases"][number]["status"];
-      } else {
-        const installedRuntimeRequirements = installedRelease.runtimeRequirements;
-        const runtimeRequirementDiff = diffWorkspaceSkillRuntimeRequirements(
-          installedRuntimeRequirements,
-          discovered.runtimeRequirements,
-        );
-        const installedRequirements = deriveWorkspaceSkillRequirements(installedRelease.capabilityTags);
-        const candidateRequirements = deriveWorkspaceSkillRequirements(discovered.capabilityTags);
-        const addedRequirements = candidateRequirements.filter(
-          (requirement) => !installedRequirements.includes(requirement),
-        );
-        existing.releases.unshift({
-          id: `demo-release:${discovered.slug}:${discoveredVersion}`,
-          version: discoveredVersion,
-          status: releaseStatus.toLowerCase() as WorkspaceSkillSnapshot["skills"][number]["releases"][number]["status"],
-          displayName: discovered.displayName,
-          summary: discovered.summary,
-          capabilityTags: [...discovered.capabilityTags],
-          executesCode: false,
-          provenanceDigest,
-          signatureStatus: signatureVerification.status.toLowerCase() as "unavailable" | "unverified" | "verified" | "invalid",
-          signatureAlgorithm: registryProvenance?.signature?.algorithm ?? null,
-          signatureKeyId: registryProvenance?.signature?.keyId ?? null,
-          sbomUrl: registryProvenance?.sbomUrl ?? null,
-          attestationUrl: registryProvenance?.attestationUrl ?? null,
-          registryTrust: toWorkspaceRegistryTrust(
-            discovered.registryTrust.source,
-            discovered.registryTrust.verified,
-            discovered.registryTrust.metadataOnlyAutoUpdateEligible,
-            registryTrustEvidence,
-          ),
-          runtimeRequirements: discovered.runtimeRequirements,
-          runtimeRequirementDiff,
-          permissionDiff: {
-            added: addedRequirements,
-            removed: installedRequirements.filter(
-              (requirement) => !candidateRequirements.includes(requirement),
-            ),
-          },
-          autoUpdate: resolveSkillAutoUpdateEligibility({
-            policy: existing.updatePolicy === "patch_auto"
-              ? WorkspaceSkillUpdatePolicy.PATCH_AUTO
-              : existing.updatePolicy === "manual"
-                ? WorkspaceSkillUpdatePolicy.MANUAL
-                : WorkspaceSkillUpdatePolicy.REVIEW_REQUIRED,
-            installedVersion: installedRelease.version,
-            candidateVersion: discoveredVersion,
-            signatureStatus: signatureVerification.status,
-            registryTrustEligible: discovered.registryTrust.metadataOnlyAutoUpdateEligible,
-            addedRequirements,
-            runtimeRequirementDiff,
-            executesCode: false,
-          }),
-          reviewedBy: null,
-          reviewedAt: null,
-          reviewNote: null,
-          discoveredAt: new Date().toISOString(),
-          adoptedAt: null,
-        });
-      }
-      const nextState = resolveWorkspaceSkillInstallState({
-        archived: false,
-        releaseStatuses: existing.releases.map((release) => mapReleaseStatus(release.status)),
-      });
-      existing.status = nextState.status.toLowerCase() as "installed" | "update_available";
-      existing.reviewStatus = nextState.reviewStatus.toLowerCase() as "approved" | "needs_review";
-      existing.latestVersion = existing.releases.find((release) => release.status === "candidate")?.version
-        ?? existing.installedVersion;
-      return { installId: existing.installId, status: existing.status === "update_available" ? "update_available" : "installed" };
-    }
-    assertClawHubInitialInstallTrust({
-      requestedSkillReference: input.skillPackSlug,
-      discoveredSkillReference: discovered.slug,
-      discoveredVersion,
-      discoveredOwnerHandle: discovered.ownerHandle,
-      trust: discovered.registryTrust,
+type WorkspaceClawHubInstallResult = {
+  installId: string;
+  status: "installed" | "update_available";
+  version: string;
+  contentDigest: string;
+};
+
+export async function installClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInput & {
+  version?: string;
+  contentDigest?: string;
+  operation?: "install" | "complete";
+}): Promise<WorkspaceClawHubInstallResult> {
+  const version = input.version?.trim();
+  const contentDigest = input.contentDigest?.trim();
+  if (!version || !contentDigest || !readClawHubOwnerHandle(input.skillPackSlug)) {
+    throw new WorkspaceSkillOperationError({
+      code: "clawhub_confirmation_required",
+      message: "Preview and confirm the publisher, exact version, and content before installing.",
+      statusCode: 409,
     });
-    snapshot.skills.unshift(serializeDemoDiscoveredSkill(discovered));
-    return { installId: snapshot.skills[0]!.installId, status: "installed" };
   }
+  return syncClawHubSkillForWorkspace({
+    ...input,
+    operation: input.operation ?? "install",
+    confirmation: { version, contentDigest },
+  });
+}
 
+export async function checkClawHubSkillUpdateForWorkspace(
+  input: WorkspaceClawHubOperationInput,
+): Promise<WorkspaceClawHubInstallResult> {
+  return syncClawHubSkillForWorkspace({ ...input, operation: "check_update" });
+}
+
+async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInput & {
+  operation: "install" | "complete" | "check_update";
+  confirmation?: { version: string; contentDigest: string };
+}): Promise<WorkspaceClawHubInstallResult> {
+  if (!process.env.DATABASE_URL?.trim()) {
+    throw new WorkspaceSkillOperationError({
+      code: "clawhub_workspace_storage_unavailable",
+      message: "A database-backed workspace is required to store ClawHub skill content.",
+      statusCode: 503,
+    });
+  }
   const representative = await prisma.representative.findFirst({
     where: {
       slug: input.activeRepresentativeSlug,
@@ -860,8 +781,91 @@ export async function installClawHubSkillForWorkspace(input: {
   });
   if (!representative) throw workspaceSkillNotFound("Representative not found.");
 
+  let requestedReference = input.skillPackSlug.trim().toLowerCase();
+  if (input.operation === "check_update") {
+    const installed = await prisma.workspaceSkillInstall.findFirst({
+      where: {
+        ownerId: representative.ownerId,
+        skillPack: { source: SkillPackSource.CLAWHUB, slug: requestedReference },
+      },
+      select: { skillPack: { select: { slug: true, ownerHandle: true } } },
+    });
+    if (!installed) throw workspaceSkillNotFound("Workspace skill install not found.");
+    requestedReference = buildWorkspaceClawHubReference(installed.skillPack.slug, installed.skillPack.ownerHandle);
+    if (!readClawHubOwnerHandle(requestedReference)) {
+      throw workspaceSkillRejected("The recorded publisher is missing. Preview an exact published version before installing.");
+    }
+  }
+  const discovered = await (input.registryTextFetch ?? fetchClawHubTextRelease)({
+    slug: requestedReference,
+    ...(input.confirmation ? { version: input.confirmation.version } : {}),
+  });
+  const discoveredVersion = discovered.version;
+  if (discovered.executesCode) {
+    throw workspaceSkillRejected("Executable registry packages cannot be installed into Delegate.");
+  }
+  if (input.confirmation && (
+    discoveredVersion !== input.confirmation.version
+    || discovered.contentDigest !== input.confirmation.contentDigest
+  )) {
+    throw new WorkspaceSkillOperationError({
+      code: "clawhub_confirmed_content_changed",
+      message: "The confirmed ClawHub version or content changed. Preview it again before installing.",
+      statusCode: 409,
+    });
+  }
+  assertClawHubTextReleaseTrust(discovered, requestedReference);
+  const instructionsSha256 = workspaceSkillInstructionsDigest(discovered.instructions);
+  const contentData = {
+    contentDigest: discovered.contentDigest,
+    instructions: discovered.instructions,
+    instructionsSha256,
+    textResources: discovered.textResources.map((resource) => ({ ...resource })),
+    contentIndex: discovered.contentIndex,
+  };
+  if (
+    discovered.registryTrust.skillManifestDigest !== `sha256:${instructionsSha256}`
+    || !verifyWorkspaceClawHubTextContent(contentData)
+  ) {
+    throw workspaceSkillRejected("The exact-version skill content could not be verified.");
+  }
+
+  const provenanceDigest = buildSkillReleaseDigest({
+    ...discovered,
+    manifestDigest: discovered.registryTrust.skillManifestDigest,
+  });
+  const approvalDigest = workspaceSkillApprovalDigest(provenanceDigest, discovered.contentDigest);
+  const registryProvenance = discovered.registryProvenance;
+  const registryTrustEvidence = serializeClawHubTextTrustEvidence(discovered);
+  const runtimeRequirements = serializeRuntimeRequirements(discovered.runtimeRequirements);
+  const signatureVerification = verifyWorkspaceSkillSignature({
+    provenanceDigest,
+    signature: registryProvenance?.signature,
+  });
+  if (signatureVerification.status === WorkspaceSkillSignatureStatus.INVALID) {
+    throw workspaceSkillRejected("The registry release signature is invalid. The workspace installation was not changed.");
+  }
+
   const persisted = await runWithPrismaWriteConflictRetry(() => prisma.$transaction(async (tx) => {
-    const skillPack = await tx.skillPack.upsert({
+    const legacySlug = requestedReference.slice(requestedReference.indexOf("/") + 1);
+    const existingPack = await tx.skillPack.findFirst({
+      where: {
+        source: SkillPackSource.CLAWHUB,
+        workspaceInstalls: { some: { ownerId: representative.ownerId } },
+        OR: [
+          { slug: discovered.slug },
+          { slug: legacySlug, ownerHandle: discovered.ownerHandle },
+        ],
+      },
+      orderBy: { slug: "asc" },
+    });
+    if (
+      !existingPack
+      && (input.operation === "complete" || input.operation === "check_update")
+    ) {
+      throw workspaceSkillNotFound("Workspace skill install not found.");
+    }
+    const skillPack = existingPack ?? await tx.skillPack.upsert({
       where: { source_slug: { source: SkillPackSource.CLAWHUB, slug: discovered.slug } },
       create: {
         source: SkillPackSource.CLAWHUB,
@@ -875,16 +879,7 @@ export async function installClawHubSkillForWorkspace(input: {
         capabilityTags: discovered.capabilityTags,
         executesCode: false,
       },
-      update: {
-        displayName: discovered.displayName,
-        summary: discovered.summary,
-        version: discoveredVersion,
-        sourceUrl: discovered.sourceUrl ?? null,
-        ownerHandle: discovered.ownerHandle ?? null,
-        verificationTier: discovered.verificationTier ?? null,
-        capabilityTags: discovered.capabilityTags,
-        executesCode: false,
-      },
+      update: {},
     });
     const current = await tx.workspaceSkillInstall.findUnique({
       where: { ownerId_skillPackId: { ownerId: representative.ownerId, skillPackId: skillPack.id } },
@@ -904,6 +899,11 @@ export async function installClawHubSkillForWorkspace(input: {
             provenanceDigest: true,
             runtimeRequirements: true,
             registryTrustEvidence: true,
+            instructions: true,
+            instructionsSha256: true,
+            contentDigest: true,
+            textResources: true,
+            contentIndex: true,
           },
         },
       },
@@ -921,20 +921,116 @@ export async function installClawHubSkillForWorkspace(input: {
         "Workspace skill state is invalid: no installed release is recorded.",
       );
     }
-    if (!current) {
-      assertClawHubInitialInstallTrust({
-        requestedSkillReference: input.skillPackSlug,
-        discoveredSkillReference: discovered.slug,
-        discoveredVersion,
-        discoveredOwnerHandle: discovered.ownerHandle,
-        trust: discovered.registryTrust,
-      });
-    }
     const existingDiscoveredRelease = current?.releases.find(
       (release) => release.version === discoveredVersion,
     );
     const currentVersion = currentRelease?.version ?? null;
-    if (existingDiscoveredRelease) {
+    if (input.operation === "complete" || (
+      existingDiscoveredRelease && !existingDiscoveredRelease.contentDigest
+    )) {
+      if (!current || !currentRelease) {
+        throw workspaceSkillNotFound("Workspace skill install not found.");
+      }
+      const result = {
+        installId: current.id,
+        releaseId: currentRelease.id,
+        status: current.status === WorkspaceSkillInstallStatus.UPDATE_AVAILABLE
+          ? "update_available" as const
+          : "installed" as const,
+        autoUpdate: { eligible: false, reason: "Owner action is required." },
+      };
+      if (input.operation === "check_update") {
+        return result;
+      }
+      if (input.operation !== "complete") {
+        throw new WorkspaceSkillOperationError({
+          code: "clawhub_completion_required",
+          message: "Confirm completion of this metadata-only installation.",
+          statusCode: 409,
+        });
+      }
+      if (currentRelease.version !== discoveredVersion || current.reviewStatus === WorkspaceSkillReviewStatus.REJECTED) {
+        throw workspaceSkillConflict("Only the current installed version can be completed.");
+      }
+      const historicalOwner = currentRelease.ownerHandle ?? skillPack.ownerHandle ?? readClawHubOwnerHandle(skillPack.slug);
+      if (historicalOwner?.toLowerCase() !== discovered.ownerHandle.toLowerCase()) {
+        throw workspaceSkillRejected("The original publisher of this installed version could not be verified.");
+      }
+      if (currentRelease.contentDigest) {
+        if (verifyWorkspaceClawHubTextContent(currentRelease)?.contentDigest !== discovered.contentDigest) {
+          throw workspaceSkillConflict("The confirmed content does not match this completed version.");
+        }
+        return result;
+      }
+      const existingEvidence = asRecord(currentRelease.registryTrustEvidence);
+      const historicalManifestDigest = readString(existingEvidence?.skillManifestDigest);
+      if (
+        historicalManifestDigest && historicalManifestDigest !== discovered.registryTrust.skillManifestDigest
+        || currentRelease.instructionsSha256 && currentRelease.instructionsSha256 !== instructionsSha256
+      ) {
+        throw workspaceSkillConflict("The old release's recorded body does not match the current ClawHub version.");
+      }
+      await tx.workspaceSkillRelease.update({
+        where: { id: currentRelease.id },
+        data: {
+          ...contentData,
+          registryTrustSource: discovered.registryTrust.source,
+          registryVerified: true,
+          registryTrustEligible: true,
+          registryTrustEvidence: {
+            ...registryTrustEvidence,
+            legacyCompletion: true,
+            originalEvidence: currentRelease.registryTrustEvidence ?? null,
+          },
+        },
+      });
+      const state = resolveWorkspaceSkillInstallState({
+        archived: false,
+        releaseStatuses: current.releases.map((release) => release.status),
+      });
+      await tx.workspaceSkillInstall.update({
+        where: { id: current.id },
+        data: state,
+      });
+      await tx.eventAudit.create({
+        data: {
+          representativeId: representative.id,
+          type: EventType.SKILL_CONTENT_COMPLETED,
+          payload: {
+            installId: current.id,
+            releaseId: currentRelease.id,
+            version: discoveredVersion,
+            contentDigest: discovered.contentDigest,
+            completedBy: input.installedBy ?? representative.ownerId,
+          },
+        },
+      });
+      return {
+        ...result,
+        status: state.status === WorkspaceSkillInstallStatus.UPDATE_AVAILABLE ? "update_available" as const : "installed" as const,
+      };
+    }
+    if (current && existingDiscoveredRelease) {
+      if (verifyWorkspaceClawHubTextContent(existingDiscoveredRelease)?.contentDigest !== discovered.contentDigest) {
+        throw new WorkspaceSkillOperationError({
+          code: "clawhub_confirmed_content_changed",
+          message: "ClawHub content changed without a version bump. The recorded content was preserved.",
+          statusCode: 409,
+        });
+      }
+      if (asRecord(existingDiscoveredRelease.registryTrustEvidence)?.legacyCompletion === true) {
+        if (input.operation === "install" && existingDiscoveredRelease.status !== WorkspaceSkillReleaseStatus.INSTALLED) {
+          throw workspaceSkillConflict("Use the version history to restore this previously completed release.");
+        }
+        return {
+          installId: current.id,
+          releaseId: existingDiscoveredRelease.id,
+          status: current.status === WorkspaceSkillInstallStatus.UPDATE_AVAILABLE
+            ? "update_available" as const
+            : "installed" as const,
+          autoUpdate: { eligible: false, reason: "The recorded historical completion is already available." },
+        };
+      }
       const existingDigest = existingDiscoveredRelease.provenanceDigest ?? buildSkillReleaseDigest({
         slug: discovered.slug,
         displayName: existingDiscoveredRelease.displayName,
@@ -963,6 +1059,12 @@ export async function installClawHubSkillForWorkspace(input: {
       discoveredVersion,
       existingStatus: existingDiscoveredRelease?.status ?? null,
     });
+    if (input.operation === "install" && releaseStatus === WorkspaceSkillReleaseStatus.SUPERSEDED) {
+      throw workspaceSkillConflict("Use the version history to roll back to this release.");
+    }
+    if (input.operation === "install" && releaseStatus === WorkspaceSkillReleaseStatus.REJECTED) {
+      throw workspaceSkillConflict("This exact release was previously rejected by the workspace owner.");
+    }
     const hasActionableUpdate = releaseStatus === WorkspaceSkillReleaseStatus.CANDIDATE;
     const isInitialInstall = !current;
     const closesStaleCandidate = existingDiscoveredRelease?.status === WorkspaceSkillReleaseStatus.CANDIDATE
@@ -1007,6 +1109,7 @@ export async function installClawHubSkillForWorkspace(input: {
         registryTrustEligible: discovered.registryTrust.metadataOnlyAutoUpdateEligible,
         registryTrustEvidence,
         runtimeRequirements,
+        ...contentData,
         ...(releaseStatus === WorkspaceSkillReleaseStatus.INSTALLED ? { adoptedAt: new Date() } : {}),
       },
       update: {
@@ -1115,6 +1218,7 @@ export async function installClawHubSkillForWorkspace(input: {
           registryTrustEligible: discovered.registryTrust.metadataOnlyAutoUpdateEligible,
           addedRequirements,
           runtimeRequirementDiff,
+          contentChanged: currentRelease?.contentDigest !== discovered.contentDigest,
           executesCode: false,
         });
     if (hasActionableUpdate) {
@@ -1140,7 +1244,7 @@ export async function installClawHubSkillForWorkspace(input: {
           reason: "skill_version_update_review",
           requestedActionSummary: `Review ${discovered.displayName} v${discoveredVersion}`,
           riskSummary,
-          requestPayloadHash: provenanceDigest,
+          requestPayloadHash: approvalDigest,
           matchedPolicyRuleId: `workspace-skill:${install.updatePolicy.toLowerCase()}`,
         },
         update: {
@@ -1149,7 +1253,7 @@ export async function installClawHubSkillForWorkspace(input: {
           reason: "skill_version_update_review",
           requestedActionSummary: `Review ${discovered.displayName} v${discoveredVersion}`,
           riskSummary,
-          requestPayloadHash: provenanceDigest,
+          requestPayloadHash: approvalDigest,
           matchedPolicyRuleId: `workspace-skill:${install.updatePolicy.toLowerCase()}`,
           resolvedAt: null,
           resolvedBy: null,
@@ -1174,6 +1278,7 @@ export async function installClawHubSkillForWorkspace(input: {
               : persistedInstall.installedVersion,
             version: discoveredVersion,
             provenanceDigest,
+            contentDigest: discovered.contentDigest,
             signatureStatus: signatureVerification.status,
             registryTrustSource: discovered.registryTrust.source,
             registryVerified: discovered.registryTrust.verified,
@@ -1194,7 +1299,9 @@ export async function installClawHubSkillForWorkspace(input: {
         : "installed" as const,
       autoUpdate,
     };
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), {
+    additionalRetryableCodes: ["P2002"],
+  });
   if (persisted.status === "update_available" && persisted.autoUpdate.eligible) {
     await reviewWorkspaceSkillRelease({
       ownerId: representative.ownerId,
@@ -1212,12 +1319,19 @@ export async function installClawHubSkillForWorkspace(input: {
     });
     return {
       installId: persisted.installId,
+      version: discoveredVersion,
+      contentDigest: discovered.contentDigest,
       status: updatedInstall?.status === WorkspaceSkillInstallStatus.UPDATE_AVAILABLE
         ? "update_available" as const
         : "installed" as const,
     };
   }
-  return { installId: persisted.installId, status: persisted.status };
+  return {
+    installId: persisted.installId,
+    status: persisted.status,
+    version: discoveredVersion,
+    contentDigest: discovered.contentDigest,
+  };
 }
 
 export async function setWorkspaceSkillRepresentativeBinding(input: {
@@ -1375,7 +1489,9 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
 
 type WorkspaceSkillReleaseTrustRefresh = {
   releaseUpdatedAt: Date;
-  provenanceDigest: string;
+  provenanceDigest: string | null;
+  contentDigest: string | null;
+  approvalDigest: string | null;
   registryTrust: ClawHubRegistryTrust;
   registryTrustEvidence: Prisma.InputJsonObject;
   signatureStatus: WorkspaceSkillSignatureStatus;
@@ -1389,6 +1505,7 @@ async function refreshWorkspaceSkillReleaseTrustForReview(input: {
   action: "adopt" | "rollback";
   requireAutoEligibility?: boolean;
   registryTrustFetch?: typeof fetchClawHubRepresentativeSkillVersionTrust;
+  registryTextFetch?: typeof fetchClawHubTextRelease;
 }): Promise<WorkspaceSkillReleaseTrustRefresh | null> {
   const representative = await prisma.representative.findFirst({
     where: {
@@ -1448,11 +1565,14 @@ async function refreshWorkspaceSkillReleaseTrustForReview(input: {
     return null;
   }
 
-  const expectedManifestDigest = readString(
-    asRecord(release.registryTrustEvidence)?.skillManifestDigest,
-  );
-  const provenanceDigest = release.provenanceDigest?.trim() || "";
-  if (!expectedManifestDigest || !provenanceDigest) {
+  const recordedEvidence = asRecord(release.registryTrustEvidence);
+  const expectedManifestDigest = readString(recordedEvidence?.skillManifestDigest);
+  const provenanceDigest = release.provenanceDigest;
+  const legacyCompleted = recordedEvidence?.legacyCompletion === true;
+  const approvalDigest = provenanceDigest
+    ? workspaceSkillApprovalDigest(provenanceDigest, legacyCompleted ? null : release.contentDigest)
+    : null;
+  if (!expectedManifestDigest || (!provenanceDigest && !legacyCompleted)) {
     throw workspaceSkillRejected(
       "ClawHub trust refresh failed: the recorded exact-version evidence is incomplete.",
     );
@@ -1472,14 +1592,14 @@ async function refreshWorkspaceSkillReleaseTrustForReview(input: {
     runtimeRequirements: parseRuntimeRequirements(release.runtimeRequirements),
     manifestDigest: expectedManifestDigest,
   });
-  if (reconstructedDigest !== provenanceDigest) {
+  if (!legacyCompleted && reconstructedDigest !== provenanceDigest) {
     throw workspaceSkillRejected(
       "ClawHub trust refresh failed: the recorded release digest no longer matches its immutable metadata.",
     );
   }
   if (
     release.approvalRequest?.requestPayloadHash
-    && release.approvalRequest.requestPayloadHash !== provenanceDigest
+    && release.approvalRequest.requestPayloadHash !== approvalDigest
   ) {
     throw workspaceSkillRejected(
       "ClawHub trust refresh failed: the approval evidence does not match the release digest.",
@@ -1490,50 +1610,84 @@ async function refreshWorkspaceSkillReleaseTrustForReview(input: {
     release.install.skillPack.slug,
     release.ownerHandle ?? release.install.skillPack.ownerHandle,
   );
-  let refreshed: Awaited<
-    ReturnType<typeof fetchClawHubRepresentativeSkillVersionTrust>
-  >;
-  try {
-    refreshed = await (
-      input.registryTrustFetch
-      ?? fetchClawHubRepresentativeSkillVersionTrust
-    )({
+  let trust: ClawHubRegistryTrust;
+  let evidence: Prisma.InputJsonObject;
+  if (release.contentDigest) {
+    const content = verifyWorkspaceClawHubTextContent(release);
+    if (!content) {
+      throw workspaceSkillRejected("The recorded text release content is incomplete or no longer matches its digest.");
+    }
+    const refreshedText = await (input.registryTextFetch ?? fetchClawHubTextRelease)({
       slug: expectedReference,
       version: release.version,
     });
-  } catch {
-    throw workspaceSkillRegistryUnavailable(
-      "ClawHub trust refresh is unavailable; the release was not adopted.",
-    );
-  }
-  if (!refreshed) {
-    throw workspaceSkillConflict(
-      "ClawHub trust refresh failed: the exact release is no longer available.",
-    );
-  }
-  const freshness = evaluateFreshClawHubReleaseTrust({
-    trust: refreshed.registryTrust,
-    expectedVersion: release.version,
-    expectedSkillReference: expectedReference,
-    refreshedSkillReference: refreshed.slug,
-    expectedOwnerHandle:
-      release.ownerHandle ?? release.install.skillPack.ownerHandle,
-    refreshedOwnerHandle: refreshed.ownerHandle,
-    expectedManifestDigest,
-  });
-  if (!freshness.eligible) {
-    throw workspaceSkillRejected(
-      `ClawHub trust refresh failed: ${freshness.reason}.`,
-      "The exact Registry release no longer passes the required trust checks.",
-    );
+    assertClawHubTextReleaseTrust(refreshedText, expectedReference);
+    if (
+      refreshedText.version !== release.version
+      || refreshedText.contentDigest !== content.contentDigest
+      || refreshedText.registryTrust.skillManifestDigest !== expectedManifestDigest
+    ) {
+      throw workspaceSkillRejected("ClawHub returned different content for the recorded exact version.");
+    }
+    trust = refreshedText.registryTrust;
+    evidence = {
+      ...serializeClawHubTextTrustEvidence(refreshedText),
+      ...(legacyCompleted ? {
+        legacyCompletion: true,
+        originalEvidence: recordedEvidence?.originalEvidence as Prisma.InputJsonValue ?? null,
+      } : {}),
+    };
+  } else {
+    let refreshed: Awaited<
+      ReturnType<typeof fetchClawHubRepresentativeSkillVersionTrust>
+    >;
+    try {
+      refreshed = await (
+        input.registryTrustFetch
+        ?? fetchClawHubRepresentativeSkillVersionTrust
+      )({
+        slug: expectedReference,
+        version: release.version,
+      });
+    } catch {
+      throw workspaceSkillRegistryUnavailable(
+        "ClawHub trust refresh is unavailable; the release was not adopted.",
+      );
+    }
+    if (!refreshed) {
+      throw workspaceSkillConflict(
+        "ClawHub trust refresh failed: the exact release is no longer available.",
+      );
+    }
+    const freshness = evaluateFreshClawHubReleaseTrust({
+      trust: refreshed.registryTrust,
+      expectedVersion: release.version,
+      expectedSkillReference: expectedReference,
+      refreshedSkillReference: refreshed.slug,
+      expectedOwnerHandle:
+        release.ownerHandle ?? release.install.skillPack.ownerHandle,
+      refreshedOwnerHandle: refreshed.ownerHandle,
+      expectedManifestDigest,
+    });
+    if (!freshness.eligible) {
+      throw workspaceSkillRejected(
+        `ClawHub trust refresh failed: ${freshness.reason}.`,
+        "The exact Registry release no longer passes the required trust checks.",
+      );
+    }
+
+    trust = refreshed.registryTrust;
+    evidence = serializeRegistryTrustEvidence(refreshed.registryTrust);
   }
 
-  const signatureStatus = reverifyRecordedWorkspaceSkillSignature({
-    provenanceDigest,
-    signatureAlgorithm: release.signatureAlgorithm,
-    signatureKeyId: release.signatureKeyId,
-    signatureValue: release.signatureValue,
-  });
+  const signatureStatus = provenanceDigest
+    ? reverifyRecordedWorkspaceSkillSignature({
+        provenanceDigest,
+        signatureAlgorithm: release.signatureAlgorithm,
+        signatureKeyId: release.signatureKeyId,
+        signatureValue: release.signatureValue,
+      })
+    : WorkspaceSkillSignatureStatus.UNAVAILABLE;
   if (signatureStatus === WorkspaceSkillSignatureStatus.INVALID) {
     throw workspaceSkillRejected(
       "ClawHub trust refresh failed: the recorded publisher signature is invalid.",
@@ -1543,10 +1697,10 @@ async function refreshWorkspaceSkillReleaseTrustForReview(input: {
   return {
     releaseUpdatedAt: release.updatedAt,
     provenanceDigest,
-    registryTrust: refreshed.registryTrust,
-    registryTrustEvidence: serializeRegistryTrustEvidence(
-      refreshed.registryTrust,
-    ),
+    contentDigest: release.contentDigest,
+    approvalDigest,
+    registryTrust: trust,
+    registryTrustEvidence: evidence,
     signatureStatus,
   };
 }
@@ -1560,8 +1714,9 @@ export async function reviewWorkspaceSkillRelease(input: {
   reviewedBy?: string;
   reviewNote?: string;
   requireAutoEligibility?: boolean;
-  /** Internal test seam; dashboard callers never accept this value from HTTP. */
+  /** Internal test seams; dashboard callers never accept these values from HTTP. */
   registryTrustFetch?: typeof fetchClawHubRepresentativeSkillVersionTrust;
+  registryTextFetch?: typeof fetchClawHubTextRelease;
 }) {
   if (!process.env.DATABASE_URL?.trim()) {
     const snapshot = getDemoWorkspaceSkillSnapshot(input.activeRepresentativeSlug);
@@ -1721,6 +1876,7 @@ export async function reviewWorkspaceSkillRelease(input: {
         ...(input.registryTrustFetch
           ? { registryTrustFetch: input.registryTrustFetch }
           : {}),
+        ...(input.registryTextFetch ? { registryTextFetch: input.registryTextFetch } : {}),
       });
 
   return runWithPrismaWriteConflictRetry(() => prisma.$transaction(async (tx) => {
@@ -1755,6 +1911,7 @@ export async function reviewWorkspaceSkillRelease(input: {
                 status: true,
                 capabilityTags: true,
                 runtimeRequirements: true,
+                contentDigest: true,
               },
             },
           },
@@ -1793,10 +1950,11 @@ export async function reviewWorkspaceSkillRelease(input: {
       && (
         release.updatedAt.getTime() !== trustRefresh.releaseUpdatedAt.getTime()
         || release.provenanceDigest !== trustRefresh.provenanceDigest
+        || release.contentDigest !== trustRefresh.contentDigest
         || (
           release.approvalRequest?.requestPayloadHash
           && release.approvalRequest.requestPayloadHash
-            !== trustRefresh.provenanceDigest
+            !== trustRefresh.approvalDigest
         )
       )
     ) {
@@ -1916,6 +2074,9 @@ export async function reviewWorkspaceSkillRelease(input: {
           (requirement) => !installedRequirements.includes(requirement),
         ),
         runtimeRequirementDiff,
+        ...(release.contentDigest
+          ? { contentChanged: release.contentDigest !== installedRelease.contentDigest }
+          : {}),
         executesCode: release.executesCode,
       });
       if (!autoUpdate.eligible) {
@@ -1937,6 +2098,7 @@ export async function reviewWorkspaceSkillRelease(input: {
           ? {
               updatedAt: trustRefresh.releaseUpdatedAt,
               provenanceDigest: trustRefresh.provenanceDigest,
+              contentDigest: trustRefresh.contentDigest,
             }
           : {}),
       },
@@ -2363,6 +2525,9 @@ function serializeWorkspaceSkill(
         capabilityTags: releaseTags,
         executesCode: release.executesCode,
         provenanceDigest: release.provenanceDigest,
+        ...(install.skillPack.source === SkillPackSource.CLAWHUB ? describeClawHubReleaseContent(
+          release, installedRelease?.contentDigest ?? null,
+        ) : {}),
         signatureStatus: release.signatureStatus.toLowerCase() as "unavailable" | "unverified" | "verified" | "invalid",
         signatureAlgorithm: release.signatureAlgorithm,
         signatureKeyId: release.signatureKeyId,
@@ -2388,6 +2553,9 @@ function serializeWorkspaceSkill(
           registryTrustEligible: release.registryTrustEligible,
           addedRequirements: releaseRequirements.filter((requirement) => !requirements.includes(requirement)),
           runtimeRequirementDiff,
+          ...(release.contentDigest
+            ? { contentChanged: release.contentDigest !== installedRelease?.contentDigest }
+            : {}),
           executesCode: release.executesCode,
         }),
         reviewedBy: release.reviewedBy,
@@ -2406,11 +2574,25 @@ function serializeWorkspaceSkill(
               slug: binding.representative.slug,
               displayName: binding.representative.displayName,
               versionNumber: activeVersion.versionNumber,
+              usesInstalledVersion: snapshotUsesSkill(activeVersion.snapshot, install.skillPack.slug, install.installedVersion),
             }]
           : [];
       }),
     },
     bindings,
+  };
+}
+
+function describeClawHubReleaseContent(
+  release: WorkspaceSkillRecord["releases"][number],
+  installedContentDigest: string | null,
+) {
+  const content = verifyWorkspaceClawHubTextContent(release);
+  return {
+    contentDigest: content?.contentDigest ?? null,
+    contentState: content ? "complete" as const : "metadata_only" as const,
+    contentChanged: Boolean(content && content.contentDigest !== installedContentDigest),
+    textResources: content?.textResources.map(({ path, size, sha256 }) => ({ path, size, sha256 })) ?? [],
   };
 }
 
@@ -2758,37 +2940,43 @@ export function evaluateFreshClawHubReleaseTrust(
   );
 }
 
-function assertClawHubInitialInstallTrust(input: {
-  requestedSkillReference: string;
-  discoveredSkillReference: string;
-  discoveredVersion: string;
-  discoveredOwnerHandle?: string | null | undefined;
-  trust: ClawHubRegistryTrust;
-}) {
-  const requestedOwnerHandle = readClawHubOwnerHandle(input.requestedSkillReference);
-  const discoveredOwnerHandle = input.discoveredOwnerHandle?.trim().toLowerCase()
-    || readClawHubOwnerHandle(input.discoveredSkillReference);
+function assertClawHubTextReleaseTrust(
+  release: ClawHubTextRelease,
+  expectedSkillReference: string,
+) {
+  const checkedAt = normalizeRegistryCheckedAtMs(release.scanCheckedAt);
+  const observedAt = normalizeRegistryCheckedAtMs(release.verdictObservedAt);
   const decision = evaluateClawHubInitialInstallTrust({
-    trust: input.trust,
-    expectedVersion: input.discoveredVersion,
-    expectedSkillReference: buildWorkspaceClawHubReference(
-      input.requestedSkillReference,
-      discoveredOwnerHandle,
-    ),
-    refreshedSkillReference: buildWorkspaceClawHubReference(
-      input.discoveredSkillReference,
-      discoveredOwnerHandle,
-    ),
-    expectedOwnerHandle: requestedOwnerHandle ?? discoveredOwnerHandle,
-    refreshedOwnerHandle: discoveredOwnerHandle,
-    expectedManifestDigest: input.trust.skillManifestDigest,
+    trust: { ...release.registryTrust, checkedAt: release.verdictObservedAt },
+    expectedVersion: release.version,
+    expectedSkillReference,
+    refreshedSkillReference: buildWorkspaceClawHubReference(release.slug, release.ownerHandle),
+    expectedOwnerHandle: readClawHubOwnerHandle(expectedSkillReference),
+    refreshedOwnerHandle: release.ownerHandle,
+    expectedManifestDigest: release.registryTrust.skillManifestDigest,
+    maxAgeMs: 5 * 60 * 1000,
   });
-  if (!decision.eligible) {
-    throw workspaceSkillRejected(
-      `ClawHub release cannot be installed: ${decision.reason}.`,
-      "The Registry release does not pass the required trust checks and cannot be installed.",
-    );
+  if (
+    !checkedAt || !observedAt
+    || checkedAt > observedAt
+    || checkedAt !== normalizeRegistryCheckedAtMs(release.registryTrust.checkedAt)
+    || !decision.eligible
+  ) {
+    throw new WorkspaceSkillOperationError({
+      code: "clawhub_verdict_invalid",
+      message: `ClawHub release failed the current verdict check: ${decision.reason}.`,
+      publicMessage: "The exact ClawHub release has no usable current security verdict. Check the verification details.",
+      statusCode: 422,
+    });
   }
+}
+
+function serializeClawHubTextTrustEvidence(release: ClawHubTextRelease): Prisma.InputJsonObject {
+  return {
+    ...serializeRegistryTrustEvidence(release.registryTrust),
+    scanCheckedAt: release.scanCheckedAt,
+    verdictObservedAt: release.verdictObservedAt,
+  };
 }
 
 function readClawHubOwnerHandle(reference: string): string | null {
@@ -2930,6 +3118,7 @@ export function resolveSkillAutoUpdateEligibility(input: {
   registryTrustEligible?: boolean;
   addedRequirements: CapabilityName[];
   runtimeRequirementDiff?: WorkspaceSkillSnapshot["skills"][number]["releases"][number]["runtimeRequirementDiff"];
+  contentChanged?: boolean;
   executesCode: boolean;
 }): { eligible: boolean; reason: string } {
   if (input.policy !== WorkspaceSkillUpdatePolicy.PATCH_AUTO) {
@@ -2937,6 +3126,9 @@ export function resolveSkillAutoUpdateEligibility(input: {
   }
   if (input.executesCode) {
     return { eligible: false, reason: "Executable releases are never adopted automatically." };
+  }
+  if (input.contentChanged) {
+    return { eligible: false, reason: "Changed skill instructions or resources require Owner review." };
   }
   if (
     input.signatureStatus !== WorkspaceSkillSignatureStatus.VERIFIED
@@ -3160,6 +3352,8 @@ function toWorkspaceRegistryTrust(
     skillManifestDigest: readString(evidence?.skillManifestDigest),
     reasons: readStringArray(evidence?.reasons),
     checkedAt: typeof checkedAt === "number" && Number.isFinite(checkedAt) ? checkedAt : null,
+    scanCheckedAt: typeof evidence?.scanCheckedAt === "number" ? evidence.scanCheckedAt : null,
+    verdictObservedAt: typeof evidence?.verdictObservedAt === "number" ? evidence.verdictObservedAt : null,
   };
 }
 
@@ -3285,69 +3479,6 @@ function getDemoWorkspaceSkillSnapshot(activeRepresentativeSlug: string): Worksp
     connections: [],
     policy,
     auditEvents: [],
-  };
-}
-
-function serializeDemoDiscoveredSkill(discovered: NonNullable<Awaited<ReturnType<typeof fetchClawHubRepresentativeSkill>>>): WorkspaceSkillSnapshot["skills"][number] {
-  const requirements = deriveWorkspaceSkillRequirements(discovered.capabilityTags);
-  return {
-    installId: `demo-install:${discovered.slug}`,
-    skillPackId: discovered.id,
-    slug: discovered.slug,
-    displayName: discovered.displayName,
-    summary: discovered.summary,
-    source: "clawhub",
-    installedVersion: discovered.version ?? null,
-    latestVersion: discovered.version ?? null,
-    installedAt: new Date().toISOString(),
-    sourceUrl: discovered.sourceUrl ?? null,
-    ownerHandle: discovered.ownerHandle ?? null,
-    verificationTier: discovered.verificationTier ?? null,
-    capabilityTags: [...discovered.capabilityTags],
-    requirements,
-    risk: deriveWorkspaceSkillRisk(SkillPackSource.CLAWHUB, false, requirements),
-    executesCode: false,
-    status: "installed",
-    reviewStatus: "approved",
-    updatePolicy: "review_required",
-    readiness: "needs_setup",
-    readinessReason: "Installed in the workspace but not enabled for a representative.",
-    recentCalls: [],
-    releases: [{
-      id: `demo-release:${discovered.slug}:${discovered.version ?? "unversioned"}`,
-      version: discovered.version ?? "unversioned",
-      status: "installed",
-      displayName: discovered.displayName,
-      summary: discovered.summary,
-      capabilityTags: [...discovered.capabilityTags],
-      executesCode: false,
-      provenanceDigest: buildSkillReleaseDigest({
-        ...discovered,
-        manifestDigest: discovered.registryTrust.skillManifestDigest,
-      }),
-      signatureStatus: "unavailable",
-      signatureAlgorithm: null,
-      signatureKeyId: null,
-      sbomUrl: null,
-      attestationUrl: null,
-      registryTrust: toWorkspaceRegistryTrust(
-        discovered.registryTrust.source,
-        discovered.registryTrust.verified,
-        discovered.registryTrust.metadataOnlyAutoUpdateEligible,
-        serializeRegistryTrustEvidence(discovered.registryTrust),
-      ),
-      runtimeRequirements: discovered.runtimeRequirements,
-      runtimeRequirementDiff: { added: [], removed: [], changed: false },
-      permissionDiff: { added: [], removed: [] },
-      autoUpdate: { eligible: false, reason: "Only candidate patch releases can be adopted automatically." },
-      reviewedBy: "local-owner",
-      reviewedAt: new Date().toISOString(),
-      reviewNote: null,
-      discoveredAt: new Date().toISOString(),
-      adoptedAt: new Date().toISOString(),
-    }],
-    impact: { enabledBindings: 0, publishedRepresentatives: [] },
-    bindings: [],
   };
 }
 

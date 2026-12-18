@@ -1,3 +1,6 @@
+import { stripPublicSkillSelectionPrefix } from "./public-skill-selection";
+import { refreshSkillPublication, validateSkillPublication } from "./skill-trial";
+import { clawHubSkillMatchingRules } from "./clawhub-skill-adapter";
 import { readRequestInteraction, requestInteractionDisplayText } from "./conversation-service-request-contract";
 import { clarificationRetryRunKey, readClarificationRetryBinding, type ClarificationRetryBinding } from "./clarification-retry-run";
 import { readPublicSuggestedActions, type PublicSuggestedAction, readPublicAgentProgress, readPublicAnswerSources, readPublicExecution, type PublicExecutionCall, type PublicAnswerSource, type PublicAgentStage } from "./public-agent-presentation";
@@ -984,6 +987,48 @@ const episodeStateMap: Record<ConversationEpisodeStatus, ConversationEpisodeStat
   FAILED: "failed",
 };
 
+function planInboundEpisodeVersion(latestEpisode: {
+  status: ConversationEpisodeStatus;
+  representativeVersionId: string | null;
+} | undefined, activeVersionId: string | null) {
+  const latestState = latestEpisode ? episodeStateMap[latestEpisode.status] : "active";
+  const action = resolveInboundEpisodeAction(latestState);
+  const shouldAdvancePublishedVersion = Boolean(latestEpisode && latestState === "waiting_user"
+    && activeVersionId && latestEpisode.representativeVersionId !== activeVersionId);
+  return { latestState, action, shouldAdvancePublishedVersion };
+}
+
+export async function resolveWebConversationSkillVersion(input: {
+  representativeSlug: string;
+  audienceIdentityId: string;
+  audienceId: string;
+}) {
+  const representative = await prisma.representative.findUnique({
+    where: { slug: input.representativeSlug },
+    select: { activeVersionId: true },
+  });
+  if (!representative?.activeVersionId) return null;
+  const conversation = await prisma.conversation.findFirst({
+    where: {
+      representative: { slug: input.representativeSlug },
+      audienceIdentityId: input.audienceIdentityId,
+      sourceChannel: "web",
+      channelThreadId: buildWebConversationThreadId(input.audienceId),
+    },
+    select: { episodes: {
+      orderBy: { sequence: "desc" }, take: 1,
+      select: { status: true, representativeVersionId: true },
+    } },
+    orderBy: { lastMessageAt: "desc" },
+  });
+  const episode = conversation?.episodes[0];
+  const { action, shouldAdvancePublishedVersion } = planInboundEpisodeVersion(episode, representative.activeVersionId);
+  if (action === "hold_for_operator") return null;
+  return !episode || shouldAdvancePublishedVersion || action === "start_new_episode"
+    ? representative.activeVersionId
+    : episode.representativeVersionId;
+}
+
 const generationStateMap: Record<GenerationRunStatus, GenerationRunState> = {
   QUEUED: "queued",
   PROCESSING: "processing",
@@ -1897,22 +1942,15 @@ async function acceptConversationInput(
     }
 
     const latestEpisode = conversation.episodes[0];
-    const latestState = latestEpisode ? episodeStateMap[latestEpisode.status] : "active";
-    const action = resolveInboundEpisodeAction(latestState);
+    const { latestState, action, shouldAdvancePublishedVersion } = planInboundEpisodeVersion(
+      latestEpisode, conversation.representative.activeVersionId,
+    );
     const shouldQueueAi =
       action !== "hold_for_operator" && input.queueGeneration !== false;
     if (reusedAnswer && !shouldQueueAi) {
       return { message: reusedAnswer.message, run: null, heldForOperator: true, walletReservation: null, replayed: false };
     }
     let episode = latestEpisode;
-    const shouldAdvancePublishedVersion = Boolean(
-      episode
-      && latestState === "waiting_user"
-      && conversation.representative.activeVersionId
-      && episode.representativeVersionId
-        !== conversation.representative.activeVersionId,
-    );
-
     if (episode && shouldAdvancePublishedVersion) {
       assertConversationEpisodeTransition(latestState, "resolved");
       await tx.conversationEpisode.update({
@@ -8990,7 +9028,10 @@ export async function getPublicConversationHistory(input: {
         role: message.senderType === MessageSenderType.AUDIENCE ? ("user" as const) : ("assistant" as const),
         senderType: normalizeSenderType(message.senderType),
         ...(message.senderDisplayName ? { senderDisplayName: message.senderDisplayName } : {}),
-        text: requestInteractionDisplayText(renderPublicConversationMessageText(message), interaction, preparationById.get(interaction?.preparationId ?? ""), requestById.get(interaction?.requestId ?? "")),
+        text: requestInteractionDisplayText(
+          message.senderType === MessageSenderType.AUDIENCE ? stripPublicSkillSelectionPrefix(renderPublicConversationMessageText(message)) : renderPublicConversationMessageText(message),
+          interaction, preparationById.get(interaction?.preparationId ?? ""), requestById.get(interaction?.requestId ?? ""),
+        ),
         ...(projectPublicCitationRanges(message) ? { citationRanges: projectPublicCitationRanges(message) } : {}),
         status: message.deliveryStatus.toLowerCase(),
         createdAt: message.createdAt.toISOString(),
@@ -11975,6 +12016,7 @@ export async function publishRepresentativeVersion(input: {
   ownerId?: string;
   changeSummary?: string;
 }) {
+  const checked = await refreshSkillPublication(input.representativeSlug, input.ownerId);
   const version = await prisma.$transaction(async (tx) => {
     const representative = await tx.representative.findUnique({
       where: { slug: input.representativeSlug },
@@ -12008,6 +12050,7 @@ export async function publishRepresentativeVersion(input: {
           include: { rules: true },
         },
         skillPackLinks: {
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
           include: {
             skillPack: true,
             workspaceInstall: {
@@ -12028,7 +12071,7 @@ export async function publishRepresentativeVersion(input: {
         channelBindings: true,
       },
     });
-    if (!representative) throw new Error("Representative not found.");
+    if (!representative || (input.ownerId && representative.ownerId !== input.ownerId)) throw new Error("Representative not found.");
 
     const readiness = buildRepresentativeReadiness({
       displayName: representative.displayName,
@@ -12057,6 +12100,8 @@ export async function publishRepresentativeVersion(input: {
       select: { versionNumber: true },
     });
     const snapshot = buildRepresentativeSnapshot(representative);
+    await validateSkillPublication(tx, { ...input, checked, snapshot,
+      representativeId: representative.id, activeVersionId: representative.activeVersionId });
     const version = await tx.representativeVersion.create({
       data: {
         representativeId: representative.id,
@@ -12138,7 +12183,7 @@ export async function publishRepresentativeVersion(input: {
       },
     });
     return version;
-  });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   return version;
 }
 
@@ -12327,6 +12372,8 @@ function buildRepresentativeSnapshot(representative: {
         registryTrustEligible: boolean;
         signatureStatus: string;
         instructions: string | null;
+        id: string;
+        contentDigest: string | null;
         instructionsSha256: string | null;
         resources: Prisma.JsonValue | null;
       }>;
@@ -12401,7 +12448,9 @@ function buildRepresentativeSnapshot(representative: {
           ? release.capabilityTags.filter((tag): tag is string => typeof tag === "string")
           : [],
         executesCode: release.executesCode,
-        ...verifiedInstructions,
+        ...(link.skillPack.source === "CLAWHUB" && release.contentDigest
+          ? { releaseId: release.id, contentDigest: release.contentDigest }
+          : verifiedInstructions),
         enabled: true,
         installStatus: "installed",
       },
@@ -12471,6 +12520,8 @@ function buildRepresentativeSnapshot(representative: {
       processingVersion: link.asset.processingVersion,
     })),
     skills: publishedSkillLinks.map((link) => link.snapshot),
+    ...(publishedSkillLinks.some(link => "contentDigest" in link.snapshot)
+      ? { skillMatchingRules: clawHubSkillMatchingRules } : {}),
     mcpBindings: representative.mcpBindings.flatMap((binding) => {
       if (
         !binding.enabled ||

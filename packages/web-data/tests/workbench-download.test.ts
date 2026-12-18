@@ -3,6 +3,7 @@ const mocks = vi.hoisted(() => ({
   runtime: vi.fn(),
   rep: vi.fn(),
   asset: vi.fn(),
+  list: vi.fn(),
   read: vi.fn(),
 }));
 vi.mock("../src/representative-setup", () => ({
@@ -11,13 +12,14 @@ vi.mock("../src/representative-setup", () => ({
 vi.mock("../src/prisma", () => ({
   prisma: {
     representative: { findUnique: mocks.rep },
-    knowledgeAsset: { findFirst: mocks.asset },
+    knowledgeAsset: { findFirst: mocks.asset, findMany: mocks.list },
   },
 }));
 vi.mock("../src/knowledge-storage", () => ({
   readKnowledgeSource: mocks.read,
+  checksumKnowledgeSource: () => "verified-source",
 }));
-import { readWorkbenchDownload } from "../src/workbench-download";
+import { listWorkbenchDownloads, readWorkbenchDownload } from "../src/workbench-download";
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.runtime.mockResolvedValue({
@@ -25,6 +27,7 @@ beforeEach(() => {
     setup: { knowledgeSettings: { files: [{ id: "a", allowDownload: true }] } },
   });
   mocks.rep.mockResolvedValue({
+    id: "rep-id",
     ownerId: "owner",
     activeVersion: {
       snapshot: {
@@ -38,6 +41,7 @@ beforeEach(() => {
   mocks.asset.mockResolvedValue({
     sourceObjectBucket: "bucket",
     sourceObjectKey: "key",
+    sourceObjectChecksum: "verified-source",
     originalFileName: "test.md",
   });
   mocks.read.mockResolvedValue({
@@ -46,6 +50,32 @@ beforeEach(() => {
   });
 });
 describe("published per-representative downloads", () => {
+  it("lists only the exact published asset revision", async () => {
+    mocks.list.mockResolvedValue([{ id: "a", title: "File" }]);
+    expect(await listWorkbenchDownloads("rep")).toEqual([
+      { id: "a", title: "File", url: "/reps/rep/knowledge/a/download" },
+    ]);
+    expect(mocks.list.mock.calls[0]![0].where).toMatchObject({
+      ownerId: "owner", status: "READY", archivedAt: null,
+      representativeLinks: { some: { representativeId: "rep-id", enabled: true, reviewStatus: "APPROVED" } },
+      OR: [{ id: "a", checksum: "hash", processingVersion: 2 }],
+    });
+    mocks.rep.mockResolvedValue({ activeVersion: { snapshot: { knowledgeAssets: [] } } });
+    expect(await listWorkbenchDownloads("rep")).toEqual([]);
+    expect(mocks.list).toHaveBeenCalledTimes(1);
+  });
+  it("does not return bytes after revocation during storage I/O", async () => {
+    mocks.read.mockImplementationOnce(async () => {
+      mocks.runtime.mockResolvedValue({ status: "paused" });
+      return { bytes: new Uint8Array([1]) };
+    });
+    await expect(readWorkbenchDownload("rep", "a")).rejects.toThrow("未开放下载");
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+  });
+  it("rejects a replaced source even when the extracted text is unchanged", async () => {
+    mocks.asset.mockResolvedValue({ sourceObjectBucket: "bucket", sourceObjectKey: "key", sourceObjectChecksum: "other" });
+    await expect(readWorkbenchDownload("rep", "a")).rejects.toThrow("已变更");
+  });
   it("reads the pinned owner file without globally publicizing it", async () => {
     expect((await readWorkbenchDownload("rep", "a")).fileName).toBe("test.md");
     expect(mocks.asset).toHaveBeenCalledWith(

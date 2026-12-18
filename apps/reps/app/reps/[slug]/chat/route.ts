@@ -136,6 +136,12 @@ async function postChat(
     }
     const { body, attachmentFiles } = await readPublicChatRequest(request);
     localTraceEvent("http.parsed", { body, attachments: attachmentFiles.map(file => ({ name: file.name, size: file.size, type: file.type })) });
+    // The conversation store and task runner require a non-empty turn. Keep
+    // attachment-only turns neutral, without inventing instructions for the agent.
+    if (/^\d{7}$/.test(slug)) {
+      if (body.message.length > 2000) return privateJson({ error: "单条消息不能超过 2000 字。", code: "message_too_long" }, 400);
+      if (!body.message && attachmentFiles.length) body.message = "[附件]";
+    }
     if (!body.message) return privateJson({ error: "Message is required." }, 400);
     const control = parseTaskControlCommand(body.message);
     if (control) {

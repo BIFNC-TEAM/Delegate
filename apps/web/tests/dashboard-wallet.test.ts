@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 const walletSource = readFileSync(
   new URL("../app/dashboard/dashboard-wallet.tsx", import.meta.url),
   "utf8",
-);
+).replace(/\r\n/g, "\n");
 const payoutProfileSource = readFileSync(
   new URL("../app/dashboard/dashboard-payout-profile.tsx", import.meta.url),
   "utf8",
@@ -25,7 +25,7 @@ const designSource = readFileSync(
 const walletCssSource = readFileSync(
   new URL("../app/dashboard/dashboard-v2.css", import.meta.url),
   "utf8",
-);
+).replace(/\r\n/g, "\n");
 
 describe("Dashboard Wallet & Billing", () => {
   it("is a functional workspace module rather than a framework-data placeholder", () => {

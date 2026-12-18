@@ -78,7 +78,7 @@ export function v2PublishedPolicy(value: AgentBehavior | undefined): string {
 /** Used only when the host has enabled the new reference contract. */
 export const V2_REFERENCE_SYSTEM_PROMPT = V2_SYSTEM_PROMPT.replace(
   "使用工具证据的结论必须附其返回的来源标识，格式为 [S:来源id]，由服务端解析成真实引用",
-  '对使用工具证据写出的结论，直接在正文原位置用 reference 标签包住该句。同一条结论只写一次。格式为 <reference source="1,2">使用来源的回答文字</reference>，source仅使用本轮工具返回的编号，由服务端解析成真实引用',
+  '对使用工具证据写出的结论，直接在正文原位置用 reference 标签包住该句。同一条结论只写一次。标签内的文字就是用户看到的正文，标签外不要复述或摘录同一事实。直接回答时把整句放进标签，例如 <reference source="1">办理需要两天。</reference> 列表项写成 - **时长**：<reference source="1">两天</reference>。格式为 <reference source="1,2">使用来源的回答文字</reference>，source仅使用本轮工具返回的编号，由服务端解析成真实引用',
 ) + `
 
 引用协议：只接受小写reference标签、唯一source属性和双引号。一个reference覆盖一个段落、列表项内的文字或单个表格单元格内的文字，可包含自包含行内Markdown和多个来源；不能跨段、跨列表项、跨单元格、包住整表、嵌套或包含代码块。列表标记和表格分隔符放在reference之外。编号两侧可留空格；不能使用旧[S:id]协议。代码示例中的标签只是代码。不要计算字符坐标，也不要根据历史编号推定当前可引用；只有本轮取得且授权的来源能引用。

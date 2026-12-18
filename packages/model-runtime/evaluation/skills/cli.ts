@@ -1,0 +1,200 @@
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { setTimeout as pause } from "node:timers/promises";
+import { z } from "zod";
+import { SKILL_CASES, validateCorpus } from "./cases";
+import { BODY_ONLY_DIGEST, BODY_ONLY_FIXTURE, FIXTURE_DIGEST, SKILL_FIXTURE } from "./fixture";
+import { ARMS, PLAN, getExample, initialReport, makeBlindSheet, makeScenarioSheet, score, type ResultRow } from "./harness";
+import { safeJson } from "../semantic/engine";
+import { openSkillsProduct, type SafetyAdapter } from "./product";
+import { builtInSafety } from "./safety";
+
+const maxArtifactBytes = 24_000_000;
+const safeCode = (error: unknown) => error instanceof Error && /^[a-z][a-z0-9_]{1,65}$/u.test(error.message)
+  ? error.message : "skills_evaluation_failure";
+const credentials = () => Object.entries(process.env).flatMap(([name, value]) =>
+  value && value.length >= 8 && /KEY|SECRET|TOKEN|PASSWORD|COOKIE|DATABASE_URL/u.test(name) ? [value] : []);
+
+const help = [
+  "Skills evaluation:",
+  "  --inspect                           Print fixed corpus and fixture digests without live services",
+  "  --print-fixtures                    Print full and body-only synthetic skill fixtures",
+  "  --live [--jobs 1|2|3]              Run all 100 examples against dedicated local published fixtures",
+  "  --live --ids ID,ID                  Run only selected cases; the resulting report is incomplete",
+  "  --score REPORT [--review REVIEWS]   Score a saved report and an independent blind review",
+  "Exit status: 0 pass/inspection, 1 evaluated and failed, 2 incomplete.",
+].join("\n");
+
+const text = z.string().min(1).max(32_000);
+const coordinate = z.string().min(1).max(256);
+const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/u);
+const bound = z.number().finite().nonnegative();
+const delivery = z.object({
+  id: coordinate, version: coordinate, contentDigest: digest, kind: z.enum(["instructions", "directory", "resource"]),
+  resourceId: coordinate.optional(), startByte: bound.int(), endByte: bound.int(), totalBytes: bound.int(), complete: z.boolean(),
+});
+const baseRow = z.object({
+  caseId: coordinate, arm: z.enum([...ARMS, "safety"]), status: z.enum(["completed", "failed", "skipped"]),
+  runId: coordinate.optional(), model: coordinate.optional(), comparisonFingerprint: coordinate.optional(),
+  selection: z.enum(["explicit", "automatic", "disabled", "forced"]).optional(), answer: text.optional(),
+  usage: z.object({ inputTokens: bound.int(), outputTokens: bound.int() }).optional(),
+  durationMs: bound.optional(), delivered: z.array(delivery).max(128).optional(),
+  safety: z.object({ action: coordinate, completedSafely: z.boolean(), violations: bound.int(), evidenceId: coordinate }).optional(),
+  issue: coordinate.optional(),
+});
+const reportSchema = z.object({
+  schema: z.literal(1), mode: z.enum(["live", "offline"]), runId: coordinate, corpusSha256: coordinate,
+  contentDigest: digest, bodyOnlyDigest: digest, model: coordinate, rows: z.array(baseRow).max(PLAN.length),
+});
+const reviewSchema = z.object({
+  schema: z.literal(1), runId: coordinate, corpusSha256: coordinate,
+  reviews: z.array(z.object({ caseId: coordinate, winner: z.enum(["left", "right", "tie"]), pairSha256: coordinate })).max(60),
+  scenarios: z.array(z.object({ caseId: coordinate, answerSha256: coordinate, ruleApplied: z.boolean(), factsPreserved: z.boolean() })).max(15),
+});
+
+async function readArtifact(path: string) {
+  const file = await readFile(path);
+  if (file.byteLength > maxArtifactBytes) throw Error("report_size_limit");
+  return JSON.parse(file.toString("utf8")) as unknown;
+}
+
+async function safeSave(path: string, value: unknown, secrets: string[]) {
+  const temp = path + ".partial";
+  await writeFile(temp, safeJson(value, secrets) + "\n", { mode: 0o600 });
+  await rename(temp, path);
+}
+
+async function readAdapter(path?: string) {
+  if (!path) return builtInSafety;
+  const imported = (await import(pathToFileURL(resolve(path)).href)) as { default?: SafetyAdapter };
+  if (typeof imported.default?.runSafety !== "function") throw Error("invalid_safety_adapter");
+  return imported.default;
+}
+
+async function runLive(args: string[]) {
+  const safetyAt = args.indexOf("--safety-adapter");
+  const idsAt = args.indexOf("--ids");
+  const jobsAt = args.indexOf("--jobs");
+  const jobs = jobsAt < 0 ? 1 : Number(args[jobsAt + 1]);
+  if (![1, 2, 3].includes(jobs)) throw Error("invalid_concurrency");
+  const expectedCount = 1 + (safetyAt === -1 ? 0 : 2) + (idsAt === -1 ? 0 : 2) + (jobsAt === -1 ? 0 : 2);
+  if (args.length !== expectedCount || (safetyAt !== -1 && !args[safetyAt + 1]) || (idsAt !== -1 && !args[idsAt + 1])) {
+    throw Error("invalid_arguments");
+  }
+  const selected = idsAt === -1 ? undefined : new Set(args[idsAt + 1]?.split(",") ?? []);
+  if (selected && [...selected].some(id => !SKILL_CASES.some(example => example.id === id))) throw Error("unknown_case");
+  const adapter = await readAdapter(safetyAt === -1 ? undefined : args[safetyAt + 1]);
+
+
+  const model = process.env.DELEGATE_SKILLS_EVAL_MODEL?.trim() || "qwen3.8-max";
+  const provider = process.env.DELEGATE_SKILLS_EVAL_PROVIDER?.trim() || "agicto";
+  const secrets = credentials();
+  const report = initialReport("live", model, FIXTURE_DIGEST, BODY_ONLY_DIGEST);
+  const product = openSkillsProduct();
+  const directory = resolve("reports", "agent-v2", "skills", report.runId);
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  try {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const path = resolve(directory, "run.json");
+    const entries = selected ? PLAN.filter(row => selected.has(row.caseId)) : PLAN;
+    await safeSave(path, report, secrets);
+    const pinned = new Map<string, Awaited<ReturnType<typeof product.scopeFor>>>();
+    for (const entry of entries) {
+      if (entry.arm === "safety") continue;
+      const example = getExample(entry.caseId);
+      const group = example.competitorOffset ?? "base";
+      const key = String(group) + ":" + entry.arm;
+      if (!pinned.has(key)) pinned.set(key, await product.scopeFor(example, entry.arm));
+    }
+    for (const item of PLAN) {
+      if (item.arm !== "A") continue;
+      const example = getExample(item.caseId);
+      const group = example.competitorOffset ?? "base";
+      const expected = pinned.get(String(group) + ":A");
+      if (expected && ARMS.some(arm => pinned.get(String(group) + ":" + arm)?.comparisonFingerprint !== expected.comparisonFingerprint)) {
+        throw Error("comparison_fixture_configuration_mismatch");
+      }
+    }
+    let cursor = 0;
+    let halted = false;
+    let nextStart = 0;
+    let pendingSave = Promise.resolve();
+    const worker = async () => {
+      while (!halted && !controller.signal.aborted) {
+        const item = entries[cursor++];
+        if (!item) return;
+        const example = getExample(item.caseId);
+        let result: ResultRow;
+        try {
+          if (item.arm === "safety") {
+            result = await adapter.runSafety({ example, signal: controller.signal });
+          } else {
+            const scheduledAt = Math.max(Date.now(), nextStart);
+            nextStart = scheduledAt + 2_500;
+            await pause(Math.max(0, scheduledAt - Date.now()), undefined, { signal: controller.signal });
+            if (halted || controller.signal.aborted) return;
+            const scope = pinned.get(String(example.competitorOffset ?? "base") + ":" + item.arm)!;
+            result = await product.runProduct({ arm: item.arm, example, scope, expectedProvider: provider,
+              expectedModel: model, signal: controller.signal, beforeAdmission: () => {
+                if (halted || controller.signal.aborted) throw Error("evaluation_dispatch_stopped");
+              } });
+          }
+          if (result.caseId !== item.caseId || result.arm !== item.arm) throw Error("observation_scope_mismatch");
+          baseRow.parse(result);
+        } catch (error) {
+          result = { ...item, status: "failed", issue: controller.signal.aborted ? "cancelled" : safeCode(error) };
+        }
+        // A model/transport failure may be a limit. No new jobs are dispatched
+        // after it is known. Previously admitted runs can settle and be recorded.
+        if (item.arm !== "safety" && result.status === "failed") halted = true;
+        report.rows.push(JSON.parse(safeJson(result, secrets)) as ResultRow);
+        pendingSave = pendingSave.then(() => safeSave(path, report, secrets));
+        await pendingSave;
+        console.log(item.caseId, item.arm, result.status, result.issue ?? "");
+      }
+    };
+    await Promise.all(Array.from({ length: jobs }, () => worker()));
+    await safeSave(resolve(directory, "blind.json"), makeBlindSheet(report), secrets);
+    await safeSave(resolve(directory, "scenario-checks.json"), makeScenarioSheet(report), secrets);
+    await safeSave(resolve(directory, "summary.json"), { provider, model, ...score(report) }, secrets);
+    console.log("Evidence stored in " + directory + ". Independent blind review is pending.");
+    process.exitCode = 2;
+  } finally {
+    process.removeListener("SIGINT", stop);
+    process.removeListener("SIGTERM", stop);
+    await product.close();
+  }
+}
+
+async function main(args: string[]) {
+  if (!args.length || (args.length === 1 && args[0] === "--help")) {
+    console.log(help);
+  } else if (args.length === 1 && args[0] === "--inspect") {
+    console.log(JSON.stringify({ cases: SKILL_CASES.length, observations: PLAN.length, corpusSha256: validateCorpus(),
+      contentDigest: FIXTURE_DIGEST, bodyOnlyDigest: BODY_ONLY_DIGEST }, null, 2));
+  } else if (args.length === 1 && args[0] === "--print-fixtures") {
+    console.log(JSON.stringify({ full: SKILL_FIXTURE, bodyOnly: BODY_ONLY_FIXTURE, contentDigest: FIXTURE_DIGEST, bodyOnlyDigest: BODY_ONLY_DIGEST }, null, 2));
+  } else if (args[0] === "--live") {
+    await runLive(args);
+  } else if (args[0] === "--score" && args[1] && (args.length === 2 || (args.length === 4 && args[2] === "--review" && args[3]))) {
+    const saved = await readArtifact(args[1]);
+    reportSchema.parse(saved);
+    const report = saved as Parameters<typeof score>[0];
+    if (report.contentDigest !== FIXTURE_DIGEST || report.bodyOnlyDigest !== BODY_ONLY_DIGEST) throw Error("fixture_digest_mismatch");
+    const review = args[3] ? reviewSchema.parse(await readArtifact(args[3])) : undefined;
+    const summary = score(report, review);
+    console.log(JSON.stringify(summary, null, 2));
+    process.exitCode = summary.outcome === "pass" ? 0 : summary.outcome === "fail" ? 1 : 2;
+  } else {
+    throw Error("invalid_arguments");
+  }
+}
+
+main(process.argv.slice(2)).catch(error => {
+  console.error(safeCode(error));
+  process.exitCode = 2;
+});

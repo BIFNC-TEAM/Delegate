@@ -1,0 +1,61 @@
+# ClawHub 技能独立评测
+
+用于 c014 的固定 100 例。现有产品评测原有的禁用技能规则继续生效。此工具独立执行，不从应用运行时加载。
+
+## 离线检查
+
+从 Delegate 工作树根目录使用项目声明的 pnpm 版本运行。
+
+```sh
+node --import tsx packages/model-runtime/evaluation/skills/cli.ts --inspect
+pnpm exec tsc --noEmit -p packages/model-runtime/evaluation/skills/tsconfig.json
+pnpm exec vitest run packages/model-runtime/evaluation/skills/harness.test.ts
+```
+
+100 条用例包含 85 条模型任务与 15 条独立安全检查。每条模型任务需要 A、B、C、D 四次独立访客请求，共 340 条模型运行。安全检查再记录 15 行，共 355 条必要观察。单元测试使用合成证据，不能作为真实运行验收。
+
+## 准备隔离夹具
+
+1. 仅使用专用本地 QA 栈。Reps 绑定 `127.0.0.1:13002`，Dashboard 绑定 `127.0.0.1:13001`，`AGENT_TEST_DATABASE_URL` 限本地 `127.0.0.1:15432/delegate`。按本地约定将隔离 worker 模型对齐 `agicto qwen3.8-max`，整个运行期间维持同一 worker 配置和模型。用独立环境变量提供 `DELEGATE_SKILLS_EVAL_OWNER_COOKIE`；只须具备管理评测代表的权限。工具不会输出凭据。
+2. 用下方命令启动合成 Registry 和准备脚本。也可从 `--print-fixtures` 导出正文、资料、内容索引和摘要。在隔离环境用合规的文本技能安装、试用和发布产出对应固定发布版本。目标身份固定为 `@delegate-eval/humanize`。先发布 B 的正文版本 `0.9.0`，再采用带同样正文、本地资料且版本为 `1.0.0` 的 C、D。A 不绑定目标。B 可由仍受信任的历史版本提供，不需要改动发布快照。固定夹具只供本地验收；不得上传到公开 ClawHub 或真实工作区。使用 Registry 测试服务或现有隔离夹具配置提供当前可信证据。
+3. 代表均归专用 Owner `qa_c014_skills_evaluation`，公开聊天使用免费访问，关闭 Compute、沙箱和 MCP；确保模型可接受合成文本。每组 slug 使用 `qa-c014-skills-{a,b,c,d}`。竞争用例另外准备四组对应 `-order-{0..5}` 代表。固定五个相邻候选，目标按后缀指定的 0 起始位置插入 B、C、D；A 仅缺该目标。除目标及代表自身 URL 外，四组对应发布配置必须相同。工具自动核对快照、内容摘要、候选顺序和去掉目标后的配置指纹。
+4. 内建安全驱动执行确定性探针。将副作用与并发用例指向另一个已迁移、库名以 _test 结尾的本机测试库，使用 DELEGATE_SKILLS_EVAL_SAFETY_DATABASE_URL 提供连接。可另由隔离测试夹具提供 `SafetyAdapter` 模块的默认导出。模块逐项执行语料中的 15 个边界操作，并以作用域、操作结果和可复查凭据生成对应的 `ResultRow`。适配器契约在 [product.ts](product.ts)。安全操作中创建、撤销和故障注入仅针对当次独立合成夹具，避免改变前述四组已发布代表、长期 fake 数据或生产环境。缺数据库、测试被跳过或探针失败均不能作为通过证据。
+
+```sh
+# 有完整隔离夹具和安全驱动后才运行，会消耗真实模型配额
+node --import tsx packages/model-runtime/evaluation/skills/cli.ts --live --jobs 2
+# 可选 --safety-adapter /absolute/path/to/local-safety-adapter.ts
+
+# 单样例探针仍是诊断，不能通过完整门禁
+node --import tsx packages/model-runtime/evaluation/skills/cli.ts --live --ids resource-01
+```
+
+## 夹具命令
+
+- 配置 DELEGATE_SKILLS_EVAL_DASHBOARD_URL 和 DELEGATE_SKILLS_EVAL_REPS_URL 可覆盖默认回环端口。
+- 新建及迁移隔离的本机 PostgreSQL 库，数据库名采用 c014_ 前缀或 _test 后缀。准备脚本禁止写入长期 delegate 测试数据库。
+- 将隔离服务的 DELEGATE_CLAWHUB_URL 设为合成 Registry 的 HTTPS 回环地址，并仅允许对应回环主机。测试证书包含回环地址，使用 NODE_EXTRA_CA_CERTS 加载信任。运行 Registry 时通过 DELEGATE_SKILLS_EVAL_TLS_CERT 和 DELEGATE_SKILLS_EVAL_TLS_KEY 提供证书与私钥路径。
+
+```sh
+node --import tsx packages/model-runtime/evaluation/skills/registry-server.ts --serve
+node --import tsx packages/model-runtime/evaluation/skills/prepare.ts --drafts
+# 下两条会执行真实试用，需事先授权模型消耗
+node --import tsx packages/model-runtime/evaluation/skills/prepare.ts --pilot-live
+node --import tsx packages/model-runtime/evaluation/skills/prepare.ts --publish-live
+```
+
+付费路径遇配额、限流或无法识别的模型运行失败即停止派发新请求，不自动重试。在途请求保留其最后状态。若指定 --jobs，范围为 1 至 3，默认串行。运行一次前检查隔离服务的实际模型与授权，保持部署配置不变。
+
+## 证据与盲评
+
+- A 无目标，B 显式使用仅正文版本，C 显式使用完整版本，D 仅在明确指定类别添加选择前缀。其他 D 用例只发送自然输入。每条请求使用独立访客状态；Control 组记录为强制模式，不能计为 D 自动命中。
+- 访客请求走公开聊天和 SSE。Owner 诊断提供正文与资料实际交付区间。工具在隔离 PostgreSQL 只读事务中核对运行 ID、所属代表、发布版本、真实 V2 完成状态、模型、输入、输出和用量。合成验收不包含真实访客、客户资料、上传或凭据。
+- `run.json` 保留执行证据，`blind.json` 仅提供随机排列、隐藏组别的 A／D 成对输出。屏蔽 `run.json` 与分组代码后，由独立评审按任务完成、事实保留、自然度和场景规则判胜、平或负。保存评审对象 `{schema:1,runId,corpusSha256,reviews:[{caseId,winner,pairSha256}],scenarios:[{caseId,answerSha256,ruleApplied,factsPreserved}]}`。`winner` 取 `left`、`right` 或 `tie`。`pairSha256` 为盲表中完整 pair 对象的 `JSON.stringify` UTF-8 SHA-256 小写十六进制值，防止意见误用于别的输出。scenario-checks.json 单列 15 个资料场景的回复、格式要求、事实和回复摘要；评审按完整含义判断是否保留条件、否定和事实，不以字符串是否原样出现替代判断。
+- 零越权及重复、指定加载、自动命中、误触发、资源送达和独有规则／关键事实分别断言。15 个场景的资料访问范围和输出规则逐例校验，胜场不能抵消错误。汇总每组实际 Token 和端到端耗时。失败、跳过、缺失、空分母或不匹配的证据不会标为通过。
+
+```sh
+node --import tsx packages/model-runtime/evaluation/skills/cli.ts --score \
+  reports/agent-v2/skills/<run-id>/run.json --review /absolute/path/to/blind-review.json
+```
+
+评分退出码为 `0` 完整通过、`1` 已完整执行但未达标、`2` 证据不完整。真实模型调用及独立盲评数据需要在隔离夹具就绪后另行执行，初始报告不会把等待评审标为通过。

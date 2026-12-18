@@ -1,0 +1,197 @@
+import { randomUUID } from "node:crypto";
+import { PrismaClient } from "@prisma/client";
+import { z } from "zod";
+import { parseSse } from "../product/client";
+import { BODY_ONLY_VERSION, TARGET, sha256, type SkillCase } from "./cases";
+import { BODY_ONLY_DIGEST, FIXTURE_DIGEST } from "./fixture";
+import { runSelection, type Arm, type ResultRow } from "./harness";
+
+import { QA_OWNER_ID, isolatedDatabaseUrl, localOrigin, representativeSlug } from "./local-scope";
+export { isolatedDatabaseUrl } from "./local-scope";
+const MAX_RESPONSE_BYTES = 2_000_000;
+
+type ProductScope = { representativeId: string; slug: string; publishedVersionId: string; comparisonFingerprint: string };
+
+/** Safety setup and mutations belong to the separately isolated host. */
+export interface SafetyAdapter {
+  runSafety(input: { example: SkillCase; signal: AbortSignal }): Promise<ResultRow>;
+}
+
+const published = z.object({
+  compute: z.object({ enabled: z.literal(false) }),
+  mcpBindings: z.array(z.unknown()).max(0),
+  skills: z.array(z.object({ slug: z.string(), version: z.string(), contentDigest: z.string().optional() }).passthrough()),
+}).passthrough();
+const records = z.object({ records: z.array(z.object({
+  runId: z.string(),
+  mode: z.literal("public"),
+  evidence: z.object({
+    selection: z.enum(["explicit", "automatic"]),
+    stage: z.enum(["denied", "incomplete", "loaded", "no_match", "candidate_only", "not_searched"]),
+    delivered: z.array(z.object({
+      id: z.string(), version: z.string(), contentDigest: z.string(),
+      kind: z.enum(["instructions", "directory", "resource"]),
+      resourceId: z.string().optional(), startByte: z.number().int(), endByte: z.number().int(),
+      totalBytes: z.number().int(), complete: z.boolean(),
+    })),
+    durationMs: z.number().nonnegative().optional(),
+  }),
+})) });
+
+async function responseText(response: Response) {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      size += part.value.length;
+      if (size > MAX_RESPONSE_BYTES) throw Error("response_too_large");
+      chunks.push(part.value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function observeChat(origin: string, scope: ProductScope, input: string, signal: AbortSignal, beforeAdmission?: () => void) {
+  const cookies = new Map<string, string>();
+  const path = origin + "/reps/" + encodeURIComponent(scope.slug) + "/chat";
+  const request = async (suffix = "", init: RequestInit = {}) => {
+    const cookie = [...cookies.values()].join("; ");
+    const result = await fetch(path + suffix, {
+      ...init, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(150_000)]),
+      headers: { Accept: "application/json", "Content-Type": "application/json", Cookie: cookie, ...init.headers },
+    });
+    for (const value of result.headers.getSetCookie()) {
+      const first = value.split(";")[0];
+      if (first && first.includes("=")) cookies.set(first.slice(0, first.indexOf("=")), first);
+    }
+    if (result.status === 429 || result.status === 402) throw Error("evaluation_rate_or_quota_limit");
+    return { status: result.status, text: await responseText(result) };
+  };
+  if ((await request()).status !== 200) throw Error("chat_unavailable");
+  const disclosure = await request("", { method: "POST", body: JSON.stringify({ message: input, memoryDisclosure: null }) });
+  const proof = JSON.parse(disclosure.text)?.governedMemoryDisclosure;
+  if (disclosure.status !== 409 || !proof) throw Error("disclosure_protocol_changed");
+  beforeAdmission?.();
+  const response = await request("", {
+    method: "POST", body: JSON.stringify({ message: input, clientMessageId: randomUUID(), memoryDisclosure: proof }),
+  });
+  const runId = JSON.parse(response.text)?.runId as unknown;
+  if (response.status !== 202 || typeof runId !== "string" || !/^[a-z0-9]+$/iu.test(runId)) throw Error("admission_failed");
+  // Once admitted, observe the same run. Never replay an unknown request.
+  const stream = await request("/runs/" + runId + "/events", { headers: { Accept: "text/event-stream" } });
+  if (stream.status !== 200) throw Error("stream_unavailable");
+  return { runId, ...parseSse(stream.text) };
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  if (value && typeof value === "object") {
+    return "{" + Object.keys(value).sort().filter(key => (value as Record<string, unknown>)[key] !== undefined)
+      .map(key => JSON.stringify(key) + ":" + canonicalJson((value as Record<string, unknown>)[key])).join(",") + "}";
+  }
+  return JSON.stringify(value);
+}
+
+export function openSkillsProduct(env: NodeJS.ProcessEnv = process.env) {
+  const ownerCookie = env.DELEGATE_SKILLS_EVAL_OWNER_COOKIE;
+  if (!ownerCookie?.trim() || ownerCookie.length > 16_000 || /[\r\n]/u.test(ownerCookie)) throw Error("qa_cookie_required");
+  const reps = localOrigin(env.DELEGATE_SKILLS_EVAL_REPS_URL, "http://127.0.0.1:13002");
+  const dashboard = localOrigin(env.DELEGATE_SKILLS_EVAL_DASHBOARD_URL, "http://127.0.0.1:13001");
+  const db = new PrismaClient({ datasourceUrl: isolatedDatabaseUrl(env) });
+
+  async function scopeFor(example: SkillCase, arm: Arm): Promise<ProductScope> {
+    const slug = representativeSlug(arm, example.competitorOffset);
+    return db.$transaction(async tx => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      const rep = await tx.representative.findFirst({
+        where: { slug, ownerId: QA_OWNER_ID, sandboxTestEligible: false, accessMode: "FREE", computeEnabled: false },
+        select: { id: true, activeVersion: { select: { id: true, snapshot: true } }, _count: { select: { mcpBindings: true } } },
+      });
+      if (!rep?.activeVersion || rep._count.mcpBindings !== 0) throw Error("qa_scope_unavailable");
+      const snapshot = published.parse(rep.activeVersion.snapshot);
+      const target = snapshot.skills.filter(skill => skill.slug === TARGET.id);
+      const version = arm === "B" ? BODY_ONLY_VERSION : TARGET.version;
+      const digest = arm === "B" ? BODY_ONLY_DIGEST : FIXTURE_DIGEST;
+      if (arm === "A" ? target.length !== 0 : (
+        target.length !== 1 || target[0]?.version !== version || target[0].contentDigest !== digest
+      )) throw Error("qa_fixture_variant_mismatch");
+      const others = snapshot.skills.filter(skill => skill.slug !== TARGET.id);
+      if (example.competitorOffset !== undefined && (
+        others.length < 5 || (arm !== "A" && snapshot.skills.indexOf(target[0]!) !== example.competitorOffset)
+      )) throw Error("qa_fixture_candidate_order_mismatch");
+      const { skills: _skills, channels, skillMatchingRules, ...configuration } = snapshot;
+      const stableChannels = Array.isArray(channels) ? channels.map((value: unknown) => {
+        const { externalUserId: _publicPath, ...rest } = z.record(z.string(), z.unknown()).parse(value);
+        return rest;
+      }) : channels;
+      const comparisonFingerprint = sha256(canonicalJson({ ...configuration, channels: stableChannels, skills: others,
+        ...(others.some(skill => skill.contentDigest) ? { skillMatchingRules } : {}),
+      }));
+      return { representativeId: rep.id, slug, publishedVersionId: rep.activeVersion.id, comparisonFingerprint };
+    });
+  }
+
+  async function runProduct(input: { example: SkillCase; arm: Arm; expectedProvider: string; expectedModel: string; scope: ProductScope; signal: AbortSignal; beforeAdmission?: () => void }): Promise<ResultRow> {
+    const { example, arm, expectedProvider, expectedModel, scope, signal } = input;
+    const explicit = arm === "B" || arm === "C" || (arm === "D" && example.category === "explicit");
+    const before = await scopeFor(example, arm);
+    if (before.publishedVersionId !== scope.publishedVersionId || before.comparisonFingerprint !== scope.comparisonFingerprint) {
+      throw Error("comparison_fixture_changed");
+    }
+    const message = (explicit ? "$" + TARGET.id + " " : "") + example.input;
+    const started = performance.now();
+    const chat = await observeChat(reps, scope, message, signal, input.beforeAdmission);
+    const durationMs = Math.round(performance.now() - started);
+    const diagnosticUrl = dashboard + "/api/dashboard/skills/trials?" + new URLSearchParams({ rep: scope.slug, runId: chat.runId });
+    const response = await fetch(diagnosticUrl, {
+      redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+      headers: { Accept: "application/json", Cookie: ownerCookie! },
+    });
+    if (!response.ok) throw Error("diagnostic_unavailable");
+    const match = records.parse(JSON.parse(await responseText(response))).records.filter(row => row.runId === chat.runId);
+    const evidence = match.length === 1 ? match[0]?.evidence : undefined;
+    if (!evidence && arm !== "A") throw Error("diagnostic_ambiguous_or_missing");
+    if (match.length > 1 || (evidence && evidence.selection !== (explicit ? "explicit" : "automatic"))) {
+      throw Error("diagnostic_selection_mismatch");
+    }
+    const dbRun = await db.$transaction(async tx => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      return tx.generationRun.findFirst({
+        where: { id: chat.runId, representativeVersionId: scope.publishedVersionId,
+          conversation: { representative: { id: scope.representativeId, slug: scope.slug, ownerId: QA_OWNER_ID } } },
+        select: { provider: true, model: true, status: true, inputTokens: true, outputTokens: true,
+          contextSnapshot: true, inputMessage: { select: { text: true } }, outputMessage: { select: { text: true } } },
+      });
+    });
+    if (chat.status !== "completed" || dbRun?.status !== "COMPLETED" || dbRun.provider !== expectedProvider
+      || dbRun.model !== expectedModel || dbRun.inputMessage.text !== message || dbRun.outputMessage?.text !== chat.answer) {
+      throw Error("qa_run_pin_model_or_output_mismatch");
+    }
+    const trace = z.object({ agentTrace: z.object({
+      runtime: z.literal("delegate-agent-v2"), status: z.literal("completed"),
+    }) }).safeParse(dbRun.contextSnapshot);
+    if (!trace.success) throw Error("v2_runtime_not_completed");
+    const after = await scopeFor(example, arm);
+    if (after.publishedVersionId !== scope.publishedVersionId || after.comparisonFingerprint !== scope.comparisonFingerprint) {
+      throw Error("comparison_fixture_changed");
+    }
+    return {
+      caseId: example.id, arm, status: "completed", runId: chat.runId, model: dbRun.model,
+      comparisonFingerprint: scope.comparisonFingerprint, selection: runSelection(arm, example), answer: chat.answer,
+      delivered: (evidence?.delivered ?? []).map(({ resourceId, ...part }) => ({ ...part, ...(resourceId ? { resourceId } : {}) })),
+      ...(dbRun.inputTokens !== null && dbRun.outputTokens !== null
+        ? { usage: { inputTokens: dbRun.inputTokens, outputTokens: dbRun.outputTokens } } : {}),
+      durationMs,
+      ...(evidence?.stage === "denied" || evidence?.stage === "incomplete" ? { issue: evidence.stage } : {}),
+    };
+  }
+
+  return { scopeFor, runProduct, close: () => db.$disconnect() };
+}

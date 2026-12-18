@@ -1556,7 +1556,27 @@ async function fetchKnowledgeUrl(rawUrl: string): Promise<string> {
   }
 }
 
+const knowledgeUrlRetryDelays = [2_000, 4_000, 8_000] as const;
+
+class KnowledgeUrlConnectionReset extends KnowledgeLibraryError {
+  constructor() {
+    super("无法读取网址：服务器中断了连接。请稍后重试。", 422);
+  }
+}
+
 async function readKnowledgeUrlHop(url: URL, hop: number): Promise<string | URL> {
+  for (let retry = 0; ; retry++) {
+    try {
+      return await readKnowledgeUrlAttempt(url, hop);
+    } catch (error) {
+      const delayMs = knowledgeUrlRetryDelays[retry];
+      if (!(error instanceof KnowledgeUrlConnectionReset) || delayMs === undefined) throw error;
+      await new Promise<void>(resolve => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+async function readKnowledgeUrlAttempt(url: URL, hop: number): Promise<string | URL> {
   const controller = new AbortController();
   const { signal } = controller;
   const timer = setTimeout(() => controller.abort(), URL_TIMEOUT_MS);
@@ -1588,7 +1608,12 @@ async function readKnowledgeUrlHop(url: URL, hop: number): Promise<string | URL>
       dispatcher,
       headers: { "User-Agent": "Delegate-Knowledge-Ingest/1.0", Accept: "text/html,text/plain" },
     };
-    const response = await untilKnowledgeAbort(fetch(url, init), signal);
+    const response = await untilKnowledgeAbort(fetch(url, init), signal).catch((error: unknown) => {
+      if (!signal.aborted && knowledgeNetworkErrorCode(error) === "ECONNRESET") {
+        throw new KnowledgeUrlConnectionReset();
+      }
+      throw error;
+    });
     if (knowledgeRedirectStatuses.has(response.status)) {
       const location = response.headers.get("location");
       if (response.body) await untilKnowledgeAbort(response.body.cancel(), signal);
@@ -1643,10 +1668,14 @@ const knowledgeNetworkErrors = new Map([
   ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "无法读取网址：HTTPS 证书校验失败。"],
 ]);
 
-function describeKnowledgeNetworkError(error: unknown): string {
+function knowledgeNetworkErrorCode(error: unknown): string | undefined {
   const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
-  const code = cause instanceof Error && "code" in cause ? cause.code : undefined;
-  const message = typeof code === "string" ? knowledgeNetworkErrors.get(code) : undefined;
+  return cause instanceof Error && "code" in cause && typeof cause.code === "string" ? cause.code : undefined;
+}
+
+function describeKnowledgeNetworkError(error: unknown): string {
+  const code = knowledgeNetworkErrorCode(error);
+  const message = code === undefined ? undefined : knowledgeNetworkErrors.get(code);
   return message ?? "无法读取网址，请检查地址或稍后重试。";
 }
 

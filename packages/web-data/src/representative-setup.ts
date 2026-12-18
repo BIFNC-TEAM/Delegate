@@ -20,6 +20,7 @@ import {
   buildOpenVikingAgentId,
   buildRepresentativeResourceRootUri,
   resolveOpenVikingEnv,
+  isPublicSafeText,
 } from "@delegate/openviking";
 import {
   computeFilesystemModeSchema,
@@ -312,6 +313,7 @@ export type PublicRepresentativeRuntimeResult =
   | {
       status: "available";
       setup: RepresentativeSetupSnapshot;
+      publishedFaq?: PublishedRepresentativeFaqEntry[];
       accessMode: RepresentativeAccessMode;
       governedContextEnabled: boolean;
       governedMemoryDisclosure: PublicGovernedMemoryDisclosure;
@@ -1077,6 +1079,18 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
   };
 }
 
+export type PublishedRepresentativeFaqEntry = { question: string; answer: string };
+
+export function readPublishedRepresentativeFaq(snapshot: unknown): PublishedRepresentativeFaqEntry[] {
+  const knowledge = asJsonRecord(asJsonRecord(snapshot)?.knowledge);
+  const faq = parseKnowledgeDocuments(knowledge?.faq as Prisma.JsonValue | undefined, []);
+  return faq.flatMap(document => {
+    const question = document.title.trim();
+    const answer = document.summary.trim();
+    return isPublicSafeText(question) && isPublicSafeText(answer) ? [{ question, answer }] : [];
+  });
+}
+
 /**
  * Canonical public boundary for every visitor-facing page and API.
  * It prevents draft data, paused representatives, private profiles, and
@@ -1085,6 +1099,7 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
  */
 export async function getPublicRepresentativeRuntime(
   representativeSlug: string,
+  options?: { includePublishedFaq: boolean },
 ): Promise<PublicRepresentativeRuntimeResult> {
   if (!process.env.DATABASE_URL?.trim()) {
     const setup = await getRepresentativeRuntimeSetupSnapshot(representativeSlug);
@@ -1092,6 +1107,7 @@ export async function getPublicRepresentativeRuntime(
       ? {
           status: "available",
           setup,
+          ...(options?.includePublishedFaq ? { publishedFaq: [] } : {}),
           accessMode: RepresentativeAccessMode.TRIAL_THEN_CREDITS,
           governedContextEnabled: false,
           governedMemoryDisclosure: resolvePublicGovernedMemoryDisclosure({
@@ -1110,6 +1126,7 @@ export async function getPublicRepresentativeRuntime(
       lifecycleState: true,
       publicMode: true,
       activeVersionId: true,
+      ...(options?.includePublishedFaq ? { activeVersion: { select: { status: true, snapshot: true } } } : {}),
       memoryPolicy: {
         select: {
           longTermMemoryEnabled: true,
@@ -1171,9 +1188,13 @@ export async function getPublicRepresentativeRuntime(
     environmentEnabled: governedContextEnvironment.enabled,
     modelCredentialsAvailable: governedContextEnvironment.hasModelCredentials,
   });
+  const publishedSnapshot = representative.activeVersion?.status === "PUBLISHED"
+    ? representative.activeVersion.snapshot
+    : undefined;
   return {
     status: "available",
     setup,
+    ...(options?.includePublishedFaq ? { publishedFaq: readPublishedRepresentativeFaq(publishedSnapshot) } : {}),
     accessMode: representative.accessMode,
     governedContextEnabled: governedMemoryDisclosure.enabled,
     governedMemoryDisclosure,

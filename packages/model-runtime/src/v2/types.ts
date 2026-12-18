@@ -35,6 +35,13 @@ export type V2RunInput = {
   authorizedUserLocation?: string;
   context: PiToolContext; budget?: Partial<V2Budget>; session?: V2Session;
   history?: AgentMessage[]; signal?: AbortSignal;
+  /** Trusted public Web navigation. Only exposed when the host supplies its publication check. */
+  faqNavigation?: {
+    hasPublishedEntries(): Promise<boolean>;
+    browse: string;
+    empty: string;
+    unanswered: string;
+  };
   /** Leading complete, independently authorized history pairs in the selected
    * history/session input. Active task messages follow those pairs. */
   historyPairCount?: number;
@@ -73,6 +80,7 @@ export type V2RunResult = {
   /** Trusted tool receipt coordinates for cited sources, only for host authorization. */
   citedSourceReceipts?: Record<string, { reference: string; toolName: string }>;
   publicKnowledgeIncomplete?: boolean;
+  publicFaqLink?: true;
   citationRanges?: CitationRange[];
   citationStatus?: CitationDiagnostics["status"];
   citationDiagnostics?: CitationDiagnostics;

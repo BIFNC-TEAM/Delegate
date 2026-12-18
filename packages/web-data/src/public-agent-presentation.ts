@@ -87,11 +87,13 @@ export function readPublicAnswerSources(content: unknown): PublicAnswerSource[] 
 }
 
 /** Host-only UI hints. Never serialize these into model or memory input. */
-export type PublicSuggestedAction = { type: "login" };
+export type PublicSuggestedAction = { type: "login" | "view_faq" };
 export function readPublicSuggestedActions(content: unknown): PublicSuggestedAction[] {
   const actions = content && typeof content === "object" ? (content as Record<string, unknown>).suggestedActions : null;
-  return Array.isArray(actions) && actions.some(action => action && typeof action === "object" && action.type === "login")
-    ? [{ type: "login" }] : [];
+  if (!Array.isArray(actions)) return [];
+  return (["login", "view_faq"] as const)
+    .filter(type => actions.some(action => action && typeof action === "object" && action.type === type))
+    .map(type => ({ type }));
 }
 export function suggestedActionsForError(code: string): PublicSuggestedAction[] {
   return code === "authentication_required" ? [{ type: "login" }] : [];

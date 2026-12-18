@@ -12,6 +12,7 @@ import { V2_REFERENCE_SYSTEM_PROMPT, V2_SYSTEM_PROMPT } from "./prompt";
 import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type CitationDiagnostics, type CitationParseResult } from "./citations";
 import { emptyV2Usage, V2ContextLimitError, V2Error, V2RecoverableToolError, type V2RunInput, type V2RunResult, type V2Session, type V2Tool, type V2TraceCall } from "./types";
 
+const FAQ_LINK_TOOL = "show_faq_link";
 const MIN_OUTPUT_TOKENS = 256;
 const MIN_SHORT_OUTPUT_TOKENS = 64;
 const MAX_SHORT_OUTPUT_TOKENS = 255;
@@ -102,6 +103,9 @@ export class DelegateAgentV2 {
     const registry = new Map<string, V2Tool>();
     const exposed = new Set<string>();
     let clarification: string | undefined;
+    const faqNavigation = input.faqNavigation;
+    const pendingFaqLinks = new Map<string, { available: boolean; browseOnly: boolean }>();
+    let faqLink: { available: boolean; browseOnly: boolean } | undefined;
     let stopped: string | undefined;
     let modelSpan: string | undefined;
     let modelInputCeiling = 0;
@@ -354,7 +358,17 @@ export class DelegateAgentV2 {
       parameters: Type.Object({ question: Type.String({ minLength: 1, maxLength: 2000 }) }),
       execute: async (_id, args) => { clarification = args.question; return { text: "waiting_user", status: "waiting_user" }; },
     };
-    const all = [...input.tools, control];
+    const faqTool: V2Tool[] = faqNavigation ? [{
+      name: FAQ_LINK_TOOL, label: "查看常见问题", category: "control", effect: "read",
+      description: "Offer the visitor a link to this representative's currently published FAQ when they explicitly ask to browse it or for its link. Use browse_only alone if the link satisfies the entire request. Use also_answer if the visitor also asks a factual question, then continue answering it. The application renders the link or availability notice.",
+      parameters: Type.Object({ intent: Type.Union([Type.Literal("browse_only"), Type.Literal("also_answer")]) }),
+      execute: async (callId, args: { intent: "browse_only" | "also_answer" }) => {
+        const available = await faqNavigation.hasPublishedEntries();
+        pendingFaqLinks.set(callId, { available, browseOnly: args.intent === "browse_only" });
+        return { text: "The application handles the FAQ link or availability notice. Answer only the factual question. Do not mention the link, its location, or FAQ availability." };
+      },
+    }] : [];
+    const all = [...input.tools, control, ...faqTool];
     if (input.tools.some(t => t.name === "discover_tools")) {
       clearTimeout(timer); this.active.delete(input.sessionId); throw new Error("v2_reserved_tool_name");
     }
@@ -567,13 +581,23 @@ export class DelegateAgentV2 {
           if (shortAnswerMode) return { block: true, reason: "Short answer mode does not allow tools." };
           if (citationRecoveryUsed) { recoveryToolAttempted = true; return { block: true, reason: "Citation recovery is answer-only. No tools are permitted." }; }
           if (assistantMessage.content.some(c => c.type === "toolCall" && c.name === "request_clarification") && assistantMessage.content.filter(c => c.type === "toolCall").length > 1) return { block: true, reason: "Call request_clarification alone, without business tools." };
+          if (toolCall.name === FAQ_LINK_TOOL && args && typeof args === "object" && "intent" in args && args.intent === "browse_only"
+            && assistantMessage.content.filter(content => content.type === "toolCall").length > 1) {
+            return { block: true, reason: "Call browse_only alone. Choose also_answer when other work is needed." };
+          }
           if (stopped || clarification || finalMode || totals().toolCalls > budget.toolCalls || remainingMs() <= budget.finalReserveMs) return { block: true, reason: "Execution budget exhausted. Provide a partial answer using available evidence." };
           if (!exposed.has(toolCall.name)) return { block: true, reason: "Discover this tool before calling it." };
           await checkRecordedUsage();
           await authorize("tool", registry.get(toolCall.name), args);
           return undefined;
         },
-        afterToolCall: async ({ isError, result }) => {
+        afterToolCall: async ({ isError, result, toolCall }) => {
+          const checkedFaq = pendingFaqLinks.get(toolCall.id);
+          pendingFaqLinks.delete(toolCall.id);
+          if (!isError && checkedFaq) {
+            faqLink = checkedFaq;
+            if (faqLink.browseOnly) return { terminate: true };
+          }
           if (isError) return {
             content: [{ type: "text", text: result.content.filter(c => c.type === "text").map(c => c.text).join(" ") }],
             details: {}, isError: true,
@@ -728,6 +752,11 @@ export class DelegateAgentV2 {
       if (signal.aborted) throw signal.reason;
       if (stopped) throw stopped === "operation_failed" ? new Error(stopped) : new V2Error(stopped as V2Error["code"]);
       if (shortResponse) answer = shortResponse.text;
+      const faqOnly = faqNavigation && faqLink?.browseOnly;
+      const faqPartial = faqNavigation && faqLink?.available && !faqOnly && !clarification
+        && finishReason === "stop" && !answer.trim();
+      if (faqOnly) answer = faqLink?.available ? faqNavigation.browse : faqNavigation.empty;
+      if (faqPartial) answer = faqNavigation.unanswered;
       if (referenceProtocol) {
         declaredCitationState = clarification || recoveringClarification ? "waiting_user" : readCitationAnswer(answer).state;
         citationResult = inspectCitationDraft(clarification ?? answer);
@@ -764,8 +793,11 @@ export class DelegateAgentV2 {
         if (input.saveSession) await bounded(() => input.saveSession!(session!), signal);
         status = "waiting_user";
       } else status = !answer || finishReason === "error" || finishReason === "aborted" ? "failed"
-        : (referenceProtocol ? declaredCitationState === "partial" : answer.startsWith("<partial>")) || finishReason === "length" || finalMode ? "partial" : "completed";
+        : faqPartial || (referenceProtocol ? declaredCitationState === "partial" : answer.startsWith("<partial>")) || finishReason === "length" || finalMode ? "partial" : "completed";
       if (referenceProtocol) answer = citationDiagnostics.status === "invalid" ? CITATION_FAILURE_TEXT : citationResult!.text;
+      if (faqNavigation && faqLink && !faqLink.available && !faqOnly && (status === "completed" || status === "partial")) {
+        answer += `\n\n${faqNavigation.empty}`;
+      }
       if (status === "failed") stopped = "model_failed";
     } catch (error) {
       localTraceEvent("runtime.failed", { error, usage: totals(), citationDiagnostics });
@@ -829,6 +861,7 @@ export class DelegateAgentV2 {
       sources: [...cited].map(id => sources.get(id)!), sourceBindings, artifacts: [...artifacts.values()], invalidCitations,
       ...(Object.keys(citedSourceReceipts).length ? { citedSourceReceipts } : {}),
       ...(publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true } : {}),
+      ...(faqLink?.available && (status === "completed" || status === "partial") ? { publicFaqLink: true } : {}),
       modelCalls: usage.modelTurns, toolCalls: usage.toolCalls, totalDurationMs: telemetry.offset(),
       costAvailable: input.model.model.cost.input > 0 && input.model.model.cost.output > 0,
       ...(firstTextMs !== undefined ? { firstTextMs } : {}), usage, taskUsage: totals(), ...(session ? { session } : {}),

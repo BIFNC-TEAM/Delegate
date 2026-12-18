@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentContextTemporaryError } from "@delegate/runtime";
 import { DelegateAgentV2, type V2RunInput } from "@delegate/model-runtime/v2";
 import { createModels, fauxAssistantMessage, fauxProvider } from "../../../packages/model-runtime/tests/faux-source-fixture";
-const mocks = vi.hoisted(() => ({ run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
+const mocks = vi.hoisted(() => ({ publicRuntime: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
 vi.mock("@delegate/model-runtime/v2", async original => ({ ...await original<typeof import("@delegate/model-runtime/v2")>(),
@@ -13,6 +13,7 @@ vi.mock("@delegate/web-data", async () => ({
   suggestedActionsForError: (await import("../../../packages/web-data/src/public-agent-presentation")).suggestedActionsForError,
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
   readPublishedServiceBoundaries: mocks.serviceRules, executeServiceRequestOperation: mocks.serviceExecute, queryServiceRequestOperation: mocks.serviceQuery, readServiceRequestLimit: () => 5,
+  getPublicRepresentativeRuntime: mocks.publicRuntime,
   buildRepresentativeRuntimeProfile: () => ({ contract: { freeReplyLimit: 2 } }), buildSandboxAttachmentPath: () => "/attachments/a",
   createAgentContextAuthorization: mocks.contextAuthorization,
   loadSafeCitationHistory: mocks.safeHistory, allocateEpisodeCitationSource: mocks.allocate,
@@ -48,6 +49,25 @@ beforeEach(() => {
     events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
 });
 describe("V2 worker integration", () => {
+  it("persists a trusted FAQ action after the release check for a partial mixed reply", async () => {
+    mocks.run.mockResolvedValueOnce({ ...(await mocks.run()), status: "partial", publicFaqLink: true });
+    mocks.publicRuntime.mockResolvedValue({ status: "available", setup: { id: "rep" }, publishedFaq: [{ question: "办理时间", answer: "工作日" }] });
+    await processV2ConversationTurn(makeHost() as any);
+
+    expect(mocks.publicRuntime).toHaveBeenCalledWith("test", { includePublishedFaq: true });
+    expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+      suggestedActions: [{ type: "view_faq" }], replyText: "answer",
+    }));
+    expect(mocks.gate.mock.invocationCallOrder.at(-1)!).toBeLessThan(mocks.complete.mock.invocationCallOrder[0]!);
+  });
+
+  it("omits the FAQ action when the representative stops being publicly available before delivery", async () => {
+    mocks.run.mockResolvedValueOnce({ ...(await mocks.run()), status: "completed", publicFaqLink: true });
+    mocks.publicRuntime.mockResolvedValue({ status: "paused" });
+    await processV2ConversationTurn(makeHost() as any);
+    expect(mocks.complete.mock.calls[0]?.[0].suggestedActions).toEqual([]);
+  });
+
   it.each(["web", "telegram", "matrix"])("does not bill only the context-limit notice on %s", async channel => {
     const normalResult = await mocks.run();
     mocks.run.mockClear();

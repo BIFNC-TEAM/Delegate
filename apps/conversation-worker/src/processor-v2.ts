@@ -19,7 +19,7 @@ import {
   buildRepresentativeRuntimeProfile, buildSandboxAttachmentPath,
   completeInlineGenerationRun,
   createAgentContextAuthorization,
-  getRepresentativeRuntimeAuthoritySnapshot, loadGenerationV2Task, readInterruptedV2Generation,
+  getPublicRepresentativeRuntime, getRepresentativeRuntimeAuthoritySnapshot, loadGenerationV2Task, readInterruptedV2Generation,
   projectPublicAnswerSources, readPublicExecution, suggestedActionsForError, ServiceRequestError,
   reserveGenerationConversationWalletUsage,
   updateGenerationPiProgress,
@@ -248,6 +248,15 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   await contextAuthorization.registerDerivedHistory(safeHistory, { trackDispatch: true });
   const modelHistory = [...createV2PairedConversationHistory(safeHistory.messages, binding.binding),
     ...(previous?.messages ?? []).map(message => ({ role: "user" as const, content: message.text ?? "", timestamp: message.createdAt.getTime() }))];
+  const readPublicFaq = async () => {
+    const runtime = await getPublicRepresentativeRuntime(item.representativeSlug, { includePublishedFaq: true });
+    return runtime.status === "available" && runtime.setup.id === setup.id ? Boolean(runtime.publishedFaq?.length) : null;
+  };
+  const faqCopy = {
+    browse: "点这里查看已发布的常见问题。",
+    empty: "该代表暂未发布常见问题，你可以直接问我具体问题。",
+    unanswered: "这次未能回答你的具体问题。",
+  };
   const session: V2Session | undefined = previous ? { version: 1, scope, taskId: previous.record.taskId, status: "waiting_user",
     messages: modelHistory,
     usage: previous.record.usage, attemptedWrites: previous.record.attemptedWrites } : undefined;
@@ -255,6 +264,14 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}),
     timezone: context.timezone, context, model: binding.binding, budget, tools, ...(session ? { session } : {}),
     history: modelHistory, historyPairCount: safeHistory.proof.pairs.length,
+    ...(item.channel === "web" ? { faqNavigation: {
+      ...faqCopy,
+      hasPublishedEntries: async () => {
+        const available = await readPublicFaq();
+        if (available === null) throw new AgentContextAuthorizationError();
+        return available;
+      },
+    } } : {}),
     recordModelUsage: contextAuthorization.recordModelUsage,
     publicKnowledgeDispatch: {
       reviewBatch: contextAuthorization.reviewPublicKnowledgeBatch,
@@ -312,18 +329,23 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     || (result.status !== "cancelled" && result.publicKnowledgeIncomplete && !hasCitedEvidence)) {
     throw new AgentContextTemporaryError();
   }
+  const includeFaqLink = item.channel === "web" && result.publicFaqLink === true && await readPublicFaq() === true;
   await contextAuthorization.check("release");
   // The completed message and its citation ranges must commit together before
   // the answer can be delivered. Progress events carry stages, never drafts.
   const contextNotice = result.error === "context_limit";
   const countUsage = !contextNotice && result.status !== "failed" && result.status !== "cancelled";
-  return complete(result.text, countUsage, result, contextNotice ? "context_limit_notice" : countUsage ? "answer" : "other_notice");
+  const text = result.publicFaqLink && !includeFaqLink && result.text === faqCopy.browse ? faqCopy.empty : result.text;
+  return complete(text, countUsage, result, contextNotice ? "context_limit_notice" : countUsage ? "answer" : "other_notice", false, includeFaqLink);
 
   async function complete(text: string, countUsage: boolean, result?: V2RunResult,
-    deliveryKind?: "answer" | "business_receipt" | "context_limit_notice" | "other_notice", sourceIndependentRecovery = false) {
+    deliveryKind?: "answer" | "business_receipt" | "context_limit_notice" | "other_notice", sourceIndependentRecovery = false, includeFaqLink = false) {
     await leaseGuard.confirmOwned();
     const completed = await completeInlineGenerationRun({ conversationId: item.conversationId, runId: item.runId, ...workLease,
-      suggestedActions: [...suggestionCodes].flatMap(suggestedActionsForError),
+      suggestedActions: [
+        ...[...suggestionCodes].flatMap(suggestedActionsForError),
+        ...(includeFaqLink ? [{ type: "view_faq" as const }] : []),
+      ],
       replyText: text, senderDisplayName: item.representativeName, intent: "agent_v2", completeOutbox: false, countUsage,
       ...(deliveryKind ? { deliveryKind } : {}),
       ...(sourceIndependentRecovery ? { sourceIndependentPublicRecovery: { reasonCode: "worker_interrupted" } } : {}),

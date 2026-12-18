@@ -147,6 +147,94 @@ describe("public URL redirect limits", () => {
     expect(asset.processingError).not.toContain("synthetic private diagnostic");
   });
 
+  const connectionReset = () => new TypeError("fetch failed", {
+    cause: Object.assign(new Error("synthetic connection reset"), { code: "ECONNRESET" }),
+  });
+
+  it("backs off for 2, 4 and 8 seconds before recovering the same public URL", async () => {
+    vi.useFakeTimers();
+    const startedAt = Date.now();
+    const requestedAt: number[] = [];
+    const fetchPage = vi.fn<typeof fetch>(async () => {
+      requestedAt.push(Date.now() - startedAt);
+      if (requestedAt.length < 4) throw connectionReset();
+      return finalPage();
+    });
+    vi.stubGlobal("fetch", fetchPage);
+
+    const url = "https://www.python.org/about/gettingstarted/";
+    const pending = importUrl(url);
+    await vi.advanceTimersByTimeAsync(14_000);
+
+    expect(await pending).toMatchObject({
+      sourceUrl: url, status: "ready", extractedText: expect.stringContaining("最终公开网页"),
+    });
+    expect(requestedAt).toEqual([0, 2_000, 6_000, 14_000]);
+    expect(lookup).toHaveBeenCalledTimes(4);
+    expect(fetchPage.mock.calls.map(([target]) => String(target))).toEqual([url, url, url, url]);
+  });
+
+  it("restarts the backoff on a validated redirect without restarting the original URL", async () => {
+    vi.useFakeTimers();
+    const startedAt = Date.now();
+    const requestedAt: number[] = [];
+    const fetchPage = vi.fn<typeof fetch>(async () => {
+      requestedAt.push(Date.now() - startedAt);
+      if (requestedAt.length === 1 || requestedAt.length === 3) throw connectionReset();
+      return requestedAt.length === 2 ? redirect("/final") : finalPage();
+    });
+    vi.stubGlobal("fetch", fetchPage);
+
+    const pending = importUrl();
+    await vi.advanceTimersByTimeAsync(4_000);
+
+    expect(await pending).toMatchObject({ sourceUrl, status: "ready" });
+    expect(requestedAt).toEqual([0, 2_000, 2_000, 4_000]);
+    expect(fetchPage.mock.calls.map(([target]) => String(target))).toEqual([sourceUrl, sourceUrl, origin + "/final", origin + "/final"]);
+  });
+
+  it("ends after three retries and leaves the original asset available for manual reprocessing", async () => {
+    vi.useFakeTimers();
+    const fetchPage = vi.fn<typeof fetch>().mockRejectedValue(connectionReset());
+    vi.stubGlobal("fetch", fetchPage);
+    const pending = importUrl();
+    await vi.advanceTimersByTimeAsync(14_000);
+
+    const failed = await pending;
+    expect(failed).toMatchObject({ status: "failed", extractedText: null, vectorBackend: null });
+    expect(failed.processingError).toContain("服务器中断了连接");
+    expect(failed.processingError).toContain("重试");
+    expect(fetchPage).toHaveBeenCalledTimes(4);
+    fetchPage.mockResolvedValueOnce(finalPage());
+
+    expect(await queueKnowledgeAssetProcessing(null, failed.id)).toMatchObject({ queued: true });
+    expect(await processKnowledgeAsset(null, failed.id)).toMatchObject({ id: failed.id, sourceUrl, status: "ready" });
+  });
+
+  it("keeps a fresh 12-second timeout on the retry and preserves a timeout as such", async () => {
+    vi.useFakeTimers();
+    const fetchPage = vi.fn<typeof fetch>()
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => setTimeout(() => reject(connectionReset()), 11_000)))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    vi.stubGlobal("fetch", fetchPage);
+
+    const pending = importUrl();
+    await vi.advanceTimersByTimeAsync(24_999);
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toMatchObject({ status: "failed", processingError: "读取网址超时，请稍后重试。" });
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a reset while consuming a response body", async () => {
+    const body = new ReadableStream<Uint8Array>({ start: controller => controller.error(connectionReset()) });
+    const fetchPage = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(body));
+    vi.stubGlobal("fetch", fetchPage);
+
+    expect(await importUrl()).toMatchObject({ status: "failed", extractedText: null });
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+  });
+
   it("reports the size limit and cancels an oversized declared body", async () => {
     const cancel = vi.fn();
     const body = new ReadableStream<Uint8Array>({ cancel });

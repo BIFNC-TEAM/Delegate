@@ -30,6 +30,164 @@ function input(responses: Responses, extra: Partial<V2RunInput> = {}): V2RunInpu
 const answer = '<reference source="1">**结论😀**</reference>';
 
 // Scripted provider decisions: mechanism evidence, not real-model/HTTP tests.
+describe("inline Web citations", () => {
+  it("instructs the model to cite the answer in place and state each conclusion once", async () => {
+    const request = input([call(), fauxAssistantMessage(answer)]);
+    const stream = vi.fn(request.model.streamFn);
+    request.model.streamFn = stream;
+
+    await new DelegateAgentV2().run(request);
+
+    const systemPrompt = stream.mock.calls[1]?.[1].systemPrompt;
+    expect(systemPrompt).toContain("直接在正文原位置用 reference 标签包住该句");
+    expect(systemPrompt).toContain("同一条结论只写一次");
+  });
+
+  const sentence = "每周记录体重趋势。";
+  const after = '<reference source="1">保留之后的引用。</reference>';
+  const tagged = `<reference source="1">${sentence}</reference>`;
+
+  it.each([
+    ["paragraph", `建议😀。\n${tagged}`, `建议😀。\n${sentence}`],
+    ["list item", `- ${tagged}`, `- ${sentence}`],
+    ["table cell", `| 做法 |\n| --- |\n| ${tagged} |`, `| 做法 |\n| --- |\n| ${sentence} |`],
+  ])("delivers one cited copy in a %s and preserves a later citation", async (_container, draft, body) => {
+    const result = await new DelegateAgentV2().run(input([call(), fauxAssistantMessage(`${draft}\n\n${after}`)]));
+    expect(result).toMatchObject({
+      status: "completed", citationStatus: "valid", modelCalls: 2,
+      sourceBindings: { "1": "memory-item" },
+    });
+    expect(result.citationRanges?.map(({ start, end, sourceIds }) => ({
+      text: result.text.slice(start, end), sourceIds,
+    }))).toEqual([
+      { text: sentence, sourceIds: ["1"] },
+      { text: "保留之后的引用。", sourceIds: ["1"] },
+    ]);
+    expect(result.text).toBe(`${body}\n\n保留之后的引用。`);
+  });
+
+  it("preserves an adjacent blockquote and a cited paragraph with different punctuation under the current spec", async () => {
+    const quote = "> 申请需在七天内\n> 保留订单号\n> 审核通过后原路退款";
+    const paragraph = "申请需在七天内；保留订单号；审核通过后原路退款。";
+    const result = await new DelegateAgentV2().run(input([
+      call(), fauxAssistantMessage(`${quote}\n\n<reference source="1">${paragraph}</reference>`),
+    ]));
+    expect(result).toMatchObject({
+      status: "completed", citationStatus: "valid", text: `${quote}\n\n${paragraph}`,
+      citationRanges: [{ start: quote.length + 2, end: quote.length + 2 + paragraph.length, sourceIds: ["1"] }],
+    });
+  });
+});
+
+describe("public FAQ navigation", () => {
+  const messages = { browse: "请查看常见问题。", empty: "该代表暂未发布常见问题，你可以直接问我具体问题。", unanswered: "本次没能回答你的具体问题。" };
+
+  it.each([true, false])("completes a browse-only request from the trusted FAQ result (%s)", async available => {
+    const hasPublishedEntries = vi.fn(async () => available);
+    const request = input([call("show_faq_link", { intent: "browse_only" })], {
+      userText: "打开 FAQ", tools: [], faqNavigation: { hasPublishedEntries, ...messages },
+    });
+
+    const result = await new DelegateAgentV2().run(request);
+
+    expect(hasPublishedEntries).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ status: "completed", text: available ? messages.browse : messages.empty, modelCalls: 1, toolCalls: 1 });
+    expect(result.publicFaqLink).toBe(available ? true : undefined);
+  });
+
+  it.each(["cited answer", "empty stop", "provider error"])("handles a mixed request with %s", async scenario => {
+    const request = input([
+      call("show_faq_link", { intent: "also_answer" }),
+      call(),
+      scenario === "cited answer" ? fauxAssistantMessage(answer)
+        : fauxAssistantMessage([], { stopReason: scenario === "empty stop" ? "stop" : "error" }),
+    ], {
+      userText: "退款多久到账？顺便给我 FAQ 链接",
+      budget: { modelTurns: 3 },
+      faqNavigation: { hasPublishedEntries: async () => true, ...messages },
+    });
+
+    const result = await new DelegateAgentV2().run(request);
+
+    expect(result).toMatchObject({ modelCalls: 3, toolCalls: 2 });
+    if (scenario === "cited answer") {
+      expect(result).toMatchObject({ status: "partial", citationStatus: "valid", publicFaqLink: true, text: "**结论😀**" });
+    } else if (scenario === "empty stop") {
+      expect(result).toMatchObject({ status: "partial", publicFaqLink: true, text: messages.unanswered, citationRanges: [] });
+    } else {
+      expect(result.status).toBe("failed");
+      expect(result.publicFaqLink).toBeUndefined();
+    }
+  });
+
+  it.each([true, false])("leaves FAQ navigation to the app while answering the factual question (%s)", async available => {
+    const request = input([
+      call("show_faq_link", { intent: "also_answer" }), call(), fauxAssistantMessage(answer),
+    ], { faqNavigation: { hasPublishedEntries: async () => available, ...messages } });
+    const stream = vi.fn(request.model.streamFn);
+    request.model.streamFn = stream;
+
+    const result = await new DelegateAgentV2().run(request);
+
+    const nextTurn = stream.mock.calls[1]?.[1];
+    const navigation = nextTurn?.messages.find(message => message.role === "toolResult" && message.toolName === "show_faq_link");
+    expect(JSON.stringify(navigation?.content)).toContain("Answer only the factual question");
+    expect(result).toMatchObject({ status: "completed", citationStatus: "valid", modelCalls: 3 });
+    expect(result.text).toBe(available ? "**结论😀**" : `**结论😀**\n\n${messages.empty}`);
+    expect(result.publicFaqLink).toBe(available ? true : undefined);
+  });
+});
+
+describe("FAQ evidence at the Web model-turn limit", () => {
+  const faq = "办理时间：周一到周五。费用：免费。所需材料：订单号。";
+
+  it.each(["empty truncation", "cited answer"])("characterizes the last allowed turn with %s", async finalOutput => {
+    const searchFaq: V2Tool = {
+      ...tool, name: "search_faq", parameters: Type.Object({ query: Type.String() }),
+      execute: async () => ({ text: "Candidate: faq/index.md" }),
+    };
+    const readFaq: V2Tool = {
+      ...tool, name: "read_faq", parameters: Type.Object({ query: Type.String() }),
+      execute: async (_id, { query }) => query === "概览" || query === "办理时间"
+        ? knowledgeItem("published-faq", faq, "常见问题")
+        : { status: "not_found", text: "No further matches." },
+    };
+
+    let finalInput = "";
+    let finalTools: string[] | undefined;
+    const result = await new DelegateAgentV2().run(input([
+      call("search_faq", { query: "常见问题" }),
+      call("search_faq", { query: "办事指南" }),
+      ...["概览", "办理时间", "例外", "补充", "限制"].map(query => call("read_faq", { query })),
+      context => {
+        finalInput = JSON.stringify(context.messages.filter(message => message.role === "toolResult"));
+        finalTools = context.tools?.map(entry => entry.name);
+        return finalOutput === "cited answer"
+          ? fauxAssistantMessage(`<reference source="1">${faq}</reference>`)
+          : fauxAssistantMessage([], { stopReason: "length" });
+      },
+    ], {
+      userText: "有哪些常见问题？", tools: [searchFaq, readFaq],
+      budget: { modelTurns: 8, toolCalls: 10 },
+    }));
+
+    expect(finalInput).toContain(faq);
+    expect(finalTools).toEqual([]);
+    expect(result).toMatchObject({ modelCalls: 8, toolCalls: 7 });
+    if (finalOutput === "cited answer") {
+      expect(result).toMatchObject({
+        status: "partial", text: faq, citationStatus: "valid",
+        sourceBindings: { "1": "published-faq" },
+        citationRanges: [{ start: 0, end: faq.length, sourceIds: ["1"] }],
+      });
+    } else {
+      expect(result).toMatchObject({
+        status: "failed", error: "model_failed", citationStatus: "not_cited", citationRanges: [],
+      });
+    }
+  });
+});
+
 describe("reference recovery within the native PI loop", () => {
   it.each(["web", "private"])("checks citation presence on the only short response for %s", async channel => {
     const referenceProtocol = channel === "web";

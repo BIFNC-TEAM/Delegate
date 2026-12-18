@@ -12017,6 +12017,8 @@ export async function publishRepresentativeVersion(input: {
   changeSummary?: string;
 }) {
   const checked = await refreshSkillPublication(input.representativeSlug, input.ownerId);
+  // Publication writes several related tables. Leave time for a competing
+  // install or publication to commit before retrying the full transaction.
   const version = await runWithPrismaWriteConflictRetry(() => prisma.$transaction(async (tx) => {
     const representative = await tx.representative.findUnique({
       where: { slug: input.representativeSlug },
@@ -12185,7 +12187,7 @@ export async function publishRepresentativeVersion(input: {
     });
     assertSkillVerdictsStillFresh();
     return version;
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), { retryDelayMs: 50 });
   return version;
 }
 

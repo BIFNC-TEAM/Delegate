@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import { ClawHubTextReleaseError, clawHubContentDigest, type ClawHubTextRelease } from "@delegate/registry";
-import { EventType, type Prisma } from "@prisma/client";
+import { EventType, Prisma } from "@prisma/client";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { resolveClawHubRuntimeRelease, getRepresentativeRuntimeSetupSnapshot } from "../src/representative-setup";
@@ -45,7 +45,7 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
       })).rejects.toMatchObject({ code: "clawhub_confirmed_content_changed" });
 
       const realTransaction = prisma.$transaction.bind(prisma);
-      const injected = vi.spyOn(prisma, "$transaction").mockImplementationOnce((
+      const injected = vi.spyOn(prisma, "$transaction").mockImplementation((
         operation: unknown,
         options?: Parameters<typeof prisma.$transaction>[1],
       ) => realTransaction(async (tx) => {
@@ -92,7 +92,14 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
     release.verdictExpiresAt = expiresAt;
     const clock = vi.spyOn(Date, "now").mockReturnValue(release.verdictObservedAt);
     const realTransaction = prisma.$transaction.bind(prisma);
-    const transaction = vi.spyOn(prisma, "$transaction").mockImplementationOnce((
+    // A real serialization conflict can occur before the audit write. Keep the
+    // expiry hook installed across retries and exercise that path every time.
+    let advanced = false;
+    const transaction = vi.spyOn(prisma, "$transaction").mockImplementationOnce(() => Promise.reject(
+      new Prisma.PrismaClientKnownRequestError("Synthetic serialization failure", {
+        code: "P2034", clientVersion: Prisma.prismaVersion.client,
+      }),
+    )).mockImplementation((
       operation: unknown,
       options?: Parameters<typeof prisma.$transaction>[1],
     ) => realTransaction(async tx => {
@@ -102,6 +109,7 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
           if (key === "create") {
             return async (args: Prisma.EventAuditCreateArgs) => {
               const created = await target.create(args);
+              advanced = true;
               clock.mockReturnValue(expiresAt);
               return created;
             };
@@ -116,6 +124,8 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
     try {
       await expect(installClawHubSkillForWorkspace(installScope(fixture, release))).rejects
         .toMatchObject({ code: "clawhub_verdict_expired" });
+      expect(advanced).toBe(true);
+      expect(transaction.mock.calls.length).toBeGreaterThanOrEqual(2);
       expect(await prisma.skillPack.count({ where: { slug: fixture.reference } })).toBe(0);
     } finally {
       transaction.mockRestore();

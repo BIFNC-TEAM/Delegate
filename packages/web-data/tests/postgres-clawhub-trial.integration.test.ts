@@ -138,7 +138,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
 
     let interleaved = false;
     const realTransaction = prisma.$transaction.bind(prisma);
-    const transaction = vi.spyOn(prisma, "$transaction").mockImplementationOnce((
+    const transaction = vi.spyOn(prisma, "$transaction").mockImplementation((
       operation: unknown,
       options?: Parameters<typeof prisma.$transaction>[1],
     ) => realTransaction(async (tx) => {
@@ -148,7 +148,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
           if (key === "updateMany") {
             return async (args: Prisma.RepresentativeSkillTrialUpdateManyArgs) => {
               const result = await target.updateMany(args);
-              if (args.data.consumedAt && result.count === 1) {
+              if (!interleaved && args.data.consumedAt && result.count === 1) {
                 interleaved = true;
                 await prisma.representative.update({
                   where: { id: fixture.rep.id }, data: { tone: "Concurrent draft edit" },
@@ -218,7 +218,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     stubVerdict(fixture, expiry);
     const clock = vi.spyOn(Date, "now").mockReturnValue(start);
     const realTransaction = prisma.$transaction.bind(prisma);
-    const transaction = vi.spyOn(prisma, "$transaction").mockImplementationOnce((
+    const transaction = vi.spyOn(prisma, "$transaction").mockImplementation((
       operation: unknown,
       options?: Parameters<typeof prisma.$transaction>[1],
     ) => realTransaction(async tx => {

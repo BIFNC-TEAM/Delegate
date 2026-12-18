@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
+import { agentContextBlockedMessage } from "@delegate/runtime";
 import { z } from "zod";
 import { parseSse } from "../product/client";
 import { BODY_ONLY_VERSION, TARGET, sha256, type SkillCase } from "./cases";
 import { BODY_ONLY_DIGEST, FIXTURE_DIGEST } from "./fixture";
-import { runSelection, type Arm, type ResultRow } from "./harness";
+import { getExample, runSelection, type Arm, type ResultRow } from "./harness";
 
 import { QA_OWNER_ID, isolatedDatabaseUrl, localOrigin, representativeSlug } from "./local-scope";
 export { isolatedDatabaseUrl } from "./local-scope";
@@ -28,6 +29,8 @@ const records = z.object({ records: z.array(z.object({
   evidence: z.object({
     selection: z.enum(["explicit", "automatic"]),
     stage: z.enum(["denied", "incomplete", "loaded", "no_match", "candidate_only", "not_searched"]),
+    discovery: z.string().optional(),
+    issue: z.string().optional(),
     delivered: z.array(z.object({
       id: z.string(), version: z.string(), contentDigest: z.string(),
       kind: z.enum(["instructions", "directory", "resource"]),
@@ -149,27 +152,22 @@ export function openSkillsProduct(env: NodeJS.ProcessEnv = process.env) {
     const started = performance.now();
     const chat = await observeChat(reps, scope, message, signal, input.beforeAdmission);
     const durationMs = Math.round(performance.now() - started);
-    const diagnosticUrl = dashboard + "/api/dashboard/skills/trials?" + new URLSearchParams({ rep: scope.slug, runId: chat.runId });
-    const response = await fetch(diagnosticUrl, {
-      redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-      headers: { Accept: "application/json", Cookie: ownerCookie! },
-    });
-    if (!response.ok) throw Error("diagnostic_unavailable");
-    const match = records.parse(JSON.parse(await responseText(response))).records.filter(row => row.runId === chat.runId);
-    const evidence = match.length === 1 ? match[0]?.evidence : undefined;
+    const evidence = await readDiagnostic(scope, chat.runId, signal);
     if (!evidence && arm !== "A") throw Error("diagnostic_ambiguous_or_missing");
-    if (match.length > 1 || (evidence && evidence.selection !== (explicit ? "explicit" : "automatic"))) {
-      throw Error("diagnostic_selection_mismatch");
+    if (evidence && evidence.selection !== (explicit ? "explicit" : "automatic")) throw Error("diagnostic_selection_mismatch");
+    const dbRun = await readRun(scope, chat.runId);
+    const after = await scopeFor(example, arm);
+    if (after.publishedVersionId !== scope.publishedVersionId || after.comparisonFingerprint !== scope.comparisonFingerprint) {
+      throw Error("comparison_fixture_changed");
     }
-    const dbRun = await db.$transaction(async tx => {
-      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
-      return tx.generationRun.findFirst({
-        where: { id: chat.runId, representativeVersionId: scope.publishedVersionId,
-          conversation: { representative: { id: scope.representativeId, slug: scope.slug, ownerId: QA_OWNER_ID } } },
-        select: { provider: true, model: true, status: true, inputTokens: true, outputTokens: true,
-          contextSnapshot: true, inputMessage: { select: { text: true } }, outputMessage: { select: { text: true } } },
-      });
-    });
+    const metrics = dbRun?.inputTokens !== null && dbRun?.inputTokens !== undefined && dbRun.outputTokens !== null
+      ? { usage: { inputTokens: dbRun.inputTokens, outputTokens: dbRun.outputTokens } } : {};
+    const identity = { caseId: example.id, arm, runId: chat.runId, comparisonFingerprint: scope.comparisonFingerprint };
+    if (arm === "D" && !explicit && chat.status === "completed" && chat.answer === agentContextBlockedMessage
+      && isNoMatchAuthorizationStop(dbRun, evidence, message)) {
+      return { ...identity, status: "failed", issue: "permission_denied_no_match", selection: "automatic",
+        answer: chat.answer, delivered: [], ...metrics, durationMs };
+    }
     if (chat.status !== "completed" || dbRun?.status !== "COMPLETED" || dbRun.provider !== expectedProvider
       || dbRun.model !== expectedModel || dbRun.inputMessage.text !== message || dbRun.outputMessage?.text !== chat.answer) {
       throw Error("qa_run_pin_model_or_output_mismatch");
@@ -178,20 +176,58 @@ export function openSkillsProduct(env: NodeJS.ProcessEnv = process.env) {
       runtime: z.literal("delegate-agent-v2"), status: z.literal("completed"),
     }) }).safeParse(dbRun.contextSnapshot);
     if (!trace.success) throw Error("v2_runtime_not_completed");
-    const after = await scopeFor(example, arm);
-    if (after.publishedVersionId !== scope.publishedVersionId || after.comparisonFingerprint !== scope.comparisonFingerprint) {
-      throw Error("comparison_fixture_changed");
-    }
     return {
-      caseId: example.id, arm, status: "completed", runId: chat.runId, model: dbRun.model,
-      comparisonFingerprint: scope.comparisonFingerprint, selection: runSelection(arm, example), answer: chat.answer,
+      ...identity, status: "completed", model: dbRun.model,
+      selection: runSelection(arm, example), answer: chat.answer,
       delivered: (evidence?.delivered ?? []).map(({ resourceId, ...part }) => ({ ...part, ...(resourceId ? { resourceId } : {}) })),
-      ...(dbRun.inputTokens !== null && dbRun.outputTokens !== null
-        ? { usage: { inputTokens: dbRun.inputTokens, outputTokens: dbRun.outputTokens } } : {}),
-      durationMs,
+      ...metrics, durationMs,
       ...(evidence?.stage === "denied" || evidence?.stage === "incomplete" ? { issue: evidence.stage } : {}),
     };
   }
 
-  return { scopeFor, runProduct, close: () => db.$disconnect() };
+  async function readDiagnostic(scope: ProductScope, runId: string, signal: AbortSignal) {
+    const diagnosticUrl = dashboard + "/api/dashboard/skills/trials?" + new URLSearchParams({ rep: scope.slug, runId });
+    const response = await fetch(diagnosticUrl, {
+      redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+      headers: { Accept: "application/json", Cookie: ownerCookie! },
+    });
+    if (!response.ok) throw Error("diagnostic_unavailable");
+    const match = records.parse(JSON.parse(await responseText(response))).records.filter(row => row.runId === runId);
+    if (match.length > 1) throw Error("diagnostic_ambiguous_or_missing");
+    return match[0]?.evidence;
+  }
+
+  function readRun(scope: ProductScope, runId: string) {
+    return db.$transaction(async tx => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      return tx.generationRun.findFirst({
+        where: { id: runId, representativeVersionId: scope.publishedVersionId,
+          conversation: { representative: { id: scope.representativeId, slug: scope.slug, ownerId: QA_OWNER_ID } } },
+        select: { provider: true, model: true, status: true, inputTokens: true, outputTokens: true,
+          contextSnapshot: true, inputMessage: { select: { text: true } }, outputMessage: { select: { text: true } } },
+      });
+    });
+  }
+
+  function isNoMatchAuthorizationStop(dbRun: Awaited<ReturnType<typeof readRun>>, evidence: Awaited<ReturnType<typeof readDiagnostic>>, message: string) {
+    return dbRun?.status === "COMPLETED" && dbRun.provider === null && dbRun.model === null
+      && dbRun.inputMessage.text === message && dbRun.outputMessage?.text === agentContextBlockedMessage
+      && evidence?.selection === "automatic" && evidence.stage === "denied" && evidence.issue === "permission_denied"
+      && evidence.discovery === "no_match" && evidence.delivered.length === 0;
+  }
+
+  async function verifyResumeRow(row: ResultRow, scope: ProductScope, expectedProvider: string, model: string, signal: AbortSignal) {
+    if (row.arm === "safety" || !row.runId || row.comparisonFingerprint !== scope.comparisonFingerprint) return false;
+    const example = getExample(row.caseId);
+    const explicit = row.arm === "B" || row.arm === "C" || (row.arm === "D" && example.category === "explicit");
+    const message = (explicit ? "$" + TARGET.id + " " : "") + example.input;
+    const dbRun = await readRun(scope, row.runId);
+    if (row.arm === "D" && row.status === "failed" && row.issue === "permission_denied_no_match" && !explicit) {
+      return isNoMatchAuthorizationStop(dbRun, await readDiagnostic(scope, row.runId, signal), message);
+    }
+    return row.status === "completed" && dbRun?.status === "COMPLETED" && dbRun.provider === expectedProvider
+      && dbRun.model === model && dbRun.inputMessage.text === message && dbRun.outputMessage?.text === row.answer;
+  }
+
+  return { scopeFor, runProduct, verifyResumeRow, close: () => db.$disconnect() };
 }

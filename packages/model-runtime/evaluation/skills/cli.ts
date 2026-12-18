@@ -5,7 +5,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { z } from "zod";
 import { SKILL_CASES, validateCorpus } from "./cases";
 import { BODY_ONLY_DIGEST, BODY_ONLY_FIXTURE, FIXTURE_DIGEST, SKILL_FIXTURE } from "./fixture";
-import { ARMS, PLAN, getExample, initialReport, makeBlindSheet, makeScenarioSheet, score, type ResultRow } from "./harness";
+import { ARMS, PLAN, getExample, initialReport, makeBlindSheet, makeScenarioSheet, score, type PlanRow, type ResultRow } from "./harness";
 import { safeJson } from "../semantic/engine";
 import { openSkillsProduct, type SafetyAdapter } from "./product";
 import { builtInSafety } from "./safety";
@@ -22,6 +22,7 @@ const help = [
   "  --print-fixtures                    Print full and body-only synthetic skill fixtures",
   "  --live [--jobs 1|2|3]              Run all 100 examples against dedicated local published fixtures",
   "  --live --ids ID,ID                  Run only selected cases; the resulting report is incomplete",
+  "  --resume REPORT --authorization-stop RUN_ID [--jobs 1|2|3]  Resume an independently verified authorization stop without retrying it",
   "  --score REPORT [--review REVIEWS]   Score a saved report and an independent blind review",
   "Exit status: 0 pass/inspection, 1 evaluated and failed, 2 incomplete.",
 ].join("\n");
@@ -44,7 +45,7 @@ const baseRow = z.object({
   issue: coordinate.optional(),
 });
 const reportSchema = z.object({
-  schema: z.literal(1), mode: z.enum(["live", "offline"]), runId: coordinate, corpusSha256: coordinate,
+  schema: z.literal(1), mode: z.enum(["live", "offline"]), runId: z.string().uuid(), corpusSha256: coordinate,
   contentDigest: digest, bodyOnlyDigest: digest, model: coordinate, rows: z.array(baseRow).max(PLAN.length),
 });
 const reviewSchema = z.object({
@@ -72,14 +73,38 @@ async function readAdapter(path?: string) {
   return imported.default;
 }
 
+const observationKey = ({ caseId, arm }: PlanRow) => caseId + "/" + arm;
+
+async function readResume(path: string, stopRunId: string, model: string) {
+  if (!/^[a-z0-9]+$/iu.test(stopRunId)) throw Error("invalid_authorization_stop_run_id");
+  const saved = await readArtifact(path);
+  reportSchema.parse(saved);
+  const report = saved as ReturnType<typeof initialReport>;
+  if (report.mode !== "live" || report.model !== model || report.corpusSha256 !== validateCorpus()
+    || report.contentDigest !== FIXTURE_DIGEST || report.bodyOnlyDigest !== BODY_ONLY_DIGEST) throw Error("resume_run_configuration_mismatch");
+  const expected = new Set(PLAN.map(observationKey));
+  const observed = new Set(report.rows.map(observationKey));
+  const failed = report.rows.filter(row => row.status !== "completed");
+  const stop = failed[0];
+  if (observed.size !== report.rows.length || [...observed].some(key => !expected.has(key)) || failed.length !== 1
+    || stop?.status !== "failed" || stop.arm !== "D" || stop.issue !== "qa_run_pin_model_or_output_mismatch"
+    || (stop.runId && stop.runId !== stopRunId) || report.rows.some(row => row.runId === stopRunId)) {
+    throw Error("unsupported_resume_state");
+  }
+  return { report, stop, stopRunId, observed };
+}
+
 async function runLive(args: string[]) {
+  const isResume = args[0] === "--resume";
+  const stopAt = args.indexOf("--authorization-stop");
   const safetyAt = args.indexOf("--safety-adapter");
   const idsAt = args.indexOf("--ids");
   const jobsAt = args.indexOf("--jobs");
   const jobs = jobsAt < 0 ? 1 : Number(args[jobsAt + 1]);
   if (![1, 2, 3].includes(jobs)) throw Error("invalid_concurrency");
-  const expectedCount = 1 + (safetyAt === -1 ? 0 : 2) + (idsAt === -1 ? 0 : 2) + (jobsAt === -1 ? 0 : 2);
-  if (args.length !== expectedCount || (safetyAt !== -1 && !args[safetyAt + 1]) || (idsAt !== -1 && !args[idsAt + 1])) {
+  const expectedCount = (isResume ? 4 : 1) + (safetyAt === -1 ? 0 : 2) + (idsAt === -1 ? 0 : 2) + (jobsAt === -1 ? 0 : 2);
+  if (args.length !== expectedCount || (safetyAt !== -1 && !args[safetyAt + 1]) || (idsAt !== -1 && !args[idsAt + 1])
+    || (isResume ? !args[1] || stopAt < 2 || !args[stopAt + 1] || idsAt !== -1 : stopAt !== -1)) {
     throw Error("invalid_arguments");
   }
   const selected = idsAt === -1 ? undefined : new Set(args[idsAt + 1]?.split(",") ?? []);
@@ -90,7 +115,8 @@ async function runLive(args: string[]) {
   const model = process.env.DELEGATE_SKILLS_EVAL_MODEL?.trim() || "qwen3.8-max";
   const provider = process.env.DELEGATE_SKILLS_EVAL_PROVIDER?.trim() || "agicto";
   const secrets = credentials();
-  const report = initialReport("live", model, FIXTURE_DIGEST, BODY_ONLY_DIGEST);
+  const resume = isResume ? await readResume(args[1]!, args[stopAt + 1]!, model) : undefined;
+  const report = resume?.report ?? initialReport("live", model, FIXTURE_DIGEST, BODY_ONLY_DIGEST);
   const product = openSkillsProduct();
   const directory = resolve("reports", "agent-v2", "skills", report.runId);
   const controller = new AbortController();
@@ -100,10 +126,10 @@ async function runLive(args: string[]) {
   try {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const path = resolve(directory, "run.json");
-    const entries = selected ? PLAN.filter(row => selected.has(row.caseId)) : PLAN;
-    await safeSave(path, report, secrets);
+    const entries = resume ? PLAN.filter(row => !resume.observed.has(observationKey(row)))
+      : selected ? PLAN.filter(row => selected.has(row.caseId)) : PLAN;
     const pinned = new Map<string, Awaited<ReturnType<typeof product.scopeFor>>>();
-    for (const entry of entries) {
+    for (const entry of resume ? PLAN : entries) {
       if (entry.arm === "safety") continue;
       const example = getExample(entry.caseId);
       const group = example.competitorOffset ?? "base";
@@ -119,6 +145,24 @@ async function runLive(args: string[]) {
         throw Error("comparison_fixture_configuration_mismatch");
       }
     }
+    if (resume) {
+      const classify = (row: ResultRow, comparisonFingerprint: string): ResultRow => row === resume.stop
+        ? { ...row, runId: resume.stopRunId, comparisonFingerprint, selection: "automatic", issue: "permission_denied_no_match" } : row;
+      for (const row of report.rows) {
+        if (row.arm === "safety") continue;
+        const group = getExample(row.caseId).competitorOffset ?? "base";
+        const scope = pinned.get(String(group) + ":" + row.arm)!;
+        if (!await product.verifyResumeRow(classify(row, scope.comparisonFingerprint), scope, provider, model, controller.signal)) {
+          throw Error("unverified_resume_observation");
+        }
+      }
+      await safeSave(resolve(directory, "resume-authorization.json"), { initialFailure: resume.stop, verifiedRunId: resume.stopRunId,
+        reason: "permission_denied_no_match", preserved: report.rows.length, remaining: entries.length }, secrets);
+      const scope = pinned.get(String(getExample(resume.stop.caseId).competitorOffset ?? "base") + ":D")!;
+      report.rows[report.rows.indexOf(resume.stop)] = classify(resume.stop, scope.comparisonFingerprint);
+      console.log("Resuming " + report.runId + " with " + report.rows.length + " preserved observations and " + entries.length + " remaining.");
+    }
+    await safeSave(path, report, secrets);
     let cursor = 0;
     let halted = false;
     let nextStart = 0;
@@ -150,7 +194,7 @@ async function runLive(args: string[]) {
         }
         // A model/transport failure may be a limit. No new jobs are dispatched
         // after it is known. Previously admitted runs can settle and be recorded.
-        if (item.arm !== "safety" && result.status === "failed") halted = true;
+        if (item.arm !== "safety" && result.status === "failed" && result.issue !== "permission_denied_no_match") halted = true;
         report.rows.push(JSON.parse(safeJson(result, secrets)) as ResultRow);
         pendingSave = pendingSave.then(() => safeSave(path, report, secrets));
         await pendingSave;
@@ -178,7 +222,7 @@ async function main(args: string[]) {
       contentDigest: FIXTURE_DIGEST, bodyOnlyDigest: BODY_ONLY_DIGEST }, null, 2));
   } else if (args.length === 1 && args[0] === "--print-fixtures") {
     console.log(JSON.stringify({ full: SKILL_FIXTURE, bodyOnly: BODY_ONLY_FIXTURE, contentDigest: FIXTURE_DIGEST, bodyOnlyDigest: BODY_ONLY_DIGEST }, null, 2));
-  } else if (args[0] === "--live") {
+  } else if (args[0] === "--live" || args[0] === "--resume") {
     await runLive(args);
   } else if (args[0] === "--score" && args[1] && (args.length === 2 || (args.length === 4 && args[2] === "--review" && args[3]))) {
     const saved = await readArtifact(args[1]);

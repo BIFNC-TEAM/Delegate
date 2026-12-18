@@ -40,7 +40,9 @@ import {
 } from "./memory-display-client";
 
 function readPublicSuggestedActions(message: { suggestedActions?: PublicSuggestedAction[] }): PublicSuggestedAction[] {
-  return message.suggestedActions?.some(action => action?.type === "login") ? [{ type: "login" }] : [];
+  return (["login", "view_faq"] as const)
+    .filter(type => message.suggestedActions?.some(action => action?.type === type))
+    .map(type => ({ type }));
 }
 
 type Citation = PublicSourceCitation & { uri?: string };
@@ -1266,6 +1268,11 @@ export function RepresentativeChatPanel(props: {
                   {message.role === "assistant" && !props.audienceAuthenticated && message.suggestedActions?.some(action => action.type === "login") ? (
                     <a href={buildPublicAudienceLoginHref(props.representativeSlug, props.locale)}>
                       {props.locale === "zh" ? "登录后继续" : "Log in to continue"}
+                    </a>
+                  ) : null}
+                  {message.role === "assistant" && message.suggestedActions?.some(action => action.type === "view_faq") ? (
+                    <a href={buildLocalizedHref(`/reps/${encodeURIComponent(props.representativeSlug)}/faq`, props.locale)}>
+                      {props.locale === "zh" ? "查看常见问题" : "View frequently asked questions"}
                     </a>
                   ) : null}
                   {message.attachments?.length ? (

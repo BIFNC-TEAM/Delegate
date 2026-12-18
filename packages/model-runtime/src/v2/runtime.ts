@@ -12,6 +12,14 @@ import { V2_REFERENCE_SYSTEM_PROMPT, V2_SYSTEM_PROMPT } from "./prompt";
 import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type CitationDiagnostics, type CitationParseResult } from "./citations";
 import { emptyV2Usage, V2ContextLimitError, V2Error, V2RecoverableToolError, type V2RunInput, type V2RunResult, type V2Session, type V2Tool, type V2TraceCall } from "./types";
 
+function isEmptyFaqAnswer(raw: string) {
+  // Tolerate leading blank lines and up to three spaces on a state tag.
+  // Four spaces introduce Markdown code. Never shift the actual answer or its citation offsets.
+  const draft = raw.replace(/^(?:[ \t]*\r?\n)* {0,3}(?=<(?:answer|partial)>)/u, "");
+  return !readCitationAnswer(draft).text.trim();
+}
+
+const FAQ_LINK_TOOL = "show_faq_link";
 const MIN_OUTPUT_TOKENS = 256;
 const MIN_SHORT_OUTPUT_TOKENS = 64;
 const MAX_SHORT_OUTPUT_TOKENS = 255;
@@ -68,6 +76,7 @@ export class DelegateAgentV2 {
     const sourceBindings: Record<string, string> = {};
     const sourceReceipts = new Map<string, NonNullable<V2RunResult["citedSourceReceipts"]>[string]>();
     const pendingPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
+    const knowledgeCandidateBatches = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
     let dispatchedPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
     let revisedKnowledgeResults = new Map<string, { text: string; isError: boolean }>();
     let publicKnowledgeIncomplete = false;
@@ -101,6 +110,9 @@ export class DelegateAgentV2 {
     const registry = new Map<string, V2Tool>();
     const exposed = new Set<string>();
     let clarification: string | undefined;
+    const faqNavigation = input.faqNavigation;
+    const pendingFaqLinks = new Map<string, { available: boolean; browseOnly: boolean }>();
+    let faqLink: { available: boolean; browseOnly: boolean } | undefined;
     let stopped: string | undefined;
     let modelSpan: string | undefined;
     let modelInputCeiling = 0;
@@ -178,6 +190,16 @@ export class DelegateAgentV2 {
       const sourcesToPublish: Array<{ retained: PiSource[]; bindings: Map<string, string> }> = [];
       const traceUpdates = new Map<V2TraceCall, { sourceIds: string[]; outputBytes: number }>();
       const selectedItemIds = new Set<string>();
+      for (const callId of orderedCalls) {
+        const batch = knowledgeCandidateBatches.get(callId);
+        const eligible = reviewed.get(callId);
+        if (!batch?.knowledgeCandidates || !eligible) continue;
+        const candidates = batch.knowledgeCandidates.filter(candidate => eligible.has(candidate.memoryUseItemId) && exposed.has(candidate.memoryUseItemId));
+        const revised = { ...batch.envelope, text: displayKnowledgeCandidates(candidates), status: candidates.length ? "completed" : "not_found" };
+        revisions.set(callId, { text: JSON.stringify(revised), isError: false });
+        const trace = callRecords.get(callId)?.trace;
+        if (trace) traceUpdates.set(trace, { sourceIds: [], outputBytes: byteLength(revised) });
+      }
       const projectedBatches = orderedCalls.flatMap(callId => {
         const eligible = reviewed.get(callId);
         const candidate = eligible ? pendingPublicKnowledge.get(callId)
@@ -265,14 +287,17 @@ export class DelegateAgentV2 {
               const assembled = await bounded(() => normalizeResult(result, budget.toolOutputBytes, input.scope, tool, active, input.citationSourceNumber), active);
               const normalized = assembled.envelope;
               localTraceEvent("tool.normalized_result", { callId, name: tool.name, normalized });
-              const outputHash = fingerprint(normalized);
+              const outputHash = fingerprint([normalized, assembled.knowledgeCandidates]);
               const previous = repeated.get(key);
               repeated.set(key, { output: outputHash, count: previous?.output === outputHash ? previous.count + 1 : 1 });
               if (tool.category === "knowledge") await telemetry.event({ type: "retrieval.completed", module: "knowledge", status: result.status ?? "completed", data: { sourceCount: normalized.sources.length } });
               const record = callRecords.get(callId)?.trace;
               if (record) { record.sourceIds = normalized.sources.map(s => auditReference(s.id)); record.outputBytes = byteLength(normalized); }
               active.throwIfAborted();
-              if (tool.category === "knowledge" && knowledgeDispatch && normalized.sources.length) {
+              if (assembled.knowledgeCandidates) {
+                if (!knowledgeDispatch) throw new V2Error("permission_denied");
+                knowledgeCandidateBatches.set(callId, assembled);
+              } else if (tool.category === "knowledge" && knowledgeDispatch && normalized.sources.length) {
                 pendingPublicKnowledge.set(callId, assembled);
               } else {
                 recordModelSources(normalized.sources, assembled.bindings);
@@ -340,7 +365,17 @@ export class DelegateAgentV2 {
       parameters: Type.Object({ question: Type.String({ minLength: 1, maxLength: 2000 }) }),
       execute: async (_id, args) => { clarification = args.question; return { text: "waiting_user", status: "waiting_user" }; },
     };
-    const all = [...input.tools, control];
+    const faqTool: V2Tool[] = faqNavigation ? [{
+      name: FAQ_LINK_TOOL, label: "查看常见问题", category: "control", effect: "read",
+      description: "Offer the visitor a link to this representative's currently published FAQ when they explicitly ask to browse it or for its link. Use browse_only alone if the link satisfies the entire request. Use also_answer if the visitor also asks a factual question, then continue answering it. The application renders the link or availability notice.",
+      parameters: Type.Object({ intent: Type.Union([Type.Literal("browse_only"), Type.Literal("also_answer")]) }),
+      execute: async (callId, args: { intent: "browse_only" | "also_answer" }) => {
+        const available = await faqNavigation.hasPublishedEntries();
+        pendingFaqLinks.set(callId, { available, browseOnly: args.intent === "browse_only" });
+        return { text: "The application handles the FAQ link or availability notice. Answer only the factual question. Do not mention the link, its location, or FAQ availability." };
+      },
+    }] : [];
+    const all = [...input.tools, control, ...faqTool];
     if (input.tools.some(t => t.name === "discover_tools")) {
       clearTimeout(timer); this.active.delete(input.sessionId); throw new Error("v2_reserved_tool_name");
     }
@@ -494,8 +529,9 @@ export class DelegateAgentV2 {
             const dispatch = await authorizeBoundary("model", async () => {
               const reviewed = new Map<string, Set<string>>();
               if (knowledgeDispatch) {
-                for (const [callId, { envelope, bindings }] of pendingPublicKnowledge) {
-                  const itemIds = [...new Set(envelope.sources.map(source => bindings.get(source.id)!))];
+                for (const [callId, { envelope, bindings, knowledgeCandidates }] of [...pendingPublicKnowledge, ...knowledgeCandidateBatches]) {
+                  const itemIds = [...new Set(knowledgeCandidates?.map(candidate => candidate.memoryUseItemId)
+                    ?? envelope.sources.map(source => bindings.get(source.id)!))];
                   try {
                     reviewed.set(callId, new Set(await bounded(() => knowledgeDispatch.reviewBatch(itemIds), signal)));
                   } catch (error) {
@@ -552,13 +588,23 @@ export class DelegateAgentV2 {
           if (shortAnswerMode) return { block: true, reason: "Short answer mode does not allow tools." };
           if (citationRecoveryUsed) { recoveryToolAttempted = true; return { block: true, reason: "Citation recovery is answer-only. No tools are permitted." }; }
           if (assistantMessage.content.some(c => c.type === "toolCall" && c.name === "request_clarification") && assistantMessage.content.filter(c => c.type === "toolCall").length > 1) return { block: true, reason: "Call request_clarification alone, without business tools." };
+          if (toolCall.name === FAQ_LINK_TOOL && args && typeof args === "object" && "intent" in args && args.intent === "browse_only"
+            && assistantMessage.content.filter(content => content.type === "toolCall").length > 1) {
+            return { block: true, reason: "Call browse_only alone. Choose also_answer when other work is needed." };
+          }
           if (stopped || clarification || finalMode || totals().toolCalls > budget.toolCalls || remainingMs() <= budget.finalReserveMs) return { block: true, reason: "Execution budget exhausted. Provide a partial answer using available evidence." };
           if (!exposed.has(toolCall.name)) return { block: true, reason: "Discover this tool before calling it." };
           await checkRecordedUsage();
           await authorize("tool", registry.get(toolCall.name), args);
           return undefined;
         },
-        afterToolCall: async ({ isError, result }) => {
+        afterToolCall: async ({ isError, result, toolCall }) => {
+          const checkedFaq = pendingFaqLinks.get(toolCall.id);
+          pendingFaqLinks.delete(toolCall.id);
+          if (!isError && checkedFaq) {
+            faqLink = checkedFaq;
+            if (faqLink.browseOnly) return { terminate: true };
+          }
           if (isError) return {
             content: [{ type: "text", text: result.content.filter(c => c.type === "text").map(c => c.text).join(" ") }],
             details: {}, isError: true,
@@ -578,7 +624,9 @@ export class DelegateAgentV2 {
         shouldStopAfterTurn: ({ message }) => {
           if (shortAnswerMode) {
             const draft = message.content.filter(item => item.type === "text").map(item => item.text).join("");
-            if (message.stopReason === "length" || message.content.some(item => item.type === "toolCall")) {
+            const hasToolCall = message.content.some(item => item.type === "toolCall");
+            if (message.stopReason === "length" && faqLink && !hasToolCall && isEmptyFaqAnswer(draft)) return true;
+            if (message.stopReason === "length" || hasToolCall) {
               stopped = "context_limit";
               contextLimitReason = "output_space";
               return true;
@@ -713,13 +761,19 @@ export class DelegateAgentV2 {
       if (signal.aborted) throw signal.reason;
       if (stopped) throw stopped === "operation_failed" ? new Error(stopped) : new V2Error(stopped as V2Error["code"]);
       if (shortResponse) answer = shortResponse.text;
+      const faqOnly = faqNavigation && faqLink?.browseOnly;
+      // Allow the normal truncation retry to finish first. Protocol tags alone are not a visible answer.
+      const faqPartial = faqNavigation && faqLink && !faqOnly && !clarification && !recoveringClarification
+        && (finishReason === "stop" || finishReason === "length") && isEmptyFaqAnswer(answer);
+      if (faqOnly) answer = faqLink?.available ? faqNavigation.browse : faqNavigation.empty;
+      if (faqPartial) answer = faqNavigation.unanswered;
       if (referenceProtocol) {
         declaredCitationState = clarification || recoveringClarification ? "waiting_user" : readCitationAnswer(answer).state;
         citationResult = inspectCitationDraft(clarification ?? answer);
         if (recoveryToolAttempted) citationResult.errors.push({ code: "tool_call_during_recovery", offset: 0, offsetSpace: "draft" });
         citationDiagnostics.finalErrors = citationResult.errors;
         if (!citationDiagnostics.firstErrors.length && !citationRecoveryUsed) citationDiagnostics.firstErrors = citationResult.errors;
-        const missingCitation = shortAnswerMode && shortResponse?.intent !== "application_deferred" && declaredCitationState !== "waiting_user"
+        const missingCitation = shortAnswerMode && !faqPartial && shortResponse?.intent !== "application_deferred" && declaredCitationState !== "waiting_user"
           && sources.size > 0 && !citationResult.ranges.length && !!citationResult.text.trim();
         citationDiagnostics.status = citationResult.errors.length || missingCitation ? "invalid" : citationResult.ranges.length ? "valid" : "not_cited";
         if (citationDiagnostics.status === "invalid") {
@@ -749,8 +803,11 @@ export class DelegateAgentV2 {
         if (input.saveSession) await bounded(() => input.saveSession!(session!), signal);
         status = "waiting_user";
       } else status = !answer || finishReason === "error" || finishReason === "aborted" ? "failed"
-        : (referenceProtocol ? declaredCitationState === "partial" : answer.startsWith("<partial>")) || finishReason === "length" || finalMode ? "partial" : "completed";
+        : faqPartial || (referenceProtocol ? declaredCitationState === "partial" : answer.startsWith("<partial>")) || finishReason === "length" || finalMode ? "partial" : "completed";
       if (referenceProtocol) answer = citationDiagnostics.status === "invalid" ? CITATION_FAILURE_TEXT : citationResult!.text;
+      if (faqNavigation && faqLink && !faqLink.available && !faqOnly && (status === "completed" || status === "partial")) {
+        answer += `\n\n${faqNavigation.empty}`;
+      }
       if (status === "failed") stopped = "model_failed";
     } catch (error) {
       localTraceEvent("runtime.failed", { error, usage: totals(), citationDiagnostics });
@@ -814,6 +871,7 @@ export class DelegateAgentV2 {
       sources: [...cited].map(id => sources.get(id)!), sourceBindings, artifacts: [...artifacts.values()], invalidCitations,
       ...(Object.keys(citedSourceReceipts).length ? { citedSourceReceipts } : {}),
       ...(publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true } : {}),
+      ...(faqLink?.available && (status === "completed" || status === "partial") ? { publicFaqLink: faqLink.browseOnly ? "browse_only" : "also_answer" } : {}),
       modelCalls: usage.modelTurns, toolCalls: usage.toolCalls, totalDurationMs: telemetry.offset(),
       costAvailable: input.model.model.cost.input > 0 && input.model.model.cost.output > 0,
       ...(firstTextMs !== undefined ? { firstTextMs } : {}), usage, taskUsage: totals(), ...(session ? { session } : {}),
@@ -858,7 +916,31 @@ function selectKnowledgeExcerpt(body: string, title: string, bytes: number, term
   return { body: best, score: bodyScore * 2 + titleScore };
 }
 
-async function normalizeResult(result: PiCapabilityResult, limit: number, scope: string, tool: Pick<V2Tool, "effect" | "category">, signal: AbortSignal, sourceNumber?: V2RunInput["citationSourceNumber"]) {
+type KnowledgeCandidates = NonNullable<PiCapabilityResult["knowledgeCandidates"]>;
+
+function displayKnowledgeCandidates(candidates: KnowledgeCandidates) {
+  return candidates.length ? JSON.stringify({ candidates: candidates.map(candidate => ({
+    candidateId: candidate.candidateId, title: candidate.title, ...(candidate.heading ? { heading: candidate.heading } : {}),
+  })) }) : "本批没有仍可使用的公开资料。";
+}
+
+function quotedTextBytes(text: string) {
+  return Buffer.byteLength(JSON.stringify(text)) - 2;
+}
+
+function fitEvidenceText(text: string, limit: number, fromEnd = false) {
+  let bytes = 0;
+  let length = 0;
+  for (const character of fromEnd ? Array.from(text).reverse() : text) {
+    const width = quotedTextBytes(character);
+    if (bytes + width > limit) break;
+    bytes += width;
+    length += character.length;
+  }
+  return fromEnd ? text.slice(text.length - length) : text.slice(0, length);
+}
+
+async function normalizeResult(result: PiCapabilityResult, limit: number, scope: string, tool: Pick<V2Tool, "effect" | "category" | "name">, signal: AbortSignal, sourceNumber?: V2RunInput["citationSourceNumber"]) {
   if (!result || typeof result.text !== "string") throw new V2Error("invalid_result");
   if (!result.text.trim()) throw new V2Error("empty_result");
   const status = result.status ?? "completed";
@@ -911,7 +993,23 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
   const envelope = { status, text: "", sources: mapped, artifacts: visibleArtifacts, truncated: false,
     ...(result.details?.searchIncomplete === true ? { searchIncomplete: true } : {}) };
   const sourceSections = new Map<string, { heading: string; body: string }>();
-  if (result.sourceContents?.length) {
+  let knowledgeCandidates: KnowledgeCandidates | undefined;
+  if (result.knowledgeCandidates) {
+    if (tool.name !== "retrieve_authorized_knowledge" || tool.category !== "knowledge" || status !== "completed"
+      || suppliedSources.length || result.sourceContents?.length || visibleArtifacts.length || !Array.isArray(result.knowledgeCandidates)
+      || result.knowledgeCandidates.some(candidate => !candidate || typeof candidate.candidateId !== "string"
+        || typeof candidate.memoryUseItemId !== "string" || typeof candidate.title !== "string"
+        || candidate.heading !== undefined && typeof candidate.heading !== "string")) throw new V2Error("invalid_result");
+    knowledgeCandidates = [];
+    for (const candidate of result.knowledgeCandidates) {
+      const offered = [...knowledgeCandidates, candidate];
+      if (byteLength({ ...envelope, truncated: true, text: displayKnowledgeCandidates(offered) }) > limit) break;
+      knowledgeCandidates.push(candidate);
+    }
+    envelope.truncated = knowledgeCandidates.length !== result.knowledgeCandidates.length;
+    // The native tool result is safe even if the projected request is never sent.
+    envelope.text = displayKnowledgeCandidates([]);
+  } else if (result.sourceContents?.length) {
     const suppliedSourceCount = result.sources?.length ?? 0;
     if (result.sourceContents.length !== suppliedSourceCount
       || new Set(result.sourceContents.map(item => item.sourceId)).size !== suppliedSourceCount) throw new V2Error("invalid_result");
@@ -929,10 +1027,17 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
       } else {
         // Retain a bounded prefix of the last source, or omit that source and
         // body together. Earlier source bodies are never left without IDs.
-        let tail = body.text;
-        while (tail && byteLength({ ...candidate, truncated: true, text: envelope.text + prefix + tail }) > limit) {
-          tail = truncateUtf8(tail, Math.floor(byteLength(tail) * 0.8));
+        const remaining = limit - byteLength({ ...candidate, truncated: true, text: envelope.text + prefix });
+        let evidence = body.text;
+        const context = body.leadingContext;
+        if (context && Number.isSafeInteger(context.start) && Number.isSafeInteger(context.end)
+          && context.start >= 0 && context.start < context.end && context.end < body.text.length) {
+          const header = body.text.slice(0, context.start) + "…\n";
+          const passage = body.text.slice(context.end);
+          const preceding = fitEvidenceText(body.text.slice(context.start, context.end), remaining - quotedTextBytes(header + passage), true);
+          evidence = header + preceding + passage;
         }
+        const tail = fitEvidenceText(evidence, remaining);
         if (tail.trim()) {
           envelope.sources.push(source); envelope.text += prefix + tail;
           sourceSections.set(source.id, { heading, body: tail });
@@ -953,7 +1058,7 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
   }
   signal.throwIfAborted();
   const bindings = new Map(records.map(({ source, originalSourceId }) => [source.id, originalSourceId]));
-  return { envelope, sourceSections, bindings };
+  return { envelope, sourceSections, bindings, ...(knowledgeCandidates ? { knowledgeCandidates } : {}) };
 }
 function safeUrl(value: string): boolean {
   if (value.startsWith("/reps/") && !value.includes("\\")) {

@@ -1,9 +1,9 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AgentContextTemporaryError } from "@delegate/runtime";
+import { AgentContextAuthorizationError, AgentContextTemporaryError } from "@delegate/runtime";
 import { DelegateAgentV2, type V2RunInput } from "@delegate/model-runtime/v2";
-import { createModels, fauxAssistantMessage, fauxProvider } from "../../../packages/model-runtime/tests/faux-source-fixture";
-const mocks = vi.hoisted(() => ({ run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "../../../packages/model-runtime/tests/faux-source-fixture";
+const mocks = vi.hoisted(() => ({ publicRuntime: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
 vi.mock("@delegate/model-runtime/v2", async original => ({ ...await original<typeof import("@delegate/model-runtime/v2")>(),
@@ -13,6 +13,7 @@ vi.mock("@delegate/web-data", async () => ({
   suggestedActionsForError: (await import("../../../packages/web-data/src/public-agent-presentation")).suggestedActionsForError,
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
   readPublishedServiceBoundaries: mocks.serviceRules, executeServiceRequestOperation: mocks.serviceExecute, queryServiceRequestOperation: mocks.serviceQuery, readServiceRequestLimit: () => 5,
+  getPublicRepresentativeRuntime: mocks.publicRuntime,
   buildRepresentativeRuntimeProfile: () => ({ contract: { freeReplyLimit: 2 } }), buildSandboxAttachmentPath: () => "/attachments/a",
   createAgentContextAuthorization: mocks.contextAuthorization,
   loadSafeCitationHistory: mocks.safeHistory, allocateEpisodeCitationSource: mocks.allocate,
@@ -48,6 +49,84 @@ beforeEach(() => {
     events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
 });
 describe("V2 worker integration", () => {
+  it("persists a trusted FAQ action after the release check for a partial mixed reply", async () => {
+    mocks.run.mockResolvedValueOnce({ ...(await mocks.run()), status: "partial", publicFaqLink: "also_answer" });
+    mocks.publicRuntime.mockResolvedValue({ status: "available", setup: { id: "rep" }, publishedFaq: [{ question: "办理时间", answer: "工作日" }] });
+    await processV2ConversationTurn(makeHost() as any);
+
+    expect(mocks.publicRuntime).toHaveBeenCalledWith("test", { includePublishedFaq: true });
+    expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+      suggestedActions: [{ type: "view_faq" }], replyText: "answer",
+    }));
+    expect(mocks.gate.mock.invocationCallOrder.at(-1)!).toBeLessThan(mocks.complete.mock.invocationCallOrder[0]!);
+  });
+
+  it.each([
+    ["退款需要三天。", "completed", "退款需要三天。\n\n该代表暂未发布常见问题，你可以直接问我具体问题。"],
+    ["这次未能回答你的具体问题。", "partial", "这次未能回答你的具体问题。\n\n该代表暂未发布常见问题，你可以直接问我具体问题。"],
+    ["点这里查看已发布的常见问题。", "completed", "该代表暂未发布常见问题，你可以直接问我具体问题。"],
+  ])("handles FAQ removal before delivery of %s", async (text, status, expected) => {
+    const base = await mocks.run();
+    const citationRanges = text.startsWith("退款") ? [{ start: 0, end: 7, sourceIds: ["1"] }] : [];
+    const runtime = { status: "available", setup: { id: "rep" } };
+    mocks.publicRuntime.mockResolvedValueOnce({ ...runtime, publishedFaq: [{ question: "问", answer: "答" }] })
+      .mockResolvedValueOnce({ ...runtime, publishedFaq: [] });
+    mocks.run.mockImplementationOnce(async (input: V2RunInput) => {
+      expect(await input.faqNavigation!.hasPublishedEntries()).toBe(true);
+      return { ...base, text, status, citationRanges, publicFaqLink: text === input.faqNavigation!.browse ? "browse_only" : "also_answer" };
+    });
+    await processV2ConversationTurn(makeHost() as any);
+    expect(mocks.publicRuntime).toHaveBeenCalledTimes(2);
+    expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+      suggestedActions: [], replyText: expected, citationRanges,
+    }));
+  });
+
+  it.each([true, false])("persists the truncated mixed response after rechecking FAQ availability (%s)", async available => {
+    const runtime = { status: "available", setup: { id: "rep" }, publishedFaq: [{ question: "问", answer: "答" }] };
+    mocks.publicRuntime.mockResolvedValueOnce(runtime).mockResolvedValueOnce(available ? runtime : { ...runtime, publishedFaq: [] });
+    const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("show_faq_link", { intent: "also_answer" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage([], { stopReason: "length" }),
+    ]);
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const model = { provider: faux.provider.id, modelId: "faux", model: faux.getModel(), streamFn: models.streamSimple.bind(models) };
+    mocks.run.mockImplementationOnce((input: V2RunInput) => new DelegateAgentV2().run({
+      ...input, model, budget: { ...input.budget, modelTurns: 2 },
+    }));
+    const host = makeHost();
+    host.item.userText = "退款多久到账？顺便给我 FAQ 链接。";
+    await processV2ConversationTurn(host as any);
+    expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+      suggestedActions: available ? [{ type: "view_faq" }] : [],
+      replyText: available ? "这次未能回答你的具体问题。" : "这次未能回答你的具体问题。\n\n该代表暂未发布常见问题，你可以直接问我具体问题。",
+      agentTrace: expect.objectContaining({ status: "partial", modelCalls: 2, toolCalls: 1 }),
+    }));
+  });
+
+  it("rejects a browse-only reply if the representative is no longer public", async () => {
+    mocks.run.mockResolvedValueOnce({ ...(await mocks.run()), publicFaqLink: "browse_only" });
+    mocks.publicRuntime.mockResolvedValueOnce({ status: "paused" });
+    await expect(processV2ConversationTurn(makeHost() as any)).rejects.toBeInstanceOf(AgentContextAuthorizationError);
+    expect(mocks.complete).not.toHaveBeenCalled();
+  });
+
+  it("does not treat a failed FAQ recheck as an empty list", async () => {
+    mocks.run.mockResolvedValueOnce({ ...(await mocks.run()), publicFaqLink: "also_answer" });
+    mocks.publicRuntime.mockRejectedValueOnce(new Error("recheck failed"));
+    await expect(processV2ConversationTurn(makeHost() as any)).rejects.toThrow("recheck failed");
+    expect(mocks.complete).not.toHaveBeenCalled();
+  });
+
+  it("omits the FAQ action when the representative stops being publicly available before delivery", async () => {
+    mocks.run.mockResolvedValueOnce({ ...(await mocks.run()), status: "completed", publicFaqLink: "also_answer" });
+    mocks.publicRuntime.mockResolvedValue({ status: "paused" });
+    await processV2ConversationTurn(makeHost() as any);
+    expect(mocks.complete.mock.calls[0]?.[0]).toMatchObject({ suggestedActions: [], replyText: "answer" });
+  });
+
   it.each(["web", "telegram", "matrix"])("does not bill only the context-limit notice on %s", async channel => {
     const normalResult = await mocks.run();
     mocks.run.mockClear();
@@ -186,10 +265,10 @@ describe("V2 worker integration", () => {
     ["web", true], ["telegram", true], ["matrix", true], ["web", false],
   ] as const)("looks up the displayed source number with an empty transcript on %s (verified: %s)", async (channel, verified) => {
     const guard = await mocks.contextAuthorization();
-    const readHistoricalPublicKnowledge = vi.fn(async () => verified ? [
+    const readHistoricalPublicKnowledge = vi.fn(async () => ({ authorizedDocumentFound: verified, matches: verified ? [
       { projectionId: "public-old", title: "仍公开的指南", text: "获准的原文" },
       { projectionId: "withdrawn", title: "已撤回", text: "不可用于回答的原文" },
-    ] : []);
+    ] : [] }));
     const admitPublicKnowledge = vi.fn(async () => ({ run: { id: "memory-run" }, eligibleItems: [
       { sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: "public-old", memoryUseItemId: "current-use" },
     ] }));
@@ -203,7 +282,7 @@ describe("V2 worker integration", () => {
     const runInput: V2RunInput = mocks.run.mock.calls[0]![0];
     expect(runInput.history).toEqual([]);
     const tool = runInput.tools.find(tool => tool.name === "retrieve_recent_cited_knowledge");
-    expect(tool?.description).toContain("do not reconstruct or substitute its text");
+    expect(tool?.description).toContain("do not substitute another version");
     const result = await tool!.execute("read-1", { query: "#4" }, new AbortController().signal, runInput.context);
     expect(readHistoricalPublicKnowledge).toHaveBeenCalledExactlyOnceWith(4, "#4", host.item.userText);
     if (!verified) {

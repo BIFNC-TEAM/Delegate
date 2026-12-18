@@ -34,6 +34,7 @@ import {
 import { z } from "zod";
 
 import { prisma } from "./prisma";
+import { knowledgePassageTerms, selectKnowledgePassage } from "./knowledge-passages";
 import { hasCurrentMemoryChannelDisclosureForMessage } from "./memory-disclosure";
 import { resolveContactMemorySharingEligibility } from "./memory-extraction";
 import { lockAndResolveExactMessageIdentityEvidence } from "./contact-memory-source-evidence";
@@ -1032,8 +1033,19 @@ export type RepresentativeRecallItem = OpenVikingRecallItem & {
   };
 };
 
+export type PublicKnowledgeCandidate = {
+  projectionId: string;
+  contentHash: string;
+  memoryUseItemId: string;
+  title: string;
+  heading?: string;
+};
+
+export type PublicKnowledgeAdmissionOptions = { historical?: boolean; discoveryOnly?: boolean };
+
 export type RepresentativeRecallContext = {
   searchIncomplete?: boolean;
+  publicKnowledgeCandidates?: PublicKnowledgeCandidate[];
   items: RepresentativeRecallItem[];
   citations: Array<{
     knowledgeAssetId?: string;
@@ -1293,7 +1305,8 @@ export async function recallRepresentativeContext(params: {
   generationRunId: string;
   queryText: string;
   allowedSourceKinds?: readonly RepresentativeRecallSourceKind[];
-  admitPublicKnowledge?: (batch: PublicKnowledgeBatchInput) => Promise<RecordMemoryUseSearchHitsResult>;
+  discoverPublicKnowledge?: boolean;
+  admitPublicKnowledge?: (batch: PublicKnowledgeBatchInput, options?: PublicKnowledgeAdmissionOptions) => Promise<RecordMemoryUseSearchHitsResult>;
 }): Promise<RepresentativeRecallContext> {
   const recallQuery = prepareRecallQuery(params.queryText);
   if (recallQuery.kind === "empty" || !isRecallSourceChannel(params.sourceChannel)) {
@@ -1302,6 +1315,7 @@ export async function recallRepresentativeContext(params: {
   const allowedSourceKinds = normalizeRecallSourceKinds(params.allowedSourceKinds);
   if (!allowedSourceKinds.size) return { items: [], citations: [] };
   const admit = params.admitPublicKnowledge;
+  if (params.discoverPublicKnowledge && !admit) throw new Error("Public knowledge discovery requires atomic admission");
   if (admit && (allowedSourceKinds.size !== 1 || !allowedSourceKinds.has("PUBLIC_KNOWLEDGE"))) {
     throw new Error("Atomic knowledge admission requires the public knowledge lane");
   }
@@ -1633,7 +1647,7 @@ export async function recallRepresentativeContext(params: {
         || !authorizedRecallSourceHasSafeText(source)) return [];
       return [{ item: candidate.item, source }];
     }), publicSearchConfig);
-    const committed = await admit({
+    const batch: PublicKnowledgeBatchInput = {
       hits: selected.map(({ item, source }, index) => ({
         sourceKind: "PUBLIC_KNOWLEDGE",
         publicKnowledgeProjectionId: source.publicKnowledgeProjectionId,
@@ -1646,10 +1660,25 @@ export async function recallRepresentativeContext(params: {
           ? "memory_recall_provider_unavailable"
           : "memory_recall_partial",
       } : {}),
-    });
+    };
+    const committed = params.discoverPublicKnowledge ? await admit(batch, { discoveryOnly: true }) : await admit(batch);
     const committedIds = new Map(committed.eligibleItems.flatMap(item => item.sourceKind === "PUBLIC_KNOWLEDGE"
       ? [[item.publicKnowledgeProjectionId, item.memoryUseItemId] as const]
       : []));
+    if (params.discoverPublicKnowledge) {
+      const terms = knowledgePassageTerms(params.queryText);
+      return {
+        items: [], citations: [], memoryUseRunId: committed.run.id,
+        publicKnowledgeCandidates: selected.flatMap(({ source }) => {
+          const memoryUseItemId = committedIds.get(source.publicKnowledgeProjectionId);
+          if (!memoryUseItemId) return [];
+          const heading = selectKnowledgePassage(source.safeText, terms)?.heading;
+          return [{ projectionId: source.publicKnowledgeProjectionId, contentHash: source.contentHash,
+            memoryUseItemId, title: source.title, ...(heading ? { heading } : {}) }];
+        }),
+        ...(rejectedSearchCount ? { searchIncomplete: true } : {}),
+      };
+    }
     return {
       items: selected.flatMap(({ item, source }) => {
         const itemId = committedIds.get(source.publicKnowledgeProjectionId);
@@ -1893,7 +1922,9 @@ async function loadPublicKnowledgeRecallAuthorization(params: {
   representative: { id: string; ownerId: string; slug: string };
   publishedVersionId: string;
   snapshot: z.output<typeof publishedRepresentativeSnapshotSchema>;
-}, db: Pick<Prisma.TransactionClient, "knowledgeAssetRepresentative" | "representativeVersionResource" | "publicKnowledgeProjectionItem"> = prisma): Promise<Pick<RepresentativeRecallAuthorization, "publicKnowledgeGrantsByUri">> {
+  projectionIds?: string[];
+}, db: Pick<Prisma.TransactionClient, "knowledgeAssetRepresentative" | "representativeVersionResource" | "publicKnowledgeProjectionItem"> = prisma,
+  strict = false): Promise<Pick<RepresentativeRecallAuthorization, "publicKnowledgeGrantsByUri">> {
   const empty = {
     publicKnowledgeGrantsByUri: new Map<string, PublicKnowledgeRecallGrant>(),
   };
@@ -1917,6 +1948,7 @@ async function loadPublicKnowledgeRecallAuthorization(params: {
         where: {
           representativeId: params.representative.id,
           publishedVersionId: params.publishedVersionId,
+          ...(params.projectionIds ? { projections: { some: { id: { in: params.projectionIds }, provider: "openviking" } } } : {}),
           OR: [
             { sourceKind: "REPRESENTATIVE_VERSION_RESOURCE" },
             { sourceKind: "KNOWLEDGE_ASSET", knowledgeAssetId: { in: liveAssetIds } },
@@ -1938,6 +1970,7 @@ async function loadPublicKnowledgeRecallAuthorization(params: {
           representativeId: params.representative.id,
           publishedVersionId: params.publishedVersionId,
           provider: "openviking",
+          ...(params.projectionIds ? { id: { in: params.projectionIds } } : {}),
         },
         select: {
           id: true,
@@ -2031,15 +2064,16 @@ async function loadPublicKnowledgeRecallAuthorization(params: {
       });
     }
     return { publicKnowledgeGrantsByUri };
-  } catch {
+  } catch (error) {
     // A missing or changed authoritative snapshot removes only public
     // knowledge from this recall. Remote bytes are never used as fallback.
+    if (strict) throw error;
     return empty;
   }
 }
 
-export async function readPublishedKnowledgeByProjectionInTransaction(tx: Prisma.TransactionClient, representativeId: string,
-  publishedVersionId: string, projectionIds: string[]) {
+async function loadPublishedKnowledgeByProjectionInTransaction(tx: Prisma.TransactionClient, representativeId: string,
+  publishedVersionId: string, projectionIds: string[], strict = false) {
   if (!projectionIds.length) return [];
   const version = await tx.representativeVersion.findFirst({
     where: { id: publishedVersionId, representativeId, status: "PUBLISHED", representative: {
@@ -2050,13 +2084,36 @@ export async function readPublishedKnowledgeByProjectionInTransaction(tx: Prisma
   const snapshot = publishedRepresentativeSnapshotSchema.safeParse(version?.snapshot);
   if (!version || !snapshot.success) return [];
   const { publicKnowledgeGrantsByUri } = await loadPublicKnowledgeRecallAuthorization({
-    representative: version.representative, publishedVersionId, snapshot: snapshot.data,
-  }, tx);
+    representative: version.representative, publishedVersionId, snapshot: snapshot.data, projectionIds,
+  }, tx, strict);
   const grants = new Map([...publicKnowledgeGrantsByUri.values()].map(grant => [grant.publicKnowledgeProjectionId, grant]));
-  return projectionIds.flatMap(projectionId => {
-    const grant = grants.get(projectionId);
-    const text = grant && sanitizePublicSafeText(grant.safeText, 4_000);
-    return grant && text ? [{ projectionId, title: grant.title, text }] : [];
+  return projectionIds.flatMap(projectionId => grants.get(projectionId) ?? []);
+}
+
+export async function readPublishedKnowledgeByProjectionInTransaction(tx: Prisma.TransactionClient, representativeId: string,
+  publishedVersionId: string, projectionIds: string[]) {
+  const grants = await loadPublishedKnowledgeByProjectionInTransaction(tx, representativeId, publishedVersionId, projectionIds);
+  return grants.flatMap(grant => {
+    const text = sanitizePublicSafeText(grant.safeText, 4_000);
+    return text ? [{ projectionId: grant.publicKnowledgeProjectionId, title: grant.title, text }] : [];
+  });
+}
+
+export type PublishedKnowledgePassage = {
+  projectionId: string;
+  title: string;
+  text: string | null;
+  leadingContext?: { start: number; end: number };
+};
+
+export async function readPublishedKnowledgePassagesInTransaction(tx: Prisma.TransactionClient, representativeId: string,
+  publishedVersionId: string, projectionIds: string[], query: string, options?: { contentHash?: string; allowShortDocument?: boolean }) {
+  const grants = await loadPublishedKnowledgeByProjectionInTransaction(tx, representativeId, publishedVersionId, projectionIds, true);
+  const terms = knowledgePassageTerms(query);
+  return grants.filter(grant => !options?.contentHash || options.contentHash === grant.contentHash).map((grant): PublishedKnowledgePassage => {
+    const passage = selectKnowledgePassage(grant.safeText, terms, options?.allowShortDocument);
+    return { projectionId: grant.publicKnowledgeProjectionId, title: grant.title, text: passage?.text ?? null,
+      ...(passage?.leadingContext ? { leadingContext: passage.leadingContext } : {}) };
   });
 }
 

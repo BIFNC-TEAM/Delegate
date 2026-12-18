@@ -95,11 +95,11 @@ describe("public chat presentation", () => {
 
   it("uses a keyboard-friendly structured composer", () => {
     expect(panelSource).toContain(
-      'className="representative-chat-form representative-chat-composer"',
+      'className={service ? "d-public-compose d-public-form" : "representative-chat-form representative-chat-composer"}',
     );
-    expect(panelSource).toContain('className="representative-chat-composer-body"');
+    expect(panelSource).toContain('className={service ? undefined : "representative-chat-composer-body"}');
     expect(panelSource).toContain("event.nativeEvent.isComposing");
-    expect(panelSource).toContain("if (!text || busy || hydrating) return");
+    expect(panelSource).toContain("if ((!text && !submittedAttachments.length) || busy || hydrating) return");
     expect(panelSource).toContain("|| hydrating");
     expect(panelSource).toContain("event.currentTarget.form?.requestSubmit()");
     expect(panelSource).toContain("aria-label={t.inputLabel}");
@@ -154,7 +154,7 @@ describe("public chat presentation", () => {
     expect(panelSource).toContain('messages[0]?.id === "welcome"');
     expect(panelSource).toContain("faqQuestions.length > 0");
     expect(panelSource).toContain("onClick={() => sendFaqQuestion(question)}");
-    expect(panelSource).toContain("void submitMessage(question)");
+    expect(panelSource).toContain("void submitMessage(question, true)");
     expect(panelSource).toContain("void submitMessage(input)");
     expect(panelSource).not.toContain('starters: [');
   });

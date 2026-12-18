@@ -22,7 +22,7 @@ const stylesSource = readFileSync(
 
 describe("public representative profile header", () => {
   it("keeps only global brand and account controls in the utility bar", () => {
-    const topbarStart = pageSource.indexOf('<header className="marketing-topbar representative-topbar">');
+    const topbarStart = pageSource.indexOf('<header className={visitor ? "d-public-header" : "marketing-topbar representative-topbar"}>');
     const topbarEnd = pageSource.indexOf("</header>", topbarStart);
     const topbarSource = pageSource.slice(topbarStart, topbarEnd);
 

@@ -1628,6 +1628,7 @@ export async function getOwnerConversationAttachmentDownload(input: {
 export async function loadGenerationInputAttachments(input: {
   generationRunId: string;
   attachmentIds?: string[];
+  exactAttachmentId?: string;
 }) {
   const requested = new Set((input.attachmentIds ?? []).map((value) => value.trim()).filter(Boolean));
   const run = await prisma.generationRun.findUnique({
@@ -1651,12 +1652,16 @@ export async function loadGenerationInputAttachments(input: {
     },
   });
   if (!run) throw new Error("GenerationRun input attachments are unavailable.");
-  const selected = run.inputMessage.attachments.filter((attachment) =>
-    requested.size === 0
-    || requested.has(attachment.id)
-    || requested.has(attachment.fileName)
-    || requested.has(`/workspace/inputs/${sanitizeDownloadFileName(attachment.fileName)}`)
-    || requested.has(buildSandboxAttachmentPath(attachment.id, attachment.fileName)));
+  const selected = run.inputMessage.attachments.filter((attachment) => {
+    if (input.exactAttachmentId !== undefined) {
+      return attachment.id === input.exactAttachmentId && !!attachment.checksum;
+    }
+    return requested.size === 0
+      || requested.has(attachment.id)
+      || requested.has(attachment.fileName)
+      || requested.has(`/workspace/inputs/${sanitizeDownloadFileName(attachment.fileName)}`)
+      || requested.has(buildSandboxAttachmentPath(attachment.id, attachment.fileName));
+  });
   const loaded = await Promise.all(selected.map(async (attachment) => {
     if (!attachment.objectKey) {
       throw new Error(`Attachment ${attachment.id} has no trusted stored object.`);
@@ -2897,6 +2902,7 @@ export async function completeInlineGenerationRun(input: {
     source?: string;
   };
   entitlementReservation?: ConversationEntitlementReservation;
+  replyFile?: { slug: string; format: "txt" | "md" };
   attachments?: Array<{
     fileName: string;
     mimeType?: string;
@@ -3406,6 +3412,15 @@ export async function completeInlineGenerationRun(input: {
                 })),
               },
             }
+          : input.replyFile && input.deliveryKind === "answer" && !input.evidenceIndependentSystemFailure
+              && run.conversation.sourceChannel === "web" && resolvedReplyText === input.replyText
+            ? { attachments: { create: [{
+                fileName: "result." + input.replyFile.format,
+                mimeType: input.replyFile.format === "md" ? "text/markdown" : "text/plain",
+                sizeBytes: Buffer.byteLength(resolvedReplyText),
+                checksum: createHash("sha256").update(resolvedReplyText).digest("hex"),
+                externalUrl: replyFileUrl(input.replyFile.slug, run.id),
+              }] } }
           : {}),
       },
     });
@@ -9084,6 +9099,36 @@ function readGenerationPiStream(value: unknown): {
     updatedAt: stream.updatedAt,
     ...(stream.version === 2 ? { phase: stream.phase as "generating" | "verifying" | "revising" | "withheld", leaseAttempt: Number(stream.leaseAttempt) } : {}),
   };
+}
+
+function replyFileUrl(slug: string, runId: string) {
+  return `/reps/${encodeURIComponent(slug)}/chat/runs/${encodeURIComponent(runId)}/download`;
+}
+
+// Render only the immutable, delivered answer. No independent copy survives withdrawal.
+export async function getPublicReplyFile(input: {
+  representativeSlug: string; runId: string; audienceId: string; audienceIdentityId: string;
+}) {
+  const externalUrl = replyFileUrl(input.representativeSlug, input.runId);
+  const message = await prisma.message.findFirst({
+    where: {
+      outputForGenerationRuns: { some: { id: input.runId, status: "COMPLETED" } },
+      conversation: {
+        representative: { slug: input.representativeSlug }, sourceChannel: "web",
+        audienceIdentityId: input.audienceIdentityId,
+        channelThreadId: buildWebConversationThreadId(input.audienceId),
+      },
+      senderType: "REPRESENTATIVE", deliveryStatus: "SENT", redactedAt: null, failureCode: null,
+      OR: [{ retentionExpiresAt: null }, { retentionExpiresAt: { gt: new Date() } }],
+      inboxFeedback: { none: { kind: "correction" } },
+    },
+    select: { text: true, attachments: { where: { externalUrl, objectKey: null },
+      select: { fileName: true, checksum: true } } },
+  });
+  const file = message?.attachments[0];
+  if (!message?.text || !file || !["result.md", "result.txt"].includes(file.fileName)
+    || createHash("sha256").update(message.text).digest("hex") !== file.checksum) return null;
+  return { text: message.text, fileName: file.fileName };
 }
 
 export async function getPublicConversationHistory(input: {

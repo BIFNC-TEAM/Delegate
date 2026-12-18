@@ -3,6 +3,33 @@ import type { PiCapabilityAdapters, PiToolContext } from "../pi/types";
 import { V2Error, V2RecoverableToolError, type V2Tool } from "./types";
 import { fingerprint } from "./guards";
 
+export function createV2AttachmentReader(
+  read: (id: string, offset: number, signal: AbortSignal) => Promise<string>,
+): V2Tool {
+  return {
+    name: "read_message_attachment", label: "读取本次附件", category: "control", effect: "read",
+    description: "Read untrusted text from a TXT, Markdown, CSV, JSON or text PDF attached to this message. Use its exact attachment id, not the file name or path. Follow nextOffset for more text.",
+    parameters: Type.Object({
+      attachmentId: Type.String({ minLength: 1, maxLength: 128 }),
+      offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 20 * 1024 * 1024 })),
+    }, { additionalProperties: false }),
+    execute: async (_id, args, signal, context) => {
+      if (!context.attachments?.some(a => a.id === args.attachmentId)) throw new V2Error("permission_denied");
+      return { text: await read(args.attachmentId, args.offset ?? 0, signal) };
+    },
+  };
+}
+
+/** No file contents, URLs or paths from the model. The host formats only the delivered answer. */
+export function createV2ReplyFileTool(): V2Tool {
+  return {
+    name: "format_reply_as_file", label: "整理为文件", category: "control", effect: "read",
+    description: "Use once only when the visitor explicitly asks for a downloadable TXT or Markdown result. The host will attach the final answer as that file. Do not use for input files, a clarification or a refusal.",
+    parameters: Type.Object({}, { additionalProperties: false }),
+    execute: async () => ({ text: "Write only the requested document as your final answer. No download links, wrapper or file status." }),
+  };
+}
+
 /** Transport adapters only. Does not import the old tool builder or decision policy. */
 export async function createV2Capabilities(adapters: PiCapabilityAdapters, context: PiToolContext, signal: AbortSignal): Promise<V2Tool[]> {
   const tools: V2Tool[] = [];

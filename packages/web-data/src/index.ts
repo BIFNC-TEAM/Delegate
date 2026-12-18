@@ -181,3 +181,4 @@ export * from "./conversation-service-request-api";
 export { parseRequestWorkflowJson } from "./request-workflow-body";
 
 export { withServiceRequestPartyNames } from "./service-request-visitor-names";
+export * from "./chat-attachment-text";

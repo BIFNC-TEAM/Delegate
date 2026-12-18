@@ -19,6 +19,7 @@ vi.mock("@delegate/web-data", async () => ({
   readInterruptedV2Generation: vi.fn(async () => null),
   authorizeGenerationRunFreeUsage: mocks.authorizeUsage, reserveGenerationConversationWalletUsage: async () => false,
   completeInlineGenerationRun: mocks.complete, getRepresentativeRuntimeAuthoritySnapshot: mocks.authority,
+  createGenerationAttachmentReader: () => vi.fn(),
   loadGenerationRecentTurns: mocks.history, loadGenerationV2Task: mocks.prior,
   projectPublicAnswerSources: (sources: unknown) => sources, readPublicExecution: () => [], updateGenerationPiProgress: async () => undefined, updateGenerationPiStream: mocks.stream,
 }));
@@ -48,6 +49,30 @@ beforeEach(() => {
     events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
 });
 describe("V2 worker integration", () => {
+  it.each(["allow", "ask", "deny"])("respects current attachment read permission %s without enabling execution", async read => {
+    const host = makeHost();
+    Object.assign(host.setup, { id: "onboarding-test", compute: { enabled: false, capabilityModes: { read: "allow" } } });
+    Object.assign(host.item, { representativeSlug: "1234567", inputAttachments: [{ id: "a", fileName: "a.txt", mimeType: "text/plain", sizeBytes: 2 }] });
+    mocks.authority.mockResolvedValue({ compute: { enabled: false, capabilityModes: { read } } });
+    mocks.adapters.mockReturnValue({});
+    await processV2ConversationTurn(host as any);
+    const names = mocks.run.mock.calls[0]![0].tools.map((tool: { name: string }) => tool.name);
+    expect(names.includes("read_message_attachment")).toBe(read === "allow");
+    expect(names).not.toContain("execute_in_sandbox");
+    expect(names).not.toContain("format_reply_as_file");
+  });
+
+  it.each(["completed", "failed", "waiting_user"])("exports only an approved final answer (%s)", async status => {
+    const host = makeHost();
+    host.setup.id = "onboarding-test";
+    Object.assign(host.item, { representativeSlug: "1234567", userText: "请生成可下载的 TXT 文件" });
+    const result = await mocks.run();
+    mocks.run.mockClear();
+    mocks.run.mockResolvedValueOnce({ ...result, status, calls: [{ toolName: "format_reply_as_file", status: "ok" }] });
+    mocks.adapters.mockReturnValue({});
+    await processV2ConversationTurn(host as any);
+    expect(mocks.complete.mock.calls[0]![0].replyFile).toEqual(status === "completed" ? { slug: "1234567", format: "txt" } : undefined);
+  });
   it.each(["web", "telegram", "matrix"])("does not bill only the context-limit notice on %s", async channel => {
     const normalResult = await mocks.run();
     mocks.run.mockClear();

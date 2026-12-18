@@ -1395,13 +1395,13 @@ async function extractDocxTextLocally(bytes: Uint8Array): Promise<string> {
   }
 }
 
-async function extractPdfTextLocally(bytes: Uint8Array): Promise<string> {
+export async function extractPdfTextLocally(bytes: Uint8Array, first?: number): Promise<string> {
   // pdfjs-dist publishes this runtime worker without a declaration file.
   // @ts-expect-error The worker initializes globalThis.pdfjsWorker for Node.
   await import("pdfjs-dist/legacy/build/pdf.worker.mjs");
   const parser = new PDFParse({ data: bytes });
   try {
-    const result = await parser.getText({ pageJoiner: "" });
+    const result = await parser.getText({ pageJoiner: "", ...(first ? { first } : {}) });
     return normalizeExtractedText(
       result.pages.map((page) => page.text).join("\n\n"),
     );

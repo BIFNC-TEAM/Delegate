@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { assertOwnerCanManageSkills } from "@delegate/web-data";
-import { fetchClawHubTextRelease } from "@delegate/registry";
+import { assertOwnerCanManageSkills, recordClawHubWorkspaceVerdictDenial } from "@delegate/web-data";
+import { ClawHubTextReleaseError, fetchClawHubTextRelease } from "@delegate/registry";
 import { withPrivateNoStore } from "../../../private-response";
 import { dashboardAuthErrorResponse, requireDashboardRepresentativeAccess } from "../../auth";
 import { workspaceSkillApiErrorResponse } from "../errors";
@@ -40,7 +40,17 @@ export async function GET(request: Request) {
       check = preview(slug, version).finally(() => inflight.delete(key));
       inflight.set(key, check);
     }
-    return withPrivateNoStore(NextResponse.json(await check));
+    // Only the registry read is shared. A verified denial must invalidate
+    // the matching cached verdict in each caller's own workspace.
+    const result = await check.catch(async error => {
+      const denial = error instanceof ClawHubTextReleaseError ? error.officialDenial : undefined;
+      if (session?.ownerId && denial && (!version || denial.version === version)
+        && [denial.slug, "@" + denial.ownerHandle + "/" + denial.slug].includes(slug.toLowerCase())) {
+        await recordClawHubWorkspaceVerdictDenial({ ownerId: session.ownerId, ...denial });
+      }
+      throw error;
+    });
+    return withPrivateNoStore(NextResponse.json(result));
   } catch (error) {
     return withPrivateNoStore(dashboardAuthErrorResponse(error) ??
       workspaceSkillApiErrorResponse(error, "Unable to check this release."));

@@ -143,6 +143,7 @@ export * from "./telegram-channel-security";
 export * from "./web-audience";
 export * from "./workspace-skills";
 export * from "./clawhub-skill-adapter";
+export { recordClawHubWorkspaceVerdictDenial } from "./clawhub-runtime-release";
 export * from "./public-skill-catalog";
 export * from "./representative-skill-diagnostics";
 export * from "./workspace-audit";

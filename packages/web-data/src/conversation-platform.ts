@@ -12017,7 +12017,7 @@ export async function publishRepresentativeVersion(input: {
   changeSummary?: string;
 }) {
   const checked = await refreshSkillPublication(input.representativeSlug, input.ownerId);
-  const version = await prisma.$transaction(async (tx) => {
+  const version = await runWithPrismaWriteConflictRetry(() => prisma.$transaction(async (tx) => {
     const representative = await tx.representative.findUnique({
       where: { slug: input.representativeSlug },
       include: {
@@ -12100,8 +12100,9 @@ export async function publishRepresentativeVersion(input: {
       select: { versionNumber: true },
     });
     const snapshot = buildRepresentativeSnapshot(representative);
-    await validateSkillPublication(tx, { ...input, checked, snapshot,
+    const assertSkillVerdictsStillFresh = await validateSkillPublication(tx, { ...input, checked, snapshot,
       representativeId: representative.id, activeVersionId: representative.activeVersionId });
+    assertSkillVerdictsStillFresh();
     const version = await tx.representativeVersion.create({
       data: {
         representativeId: representative.id,
@@ -12182,8 +12183,9 @@ export async function publishRepresentativeVersion(input: {
         },
       },
     });
+    assertSkillVerdictsStillFresh();
     return version;
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
   return version;
 }
 

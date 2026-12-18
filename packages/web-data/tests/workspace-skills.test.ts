@@ -483,9 +483,16 @@ describe("workspace skill governance", () => {
     expect(source).toContain(
       "This release changed while its trust was being refreshed",
     );
-    expect(source).toContain(
-      "registryTrustEvidence: trustRefresh.registryTrustEvidence",
+    const evidenceMerge = source.indexOf(
+      "reconcileClawHubPositiveVerdict(release.registryTrustEvidence, trustRefresh.registryTrustEvidence)",
+      transactionStart,
     );
+    const evidenceWrite = source.indexOf(
+      "registryTrustEvidence: registryTrustEvidence ?? trustRefresh.registryTrustEvidence",
+      evidenceMerge,
+    );
+    expect(evidenceMerge).toBeGreaterThan(transactionStart);
+    expect(evidenceWrite).toBeGreaterThan(evidenceMerge);
   });
 
   it("enforces one installed release per workspace installation in the migration", () => {

@@ -152,14 +152,31 @@ function verdictEvidence(value: unknown): Record<string, Prisma.InputJsonValue |
     : {};
 }
 
+export function clawHubVerdictDeadline(value: unknown, now = Date.now()): number | null {
+  const { verdictObservedAt, verdictInvalidatedAt, verdictExpiresAt } = verdictEvidence(value);
+  if (
+    typeof verdictObservedAt !== "number"
+    || !Number.isSafeInteger(verdictObservedAt)
+    || verdictObservedAt <= 0
+    || verdictObservedAt > now
+    || (verdictInvalidatedAt != null && (
+      typeof verdictInvalidatedAt !== "number"
+      || !Number.isSafeInteger(verdictInvalidatedAt)
+      || verdictObservedAt <= verdictInvalidatedAt
+    ))
+    || (verdictExpiresAt != null && (
+      typeof verdictExpiresAt !== "number"
+      || !Number.isSafeInteger(verdictExpiresAt)
+      || verdictExpiresAt <= verdictObservedAt
+    ))
+  ) return null;
+
+  const maxAgeDeadline = verdictObservedAt + verdictValidityMs;
+  return typeof verdictExpiresAt === "number" ? Math.min(verdictExpiresAt, maxAgeDeadline) : maxAgeDeadline;
+}
+
 function hasFreshVerdict(evidence: Record<string, unknown>, now: number) {
-  const observedAt = evidence.verdictObservedAt;
-  const invalidatedAt = evidence.verdictInvalidatedAt;
-  return typeof observedAt === "number"
-    && Number.isSafeInteger(observedAt)
-    && observedAt <= now
-    && now - observedAt < verdictValidityMs
-    && (typeof invalidatedAt !== "number" || observedAt > invalidatedAt);
+  return (clawHubVerdictDeadline(evidence, now) ?? 0) > now;
 }
 
 async function refreshRuntimeVerdict(release: AuthorizedRelease): Promise<void> {
@@ -180,34 +197,122 @@ async function writeRuntimeVerdict(release: AuthorizedRelease) {
   if (!publisher) throw new Error("clawhub_runtime_publisher_missing");
   const slug = storedSlug.startsWith("@") ? storedSlug : `@${publisher}/${storedSlug}`;
   const [verdict] = await fetchClawHubVerdicts({ items: [{ slug, version: release.version }] });
-  const attemptAt = Date.now();
+  if (!verdict) return;
+  await updateRegistryVerdictEvidence(release.id, (evidence) => {
+    const now = Date.now();
+    if (verdict.trusted && (clawHubVerdictDeadline(verdict, now) ?? 0) > now) {
+      return mergeClawHubPositiveVerdict(evidence, {
+        scanCheckedAt: verdict.scanCheckedAt,
+        verdictObservedAt: verdict.verdictObservedAt,
+        verdictExpiresAt: verdict.verdictExpiresAt ?? null,
+      });
+    }
+    return mergeClawHubVerdictInvalidation(
+      evidence, verdict.verdictObservedAt, verdict.trusted || verdict.knownBlocked,
+    );
+  });
+}
+
+export async function recordClawHubWorkspaceVerdictDenial(input: {
+  ownerId: string;
+  ownerHandle: string;
+  slug: string;
+  version: string;
+  verdictObservedAt: number;
+}) {
+  const qualified = `@${input.ownerHandle}/${input.slug}`;
+  const targets = await prisma.workspaceSkillRelease.findMany({
+    where: {
+      version: input.version,
+      OR: [{ ownerHandle: null }, { ownerHandle: input.ownerHandle }],
+      install: {
+        ownerId: input.ownerId,
+        skillPack: {
+          source: SkillPackSource.CLAWHUB,
+          OR: [
+            { slug: qualified },
+            { slug: input.slug, ownerHandle: input.ownerHandle },
+          ],
+        },
+      },
+    },
+    select: { id: true },
+  });
+  for (const target of targets) {
+    await updateRegistryVerdictEvidence(target.id, (evidence) => (
+      mergeClawHubVerdictInvalidation(evidence, input.verdictObservedAt, true)
+    ));
+  }
+}
+
+export function mergeClawHubPositiveVerdict(
+  previous: unknown,
+  incoming: Prisma.InputJsonObject,
+): Prisma.InputJsonObject | null {
+  const current = verdictEvidence(previous);
+  const observedAt = typeof incoming.verdictObservedAt === "number" ? incoming.verdictObservedAt : 0;
+  const invalidatedAt = typeof current.verdictInvalidatedAt === "number" ? current.verdictInvalidatedAt : 0;
+  if (observedAt <= invalidatedAt) return null;
+
+  const lastObservedAt = typeof current.verdictObservedAt === "number" ? current.verdictObservedAt : 0;
+  const incomingExpiry = typeof incoming.verdictExpiresAt === "number" ? incoming.verdictExpiresAt : null;
+  const currentExpiry = typeof current.verdictExpiresAt === "number" ? current.verdictExpiresAt : null;
+  const merged = {
+    ...current, ...incoming,
+    verdictInvalidatedAt: invalidatedAt || null,
+    verdictUnavailable: false,
+  };
+  if (observedAt < lastObservedAt) {
+    return {
+      ...merged,
+      scanCheckedAt: current.scanCheckedAt ?? null,
+      verdictObservedAt: lastObservedAt,
+      verdictExpiresAt: currentExpiry,
+    };
+  }
+  return {
+    ...merged,
+    verdictExpiresAt: observedAt === lastObservedAt && currentExpiry !== null
+      ? Math.min(currentExpiry, incomingExpiry ?? currentExpiry)
+      : incomingExpiry,
+  };
+}
+
+function mergeClawHubVerdictInvalidation(
+  current: Record<string, Prisma.InputJsonValue | undefined>,
+  observedAt: number,
+  knownBlocked: boolean,
+): Prisma.InputJsonObject | null {
+  const lastInvalidatedAt = typeof current.verdictInvalidatedAt === "number" ? current.verdictInvalidatedAt : 0;
+  const lastObservedAt = typeof current.verdictObservedAt === "number" ? current.verdictObservedAt : 0;
+  if (observedAt < Math.max(lastInvalidatedAt, lastObservedAt)) return null;
+  if (!knownBlocked && observedAt === lastInvalidatedAt && current.verdictUnavailable === false) return null;
+  return {
+    ...current,
+    verdictInvalidatedAt: observedAt,
+    verdictUnavailable: !knownBlocked,
+  };
+}
+
+async function updateRegistryVerdictEvidence(
+  releaseId: string,
+  apply: (evidence: Record<string, Prisma.InputJsonValue | undefined>) => Prisma.InputJsonObject | null,
+) {
   for (let attempt = 0; attempt < 3; attempt++) {
-    const current = await prisma.workspaceSkillRelease.findFirst({
-      where: { id: release.id, contentDigest: release.contentDigest },
+    const current = await prisma.workspaceSkillRelease.findUnique({
+      where: { id: releaseId },
       select: { updatedAt: true, registryTrustEvidence: true },
     });
     if (!current) return;
-    const evidence = verdictEvidence(current.registryTrustEvidence);
-    const lastInvalidatedAt = typeof evidence.verdictInvalidatedAt === "number" ? evidence.verdictInvalidatedAt : 0;
-    const lastObservedAt = typeof evidence.verdictObservedAt === "number" ? evidence.verdictObservedAt : 0;
-    const trusted = verdict?.trusted ? verdict : null;
-    if (trusted && (
-      trusted.verdictObservedAt <= lastInvalidatedAt
-      || trusted.verdictObservedAt <= lastObservedAt
-    )) {
-      return;
-    }
-    const patch = trusted ? {
-      scanCheckedAt: trusted.scanCheckedAt,
-      verdictObservedAt: trusted.verdictObservedAt,
-      verdictUnavailable: false,
-    } : {
-      verdictInvalidatedAt: Math.max(attemptAt, lastInvalidatedAt, lastObservedAt),
-      verdictUnavailable: verdict?.trusted !== false || !verdict.knownBlocked,
-    };
+    const evidence = apply(verdictEvidence(current.registryTrustEvidence));
+    if (!evidence) return;
     const result = await prisma.workspaceSkillRelease.updateMany({
-      where: { id: release.id, contentDigest: release.contentDigest, updatedAt: current.updatedAt },
-      data: { registryTrustEvidence: { ...evidence, ...patch } },
+      where: {
+        id: releaseId,
+        updatedAt: current.updatedAt,
+        registryTrustEvidence: { equals: current.registryTrustEvidence ?? Prisma.AnyNull },
+      },
+      data: { registryTrustEvidence: evidence },
     });
     if (result.count === 1) return;
   }

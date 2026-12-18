@@ -18,6 +18,7 @@ const explanations: Record<string, [string,string]> = {
   clawhub_dependency_unclear: ["无法唯一确定必要资料", "Required reference cannot be resolved"],
   clawhub_unsupported_file: ["必需文件不符合只读文本要求", "A required file is not supported text"],
   clawhub_size_limit: ["文件数量或大小超限", "Too many files or too much data"],
+  clawhub_path_too_long: ["包内资料路径超过 256 字节", "Resource path exceeds 256 bytes"],
   clawhub_trial_budget: ["正文和必读资料超出试用容量", "Required content exceeds the trial budget"],
   clawhub_unsafe_path: ["资料路径不安全", "Unsafe path"],
   clawhub_duplicate_path: ["资料路径冲突", "Duplicate paths"],

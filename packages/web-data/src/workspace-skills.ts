@@ -6,6 +6,7 @@ import {
   type RepresentativeSkill,
 } from "@delegate/domain";
 import {
+  ClawHubTextReleaseError,
   fetchClawHubTextRelease,
   type ClawHubTextRelease,
   fetchClawHubRepresentativeSkillVersionTrust,
@@ -26,6 +27,11 @@ import {
 import { prisma } from "./prisma";
 import { runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
 import { buildBuiltinWorkspaceSkillReleaseData } from "./builtin-skill-releases";
+import {
+  clawHubVerdictDeadline,
+  mergeClawHubPositiveVerdict,
+  recordClawHubWorkspaceVerdictDenial,
+} from "./clawhub-runtime-release";
 import {
   verifyWorkspaceClawHubTextContent,
   workspaceSkillApprovalDigest,
@@ -215,6 +221,7 @@ export type WorkspaceSkillSnapshot = {
         checkedAt: number | null;
         scanCheckedAt?: number | null;
         verdictObservedAt?: number | null;
+        verdictExpiresAt?: number | null;
       } | null;
       runtimeRequirements: ClawHubRuntimeRequirements | null;
       runtimeRequirementDiff: {
@@ -796,9 +803,11 @@ async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInpu
       throw workspaceSkillRejected("The recorded publisher is missing. Preview an exact published version before installing.");
     }
   }
-  const discovered = await (input.registryTextFetch ?? fetchClawHubTextRelease)({
+  const discovered = await fetchWorkspaceClawHubTextRelease({
+    ownerId: representative.ownerId,
     slug: requestedReference,
     ...(input.confirmation ? { version: input.confirmation.version } : {}),
+    ...(input.registryTextFetch ? { fetchRelease: input.registryTextFetch } : {}),
   });
   const discoveredVersion = discovered.version;
   if (discovered.executesCode) {
@@ -836,7 +845,7 @@ async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInpu
   });
   const approvalDigest = workspaceSkillApprovalDigest(provenanceDigest, discovered.contentDigest);
   const registryProvenance = discovered.registryProvenance;
-  const registryTrustEvidence = serializeClawHubTextTrustEvidence(discovered);
+  const observedEvidence = serializeClawHubTextTrustEvidence(discovered);
   const runtimeRequirements = serializeRuntimeRequirements(discovered.runtimeRequirements);
   const signatureVerification = verifyWorkspaceSkillSignature({
     provenanceDigest,
@@ -847,6 +856,7 @@ async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInpu
   }
 
   const persisted = await runWithPrismaWriteConflictRetry(() => prisma.$transaction(async (tx) => {
+    assertClawHubTextVerdictFresh(observedEvidence);
     const legacySlug = requestedReference.slice(requestedReference.indexOf("/") + 1);
     const existingPack = await tx.skillPack.findFirst({
       where: {
@@ -925,6 +935,10 @@ async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInpu
       (release) => release.version === discoveredVersion,
     );
     const currentVersion = currentRelease?.version ?? null;
+    const registryTrustEvidence = reconcileClawHubPositiveVerdict(
+      existingDiscoveredRelease?.registryTrustEvidence, observedEvidence,
+    );
+    assertClawHubTextVerdictFresh(registryTrustEvidence);
     if (input.operation === "complete" || (
       existingDiscoveredRelease && !existingDiscoveredRelease.contentDigest
     )) {
@@ -970,6 +984,7 @@ async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInpu
       ) {
         throw workspaceSkillConflict("The old release's recorded body does not match the current ClawHub version.");
       }
+      assertClawHubTextVerdictFresh(registryTrustEvidence);
       await tx.workspaceSkillRelease.update({
         where: { id: currentRelease.id },
         data: {
@@ -1005,6 +1020,7 @@ async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInpu
           },
         },
       });
+      assertClawHubTextVerdictFresh(registryTrustEvidence);
       return {
         ...result,
         status: state.status === WorkspaceSkillInstallStatus.UPDATE_AVAILABLE ? "update_available" as const : "installed" as const,
@@ -1084,6 +1100,7 @@ async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInpu
         installedVersion: currentVersion,
       },
     });
+    assertClawHubTextVerdictFresh(registryTrustEvidence);
     const release = await tx.workspaceSkillRelease.upsert({
       where: { installId_version: { installId: install.id, version: discoveredVersion } },
       create: {
@@ -1291,6 +1308,7 @@ async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInpu
         },
       });
     }
+    assertClawHubTextVerdictFresh(registryTrustEvidence);
     return {
       installId: install.id,
       releaseId: release.id,
@@ -1617,9 +1635,11 @@ async function refreshWorkspaceSkillReleaseTrustForReview(input: {
     if (!content) {
       throw workspaceSkillRejected("The recorded text release content is incomplete or no longer matches its digest.");
     }
-    const refreshedText = await (input.registryTextFetch ?? fetchClawHubTextRelease)({
+    const refreshedText = await fetchWorkspaceClawHubTextRelease({
+      ownerId: representative.ownerId,
       slug: expectedReference,
       version: release.version,
+      ...(input.registryTextFetch ? { fetchRelease: input.registryTextFetch } : {}),
     });
     assertClawHubTextReleaseTrust(refreshedText, expectedReference);
     if (
@@ -1630,13 +1650,9 @@ async function refreshWorkspaceSkillReleaseTrustForReview(input: {
       throw workspaceSkillRejected("ClawHub returned different content for the recorded exact version.");
     }
     trust = refreshedText.registryTrust;
-    evidence = {
-      ...serializeClawHubTextTrustEvidence(refreshedText),
-      ...(legacyCompleted ? {
-        legacyCompletion: true,
-        originalEvidence: recordedEvidence?.originalEvidence as Prisma.InputJsonValue ?? null,
-      } : {}),
-    };
+    evidence = reconcileClawHubPositiveVerdict(
+      release.registryTrustEvidence, serializeClawHubTextTrustEvidence(refreshedText),
+    );
   } else {
     let refreshed: Awaited<
       ReturnType<typeof fetchClawHubRepresentativeSkillVersionTrust>
@@ -1880,6 +1896,7 @@ export async function reviewWorkspaceSkillRelease(input: {
       });
 
   return runWithPrismaWriteConflictRetry(() => prisma.$transaction(async (tx) => {
+    if (trustRefresh?.contentDigest) assertClawHubTextVerdictFresh(trustRefresh.registryTrustEvidence);
     const representative = await tx.representative.findFirst({
       where: {
         slug: input.activeRepresentativeSlug,
@@ -2090,6 +2107,10 @@ export async function reviewWorkspaceSkillRelease(input: {
       where: { installId: release.installId, status: WorkspaceSkillReleaseStatus.INSTALLED },
       data: { status: WorkspaceSkillReleaseStatus.SUPERSEDED },
     });
+    const registryTrustEvidence = trustRefresh?.contentDigest
+      ? reconcileClawHubPositiveVerdict(release.registryTrustEvidence, trustRefresh.registryTrustEvidence)
+      : trustRefresh?.registryTrustEvidence;
+    if (trustRefresh?.contentDigest) assertClawHubTextVerdictFresh(registryTrustEvidence);
     const adopted = await tx.workspaceSkillRelease.updateMany({
       where: {
         id: release.id,
@@ -2115,7 +2136,7 @@ export async function reviewWorkspaceSkillRelease(input: {
               registryVerified: trustRefresh.registryTrust.verified,
               registryTrustEligible:
                 trustRefresh.registryTrust.metadataOnlyAutoUpdateEligible,
-              registryTrustEvidence: trustRefresh.registryTrustEvidence,
+              registryTrustEvidence: registryTrustEvidence ?? trustRefresh.registryTrustEvidence,
             }
           : {}),
       },
@@ -2235,6 +2256,7 @@ export async function reviewWorkspaceSkillRelease(input: {
         },
       },
     });
+    if (trustRefresh?.contentDigest) assertClawHubTextVerdictFresh(registryTrustEvidence);
     return { action: input.action, version: release.version };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
 }
@@ -2940,10 +2962,55 @@ export function evaluateFreshClawHubReleaseTrust(
   );
 }
 
+async function fetchWorkspaceClawHubTextRelease(input: {
+  ownerId: string;
+  slug: string;
+  version?: string;
+  fetchRelease?: typeof fetchClawHubTextRelease;
+}) {
+  try {
+    return await (input.fetchRelease ?? fetchClawHubTextRelease)({
+      slug: input.slug,
+      ...(input.version ? { version: input.version } : {}),
+    });
+  } catch (error) {
+    const denial = error instanceof ClawHubTextReleaseError ? error.officialDenial : undefined;
+    if (denial && (!input.version || denial.version === input.version)
+      && normalizeSkillIdentity(input.slug) === `@${denial.ownerHandle}/${denial.slug}`) {
+      await recordClawHubWorkspaceVerdictDenial({ ownerId: input.ownerId, ...denial });
+    }
+    throw error;
+  }
+}
+
+function reconcileClawHubPositiveVerdict(previous: unknown, incoming: Prisma.InputJsonObject): Prisma.InputJsonObject {
+  const merged = mergeClawHubPositiveVerdict(previous, incoming);
+  if (!merged) {
+    throw new WorkspaceSkillOperationError({
+      code: "clawhub_verdict_expired",
+      message: "ClawHub invalidated this verdict after it was checked. Recheck the release and try again.",
+      statusCode: 422,
+    });
+  }
+  return merged;
+}
+
+function assertClawHubTextVerdictFresh(evidence: unknown) {
+  const now = Date.now();
+  if ((clawHubVerdictDeadline(evidence, now) ?? 0) <= now) {
+    throw new WorkspaceSkillOperationError({
+      code: "clawhub_verdict_expired",
+      message: "The ClawHub verdict is no longer fresh. Recheck the release and try again.",
+      statusCode: 422,
+    });
+  }
+}
+
 function assertClawHubTextReleaseTrust(
   release: ClawHubTextRelease,
   expectedSkillReference: string,
 ) {
+  assertClawHubTextVerdictFresh(release);
   const checkedAt = normalizeRegistryCheckedAtMs(release.scanCheckedAt);
   const observedAt = normalizeRegistryCheckedAtMs(release.verdictObservedAt);
   const decision = evaluateClawHubInitialInstallTrust({
@@ -2976,6 +3043,7 @@ function serializeClawHubTextTrustEvidence(release: ClawHubTextRelease): Prisma.
     ...serializeRegistryTrustEvidence(release.registryTrust),
     scanCheckedAt: release.scanCheckedAt,
     verdictObservedAt: release.verdictObservedAt,
+    verdictExpiresAt: release.verdictExpiresAt ?? null,
   };
 }
 
@@ -3354,6 +3422,7 @@ function toWorkspaceRegistryTrust(
     checkedAt: typeof checkedAt === "number" && Number.isFinite(checkedAt) ? checkedAt : null,
     scanCheckedAt: typeof evidence?.scanCheckedAt === "number" ? evidence.scanCheckedAt : null,
     verdictObservedAt: typeof evidence?.verdictObservedAt === "number" ? evidence.verdictObservedAt : null,
+    verdictExpiresAt: typeof evidence?.verdictExpiresAt === "number" ? evidence.verdictExpiresAt : null,
   };
 }
 

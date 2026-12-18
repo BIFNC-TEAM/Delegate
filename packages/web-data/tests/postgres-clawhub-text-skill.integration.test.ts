@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import { clawHubContentDigest, type ClawHubTextRelease } from "@delegate/registry";
-import { EventType } from "@prisma/client";
+import { ClawHubTextReleaseError, clawHubContentDigest, type ClawHubTextRelease } from "@delegate/registry";
+import { EventType, type Prisma } from "@prisma/client";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { resolveClawHubRuntimeRelease, getRepresentativeRuntimeSetupSnapshot } from "../src/representative-setup";
@@ -81,6 +81,156 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
       await expect(installClawHubSkillForWorkspace(installScope(fixture, tampered)))
         .rejects.toMatchObject({ statusCode: 409 });
     } finally {
+      await cleanup(fixture);
+    }
+  });
+
+  it("rolls back an installation if the official verdict expires while preparing the database write", async () => {
+    const fixture = await createFixture();
+    const release = textRelease(fixture.reference);
+    const expiresAt = release.verdictObservedAt + 1000;
+    release.verdictExpiresAt = expiresAt;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(release.verdictObservedAt);
+    const realTransaction = prisma.$transaction.bind(prisma);
+    const transaction = vi.spyOn(prisma, "$transaction").mockImplementationOnce((
+      operation: unknown,
+      options?: Parameters<typeof prisma.$transaction>[1],
+    ) => realTransaction(async tx => {
+      if (typeof operation !== "function") throw new Error("expected an install transaction");
+      const audits = new Proxy(tx.eventAudit, {
+        get(target, key) {
+          if (key === "create") {
+            return async (args: Prisma.EventAuditCreateArgs) => {
+              const created = await target.create(args);
+              clock.mockReturnValue(expiresAt);
+              return created;
+            };
+          }
+          return Reflect.get(target, key);
+        },
+      });
+      return operation(new Proxy(tx, {
+        get(target, key) { return key === "eventAudit" ? audits : Reflect.get(target, key); },
+      }));
+    }, options));
+    try {
+      await expect(installClawHubSkillForWorkspace(installScope(fixture, release))).rejects
+        .toMatchObject({ code: "clawhub_verdict_expired" });
+      expect(await prisma.skillPack.count({ where: { slug: fixture.reference } })).toBe(0);
+    } finally {
+      transaction.mockRestore();
+      clock.mockRestore();
+      await cleanup(fixture);
+    }
+  });
+
+  it("refreshes the runtime cache at the earlier official deadline and does not renew a failed refresh", async () => {
+    const fixture = await createFixture();
+    const release = textRelease(fixture.reference);
+    let now = release.verdictObservedAt;
+    release.verdictExpiresAt = now + 1000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const initial = await installClawHubSkillForWorkspace(installScope(fixture, release));
+      const stored = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId: initial.installId } });
+      expect(stored.registryTrustEvidence).toMatchObject({ verdictExpiresAt: release.verdictExpiresAt });
+      await setWorkspaceSkillRepresentativeBinding({
+        ownerId: fixture.ownerId, installId: initial.installId,
+        representativeSlug: fixture.representativeSlug, enabled: true,
+      });
+      const request = {
+        ownerId: fixture.ownerId, representativeId: fixture.representativeId,
+        releaseId: stored.id, contentDigest: release.contentDigest,
+      };
+      const renewedAt = release.verdictExpiresAt + 1000;
+      const fetch = vi.fn(async () => Response.json({
+        schema: "clawhub.skill.security-verdicts.v1",
+        items: [{
+          requestedOwnerHandle: release.ownerHandle, requestedSlug: "guide-skill", requestedVersion: release.version,
+          publisherHandle: release.ownerHandle, slug: "guide-skill", version: release.version,
+          ok: true, decision: "pass", reasons: [], checkedAt: release.scanCheckedAt, expiresAt: renewedAt,
+          security: { status: "clean", passed: true },
+        }],
+      }));
+      vi.stubGlobal("fetch", fetch);
+      expect(await resolveClawHubRuntimeRelease(request)).not.toBeNull();
+      expect(fetch).not.toHaveBeenCalled();
+      now = release.verdictExpiresAt;
+      expect(await resolveClawHubRuntimeRelease(request)).not.toBeNull();
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect((await prisma.workspaceSkillRelease.findUniqueOrThrow({ where: { id: stored.id } })).registryTrustEvidence)
+        .toMatchObject({ verdictExpiresAt: renewedAt, verdictObservedAt: now });
+
+      now = renewedAt;
+      fetch.mockRejectedValueOnce(new Error("Registry unavailable"));
+      expect(await resolveClawHubRuntimeRelease(request)).toBeNull();
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect((await prisma.workspaceSkillRelease.findUniqueOrThrow({ where: { id: stored.id } })).registryTrustEvidence)
+        .toMatchObject({ verdictExpiresAt: renewedAt, verdictObservedAt: release.verdictExpiresAt });
+    } finally {
+      vi.unstubAllGlobals();
+      clock.mockRestore();
+      await cleanup(fixture);
+    }
+  });
+
+  it("invalidates an exact revoked release on update discovery without reviving it via a late install", async () => {
+    const fixture = await createFixture();
+    const first = textRelease(fixture.reference);
+    const patch = textRelease(fixture.reference, "1.0.1", "A different guide");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Math.max(first.verdictObservedAt, patch.verdictObservedAt) + 20);
+    let unblock = () => {};
+    let fetching = () => {};
+    const waitForLateRelease = new Promise<void>(resolve => { unblock = resolve; });
+    const startedFetching = new Promise<void>(resolve => { fetching = resolve; });
+    try {
+      const installed = await installClawHubSkillForWorkspace(installScope(fixture, first));
+      await checkClawHubSkillUpdateForWorkspace(installScope(fixture, patch));
+      const v1 = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId: installed.installId, version: first.version } });
+      const v2 = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId: installed.installId, version: patch.version } });
+      await setWorkspaceSkillRepresentativeBinding({
+        ownerId: fixture.ownerId, installId: installed.installId,
+        representativeSlug: fixture.representativeSlug, enabled: true,
+      });
+      const request = {
+        ownerId: fixture.ownerId, representativeId: fixture.representativeId,
+        releaseId: v1.id, contentDigest: first.contentDigest,
+      };
+      const runtimeFetch = vi.fn(async () => { throw new Error("Unexpected cache refresh"); });
+      vi.stubGlobal("fetch", runtimeFetch);
+      expect(await resolveClawHubRuntimeRelease(request)).not.toBeNull();
+
+      const old = installClawHubSkillForWorkspace({
+        ...installScope(fixture, first),
+        registryTextFetch: async () => {
+          fetching();
+          await waitForLateRelease;
+          return first;
+        },
+      }).then(result => result, (error: unknown) => error);
+      await startedFetching;
+      const revoked = new ClawHubTextReleaseError("clawhub_not_clean");
+      revoked.officialDenial = {
+        ownerHandle: first.ownerHandle, slug: "guide-skill", version: first.version,
+        verdictObservedAt: Date.now(),
+      };
+      await expect(checkClawHubSkillUpdateForWorkspace({
+        ...installScope(fixture, first),
+        registryTextFetch: async () => { throw revoked; },
+      })).rejects.toBe(revoked);
+      expect(await resolveClawHubRuntimeRelease(request)).toBeNull();
+      expect(runtimeFetch).not.toHaveBeenCalled();
+
+      unblock();
+      expect(await old).toMatchObject({ code: "clawhub_verdict_expired" });
+      expect((await prisma.workspaceSkillRelease.findUniqueOrThrow({ where: { id: v1.id } })).registryTrustEvidence)
+        .toMatchObject({ verdictInvalidatedAt: revoked.officialDenial.verdictObservedAt, verdictUnavailable: false });
+      expect((await prisma.workspaceSkillRelease.findUniqueOrThrow({ where: { id: v2.id } })).registryTrustEvidence)
+        .toMatchObject({ verdictInvalidatedAt: null });
+    } finally {
+      unblock();
+      vi.unstubAllGlobals();
+      clock.mockRestore();
       await cleanup(fixture);
     }
   });

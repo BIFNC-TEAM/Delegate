@@ -20,10 +20,11 @@ type Exact = Request & { ownerHandle: string };
 type TextContent = { instructions: string; textResources: ClawHubTextResource[]; contentIndex: ClawHubContentIndex };
 export type ClawHubTextRelease = ClawHubRepresentativeSkill & TextContent & {
   version: string; ownerHandle: string; contentDigest: string;
-  scanCheckedAt: number; verdictObservedAt: number; excluded: string[];
+  scanCheckedAt: number; verdictObservedAt: number; verdictExpiresAt?: number; excluded: string[];
 };
 export class ClawHubTextReleaseError extends Error {
-  evidence?: { slug: string; version: string; ownerHandle: string; scanCheckedAt: number; verdictObservedAt: number };
+  evidence?: Exact & { scanCheckedAt: number; verdictObservedAt: number; verdictExpiresAt?: number };
+  officialDenial?: Exact & { verdictObservedAt: number };
   constructor(readonly code: string, readonly path?: string, readonly line?: number, readonly source?: string) {
     super(code);
     this.name = "ClawHubTextReleaseError";
@@ -42,27 +43,52 @@ export function clawHubContentDigest(input: TextContent): string {
     files, [...required].sort(), sorted(scenes), sorted(evidence)]));
 }
 
+function rejectOfficialVerdict(code: string, exact: Exact, verdictObservedAt: number): never {
+  const error = new ClawHubTextReleaseError(code);
+  error.officialDenial = { ...exact, verdictObservedAt };
+  throw error;
+}
+
 function checkVerdict(raw: Record<string, unknown>, expected: Exact, observed: number) {
   const check = normalizeVerification(raw, "verify");
   if (check.publisherHandle !== expected.ownerHandle || check.version !== expected.version ||
       check.slug !== expected.slug) reject("clawhub_identity_mismatch");
   const security = requireRecord(raw.security, "security");
-  if (!check.ok || check.decision !== "pass" || !Array.isArray(raw.reasons) ||
+  if (!check.ok || check.decision === "fail" || check.security?.passed === false ||
+      check.security?.status === "malicious" || check.security?.status === "suspicious") {
+    rejectOfficialVerdict("clawhub_not_clean", expected, observed);
+  }
+  if (check.decision !== "pass" || !Array.isArray(raw.reasons) ||
       check.reasons.length || check.security?.status !== "clean" || check.security.passed !== true) {
     reject("clawhub_not_clean");
   }
+  let verdictExpiresAt: number | undefined;
   for (const item of [raw, security]) {
-    if (["expired","stale","blocked","revoked","isExpired","isStale","isBlocked"].some(key =>
-      item[key] !== undefined && item[key] !== false) ||
-      (item.expiresAt !== undefined && !(typeof item.expiresAt === "number" && Number.isSafeInteger(item.expiresAt) && item.expiresAt > observed))) {
-      reject("clawhub_verdict_expired");
+    const expiresAt = item.expiresAt;
+    const disqualifying = ["expired", "stale", "blocked", "revoked", "isExpired", "isStale", "isBlocked"];
+    if (disqualifying.some(key => item[key] === true)) {
+      rejectOfficialVerdict("clawhub_verdict_expired", expected, observed);
     }
+    if (disqualifying.some(key => item[key] !== undefined && item[key] !== false)) {
+      reject("clawhub_verdict_invalid");
+    }
+    if (expiresAt === undefined) continue;
+    if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= 0) {
+      reject("clawhub_verdict_invalid");
+    }
+    if (expiresAt <= observed) rejectOfficialVerdict("clawhub_verdict_expired", expected, observed);
+    verdictExpiresAt = Math.min(expiresAt, verdictExpiresAt ?? expiresAt);
   }
   const values = [raw.checkedAt, security.checkedAt].filter(v => v !== undefined);
   const scan = values[0];
   if (typeof scan !== "number" || !Number.isSafeInteger(scan) || scan <= 0 ||
       scan > observed || values.some(v => v !== scan)) reject("clawhub_scan_invalid");
-  return { verification: { ...check, checkedAt: scan }, scanCheckedAt: scan, verdictObservedAt: observed };
+  return {
+    verification: { ...check, checkedAt: scan },
+    scanCheckedAt: scan,
+    verdictObservedAt: observed,
+    ...(verdictExpiresAt !== undefined ? { verdictExpiresAt } : {}),
+  };
 }
 
 // Partial results never promote a missing, duplicate or misattributed verdict.
@@ -85,15 +111,16 @@ export async function fetchClawHubVerdicts(params: Connection & { items: Request
   return items.map(item => {
     const matches = rows.filter(row => row?.requestedSlug === item.slug &&
       row?.requestedOwnerHandle === item.ownerHandle && row?.requestedVersion === item.version);
-    if (matches.length !== 1) return { ...item, trusted: false as const, knownBlocked: false };
+    if (matches.length !== 1) return { ...item, trusted: false as const, knownBlocked: false, verdictObservedAt: observed };
     try {
-      const { scanCheckedAt, verdictObservedAt } = checkVerdict(matches[0], item, observed);
-      return { ...item, trusted: true as const, scanCheckedAt, verdictObservedAt };
+      const { verification: _verification, ...evidence } = checkVerdict(matches[0], item, observed);
+      return { ...item, trusted: true as const, ...evidence };
     } catch (error) {
       const row = matches[0];
-      const knownBlocked = row.ok === false || row.decision === "fail" || (error instanceof ClawHubTextReleaseError &&
-        (error.code === "clawhub_verdict_expired" || error.code === "clawhub_not_clean" && row.security?.passed === false));
-      return { ...item, trusted: false as const, knownBlocked };
+      const unknownExactRelease = !row.slug && !row.publisherHandle && !row.version && row.ok === false && row.decision === "fail";
+      const knownBlocked = unknownExactRelease ||
+        (error instanceof ClawHubTextReleaseError && error.officialDenial !== undefined);
+      return { ...item, trusted: false as const, knownBlocked, verdictObservedAt: observed };
     }
   });
 }
@@ -101,6 +128,8 @@ export async function fetchClawHubVerdicts(params: Connection & { items: Request
 const maxFile = 200 * 1024;
 const maxTotal = 1024 * 1024;
 const maxFiles = 64;
+// Keep admitted display paths within the V2 MAX_RESOURCE_NAME_BYTES limit.
+const maxResourceNameBytes = 256;
 function validatePath(path: unknown): asserts path is string {
   if (typeof path !== "string" || !path || path.length > 320 ||
       /[\\%?#:\x00-\x1f\x7f]/u.test(path) || path.normalize("NFC") !== path ||
@@ -172,25 +201,34 @@ function dependencies(file: ClawHubTextResource) {
   for (const [i, line] of file.text.split("\n").entries()) {
     if (/^\s*(?:```|~~~)/.test(line)) { inFence = !inFence; continue; }
     if (inFence) continue;
-    const required = /\b(?:required|requires?|mandatory|must|only works with)\b|必须|必需/i.test(line) &&
-      !/\b(?:not required|optional|no .*required)\b|可选|不需要/.test(line);
+    const optional = /\b(?:not required|optional|no .*required)\b|可选|不需要|非必需|无需/i.test(line);
+    const required = !optional
+      && /\b(?:required|requires?|mandatory|must|only works with)\b|必须|必需|务必/i.test(line);
+    const asksToRead = /\b(?:read|load|consult|fetch|open|access|download)\b|读取|阅读|查阅|访问|下载/i.test(line);
+    const readCommand = /(?:^|[!?.。！？；;:：])\s*(?:[-*]\s*)?(?:(?:please|first)\s+)*(?:read|load|consult|fetch|download)\b|(?:^|[。！？；;:：])\s*(?:[-*]\s*)?(?:请|先|再|必须|务必)*(?:读取|阅读|查阅|访问|下载)/iu.test(line);
+    const requiredExternal = !optional && (readCommand || (required && asksToRead));
     if (required && /\b(?:run|execute|install|npm|pip|python|bash|node)\b|执行|运行|安装|\.(?:js|py|sh)\b/i.test(line) &&
         !/required runtime dependency/i.test(line)) reject("clawhub_execution_required", undefined, i + 1, file.path);
     // Only an explicit condition may narrow a required link to one task.
     const scene = line.match(/^\s*(?:[-*]\s*)?(?:for|when (?:writing|rewriting))\s+([\p{L}\p{N} _-]{1,48})[:,，：]/iu)?.[1]?.trim().toLowerCase();
-    const targets = [...line.matchAll(/\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)].map(m => m[1]!);
-    if (required || /(?:read|load|see|consult|参考|读取)\s/i.test(line)) {
+    const targets = [...line.matchAll(/\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)]
+      .map(match => match[1]!.replace(/^<|>$/g, ""));
+    if (requiredExternal && /(?:https?:\/\/|mailto:)\S+/iu.test(line)) {
+      reject("clawhub_unsupported_file", undefined, i + 1, file.path);
+    }
+    if (required || asksToRead || /\bsee\b|参考/i.test(line)) {
       for (const m of line.matchAll(/`([^`\n]+(?:\/|\.[a-z0-9]+))`/gi)) targets.push(m[1]!);
     }
-    if (required || /\b(?:read|load|consult)\b|读取|参考/i.test(line)) {
-      const plain = line.replace(/\[[^\]]*\]\([^)]*\)|`[^`]*`|https?:\/\/\S+/gu, " ");
-      for (const match of plain.matchAll(/(?:^|\s)((?:[.\w{}$-]+\/)*[\w{}$-]+\.(?:md|markdown|txt|js|sh|py|toml|json|yaml))(?=[\s,.:;!?]|$)/giu)) {
-        targets.push(match[1]!);
-      }
+    if (required || asksToRead || /参考/u.test(line)) {
+      const plain = line
+        .replace(/\[[^\]]*\]\([^)]*\)|`[^`]*`|https?:\/\/\S+/giu, " ")
+        .replace(/(读取|阅读|查阅|参考)(?=[\p{L}\p{N}])/gu, "$1 ");
+      const paths = /(?:^|[\s(（【《“：:])((?:[.\p{L}\p{N}\p{M}_{}$-]+\/)*[\p{L}\p{N}\p{M}_{}$-]+\.(?:markdown|md|txt|js|sh|py|toml|json|yaml))(?=[\s,.:;!?，。；：！？、）】》”]|才|后|以便|即可|$)/giu;
+      for (const match of plain.matchAll(paths)) targets.push(match[1]!);
     }
     for (const target of targets) {
-      if (/^(?:#|https?:|mailto:)/.test(target)) {
-        if (required && !target.startsWith("#")) reject("clawhub_unsupported_file", undefined, i+1, file.path);
+      if (/^(?:#|https?:|mailto:)/i.test(target)) {
+        if (requiredExternal && !target.startsWith("#")) reject("clawhub_unsupported_file", undefined, i + 1, file.path);
         continue;
       }
       if (!required && (/\/$/.test(target) || /\.(?:js|py|sh)$/i.test(target))) continue;
@@ -217,6 +255,9 @@ async function collect(conn: Connection, id: Exact, entries: Map<string, FileEnt
     const file = entries.get(path);
     if (!file) reject("clawhub_file_missing", path, line, source);
     if (!isText(file)) reject("clawhub_unsupported_file", path, line, source);
+    if (Buffer.byteLength(path, "utf8") > maxResourceNameBytes) {
+      reject("clawhub_path_too_long", path, line, source);
+    }
     if (pending.has(path) || read.has(path)) return;
     total += file.size;
     if (file.size > maxFile || total > maxTotal || pending.size + read.size >= maxFiles) {
@@ -309,7 +350,7 @@ export async function fetchClawHubTextRelease(params: Connection & { slug: strin
   ]);
   const verify = requireRecord(rawVerify, path);
   if (verify.schema !== "clawhub.skill.verify.v1") reject("clawhub_verdict_invalid");
-  const { verification, scanCheckedAt, verdictObservedAt } = checkVerdict(verify, id, Date.now());
+  const { verification, ...verdictEvidence } = checkVerdict(verify, id, Date.now());
   const release = requireRecord(rawRelease, path);
   const releaseVersion = requireRecord(release.version, path);
   if (requireRecord(release.skill, path).slug !== ref.slug || releaseVersion.version !== version ||
@@ -331,12 +372,15 @@ export async function fetchClawHubTextRelease(params: Connection & { slug: strin
   try {
     return await assemble();
   } catch (error) {
-    if (error instanceof ClawHubTextReleaseError) error.evidence = { ...id, scanCheckedAt, verdictObservedAt };
+    if (error instanceof ClawHubTextReleaseError) error.evidence = { ...id, ...verdictEvidence };
     throw error;
   }
 
   async function assemble(): Promise<ClawHubTextRelease> {
     const content = await collect(params, id, entries);
+    if (verdictEvidence.verdictExpiresAt !== undefined && verdictEvidence.verdictExpiresAt <= Date.now()) {
+      reject("clawhub_verdict_expired");
+    }
     const parsed = parseClawHubSkillManifest(content.instructions);
     if (!parsed.parsed) reject("clawhub_manifest_invalid", "SKILL.md");
     const req = parsed.requirements;
@@ -353,9 +397,9 @@ export async function fetchClawHubTextRelease(params: Connection & { slug: strin
     // An unversioned extension on the detail endpoint belongs only to its latest release.
     const registryProvenance = normalizeRegistryProvenance(releaseVersion.provenance ??
       (detail.latestVersion?.version === version ? detail.provenance : undefined));
-    return { ...pack, ...content, version, ownerHandle, scanCheckedAt, verdictObservedAt,
+    return { ...pack, ...content, version, ownerHandle, ...verdictEvidence,
       ...(registryProvenance ? { registryProvenance } : {}),
-      registryTrust: { ...trust, scanCheckedAt, verdictObservedAt }, runtimeRequirements: req,
+      registryTrust: { ...trust, ...verdictEvidence }, runtimeRequirements: req,
       contentDigest: clawHubContentDigest(content) };
   }
 }

@@ -4,7 +4,7 @@ import { skillPackSchema } from "@delegate/domain";
 import { assertOwnerCanManageSkills } from "./owner-access";
 import { prisma } from "./prisma";
 import { clawHubSkillMatchingRules } from "./clawhub-skill-adapter";
-import { resolveClawHubRuntimeRelease } from "./clawhub-runtime-release";
+import { clawHubVerdictDeadline, resolveClawHubRuntimeRelease } from "./clawhub-runtime-release";
 import { verifyWorkspaceClawHubTextContent } from "./workspace-skill-content";
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -91,7 +91,11 @@ export async function validateSkillPublication(tx: Client, input: {
     const { id, releaseId, contentDigest, version } = parsed.data;
     return releaseId && contentDigest ? [{ id, releaseId, contentDigest, version }] : [];
   });
-  if (!pins.length && !input.checked.size) return;
+  let earliestDeadline = Infinity;
+  const assertStillFresh = () => {
+    if (Date.now() >= earliestDeadline) throw trialRequired();
+  };
+  if (!pins.length && !input.checked.size) return assertStillFresh;
   if (!input.ownerId || pins.length !== input.checked.size) throw trialRequired();
   const { rep, fingerprint } = await loadSkillTrialDraft(input.representativeSlug, input.ownerId, tx);
   if (rep.id !== input.representativeId || rep.activeVersionId !== input.activeVersionId) throw trialRequired();
@@ -107,10 +111,10 @@ export async function validateSkillPublication(tx: Client, input: {
         install: { ownerId: input.ownerId, skillPackId: pin.id, status: { not: "ARCHIVED" },
           representativeBindings: { some: { representativeId: rep.id, enabled: true } } } },
     });
-    const evidence = release?.registryTrustEvidence as { verdictObservedAt?: number; verdictInvalidatedAt?: number } | null;
-    const observed = evidence?.verdictObservedAt;
-    if (!release || !verifyWorkspaceClawHubTextContent(release) || typeof observed !== "number" ||
-      observed <= (evidence?.verdictInvalidatedAt ?? 0) || observed > Date.now() || Date.now() - observed >= 300000) throw trialRequired();
+    const deadline = clawHubVerdictDeadline(release?.registryTrustEvidence);
+    if (!release || !verifyWorkspaceClawHubTextContent(release) || deadline === null) throw trialRequired();
+    earliestDeadline = Math.min(earliestDeadline, deadline);
+    assertStillFresh();
     if (Array.isArray(old?.skills) && old.skills.some(s => {
       const item = skillPackSchema.safeParse(s);
       return item.success && item.data.enabled && item.data.id === pin.id && item.data.releaseId === pin.releaseId &&
@@ -123,4 +127,6 @@ export async function validateSkillPublication(tx: Client, input: {
     });
     if (!confirmation.count) throw trialRequired();
   }
+  assertStillFresh();
+  return assertStillFresh;
 }

@@ -15,7 +15,7 @@ const texts: Record<string, string> = { "SKILL.md": root, "references/zh.md": "�
 function fixture(options: {
   verify?: Record<string, unknown>; files?: Record<string, string>; versionOverride?: string;
   provenance?: object; exactProvenance?: object;
-  status?: number; replace?: string; separateCard?: boolean;
+  status?: number; replace?: string; separateCard?: boolean; beforeFile?: (path: string) => void;
 } = {}) {
   const sources = options.files ?? texts;
   const files = Object.entries(sources).map(([path, text]) => ({
@@ -39,6 +39,7 @@ function fixture(options: {
       expect(u.searchParams.has("preview")).toBe(false);
       expect(u.searchParams.get("version")).toBe(version);
       const path = u.searchParams.get("path")!;
+      options.beforeFile?.(path);
       expect(path.endsWith(".js")).toBe(false);
       return new Response(options.replace ?? sources[path], { headers: { "content-type": "text/markdown" } });
     }
@@ -67,6 +68,33 @@ describe("exact ClawHub text releases", () => {
   ])("rejects mismatches and stale evidence %j", async verify => {
     await expect(fixture({ verify })).rejects.toThrow();
   });
+  it("keeps the earliest official deadline and rejects expiry during the content download", async () => {
+    let now = checkedAt + 1000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const earliest = now + 500;
+    const verify = { expiresAt: now + 2000, security: { ...security, expiresAt: earliest } };
+    try {
+      expect(await fixture({ verify })).toMatchObject({ verdictExpiresAt: earliest });
+      await expect(fixture({ verify, beforeFile: () => { now = earliest; } }))
+        .rejects.toMatchObject({ code: "clawhub_verdict_expired" });
+      await expect(fixture({ verify })).rejects.toMatchObject({
+        code: "clawhub_verdict_expired",
+        officialDenial: { slug, ownerHandle, version, verdictObservedAt: earliest },
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  it("only issues a persistable denial after checking the exact release identity", async () => {
+    await expect(fixture({ verify: { decision: "fail" } })).rejects.toMatchObject({
+      code: "clawhub_not_clean",
+      officialDenial: { slug, ownerHandle, version, verdictObservedAt: expect.any(Number) },
+    });
+    const mismatched = await fixture({ verify: { publisherHandle: "other", decision: "fail" } })
+      .catch((error: unknown) => error);
+    expect(mismatched).toMatchObject({ code: "clawhub_identity_mismatch" });
+    expect(mismatched).not.toHaveProperty("officialDenial.slug");
+  });
   it("passes through only the provenance of the exact release for signature review", async () => {
     const provenance = { signature: { algorithm: "ed25519", keyId: "publisher-1", value: "c2ln" } };
     expect((await fixture({ provenance })).registryProvenance).toBeUndefined();
@@ -77,16 +105,19 @@ describe("exact ClawHub text releases", () => {
     await expect(fixture({ versionOverride: "0.2.0" })).rejects.toThrow();
   });
   it("joins compact verdicts by qualified request, not by position", async () => {
+    const earliest = Date.now() + 60_000;
     const results = await fetchClawHubVerdicts({ items: [input, { ...input, version: "0.2.0" }],
       fetchImpl: async (_url, init) => {
         expect(JSON.parse(String(init?.body)).items[0]).toEqual({ slug, ownerHandle, version });
         const requested = { requestedOwnerHandle: ownerHandle, requestedSlug: slug };
         return Response.json({ schema: "clawhub.skill.security-verdicts.v1", items: [
           { ...requested, requestedVersion: "0.2.0", ok: false, decision: "fail", security: null },
-          { ...requested, ...verdict, checkedAt, requestedVersion: version },
+          { ...requested, ...verdict, checkedAt, requestedVersion: version, expiresAt: earliest + 5000,
+            security: { ...security, expiresAt: earliest } },
         ] });
       } });
-    expect(results).toMatchObject([{ trusted: true, scanCheckedAt: checkedAt }, { trusted: false, knownBlocked: true }]);
+    expect(results).toMatchObject([{ trusted: true, scanCheckedAt: checkedAt, verdictExpiresAt: earliest },
+      { trusted: false, knownBlocked: true, verdictObservedAt: expect.any(Number) }]);
   });
 });
 describe("read-only file admission", () => {
@@ -135,6 +166,41 @@ describe("read-only file admission", () => {
     expect((await fixture({ files })).contentIndex.scenes).toEqual({ "release checklist": ["guides/a.md"] });
     await expect(fixture({ files: { "SKILL.md": "Read references/no.md." } })).rejects.toMatchObject({ code: "clawhub_file_missing" });
     await expect(fixture({ files: { "SKILL.md": "Read guides/{topic}.md" } })).rejects.toMatchObject({ code: "clawhub_dependency_unclear" });
+  });
+  it("checks admitted names in UTF-8 bytes, including explicit legacy paths from the README", async () => {
+    const boundary = "guides/" + "甲".repeat(82) + ".md";
+    expect(Buffer.byteLength(boundary)).toBe(256);
+    expect((await fixture({ files: { ...texts, [boundary]: "Readable boundary file" } })).textResources)
+      .toContainEqual(expect.objectContaining({ path: boundary }));
+
+    const longDirectoryPath = "references/" + "甲".repeat(82) + ".md";
+    await expect(fixture({ files: { ...texts, [longDirectoryPath]: "Optional" } }))
+      .rejects.toMatchObject({ code: "clawhub_path_too_long", path: longDirectoryPath });
+
+    const legacy = "legacy/" + "甲".repeat(83) + ".md";
+    await expect(fixture({ files: { ...texts, [legacy]: "Referenced", "README.md": "# Setup\nYou must read [guide](" + legacy + ")." } }))
+      .rejects.toMatchObject({ code: "clawhub_path_too_long", path: legacy, source: "README.md", line: 2 });
+  });
+  it("records mandatory Chinese package paths with source and line", async () => {
+    const guide = "references/指南.md";
+    const body = "# 编辑\n必须读取 " + guide + " 才能完成任务。";
+    await expect(fixture({ files: { "SKILL.md": body } })).rejects.toMatchObject({
+      code: "clawhub_file_missing", path: guide, source: "SKILL.md", line: 2,
+    });
+    const withoutSpaces = "# 编辑\n必须读取" + guide + "才能完成任务。";
+    const result = await fixture({ files: { "SKILL.md": withoutSpaces, [guide]: "保留金额。" } });
+    expect(result.contentIndex.required).toEqual([guide]);
+  });
+  it.each([
+    "You must read https://outside.test/guide.md before replying.",
+    "Read [writing guide](https://outside.test/guide.md).",
+    "请先读取 https://outside.test/guide.md 才能完成任务。",
+  ])("rejects required external reads without fetching the URL", async body => {
+    await expect(fixture({ files: { "SKILL.md": "# Guide\n" + body } })).rejects.toMatchObject({
+      code: "clawhub_unsupported_file", source: "SKILL.md", line: 2,
+    });
+    const optional = "# Guide\nSee [reference](https://outside.test/guide.md).\n可选参考 https://outside.test/guide.md";
+    expect((await fixture({ files: { "SKILL.md": optional } })).contentIndex.required).toEqual([]);
   });
   it("checks configured encoded trial capacity without charging every unrelated scene", async () => {
     try {

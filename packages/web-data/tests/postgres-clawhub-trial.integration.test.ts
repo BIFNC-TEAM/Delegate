@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import { clawHubContentDigest } from "@delegate/registry";
-import type { Prisma, WorkspaceSkillInstall } from "@prisma/client";
+import { Prisma, type WorkspaceSkillInstall } from "@prisma/client";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import { publishRepresentativeVersion } from "../src/conversation-platform";
@@ -53,7 +53,15 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     await expect(assertUnpublished(fixture.rep)).resolves.toBeUndefined();
 
     await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id });
-    const first = await publish(fixture.rep);
+    const requestsBeforePublish = verdict.request.mock.calls.length;
+    const commit = vi.spyOn(prisma, "$transaction").mockRejectedValueOnce(publishConflict());
+    const first = await publish(fixture.rep).finally(() => commit.mockRestore());
+    expect(verdict.request).toHaveBeenCalledTimes(requestsBeforePublish + 1);
+    expect(await prisma.representativeVersion.count({ where: { representativeId: fixture.rep.id } })).toBe(1);
+    expect(await prisma.representativeContextSync.count({ where: { representativeId: fixture.rep.id } })).toBe(1);
+    expect(await prisma.eventAudit.count({
+      where: { representativeId: fixture.rep.id, type: "REPRESENTATIVE_VERSION_PUBLISHED" },
+    })).toBe(1);
     expect(first).toMatchObject({
       representativeId: fixture.rep.id,
       versionNumber: 1,
@@ -89,12 +97,12 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
       vi.stubEnv("DELEGATE_V2_TOOL_OUTPUT_BYTES", "768");
       await expect(confirm()).rejects.toThrow("Run and confirm");
       vi.unstubAllEnvs();
-      Object.assign(clawHubSkillMatchingRules, { version: 2, digest: "a".repeat(64) });
+      Object.assign(clawHubSkillMatchingRules, { version: 99, digest: "a".repeat(64) });
       await expect(confirm()).rejects.toThrow("Run and confirm");
       Object.assign(clawHubSkillMatchingRules, original);
       await confirm();
       const version = await publish(fixture.rep);
-      Object.assign(clawHubSkillMatchingRules, { version: 2, digest: "a".repeat(64) });
+      Object.assign(clawHubSkillMatchingRules, { version: 99, digest: "a".repeat(64) });
       const stored = await prisma.representativeVersion.findUniqueOrThrow({ where: { id: version.id } });
       expect(stored.snapshot).toMatchObject({ skillMatchingRules: original });
     } finally {
@@ -158,7 +166,8 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     }, options));
 
     try {
-      await expect(publish(fixture.rep)).rejects.toThrow();
+      await expect(publish(fixture.rep)).rejects.toThrow("Run and confirm a new skill trial");
+      expect(transaction.mock.calls.length).toBeGreaterThanOrEqual(2);
     } finally {
       transaction.mockRestore();
     }
@@ -174,6 +183,70 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     await expect(publish(fixture.rep)).resolves.toMatchObject({ versionNumber: 1 });
     expect((await trialState(trial.id)).consumedAt).toBeNull();
     expect((await trialState(fresh.id)).consumedAt).toBeInstanceOf(Date);
+  });
+
+  it("rechecks the official deadline after a serializable write conflict", async () => {
+    const fixture = await createFixture();
+    const trial = await createSuccessfulTrial(fixture, fixture.rep);
+    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id });
+    const start = Date.now() + 100;
+    const expiry = start + 2000;
+    const verdict = stubVerdict(fixture, expiry);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const transaction = vi.spyOn(prisma, "$transaction").mockImplementationOnce(() => {
+      clock.mockReturnValue(expiry);
+      return Promise.reject(publishConflict());
+    });
+    try {
+      await expect(publish(fixture.rep)).rejects.toThrow("Run and confirm a new skill trial");
+      expect(transaction.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(verdict.request).toHaveBeenCalledTimes(1);
+      expect((await trialState(trial.id)).consumedAt).toBeNull();
+      await assertUnpublished(fixture.rep);
+    } finally {
+      transaction.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it("rolls back the pin and credential if the official verdict expires before publishing commits", async () => {
+    const fixture = await createFixture();
+    const trial = await createSuccessfulTrial(fixture, fixture.rep);
+    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id });
+    const start = Date.now() + 100;
+    const expiry = start + 2000;
+    stubVerdict(fixture, expiry);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const realTransaction = prisma.$transaction.bind(prisma);
+    const transaction = vi.spyOn(prisma, "$transaction").mockImplementationOnce((
+      operation: unknown,
+      options?: Parameters<typeof prisma.$transaction>[1],
+    ) => realTransaction(async tx => {
+      if (typeof operation !== "function") throw new Error("expected an interactive publish transaction");
+      const versions = new Proxy(tx.representativeVersion, {
+        get(target, key) {
+          if (key === "create") {
+            return async (args: Prisma.RepresentativeVersionCreateArgs) => {
+              const created = await target.create(args);
+              clock.mockReturnValue(expiry);
+              return created;
+            };
+          }
+          return Reflect.get(target, key);
+        },
+      });
+      return operation(new Proxy(tx, {
+        get(target, key) { return key === "representativeVersion" ? versions : Reflect.get(target, key); },
+      }));
+    }, options));
+    try {
+      await expect(publish(fixture.rep)).rejects.toThrow("Run and confirm a new skill trial");
+      await assertUnpublished(fixture.rep);
+      expect((await trialState(trial.id)).consumedAt).toBeNull();
+    } finally {
+      transaction.mockRestore();
+      clock.mockRestore();
+    }
   });
 
   it("preserves an unused confirmation when the Registry revokes a version before publication and blocks a published version when revoked afterwards", async () => {
@@ -277,7 +350,7 @@ function bind(rep: Representative, install: WorkspaceSkillInstall) {
   });
 }
 
-function stubVerdict(fixture: Fixture) {
+function stubVerdict(fixture: Fixture, expiresAt?: number) {
   let clean = true;
   const request = vi.fn(async (input: URL | string | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input);
@@ -291,6 +364,7 @@ function stubVerdict(fixture: Fixture) {
         publisherHandle: fixture.ownerHandle, slug: fixture.slug, version: fixture.release.version,
         ok: clean, decision: clean ? "pass" : "fail", reasons: clean ? [] : ["scan.malicious"],
         checkedAt: fixture.scanCheckedAt,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
         security: { status: clean ? "clean" : "malicious", passed: clean },
       }],
     });
@@ -323,6 +397,13 @@ function trialState(id: string) {
 async function assertUnpublished(rep: Representative) {
   expect(await prisma.representativeVersion.count({ where: { representativeId: rep.id } })).toBe(0);
   expect((await prisma.representative.findUniqueOrThrow({ where: { id: rep.id } })).activeVersionId).toBeNull();
+}
+
+function publishConflict() {
+  return new Prisma.PrismaClientKnownRequestError("Synthetic serialization failure", {
+    code: "P2034",
+    clientVersion: Prisma.prismaVersion.client,
+  });
 }
 
 function sha(value: string) {

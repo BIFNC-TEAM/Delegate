@@ -70,6 +70,7 @@ function lastPage(context: Context) {
     continuation?: string;
     directoryContinuation?: string;
     resources?: Array<{ id: string; name: string }>;
+    items?: Array<{ id: string; name: string }>;
   };
 }
 
@@ -79,6 +80,7 @@ describe("V2 fixed skill delivery", () => {
     const instructions = '润色“好吗”\\保持原意。\n\n'.repeat(64) + "【正文尾端】";
     const resource = '保留金额 "1280" 与日期。\n\n'.repeat(83) + "【末段独有规则】";
     const seen: Record<string, string> = {};
+    let resourceId: string | undefined;
     const next: Responses[number] = context => {
       const wire = lastResult(context);
       expect(Buffer.byteLength(wire.wire)).toBeLessThanOrEqual(limit);
@@ -94,8 +96,11 @@ describe("V2 fixed skill delivery", () => {
       if (page.kind === "instructions") {
         return call("load_skill", { ...toolArgs, continuation: page.continuation ?? page.directoryContinuation });
       }
-      if (page.kind === "directory") return call("read_skill_resource", { ...identity, resourceId: guide.id });
-      return page.complete ? answer() : call("read_skill_resource", { ...identity, resourceId: guide.id, continuation: page.continuation });
+      if (page.kind === "directory") {
+        resourceId = page.items?.find(item => item.name === guide.name)?.id;
+        return call("read_skill_resource", { resourceId });
+      }
+      return page.complete ? answer() : call("read_skill_resource", { resourceId, continuation: page.continuation });
     };
     const adapter = fixtures({
       load: vi.fn(async () => ({ descriptor, contentDigest: identity.contentDigest, instructions, resources: [guide, unused,
@@ -199,9 +204,11 @@ describe("V2 fixed skill delivery", () => {
     const input = await setup(adapter, [
       context => {
         const page = lastPage(context);
-        expect(page.resources).toContainEqual(expect.objectContaining({ id: guide.id, name: guide.name }));
+        const resourceId = page.resources?.find(entry => entry.name === guide.name)?.id;
+        expect(resourceId).toMatch(/^r_[0-9a-f]{12}$/u);
+        expect(lastResult(context).wire).not.toContain(identity.contentDigest);
         expect(page.directoryContinuation).toBeUndefined();
-        return call("read_skill_resource", { ...identity, resourceId: guide.id });
+        return call("read_skill_resource", { resourceId });
       },
       context => {
         expect(lastPage(context)).toMatchObject({ kind: "resource", text: '末段采用“先结论后依据”。' });
@@ -212,6 +219,36 @@ describe("V2 fixed skill delivery", () => {
     expect(result.status).toBe("completed");
     expect(result.deliveredSkillContent?.map(item => item.kind)).toEqual(["instructions", "directory", "resource"]);
     expect(adapter.readResource).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ resourceId: guide.id }));
+  });
+
+  it("activates handles only at dispatch and binds them to the authorized run, version and page", async () => {
+    let allowed = true;
+    const adapter = fixtures({ authorize: vi.fn(async () => allowed),
+      readResource: vi.fn(async () => ({ text: "长文".repeat(900) })) });
+    const { tools, context } = await setup(adapter, []);
+    const tool = (name: string) => tools.find(item => item.name === name)!;
+    const signal = new AbortController().signal;
+    const loaded = await tool("load_skill").execute("load", toolArgs, signal, context, { selectedSkill: identity, toolOutputBytes: 1300 });
+    const [first, second] = JSON.parse(loaded.text).resources;
+    const read = (args: Record<string, unknown>, ctx = context, target = identity) =>
+      tool("read_skill_resource").execute("read", args, signal, ctx, { selectedSkill: target, toolOutputBytes: 1300 });
+    const params = { resourceId: first.id };
+    await expect(read(params)).rejects.toThrow("permission_denied");
+    loaded.skillDelivery!.onDispatch!();
+    await expect(read({ resourceId: guide.id })).rejects.toThrow("permission_denied");
+    await expect(read({ ...params, version: "2" })).rejects.toThrow("permission_denied");
+    await expect(read(params, { ...context, runId: "different" })).rejects.toThrow("permission_denied");
+    await expect(read(params, context, { ...identity, version: "2" })).rejects.toThrow("permission_denied");
+    expect(adapter.readResource).not.toHaveBeenCalled();
+    const page = await read(params);
+    page.skillDelivery!.onDispatch!();
+    const { continuation } = JSON.parse(page.text);
+    expect(continuation).toBeTruthy();
+    expect(page.skillDelivery!.evidence).toMatchObject({ ...identity, resourceId: guide.id });
+    await expect(read({ resourceId: second.id, continuation })).rejects.toThrow("permission_denied");
+    allowed = false;
+    await expect(read({ ...params, continuation })).rejects.toThrow("permission_denied");
+    expect(adapter.readResource).toHaveBeenCalledTimes(1);
   });
 
   it.each(["load_skill", "discover_skills"] as const)("withholds %s when revoked after acquisition without delivering evidence", async tool => {

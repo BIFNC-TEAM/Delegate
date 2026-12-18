@@ -60,15 +60,23 @@ describe("skills evaluation boundary probes", () => {
     const readResource = vi.fn();
     const adapter: V2FixedSkillAdapter = {
       discover: async () => ({ items: [], status: "complete" }),
-      load: async () => undefined,
+      load: async () => ({
+        descriptor: { id: identity.id, version: identity.version, name: "Guide", description: "Test" },
+        contentDigest: identity.contentDigest, instructions: "Read the guide.",
+        resources: [{ id: clawHubSkillResourceId("guides/known.md"), name: "guides/known.md", sizeBytes: 20 }],
+      }),
       readResource,
       authorize: async () => true,
     };
     const context = { traceId: "trace", runId: "run", sessionId: "session", timezone: "Asia/Shanghai", attachments: [], idempotencyKey: "key" };
     const tools = await createV2Capabilities({ fixedSkills: adapter }, context, signal);
     const read = tools.find(tool => tool.name === "read_skill_resource");
-    await expect(read!.execute("call", { ...identity, resourceId: clawHubSkillResourceId("guides/known.md"), continuation: "forged" },
-      signal, context)).rejects.toThrow(V2Error);
+    const load = tools.find(tool => tool.name === "load_skill")!;
+    const page = await load.execute("load", { id: identity.id, version: identity.version }, signal, context);
+    page.skillDelivery!.onDispatch!();
+    const resourceId = JSON.parse(page.text).resources[0].id;
+    expect(resourceId).toMatch(/^r_[0-9a-f]{12}$/u);
+    await expect(read!.execute("call", { resourceId, continuation: "forged" }, signal, context)).rejects.toThrow(V2Error);
     expect(readResource).not.toHaveBeenCalled();
   });
 });

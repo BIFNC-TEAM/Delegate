@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { Type } from "@earendil-works/pi-ai";
 import type { PiCapabilityAdapters, PiSkillDescriptor, PiToolContext } from "../pi/types";
 import { byteLength } from "./guards";
@@ -130,7 +130,12 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
   const discovered = new Map<string, Set<string>>();
   const offered = new Map<string, Set<string>>();
   const loaded = new Map<string, Set<string>>();
-  const listed = new Map<string, Set<string>>();
+  // Generate opaque handles per run. Only an actually dispatched directory
+  // page can activate them; the model never needs to reconstruct a digest.
+  const references = new Map<string, { scope: string; identity: V2SkillIdentity; resourceId: string; listed: boolean }>();
+  function markListed(resources: V2SkillResource[]) {
+    for (const resource of resources) references.get(resource.id)!.listed = true;
+  }
 
   async function authorize(identity: V2SkillIdentity, context: PiToolContext, signal: AbortSignal) {
     if (!await adapter.authorize({ ...identity, context, signal })) throw new V2Error("permission_denied");
@@ -153,7 +158,7 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
     return entry.value;
   }
 
-  function checkedResources(resources: V2SkillResource[]) {
+  function checkedResources(resources: V2SkillResource[], identity: V2SkillIdentity, scope: string) {
     if (resources.length > 256) throw new V2Error("invalid_result");
     const checked = new Set<string>();
     return resources.map(resource => {
@@ -161,7 +166,10 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
       if (!resource.name || byteLength(resource.name) > MAX_RESOURCE_NAME_BYTES || !Number.isSafeInteger(resource.sizeBytes)
         || resource.sizeBytes < 1 || checked.has(resource.id)) throw new V2Error("invalid_result");
       checked.add(resource.id);
-      return { id: resource.id, name: resource.name, sizeBytes: resource.sizeBytes };
+      let id: string;
+      do { id = "r_" + randomBytes(6).toString("hex"); } while (references.has(id));
+      references.set(id, { scope, identity, resourceId: resource.id, listed: false });
+      return { id, name: resource.name, sizeBytes: resource.sizeBytes };
     });
   }
 
@@ -174,6 +182,7 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
     offset: number;
     name?: string;
     resourceId?: string;
+    handle?: string;
     resources?: V2SkillResource[];
   }) {
     const { kind, text, identity, context, limit, offset, name, resourceId, resources } = options;
@@ -186,8 +195,8 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
       const base = {
         kind,
         ...(name === undefined ? {} : { name }),
-        ...identity,
-        ...(resourceId === undefined ? {} : { resourceId }),
+        id: identity.id, version: identity.version,
+        ...(options.handle ? { resourceId: options.handle } : {}),
         range: [offset, offset + byteLength(chunk)],
         totalBytes: bytes.length, complete: finished, text: chunk,
         ...(resourceCount === undefined ? {} : { resourceCount }),
@@ -220,7 +229,7 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
           if (kind === "instructions") {
             addIdentity(started, scope, key(identity));
             if (complete) addIdentity(loaded, scope, key(identity));
-            for (const resource of inlinedResources) addIdentity(listed, scope, JSON.stringify([key(identity), resource.id]));
+            markListed(inlinedResources);
           }
         },
       },
@@ -314,7 +323,7 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
         return { text: JSON.stringify({ status: hasIdentity(loaded, scope, key(identity)) ? "already_loaded" : "continue_original_load" }) };
       }
       if (!resume && !target) await authorize(identity, context, signal);
-      const resources = checkedResources(skill.resources);
+      const resources = checkedResources(skill.resources, identity, scope);
       if (resume?.kind !== "directory") {
         return finishPage({ kind: "instructions", text: skill.instructions, identity, name: skill.descriptor.name,
           resources, context, limit, offset: resume?.offset ?? 0 });
@@ -324,7 +333,7 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
       const page: V2SkillResource[] = [];
       const token = randomUUID();
       const format = (items: V2SkillResource[]) => ({
-        kind: "directory", ...identity, items, range: [offset, offset + items.length],
+        kind: "directory", id: identity.id, version: identity.version, items, range: [offset, offset + items.length],
         count: resources.length,
         complete: offset + items.length === resources.length,
         ...(offset + items.length < resources.length ? { continuation: token } : {}),
@@ -343,7 +352,7 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
           identities: [identity], authorize: adapter.authorize,
           evidence: { ...identity, kind: "directory", startByte: offset, endByte, totalBytes: resources.length, complete: payload.complete },
           onDispatch: () => {
-            for (const resource of page) addIdentity(listed, scope, JSON.stringify([key(identity), resource.id]));
+            markListed(page);
             if (!payload.complete) positions.set(token, { scope, value: { kind: "directory", identity, offset: endByte } });
           },
         },
@@ -351,23 +360,27 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
     },
   }, {
     name: "read_skill_resource", label: "读取技能资料", category: "skill", effect: "read",
-    description: "Read one resource listed by load_skill. Pass the skill id, version and contentDigest, plus resourceId copied from the listed resource's id field. If you only know the package path, find its entry in the resources list or follow directoryContinuation in load_skill first; do not give a path or URL. Follow continuation to read additional text when needed.",
-    parameters: Type.Object({ id: Type.String({ minLength: 1, maxLength: MAX_SKILL_ID_BYTES }), version: Type.String({ minLength: 1, maxLength: MAX_SCOPE_COORDINATE_BYTES }), contentDigest: Type.String({ pattern: "^(?:sha256:)?[0-9a-f]{64}$" }), resourceId: cursorSchema, continuation: Type.Optional(cursorSchema) }),
+    description: "Read a relevant guide from the directory returned by load_skill. Pass only resourceId, the short r_ ID beside that file. Do not pass a path, digest, skill name or version. To continue, use the same resourceId and the continuation returned by the last page. Never guess an ID.",
+    parameters: Type.Object({
+      resourceId: Type.String({ pattern: "^r_[a-f0-9]{12}$" }),
+      continuation: Type.Optional(cursorSchema),
+    }, { additionalProperties: false }),
     execute: async (_id, args, signal, context, budget) => {
-      const { id, version, contentDigest, resourceId } = args;
-      assertOpaqueResourceId(resourceId);
-      const identity = checkedIdentity(id, version, contentDigest);
       const scope = scopeKey(context);
-      if (!hasIdentity(loaded, scope, key(identity)) || !hasIdentity(listed, scope, JSON.stringify([key(identity), resourceId]))) {
+      const ref = references.get(args.resourceId);
+      if (!ref?.listed || ref.scope !== scope || !hasIdentity(loaded, scope, key(ref.identity))
+        || Object.keys(args).some(k => k !== "resourceId" && k !== "continuation")
+        || budget?.selectedSkill && key(budget.selectedSkill) !== key(ref.identity)) {
         throw new V2Error("permission_denied");
       }
+      const { identity, resourceId } = ref;
       const resume = readPosition(args.continuation, context);
       if (resume && (resume.kind !== "resource" || resume.resourceId !== resourceId || key(resume.identity) !== key(identity))) {
         throw new V2Error("permission_denied");
       }
       await authorize(identity, context, signal);
       const resource = await adapter.readResource({ ...identity, resourceId, context, signal });
-      return finishPage({ kind: "resource", text: resource.text, identity, resourceId, context,
+      return finishPage({ kind: "resource", text: resource.text, identity, resourceId, handle: args.resourceId, context,
         offset: resume?.offset ?? 0, limit: budget?.toolOutputBytes ?? DEFAULT_TOOL_OUTPUT_BYTES });
     },
   }];

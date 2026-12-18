@@ -50,7 +50,7 @@ describe("owner-scoped representative dashboard reads", () => {
     }
   });
 
-  it("includes ownerId in the representative operations lookup", async () => {
+  it("scopes operations to the owner and reads the published revision even without preview", async () => {
     mocks.findRepresentativeOperations.mockResolvedValueOnce(null);
 
     await expect(
@@ -67,6 +67,7 @@ describe("owner-scoped representative dashboard reads", () => {
           ownerId: "owner-a",
         },
         include: expect.objectContaining({
+          activeVersion: { select: { id: true, versionNumber: true, snapshot: true } },
           owner: {
             select: {
               timezone: true,

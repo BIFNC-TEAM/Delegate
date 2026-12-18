@@ -1,4 +1,5 @@
 import { cookies, headers } from "next/headers";
+import { featuredQuestions } from "@delegate/domain/representative-knowledge-settings";
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
 
@@ -290,10 +291,7 @@ export default async function RepresentativePage({
           computeEnabled={representative.compute.enabled}
           accessMode={runtime.accessMode}
           faqQuestions={representative.knowledgeSettings
-            ? representative.knowledgeSettings.featuredFaqIds.flatMap(id => {
-                const item = representative.knowledgePack.faq.find(faq => faq.id === id);
-                return item ? [item.title] : [];
-              })
+            ? featuredQuestions(representative.knowledgePack.faq, representative.knowledgeSettings.featuredFaqIds).map(item => item.title)
             : visitor ? [] : representative.knowledgePack.faq.map((item) => item.title)}
           featuredFaqPersistent={Boolean(representative.knowledgeSettings)}
           freeReplyLimit={representative.contract.freeReplyLimit}

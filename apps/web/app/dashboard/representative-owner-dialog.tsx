@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import {
   boundaryLabels,
-  defaultKnowledgeSettings,
+  previewProfile,
   type OwnerChange,
 } from "@delegate/domain/representative-knowledge-settings";
 import type { RepresentativeSetupSnapshot as Draft } from "./dashboard-representative-setup";
@@ -185,6 +185,13 @@ export function OwnerDialog({
       accept(reviewFaq(lastFaq));
       return;
     }
+    // The editor has one shared rule for meetings and appointments. Require a
+    // scope choice even if the model would only ask a free-form follow-up.
+    const parsed = parseOwnerCommand(value, draft);
+    if (parsed.clarify && !/假设|模拟|怎么|如何|为什么|试问|帮我回答|解释/.test(value)) {
+      accept(parsed);
+      return;
+    }
     const controller = new AbortController();
     requestRef.current = controller;
     inFlight.current = true;
@@ -197,16 +204,6 @@ export function OwnerDialog({
     setConfirmPublish(false);
     try {
       // Prefer an exact FAQ match even when a large draft has more entries than fit in one turn.
-      const ranked = [...draft.knowledgePack.faq].sort(
-        (a, b) =>
-          Number(value.includes(b.title)) - Number(value.includes(a.title)),
-      );
-      let remaining = 10000;
-      const faq = ranked.slice(0, 20).flatMap((f) => {
-        const summary = f.summary.slice(0, Math.min(2000, remaining));
-        remaining -= summary.length;
-        return summary ? [{ title: f.title.slice(0, 100), summary }] : [];
-      });
       const response = await fetch(
         "/api/dashboard/representatives/" +
           encodeURIComponent(draft.slug) +
@@ -220,17 +217,7 @@ export function OwnerDialog({
             history: messages
               .slice(-10)
               .map((m) => ({ ...m, text: m.text.slice(0, 1500) })),
-            draft: {
-              name: draft.name,
-              ownerName: draft.ownerName,
-              intro: draft.tagline,
-              tone: draft.tone,
-              identity: draft.knowledgePack.identitySummary,
-              faq,
-              boundaries: (
-                draft.knowledgeSettings ?? defaultKnowledgeSettings()
-              ).boundaries,
-            },
+            draft: previewProfile(draft, draft.ownerName, value),
           }),
         },
       );
@@ -250,9 +237,8 @@ export function OwnerDialog({
       }
       const change = result.change;
       if (change.kind === "boundary") {
-        const check = parseOwnerCommand(value, draft);
-        if (check.clarify?.ruleId === change.ruleId) {
-          accept({ ...check, clarify: change });
+        if (parsed.clarify?.ruleId === change.ruleId) {
+          accept({ ...parsed, clarify: change });
           return;
         }
         accept(proposeBoundary(change, draft));

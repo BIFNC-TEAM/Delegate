@@ -19,7 +19,7 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { boundaryPresets } from "@delegate/domain/representative-knowledge-settings";
+import { boundaryPresets, featuredQuestions, previewProfile, visitorGuides } from "@delegate/domain/representative-knowledge-settings";
 import type {
   OwnerBillingCatalog,
   RepresentativeOperationsSnapshot,
@@ -46,72 +46,13 @@ type Turn = {
   canAdopt: boolean;
   fingerprint?:string;
 };
-const patterns = {
-  appointment: /见面|会议|开会|预约|面谈|约.*(?:见|聊|时间)|下周.*(?:点|会)/,
-  discount: /折扣|优惠|特殊报价|付款条件|打.{0,3}折/,
-  scope: /额外交付|额外.*(?:承诺|执行)|保证.*效果/,
-  dispute: /投诉|争议|没有达到约定/,
-  human: /本人.*(?:交流|聊|接待|接手)|人工|负责人沟通/,
-};
 const boundaryAnswers = {
   approve:
-    "这件事需要本人确认。我会先整理你的需求并提交审批，确认结果会再告诉你。",
+    "这件事需要本人确认。正式对话中，你确认申请内容后才能提交审批。",
   handoff:
     "这件事适合由本人和你继续沟通。我可以按当前人工服务条件发起接手申请，请先告诉我需要处理的具体问题。",
   decline: "抱歉，目前不提供这类服务。我可以继续帮你了解已提供的服务范围。",
 };
-const questionKey = (s: string) =>
-  s
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/[\s\p{P}\p{S}]/gu, "");
-function guideQuestions(
-  faq: { title: string; summary: string }[],
-  intro: string,
-) {
-  const contextual = faq.flatMap<[string, string]>((f) => {
-    const key = questionKey(f.title),
-      review = f.title.match(/请\s*(.+?)\s*本人参与产品评审/);
-    const q = /ai产品.*(?:第一版|首版|mvp)/.test(key)
-      ? "我有个 AI 产品想法，第一版先做什么？"
-      : /ai.*回答.*(?:不符合预期|不理想|不准确)/.test(key)
-        ? "AI 的回答不理想，能帮我看看问题在哪吗？"
-        : review
-          ? "我想请 " + review[1] + " 看看产品，该准备什么？"
-          : "";
-    return q ? [[q, f.summary]] : [];
-  });
-  const used = new Set(faq.map((f) => questionKey(f.title)));
-  const prompts: [string, string][] = [
-    ...contextual,
-    [
-      "你能帮我做什么？",
-      intro
-        ? "我主要可以帮你：" + intro + "\n你现在最想解决哪件事？"
-        : "先说说你想了解什么，或希望完成哪件事，我们从这里开始。",
-    ],
-    [
-      "我该从哪里开始？",
-      "先告诉我你最想解决的一件事就好。不用整理得很完整，也可以从目前卡住的地方说起。",
-    ],
-    [
-      "需要准备哪些信息？",
-      "可以先说说你的目标、当前情况，以及时间或其他限制。还没有资料也没关系，我们先从问题本身聊起。",
-    ],
-    [
-      "可以先帮我理理思路吗？",
-      "当然可以。不用一下子说完整，先聊聊你现在遇到的情况，或者最困扰你的那一点。",
-    ],
-  ];
-  return prompts
-    .filter(([q]) => {
-      const key = questionKey(q);
-      if (used.has(key)) return false;
-      used.add(key);
-      return true;
-    })
-    .slice(0, 3);
-}
 function FileChip({
   file,
   onRemove,
@@ -215,10 +156,17 @@ export function PublicationPreview({
   const current = usePublished && published ? published : draft,
     settings = current.knowledgeSettings,
     faq = current.knowledgePack.faq;
-  const featured = faq
-    .filter((f) => settings?.featuredFaqIds.includes(f.id))
-    .slice(0, 3);
-  const guides = guideQuestions(featured, current.tagline);
+  const featured = featuredQuestions(faq, settings?.featuredFaqIds);
+  const guides = visitorGuides(current.tagline, featured.map(f => f.title), true);
+  const [pending, setPending] = useState<string | null>(null);
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    active.current?.abort();
+    active.current = null;
+  }, []);
+  useEffect(() => {
+    if (pending && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
+  }, [pending]);
   const handoff =
     settings?.boundaries.find((b) => b.id === "human")?.action !== "decline" &&
     current.handoffPrompt.trim();
@@ -234,6 +182,9 @@ export function PublicationPreview({
     (catalog?.representative.accessMode === "TRIAL_THEN_CREDITS" &&
       catalog.representative.freeReplyLimit > 0);
   function reset() {
+    active.current?.abort();
+    active.current = null;
+    setPending(null);
     setInput("");
     setError("");
     setFiles([]);
@@ -247,46 +198,70 @@ export function PublicationPreview({
       setUsePublished(next);
     }
   }
-  function send(value: string, suggested?: string, fromComposer = false) {
-    const question = value.trim(),
-      attached = fromComposer ? files : [];
+  async function send(value: string, suggested?: string, fromComposer = false) {
+    if (active.current) return;
+    const question = value.trim();
+    const attached = fromComposer ? files : [];
     if (!question && !attached.length) {
       setError("先写下你想了解的问题，或添加附件吧。");
       return;
     }
-    const preset = boundaryPresets.find(
-      (p) => p.example === question || patterns[p.id].test(question),
-    );
-    const rule = settings?.boundaries.find(
-      (b) =>
-        b.id === preset?.id || Boolean(b.request && b.request === question),
-    );
-    const action =
-      rule?.action ?? (!settings && !usePublished ? preset?.action : undefined);
-    const known = faq.find((f) => f.title.trim() === question);
-    const answer = attached.length
-      ? "本条消息包含 " +
-        attached.length +
-        " 个附件。当前为演示，文件仅在页面中展示，未实际上传或解析。"
-      : action
-        ? (action === "handoff" && current.handoffPrompt.trim()) ||
-          boundaryAnswers[action]
-        : (known?.summary ??
-          suggested ??
-          "当前为配置试聊演示，未连接真实 AI。你可以点击常见问题，或在右侧选择一个服务边界场景，检查这份配置的处理方式。");
-    const canAdopt=!usePublished && !attached.length && Boolean(action || known?.summary || (suggested && featured.some(f=>f.summary===suggested)));
-    setMessages((m) => [
-      ...m,
-      {
-        question,
-        answer,
-        files: attached,
-        handoff: !attached.length && action === "handoff",
-        canAdopt,
-        ...(canAdopt ? {fingerprint:JSON.stringify(draft)} : {}),
-      },
-    ]);
     setError("");
+    const preset = boundaryPresets.find(p => p.example === question);
+    const rule = settings?.boundaries.find(b =>
+      b.id === preset?.id || (b.request && b.request === question),
+    );
+    const action = rule?.action ?? (!settings && !usePublished ? preset?.action : undefined);
+    const known = faq.find(f => f.title.trim() === question);
+    const fingerprint = JSON.stringify(draft);
+    let answer = attached.length
+      ? "本条消息包含 " + attached.length + " 个附件。预览不会上传或解析附件。"
+      : action
+        ? (action === "handoff" && current.handoffPrompt.trim()) || boundaryAnswers[action]
+        : known?.summary ?? suggested;
+    if (!answer) {
+      const controller = new AbortController();
+      active.current = controller;
+      setPending(question);
+      try {
+        const source = usePublished
+          ? { type: "published", version }
+          : { type: "draft", profile: previewProfile(draft, draft.ownerName, question),
+              fileIds: settings?.files.map(f => f.id) ?? linkedIds };
+        const history = messages.filter(m => !m.files.length).slice(-5).flatMap(m => [
+          { owner: true, text: m.question.slice(0, 1500) },
+          { owner: false, text: m.answer.slice(0, 1500) },
+        ]);
+        const response = await fetch("/api/dashboard/representatives/" +
+          encodeURIComponent(draft.slug) + "/preview", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source, history, question }), signal: controller.signal,
+        });
+        const data = await response.json();
+        if (active.current !== controller) return;
+        if (!response.ok || typeof data.text !== "string" || !data.text.trim()) {
+          setError(response.status === 409 ? "测试版本已变化，请重新打开预览。"
+            : response.status === 401 ? "请先登录创建者账号再试聊。"
+            : "试聊暂时不可用，请稍后重试。");
+          return;
+        }
+        answer = String(data.text).trim();
+      } catch {
+        if (active.current === controller) setError("试聊暂时不可用，请稍后重试。");
+        return;
+      } finally {
+        if (active.current === controller) {
+          active.current = null;
+          setPending(null);
+        }
+      }
+    }
+    const canAdopt = !usePublished && !attached.length && !known && !suggested;
+    const turn: Turn = {
+      question, answer, files: attached, handoff: !attached.length && action === "handoff",
+      canAdopt, ...(canAdopt ? { fingerprint } : {}),
+    };
+    setMessages(previous => [...previous, turn]);
     if (fromComposer) {
       setFiles([]);
       setInput("");
@@ -330,15 +305,15 @@ export function PublicationPreview({
               </div>
             )}
           </div>
-          {welcome && !messages.length && (
+          {welcome && !messages.length && !pending && (
             <div className="d-public-guides" role="group" aria-label="引导问题">
               <p>你可以先这样问</p>
               <div>
-                {guides.map(([q, a]) => (
+                {guides.map((q) => (
                   <button
                     className="d-button"
                     key={q}
-                    onClick={() => send(q, a)}
+                    onClick={() => send(q)}
                   >
                     <span>{q}</span>
                     <ArrowUpRight />
@@ -457,6 +432,7 @@ export function PublicationPreview({
                   {bubble(m.answer, false, [], m.handoff)}
                 </Fragment>
               ))}
+              {pending && <>{bubble(pending, true)}{bubble('正在回复…', false)}</>}
             </div>
             <form
               className="d-public-compose"
@@ -478,7 +454,7 @@ export function PublicationPreview({
                         type="button"
                         key={f.id}
                         title={f.title}
-                        onClick={() => send(f.title)}
+                        disabled={!!pending} onClick={() => send(f.title)}
                       >
                         <span className="d-public-faq-number">{i + 1}</span>
                         <span>{f.title}</span>
@@ -516,7 +492,7 @@ export function PublicationPreview({
                 ref={composer}
                 id="publication-question"
                 rows={2}
-                maxLength={2000}
+                maxLength={2000} readOnly={!!pending}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 placeholder="说说你的问题，或希望完成什么…"
@@ -547,7 +523,7 @@ export function PublicationPreview({
                 <button
                   type="button"
                   className="d-button d-public-attach-button"
-                  onClick={() => picker.current?.click()}
+                  disabled={!!pending} onClick={() => picker.current?.click()}
                 >
                   <Paperclip />
                   附件
@@ -557,13 +533,13 @@ export function PublicationPreview({
                     <button
                       type="button"
                       className="d-button d-ghost"
-                      onClick={() => send("我想请创建者本人接手。", handoff)}
+                      disabled={!!pending} onClick={() => send("我想请创建者本人接手。", handoff)}
                     >
                       <UserRound />
                       申请人工
                     </button>
                   )}
-                  <button className="d-button d-primary" type="submit">
+                  <button className="d-button d-primary" type="submit" disabled={!!pending}>
                     发送 <ArrowUp />
                   </button>
                 </div>
@@ -624,7 +600,7 @@ export function PublicationPreview({
                   <button
                     className="d-button d-ghost"
                     key={rule.id}
-                    onClick={() => send(rule.example)}
+                    disabled={!!pending} onClick={() => send(rule.example)}
                   >
                     {rule.name}
                     <ArrowUpRight />
@@ -647,11 +623,10 @@ export function PublicationPreview({
         <footer className="d-public-demo">
           <Info />
           <span>
-            测试环境 · 未连接真实
-            AI；不产生真实会话、待处理事项或订单。套餐与访问策略使用当前生效设置。
+            测试环境 · 不产生真实会话、待处理事项或订单，不消耗访客额度。套餐与访问策略使用当前生效设置。
           </span>
           {!usePublished &&
-            last?.canAdopt && last.fingerprint &&
+            !pending && !error && last?.canAdopt && last.fingerprint &&
             Array.from(last.question).length <= 100 &&
             Array.from(last.answer).length <= 2000 &&
             !faq.some((f) => f.title.trim() === last.question) && (

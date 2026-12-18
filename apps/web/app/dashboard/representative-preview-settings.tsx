@@ -14,6 +14,8 @@ export type PreviewAsset = {
   id: string;
   title: string;
   originalFileName: string | null;
+  sourceObjectKey?: string | null;
+  sourceObjectBucket?: string | null;
   status: string;
 };
 const labels: Record<string, string> = {
@@ -86,7 +88,10 @@ export function PreviewSettings({
       id,
       name: asset?.originalFileName || asset?.title || id,
       ready: asset?.status === "ready",
-      allow: settings?.files.some((f) => f.id === id && f.allowDownload),
+      allow: published
+        ? "downloadableIds" in current && current.downloadableIds?.includes(id)
+        : !!asset?.sourceObjectKey && !!asset.sourceObjectBucket &&
+          settings?.files.some((f) => f.id === id && f.allowDownload),
     };
   });
   const downloads = files.filter((f) => f.allow && f.ready);

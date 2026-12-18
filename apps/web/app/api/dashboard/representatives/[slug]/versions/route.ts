@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import {
   assertOwnerCanManageSkills,
   getRepresentativeOperationsSnapshot,
+  listWorkbenchDownloads,
   publishRepresentativeVersion,
   WorkbenchPublicationConflict,
 } from "@delegate/web-data";
@@ -25,6 +26,9 @@ export async function GET(
       ...(session?.ownerId ? { ownerId: session.ownerId } : {}),
     });
     if (!snapshot) return NextResponse.json({ error: "Representative not found." }, { status: 404 });
+    if (snapshot.publishedPreview?.knowledgeSettings?.files.some(file => file.allowDownload)) {
+      snapshot.publishedPreview.downloadableIds = (await listWorkbenchDownloads(slug)).map(file => file.id);
+    }
     return NextResponse.json(snapshot);
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);

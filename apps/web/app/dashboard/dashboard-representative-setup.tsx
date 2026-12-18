@@ -680,6 +680,7 @@ export function DashboardRepresentativeSetup({
     return (
       <section className="d-basic-setup">
         <OwnerDialog
+          key={draft.id}
           sessions={ownerSessions}
           entry={entry}
           draft={draft}

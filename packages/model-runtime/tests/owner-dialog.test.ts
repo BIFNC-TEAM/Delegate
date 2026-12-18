@@ -35,6 +35,18 @@ function respond(value: unknown, stopReason = "stop") {
 }
 describe("owner dialog model", () => {
   beforeEach(() => vi.clearAllMocks());
+  it("keeps version excerpts in the read-only trial and supplies no tools", async () => {
+    const documents = [{ title: "维修政策", text: "归还期限为十二天" }];
+    respond("十二天内。");
+    expect(await runOwnerDialog({ ...input, question: "什么时候归还？" }, undefined, { documents }))
+      .toEqual({ type: "reply", text: "十二天内。" });
+    const context = model.streamFn.mock.calls[0]![1];
+    expect(context.messages[0].content).toContain(documents[0]!.text);
+    expect(context.systemPrompt).toContain("仅为试聊");
+    expect(context.tools).toBeUndefined();
+    await runOwnerDialog(input);
+    expect(model.streamFn.mock.calls[1]![1].messages[0].content).not.toContain(documents[0]!.text);
+  });
   it("places the current question after history and answers from the draft", async () => {
     respond("我能介绍产品。");
     expect(await runOwnerDialog(input)).toEqual({

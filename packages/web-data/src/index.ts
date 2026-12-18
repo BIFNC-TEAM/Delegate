@@ -182,3 +182,4 @@ export { parseRequestWorkflowJson } from "./request-workflow-body";
 
 export { withServiceRequestPartyNames } from "./service-request-visitor-names";
 export * from "./chat-attachment-text";
+export * from "./representative-preview";

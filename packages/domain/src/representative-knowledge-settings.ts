@@ -1,4 +1,5 @@
 import { z } from "zod";
+export { visitorGuides, featuredQuestions } from "./visitor-guides";
 
 export const boundaryPresets = [
   {
@@ -134,3 +135,25 @@ export const ownerChangeSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 export type OwnerChange = z.infer<typeof ownerChangeSchema>;
+
+/** Build identical, bounded model input for a draft and an immutable version. */
+export function previewProfile(current: {
+  name: string; tagline: string; tone: string;
+  knowledgePack: { identitySummary: string; faq: readonly { title: string; summary: string }[] };
+  knowledgeSettings?: KnowledgeSettings;
+}, ownerName: string, question: string) {
+  let remaining = 10000;
+  const faq = [...current.knowledgePack.faq].sort((a, b) =>
+    Number(question.includes(b.title)) - Number(question.includes(a.title)),
+  ).slice(0, 20).flatMap(item => {
+    const summary = item.summary.slice(0, Math.min(2000, remaining));
+    remaining -= summary.length;
+    return summary ? [{ title: item.title.slice(0, 100), summary }] : [];
+  });
+  return {
+    name: current.name.slice(0, 80), ownerName: ownerName.slice(0, 160),
+    intro: current.tagline.slice(0, 500), tone: current.tone.slice(0, 600),
+    identity: current.knowledgePack.identitySummary.slice(0, 1200), faq,
+    boundaries: (current.knowledgeSettings ?? defaultKnowledgeSettings()).boundaries,
+  };
+}

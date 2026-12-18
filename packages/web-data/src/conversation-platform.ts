@@ -742,6 +742,7 @@ export type RepresentativeOperationsSnapshot = {
   publishedDraftRevision?: number;
   publicWebAvailable?: boolean;
   publishedPreview?: {
+    downloadableIds?: string[];
     name: string;
     tagline: string;
     tone: string;
@@ -1736,7 +1737,7 @@ function publishedConfigurationSummary(snapshot: unknown) {
   return { configuration: { name: displayName, description: roleSummary, publicMode: snapshot.publicMode, groupActivation: snapshot.groupActivation } };
 }
 
-function publishedPreview(snapshot: unknown): RepresentativeOperationsSnapshot["publishedPreview"] {
+export function publishedPreview(snapshot: unknown): RepresentativeOperationsSnapshot["publishedPreview"] {
   if (!isJsonRecord(snapshot) || !isJsonRecord(snapshot.identity)) return undefined;
   const {displayName, roleSummary, tone, avatarUrl} = snapshot.identity;
   if (typeof displayName !== "string" || typeof roleSummary !== "string" || typeof snapshot.publicMode !== "boolean") return undefined;
@@ -1797,7 +1798,9 @@ export async function getRepresentativeOperationsSnapshot(
         ...(ownerId ? { ownerId } : {}),
       },
       include: {
-        activeVersion: { select: { id: true, versionNumber: true, snapshot: Boolean(input.includePublicationPreview) } },
+        // Owner dialog needs the published revision even outside the preview page.
+        // Only return the preview profile when explicitly requested below.
+        activeVersion: { select: { id: true, versionNumber: true, snapshot: true } },
         runtimePolicyOverlays: { where: { enabled: true }, select: { enabled: true, priority: true, startsAt: true, expiresAt: true, payload: true } },
         owner: { select: { timezone: true } },
         versions: { orderBy: { versionNumber: "desc" }, take: 20 },

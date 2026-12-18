@@ -1307,6 +1307,7 @@
 }
 .representative-workbench .d-preview-dialog .d-service-address small {
   font-size: 9px;
+  line-height: 18px;
   color: #949eac;
   border: 1px solid #e5e9f0;
   border-radius: 4px;

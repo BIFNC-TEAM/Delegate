@@ -175,7 +175,15 @@ describe.skipIf(!enabled)("c008 reviewed boundaries", () => {
       conversationId: run.conversationId, episodeId: run.episodeId,
       senderType: "REPRESENTATIVE", deliveryStatus: "SENT", text: question, content: { serviceRequest: interaction },
     } });
-    await prisma.generationRun.update({ where: { id: run.id }, data: { status: "COMPLETED", outputMessageId: message.id } });
+    // The simulated web reply has already been sent. Finish its queue event
+    // too so a later worker cannot retry the redacted test reply.
+    await prisma.$transaction([
+      prisma.generationRun.update({ where: { id: run.id }, data: { status: "COMPLETED", outputMessageId: message.id } }),
+      prisma.outboxEvent.updateMany({
+        where: { aggregateId: run.id, eventType: "generation.requested", status: { in: ["PENDING", "PROCESSING"] } },
+        data: { status: "PROCESSED", processedAt: new Date() },
+      }),
+    ]);
     const principal = { representativeSlug: f.rep.slug, audienceIdentityId: f.audience.id, audienceId: f.audienceId };
     const read = { ...principal, runId: run.id };
 

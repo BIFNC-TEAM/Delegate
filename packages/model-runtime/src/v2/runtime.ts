@@ -617,7 +617,9 @@ export class DelegateAgentV2 {
         shouldStopAfterTurn: ({ message }) => {
           if (shortAnswerMode) {
             const draft = message.content.filter(item => item.type === "text").map(item => item.text).join("");
-            if (message.stopReason === "length" || message.content.some(item => item.type === "toolCall")) {
+            const hasToolCall = message.content.some(item => item.type === "toolCall");
+            if (message.stopReason === "length" && faqLink && !hasToolCall && !readCitationAnswer(draft).text.trim()) return true;
+            if (message.stopReason === "length" || hasToolCall) {
               stopped = "context_limit";
               contextLimitReason = "output_space";
               return true;
@@ -753,8 +755,9 @@ export class DelegateAgentV2 {
       if (stopped) throw stopped === "operation_failed" ? new Error(stopped) : new V2Error(stopped as V2Error["code"]);
       if (shortResponse) answer = shortResponse.text;
       const faqOnly = faqNavigation && faqLink?.browseOnly;
-      const faqPartial = faqNavigation && faqLink?.available && !faqOnly && !clarification
-        && finishReason === "stop" && !answer.trim();
+      // Allow the normal truncation retry to finish first. Protocol tags alone are not a visible answer.
+      const faqPartial = faqNavigation && faqLink && !faqOnly && !clarification && !recoveringClarification
+        && (finishReason === "stop" || finishReason === "length") && !readCitationAnswer(answer).text.trim();
       if (faqOnly) answer = faqLink?.available ? faqNavigation.browse : faqNavigation.empty;
       if (faqPartial) answer = faqNavigation.unanswered;
       if (referenceProtocol) {
@@ -763,7 +766,7 @@ export class DelegateAgentV2 {
         if (recoveryToolAttempted) citationResult.errors.push({ code: "tool_call_during_recovery", offset: 0, offsetSpace: "draft" });
         citationDiagnostics.finalErrors = citationResult.errors;
         if (!citationDiagnostics.firstErrors.length && !citationRecoveryUsed) citationDiagnostics.firstErrors = citationResult.errors;
-        const missingCitation = shortAnswerMode && shortResponse?.intent !== "application_deferred" && declaredCitationState !== "waiting_user"
+        const missingCitation = shortAnswerMode && !faqPartial && shortResponse?.intent !== "application_deferred" && declaredCitationState !== "waiting_user"
           && sources.size > 0 && !citationResult.ranges.length && !!citationResult.text.trim();
         citationDiagnostics.status = citationResult.errors.length || missingCitation ? "invalid" : citationResult.ranges.length ? "valid" : "not_cited";
         if (citationDiagnostics.status === "invalid") {
@@ -861,7 +864,7 @@ export class DelegateAgentV2 {
       sources: [...cited].map(id => sources.get(id)!), sourceBindings, artifacts: [...artifacts.values()], invalidCitations,
       ...(Object.keys(citedSourceReceipts).length ? { citedSourceReceipts } : {}),
       ...(publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true } : {}),
-      ...(faqLink?.available && (status === "completed" || status === "partial") ? { publicFaqLink: true } : {}),
+      ...(faqLink?.available && (status === "completed" || status === "partial") ? { publicFaqLink: faqLink.browseOnly ? "browse_only" : "also_answer" } : {}),
       modelCalls: usage.modelTurns, toolCalls: usage.toolCalls, totalDurationMs: telemetry.offset(),
       costAvailable: input.model.model.cost.input > 0 && input.model.model.cost.output > 0,
       ...(firstTextMs !== undefined ? { firstTextMs } : {}), usage, taskUsage: totals(), ...(session ? { session } : {}),

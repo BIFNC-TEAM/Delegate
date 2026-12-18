@@ -329,14 +329,21 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     || (result.status !== "cancelled" && result.publicKnowledgeIncomplete && !hasCitedEvidence)) {
     throw new AgentContextTemporaryError();
   }
-  const includeFaqLink = item.channel === "web" && result.publicFaqLink === true && await readPublicFaq() === true;
+  const faqIntent = item.channel === "web" ? result.publicFaqLink : undefined;
+  const faqAvailable = faqIntent ? await readPublicFaq() : undefined;
   await contextAuthorization.check("release");
   // The completed message and its citation ranges must commit together before
   // the answer can be delivered. Progress events carry stages, never drafts.
   const contextNotice = result.error === "context_limit";
   const countUsage = !contextNotice && result.status !== "failed" && result.status !== "cancelled";
-  const text = result.publicFaqLink && !includeFaqLink && result.text === faqCopy.browse ? faqCopy.empty : result.text;
-  return complete(text, countUsage, result, contextNotice ? "context_limit_notice" : countUsage ? "answer" : "other_notice", false, includeFaqLink);
+  let text = result.text;
+  if (faqAvailable === false) {
+    // Append after the answer so its citation offsets stay valid.
+    text = faqIntent === "browse_only" ? faqCopy.empty : `${text}\n\n${faqCopy.empty}`;
+  } else if (faqAvailable === null && faqIntent === "browse_only") {
+    throw new AgentContextAuthorizationError();
+  }
+  return complete(text, countUsage, result, contextNotice ? "context_limit_notice" : countUsage ? "answer" : "other_notice", false, faqAvailable === true);
 
   async function complete(text: string, countUsage: boolean, result?: V2RunResult,
     deliveryKind?: "answer" | "business_receipt" | "context_limit_notice" | "other_notice", sourceIndependentRecovery = false, includeFaqLink = false) {

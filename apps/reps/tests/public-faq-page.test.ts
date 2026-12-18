@@ -19,7 +19,7 @@ describe("public FAQ page", () => {
     }).mockResolvedValueOnce({ status: "paused" });
 
     const html = renderToStaticMarkup(await FaqPage(props));
-    expect(html).toContain("已发布问题");
+    expect(html).toContain('<details class="representative-profile-faq"><summary>已发布问题</summary><p>');
     expect(html).toContain("&lt;script&gt;已发布答案");
     expect(html).not.toContain("草稿");
     expect(renderToStaticMarkup(await FaqPage(props))).not.toContain("已发布答案");

@@ -95,7 +95,57 @@ describe("public FAQ navigation", () => {
 
     expect(hasPublishedEntries).toHaveBeenCalledOnce();
     expect(result).toMatchObject({ status: "completed", text: available ? messages.browse : messages.empty, modelCalls: 1, toolCalls: 1 });
-    expect(result.publicFaqLink).toBe(available ? true : undefined);
+    expect(result.publicFaqLink).toBe(available ? "browse_only" : undefined);
+  });
+
+  it.each([
+    ["length", "", true],
+    ["length", "   ", true],
+    ["stop", "<partial></partial>", true],
+    ["length", "<answer>  </answer>", true],
+    ["length", "", false],
+    ["stop", "", false],
+  ] as const)("handles final %s with body %j and FAQ availability %s", async (stopReason, body, available) => {
+    const result = await new DelegateAgentV2().run(input([
+      call("show_faq_link", { intent: "also_answer" }), call(),
+      fauxAssistantMessage(body || [], { stopReason }),
+    ], {
+      budget: { modelTurns: 3 },
+      faqNavigation: { hasPublishedEntries: async () => available, ...messages },
+    }));
+
+    expect(result).toMatchObject({
+      status: "partial", text: available ? messages.unanswered : `${messages.unanswered}\n\n${messages.empty}`,
+      citationRanges: [], modelCalls: 3, toolCalls: 2,
+    });
+    expect(Boolean(result.publicFaqLink)).toBe(available);
+  });
+
+  it("preserves the FAQ notice even when the last response has only short-answer space", async () => {
+    const request = input([
+      call("show_faq_link", { intent: "also_answer" }), call(), fauxAssistantMessage([], { stopReason: "length" }),
+    ], { faqNavigation: { hasPublishedEntries: async () => true, ...messages } });
+    const stream = vi.fn(request.model.streamFn);
+    request.model.streamFn = (model, context, options) => {
+      if (stream.mock.calls.length === 1) request.model.model.maxTokens = 180;
+      return stream(model, context, options);
+    };
+    const result = await new DelegateAgentV2().run(request);
+    expect(stream.mock.calls[2]?.[2]?.maxTokens).toBe(180);
+    expect(result).toMatchObject({ status: "partial", publicFaqLink: "also_answer", text: messages.unanswered });
+    expect(result.error).toBeUndefined();
+  });
+
+  it("keeps the existing answer-only retry before falling back to a mixed FAQ notice", async () => {
+    const result = await new DelegateAgentV2().run(input([
+      call("show_faq_link", { intent: "also_answer" }), call(),
+      fauxAssistantMessage([], { stopReason: "length" }), fauxAssistantMessage(answer),
+    ], {
+      budget: { modelTurns: 4 },
+      faqNavigation: { hasPublishedEntries: async () => true, ...messages },
+    }));
+    expect(result).toMatchObject({ modelCalls: 4, toolCalls: 2, text: "**结论😀**", citationStatus: "valid" });
+    expect(result.publicFaqLink).toBeTruthy();
   });
 
   it.each(["cited answer", "empty stop", "provider error"])("handles a mixed request with %s", async scenario => {
@@ -114,9 +164,9 @@ describe("public FAQ navigation", () => {
 
     expect(result).toMatchObject({ modelCalls: 3, toolCalls: 2 });
     if (scenario === "cited answer") {
-      expect(result).toMatchObject({ status: "partial", citationStatus: "valid", publicFaqLink: true, text: "**结论😀**" });
+      expect(result).toMatchObject({ status: "partial", citationStatus: "valid", publicFaqLink: "also_answer", text: "**结论😀**" });
     } else if (scenario === "empty stop") {
-      expect(result).toMatchObject({ status: "partial", publicFaqLink: true, text: messages.unanswered, citationRanges: [] });
+      expect(result).toMatchObject({ status: "partial", publicFaqLink: "also_answer", text: messages.unanswered, citationRanges: [] });
     } else {
       expect(result.status).toBe("failed");
       expect(result.publicFaqLink).toBeUndefined();
@@ -137,7 +187,7 @@ describe("public FAQ navigation", () => {
     expect(JSON.stringify(navigation?.content)).toContain("Answer only the factual question");
     expect(result).toMatchObject({ status: "completed", citationStatus: "valid", modelCalls: 3 });
     expect(result.text).toBe(available ? "**结论😀**" : `**结论😀**\n\n${messages.empty}`);
-    expect(result.publicFaqLink).toBe(available ? true : undefined);
+    expect(result.publicFaqLink).toBe(available ? "also_answer" : undefined);
   });
 });
 

@@ -43,7 +43,7 @@ export default async function PublicFaqPage({ params, searchParams }: {
           <h1>{zh ? "常见问题" : "Frequently asked questions"}</h1>
         </header>
         {faq.length ? faq.map(({ question, answer }, index) => (
-          <details key={index} className="representative-inspector-section">
+          <details key={index} className="representative-profile-faq">
             <summary>{question}</summary>
             <p>{answer}</p>
           </details>

@@ -2,12 +2,19 @@ import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import type { PiArtifact, PiCapabilityResult, PiModelBinding, PiRuntimeEvent, PiSource, PiSpan, PiToolContext } from "../pi/types";
 import type { V2Budget } from "./config";
 import type { CitationDiagnostics, CitationRange } from "./citations";
+import type { V2DeliveredSkillContent, V2SkillDelivery, V2SkillIdentity } from "./skill-tools";
 
 export type V2Tool = Omit<AgentTool<any>, "execute"> & {
   category: "knowledge" | "web" | "mcp" | "skill" | "sandbox" | "control";
   effect: "read" | "write" | "unknown";
   approvalRequired?: boolean;
-  execute(callId: string, args: any, signal: AbortSignal, context: PiToolContext): Promise<PiCapabilityResult>;
+  /** V2 can prime authorized candidates from the actual user request before the first model call. */
+  fixedSkillDirectory?: true;
+  execute(callId: string, args: any, signal: AbortSignal, context: PiToolContext, budget?: {
+    toolOutputBytes: number;
+    selectedSkill?: V2SkillIdentity;
+    automaticSkillQuery?: string;
+  }): Promise<PiCapabilityResult & { skillDelivery?: V2SkillDelivery }>;
 };
 export type V2Usage = { modelTurns: number; toolCalls: number; attempts: number; tokens: number; inputTokens: number; outputTokens: number; costUsd: number; activeMs: number };
 export const emptyV2Usage = (): V2Usage => ({ modelTurns: 0, toolCalls: 0, attempts: 0, tokens: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, activeMs: 0 });
@@ -34,6 +41,8 @@ export type V2RunInput = {
   /** Optional location already authorized by the host; never inferred from timezone/IP/tool output. */
   authorizedUserLocation?: string;
   context: PiToolContext; budget?: Partial<V2Budget>; session?: V2Session;
+  /** Selected and resolved by the trusted request host to an exact installed version. */
+  selectedSkill?: V2SkillIdentity;
   history?: AgentMessage[]; signal?: AbortSignal;
   /** Trusted public Web navigation. Only exposed when the host supplies its publication check. */
   faqNavigation?: {
@@ -90,6 +99,11 @@ export type V2RunResult = {
   costAvailable: boolean;
   events: PiRuntimeEvent[]; spans: PiSpan[]; calls: V2TraceCall[]; error?: string;
   contextLimitReason?: "input_too_long" | "output_space";
+  /** Host-only evidence of ranges sent; never attach this array to public output. */
+  deliveredSkillContent?: V2DeliveredSkillContent[];
+  skillDeliveryIssue?: "permission_denied" | "budget_exhausted";
+  /** Outcome of a skill directory result that was actually delivered. */
+  skillDiscovery?: "matched" | "no_match" | "partial";
 };
 export class V2Error extends Error {
   constructor(readonly code: "permission_denied" | "context_temporarily_unavailable" | "context_unavailable" | "unavailable" | "invalid_result" | "invalid_paired_history" | "invalid_knowledge_source_pairing" | "empty_result" | "transient" | "timeout" | "cancelled" | "budget_exhausted" | "no_progress" | "unknown_effect" | "context_limit" | "session_scope_mismatch") { super(code); }

@@ -2,6 +2,7 @@ import { localTraceEvent } from "@delegate/runtime/local-trace";
 import type { PiModelBinding } from "../pi/types";
 import { createPiModelBindingFromEnv } from "../pi/provider";
 import { resolveV2Budget } from "./config";
+import { isSkillToolName } from "./skill-tools";
 import { z } from "zod";
 
 /** Same installed PI provider client, with no hidden infrastructure retries. */
@@ -70,7 +71,10 @@ function withV2TransportCompatibility(binding: PiModelBinding): PiModelBinding {
           result = rest;
         }
       }
-      localTraceEvent("provider.request_payload", { api: model.api, model: model.id, payload: result });
+      const hasSkillContext = context.messages.some(message => message.role === "toolResult" && isSkillToolName(message.toolName)
+        || message.role === "assistant" && message.content.some(item => item.type === "toolCall" && isSkillToolName(item.name)));
+      localTraceEvent("provider.request_payload", { api: model.api, model: model.id,
+        ...(hasSkillContext ? { skillContentRedacted: true } : { payload: result }) });
       return result;
     },
   });

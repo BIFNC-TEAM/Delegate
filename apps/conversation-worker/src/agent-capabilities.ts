@@ -2,10 +2,11 @@ import { localTraceEvent } from "@delegate/runtime/local-trace";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
-  type PiCapabilityAdapters,
   type PiCapabilityResult,
   type PiSandboxAdapter
 } from "@delegate/model-runtime";
+
+import type { V2CapabilityAdapters } from "@delegate/model-runtime/v2";
 
 import { agentTextFileOutput, agentTextFileOutputNotice } from "@delegate/domain";
 
@@ -15,6 +16,8 @@ import {
   buildSandboxAttachmentFileName,
   buildSandboxAttachmentPath,
   createAudienceComputeSession,
+  createClawHubSkillAdapter,
+  hasClawHubSkillContent,
   executeAudienceTool,
   getAudienceCodeExecutionPreflight,
   getPublicConversationArtifactDownload,
@@ -60,7 +63,9 @@ export function buildAgentCapabilities(input: {
   readPublicKnowledgeCandidate?(candidate: PublicKnowledgeCandidate, query: string): Promise<Pick<PublishedKnowledgePassage, "title" | "text" | "leadingContext"> | undefined>;
   registerToolSource?(executionId: string): Promise<string | undefined>;
   onPendingApproval(approvalId: string): void;
-}): PiCapabilityAdapters {
+}): V2CapabilityAdapters {
+  const legacySkills = input.setup.skillPacks.filter(skill =>
+    skill.enabled && !(skill.source === "clawhub" && skill.contentDigest));
   const readCurrentArtifact = async (artifact: { id: string; sizeBytes: number }, executionId: string, maximumBytes: number) => {
     if(!input.item.audienceIdentityId || artifact.sizeBytes > maximumBytes) return null;
     const result = await getPublicConversationArtifactDownload({
@@ -558,7 +563,7 @@ export function buildAgentCapabilities(input: {
 
   const candidates = new Map<string, PublicKnowledgeCandidate>();
   const candidateIdsByEvidence = new Map<string, string>();
-  const publicKnowledge: NonNullable<PiCapabilityAdapters["publicKnowledge"]> = {
+  const publicKnowledge: NonNullable<V2CapabilityAdapters["publicKnowledge"]> = {
     search: async ({ query }) => {
       const recalled = await recall(query, true);
       input.onMemoryUse(recalled.memoryUseRunId, []);
@@ -589,7 +594,7 @@ export function buildAgentCapabilities(input: {
       };
     },
   };
-  const legacyKnowledge: NonNullable<PiCapabilityAdapters["knowledge"]> = {
+  const legacyKnowledge: NonNullable<V2CapabilityAdapters["knowledge"]> = {
     retrieve: async ({ query }: { query: string }) => {
       const recalled = await recall(query);
       if (recalled.items.length && (!recalled.memoryUseRunId || !(input.admitPublicKnowledge || input.registerKnowledgeSources))) throw new AgentContextAuthorizationError();
@@ -676,13 +681,20 @@ export function buildAgentCapabilities(input: {
         }
       }
       : {}),
-    ...(input.setup.skillPacks.some((skill) => skill.enabled)
+    ...(input.item.representativeVersionId && (hasClawHubSkillContent(input.setup.skillPacks)
+      || input.setup.clawHubCatalogIncomplete)
+      ? { fixedSkills: createClawHubSkillAdapter({
+          skillPacks: input.setup.skillPacks,
+          representativeId: input.setup.id,
+          publishedVersionId: input.item.representativeVersionId,
+          catalogIncomplete: input.setup.clawHubCatalogIncomplete === true,
+        }) } : {}),
+    ...(legacySkills.length
       ? {
         skills: {
           discover: async ({ query, maximumResults }) => {
             const queryTerms = searchableTerms(query);
-            const configured = input.setup.skillPacks
-              .filter((skill) => skill.enabled)
+            const configured = legacySkills
               .map((skill) => ({
                 descriptor: {
                   id: skill.slug,
@@ -698,8 +710,8 @@ export function buildAgentCapabilities(input: {
             return (matching.length ? matching : ranked).slice(0, maximumResults).map((entry) => entry.descriptor);
           },
           load: async ({ id, version }) => {
-            const skill = input.setup.skillPacks.find((candidate) =>
-              candidate.enabled && candidate.slug === id && (!version || (candidate.version ?? "1") === version));
+            const skill = legacySkills.find((candidate) =>
+              candidate.slug === id && (!version || (candidate.version ?? "1") === version));
             if(!skill) throw new Error(`Skill ${id} is not installed at the requested version.`);
             return {
               descriptor: {

@@ -92,6 +92,10 @@ type PublicChatAccepted = {
   governedMemoryDisclosure?: GovernedMemoryDisclosure;
 };
 
+type PublicSkillChoice = { slug: string; name: string; version: string; choice: string };
+type PublicSkillCatalog = { skills: PublicSkillChoice[]; state: "complete" | "partial"; nextOffset: number | null; snapshotKey: string | null };
+const EMPTY_SKILL_CATALOG: PublicSkillCatalog = { skills: [], state: "complete", nextOffset: null, snapshotKey: null };
+
 const RUN_SUBSCRIPTION_DEADLINE_MS = 330_000;
 const PROFILE_RAIL_COMPACT_QUERY = "(max-width: 1180px)";
 const PUBLIC_CHAT_ATTACHMENT_ACCEPT = [
@@ -162,6 +166,29 @@ export function RepresentativeChatPanel(props: {
     props.accessMode === "CREDITS_ONLY",
   );
   const [input, setInput] = useState("");
+  const skillRequest = useRef<AbortController | null>(null);
+  const [skillPickerOpen, setSkillPickerOpen] = useState(false);
+  const [skillCatalog, setSkillCatalog] = useState<PublicSkillCatalog>(EMPTY_SKILL_CATALOG);
+  const [skillCatalogLoading, setSkillCatalogLoading] = useState(false);
+  const [skillCatalogError, setSkillCatalogError] = useState(false);
+  const [selectedSkill, setSelectedSkill] = useState("");
+  const skillLabel = props.locale === "zh" ? {
+    button: "指定技能", automatic: "自动选择", more: "更多技能", empty: "当前没有可指定的技能。",
+    unavailable: "技能列表暂时无法读取。", retry: "重试", loading: "正在检查可用技能…",
+    partial: "部分技能暂时无法核验。", stale: "所选技能已不可用，请重新选择。",
+  } : {
+    button: "Choose a skill", automatic: "Automatic", more: "More skills", empty: "No skills are available to select.",
+    unavailable: "The skill list is temporarily unavailable.", retry: "Retry", loading: "Checking available skills…",
+    partial: "Some skills could not be verified.", stale: "This skill is unavailable. Choose again.",
+  };
+  useEffect(() => {
+    setSkillPickerOpen(false);
+    setSkillCatalog(EMPTY_SKILL_CATALOG);
+    setSelectedSkill("");
+    setSkillCatalogLoading(false);
+    setSkillCatalogError(false);
+    return () => skillRequest.current?.abort();
+  }, [props.representativeSlug]);
   const [pendingAttachments, setPendingAttachments] = useState<File[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [progress, setProgress] = useState<PublicAgentProgress | undefined>();
@@ -657,6 +684,36 @@ export function RepresentativeChatPanel(props: {
     setProfileRailVisibility(true);
   }
 
+  async function loadSkillCatalog(offset = 0) {
+    skillRequest.current?.abort();
+    const controller = new AbortController();
+    skillRequest.current = controller;
+    setSkillCatalogLoading(true);
+    setSkillCatalogError(false);
+    try {
+      const response = await fetch(`/reps/${props.representativeSlug}/chat/skills?offset=${offset}`,
+        { signal: controller.signal, cache: "no-store" });
+      if (!response.ok) throw new Error("skill_catalog_unavailable");
+      const next = (await response.json()) as PublicSkillCatalog;
+      if (controller.signal.aborted) return;
+      if (offset > 0 && next.snapshotKey !== skillCatalog.snapshotKey) {
+        setSelectedSkill("");
+        await loadSkillCatalog();
+        return;
+      }
+      if (offset === 0) {
+        setSkillCatalog(next);
+        setSelectedSkill(current => next.skills.some(item => item.choice === current) ? current : "");
+      } else {
+        setSkillCatalog(current => ({ ...next, skills: [...current.skills, ...next.skills] }));
+      }
+    } catch {
+      if (!controller.signal.aborted) setSkillCatalogError(true);
+    } finally {
+      if (skillRequest.current === controller) setSkillCatalogLoading(false);
+    }
+  }
+
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     void submitMessage(input);
@@ -702,7 +759,7 @@ export function RepresentativeChatPanel(props: {
     setError(null);
     try {
       const requestBody = buildPublicChatRequestBody({
-        message: text,
+        message: selectedSkill ? `$${selectedSkill} ${text}` : text,
         clientMessageId: userMessage.id,
         memoryDisclosure: {
           policyRevision: governedMemoryDisclosure.policyRevision,
@@ -721,6 +778,17 @@ export function RepresentativeChatPanel(props: {
       });
       const payload = (await response.json()) as PublicChatAccepted;
       if (!response.ok) {
+        if (payload.code === "skill_selection_unavailable") {
+          setMessages(current => removeRejectedPublicChatOptimisticMessage(current, userMessage.id));
+          setInput(currentDraft => restoreRejectedPublicChatDraft({ currentDraft, submittedText: text }));
+          setSelectedSkill("");
+          setError(skillLabel.stale);
+          setBusy(false);
+          activeClientMessageIdRef.current = null;
+          setSkillPickerOpen(true);
+          void loadSkillCatalog();
+          return;
+        }
         const rejection = resolvePublicChatSubmissionRejection({
           status: response.status,
           code: payload.code,
@@ -777,6 +845,7 @@ export function RepresentativeChatPanel(props: {
         }
         throw new Error(payload.error || t.errorGeneric);
       }
+      setSelectedSkill("");
       setPendingAttachments([]);
       if (attachmentInputRef.current) attachmentInputRef.current.value = "";
       if (payload.usage) setUsage(payload.usage);
@@ -1456,6 +1525,30 @@ export function RepresentativeChatPanel(props: {
                 value={input}
               />
             </div>
+            {skillPickerOpen && !humanActive ? (
+              <div className="representative-chat-skill-picker" id="representative-chat-skill-picker">
+                {skillCatalog.skills.length > 0 && (
+                  <label>
+                    <span>{skillLabel.button}</span>
+                    <select disabled={busy || hydrating || skillCatalogLoading} onChange={event => setSelectedSkill(event.target.value)} value={selectedSkill}>
+                      <option value="">{skillLabel.automatic}</option>
+                      {skillCatalog.skills.map(skill => (
+                        <option key={skill.choice} value={skill.choice}>{skill.name} · {skill.slug} · {skill.version}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {skillCatalogLoading ? <span role="status">{skillLabel.loading}</span>
+                  : skillCatalogError || skillCatalog.state === "partial" ? (
+                    <div role="status"><span>{skillCatalogError ? skillLabel.unavailable : skillLabel.partial}</span>
+                      <button className="button-secondary" type="button" onClick={() => void loadSkillCatalog()}>{skillLabel.retry}</button>
+                    </div>
+                  ) : skillCatalog.skills.length === 0 ? <span role="status">{skillLabel.empty}</span> : null}
+                {!skillCatalogLoading && !skillCatalogError && skillCatalog.nextOffset !== null ? (
+                  <button className="button-secondary" type="button" onClick={() => void loadSkillCatalog(skillCatalog.nextOffset ?? 0)}>{skillLabel.more}</button>
+                ) : null}
+              </div>
+            ) : null}
             {pendingAttachments.length ? (
               <div className="representative-chat-pending-attachments" aria-label={t.selectedAttachments}>
                 {pendingAttachments.map((file, index) => (
@@ -1531,6 +1624,16 @@ export function RepresentativeChatPanel(props: {
             ) : null}
             <footer className="dashboard-form-footer representative-chat-composer-actions">
               <div className="button-row">
+                {!humanActive && !servicePurchaseRequired ? (
+                  <button className="button-secondary" disabled={busy || hydrating}
+                    aria-expanded={skillPickerOpen} aria-controls={skillPickerOpen ? "representative-chat-skill-picker" : undefined}
+                    onClick={() => {
+                      setSkillPickerOpen(!skillPickerOpen);
+                      if (!skillPickerOpen) void loadSkillCatalog();
+                    }} type="button">
+                    {selectedSkill ? skillCatalog.skills.find(skill => skill.choice === selectedSkill)?.name ?? skillLabel.button : skillLabel.button}
+                  </button>
+                ) : null}
                 <input
                   accept={PUBLIC_CHAT_ATTACHMENT_ACCEPT}
                   aria-label={t.addAttachments}

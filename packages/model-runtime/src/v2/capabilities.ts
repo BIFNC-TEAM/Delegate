@@ -1,10 +1,11 @@
 import { Type, type TSchema } from "@earendil-works/pi-ai";
-import type { PiCapabilityAdapters, PiToolContext } from "../pi/types";
+import type { PiToolContext } from "../pi/types";
+import { createFixedSkillTools, type V2CapabilityAdapters } from "./skill-tools";
 import { V2Error, V2RecoverableToolError, type V2Tool } from "./types";
 import { fingerprint } from "./guards";
 
 /** Transport adapters only. Does not import the old tool builder or decision policy. */
-export async function createV2Capabilities(adapters: PiCapabilityAdapters, context: PiToolContext, signal: AbortSignal): Promise<V2Tool[]> {
+export async function createV2Capabilities(adapters: V2CapabilityAdapters, context: PiToolContext, signal: AbortSignal): Promise<V2Tool[]> {
   const tools: V2Tool[] = [];
   const knowledgeQuery = Type.String({ minLength: 1, maxLength: 2000, description: "Specific missing fact or question; include applicable scope." });
   const publicKnowledge = adapters.publicKnowledge;
@@ -46,7 +47,8 @@ export async function createV2Capabilities(adapters: PiCapabilityAdapters, conte
       });
     }
   }
-  if (adapters.skills) {
+  if (adapters.fixedSkills) tools.push(...createFixedSkillTools(adapters.fixedSkills, adapters.skills));
+  else if (adapters.skills) {
     tools.push({ name: "discover_skills", label: "查找方法", category: "skill", effect: "read",
       description: "Find installed, authorized Skill metadata by task. Returns IDs, versions and descriptions, not answers. No code is executed.",
       parameters: Type.Object({ query: Type.String({ minLength: 1 }), maximumResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 8 })) }),

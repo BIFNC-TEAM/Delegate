@@ -1,5 +1,5 @@
 import { resolvePublicChatClientAddress } from "../public-client-address";
-import { withLocalTrace, localTraceEvent, localTraceEventLazy } from "@delegate/runtime/local-trace";
+import { withLocalTrace, localTraceEvent, localTraceEventLazy, markLocalTraceSensitive } from "@delegate/runtime/local-trace";
 import { createHash } from "node:crypto";
 
 import { cookies } from "next/headers";
@@ -17,6 +17,7 @@ import {
   AgentWalletReconciliationError,
   buildRepresentativeRuntimeProfile,
   buildWebAudienceExternalUserId,
+  checkPublicClawHubSkillSelection,
   ConversationIngressValidationError,
   getUserAgentWalletBalance,
   getPublicConversationHistory,
@@ -135,6 +136,7 @@ async function postChat(
       });
     }
     const { body, attachmentFiles } = await readPublicChatRequest(request);
+    if (body.message.startsWith("$@")) markLocalTraceSensitive();
     localTraceEvent("http.parsed", { body, attachments: attachmentFiles.map(file => ({ name: file.name, size: file.size, type: file.type })) });
     if (!body.message) return privateJson({ error: "Message is required." }, 400);
     const control = parseTaskControlCommand(body.message);
@@ -174,6 +176,19 @@ async function postChat(
         representativeId: runtime.setup.id,
         audienceIdentityId: principal.audienceIdentityId,
       });
+    }
+
+    if (body.message.startsWith("$@")) {
+      const validSelection = await checkPublicClawHubSkillSelection({
+        representativeSlug: slug,
+        audienceIdentityId: principal.audienceIdentityId,
+        audienceId: principal.audienceId,
+      }, body.message).catch(() => false);
+      if (!validSelection) {
+        const unavailable = privateJson({ error: "The selected skill is unavailable.", code: "skill_selection_unavailable" }, 409);
+        setPublicAudienceSessionCookie(unavailable, request, slug, sessionState);
+        return unavailable;
+      }
     }
 
     try {

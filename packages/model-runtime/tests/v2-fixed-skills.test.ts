@@ -1,0 +1,326 @@
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type Context } from "@earendil-works/pi-ai";
+import { withLocalTrace } from "@delegate/runtime/local-trace";
+import { describe, expect, it, vi } from "vitest";
+import {
+  DelegateAgentV2,
+  createV2Capabilities,
+  type V2FixedSkillAdapter,
+  type V2RunInput,
+  type V2SkillIdentity,
+} from "../src/v2";
+
+const identity: V2SkillIdentity = { id: "@fixture/humanize", version: "1.0.0", contentDigest: "a".repeat(64) };
+const descriptor = { id: identity.id, version: identity.version, name: "润色助手", description: "给中文周报润色" };
+const guide = { id: "guide", name: "references/指南.md", sizeBytes: 200 };
+const unused = { id: "examples", name: "examples/样例.md", sizeBytes: 100 };
+const body = "只在申请润色时使用这个方法。";
+const toolArgs = { id: identity.id, version: identity.version };
+const call = (name: string, args: Record<string, unknown>) =>
+  fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
+const answer = (text = "改写已完成。") => fauxAssistantMessage(text);
+type Responses = Parameters<ReturnType<typeof fauxProvider>["setResponses"]>[0];
+
+function fixtures(overrides: Partial<V2FixedSkillAdapter> = {}) {
+  return {
+    discover: vi.fn(async () => ({ items: [{ ...descriptor, contentDigest: identity.contentDigest }], status: "complete" as const })),
+    load: vi.fn(async () => ({ descriptor, contentDigest: identity.contentDigest, instructions: body, resources: [guide, unused] })),
+    readResource: vi.fn(async () => ({ text: '末段采用“先结论后依据”。' })),
+    authorize: vi.fn(async () => true),
+    ...overrides,
+  } satisfies V2FixedSkillAdapter;
+}
+
+async function setup(adapters: V2FixedSkillAdapter, responses: Responses, overrides: Partial<V2RunInput> = {}) {
+  const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+  faux.setResponses(responses);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const context = {
+    traceId: "trace", runId: "v2-run", sessionId: "session", timezone: "Asia/Shanghai", attachments: [], idempotencyKey: "run",
+    ...overrides.context,
+  };
+  const input: V2RunInput = {
+    requestId: "v2-run", sessionId: "session", scope: "tenant-owner", userText: "改写周报", timezone: context.timezone,
+    context, authorize: async () => undefined,
+    model: { model: faux.getModel(), provider: "faux", modelId: "faux", streamFn: models.streamSimple.bind(models) },
+    tools: await createV2Capabilities({ fixedSkills: adapters }, context, new AbortController().signal),
+    ...overrides,
+  };
+  return input;
+}
+
+function lastResult(context: Context) {
+  const result = context.messages.filter(message => message.role === "toolResult").at(-1);
+  if (result?.role !== "toolResult") throw new Error("expected tool result");
+  const wire = result.content.flatMap(item => item.type === "text" ? [item.text] : []).join("");
+  const envelope = JSON.parse(wire) as { status: string; truncated?: boolean; text: string };
+  return { envelope, wire, error: result.isError };
+}
+
+function lastPage(context: Context) {
+  const { envelope } = lastResult(context);
+  return JSON.parse(envelope.text) as {
+    kind: string;
+    range: [number, number];
+    complete: boolean;
+    text?: string;
+    continuation?: string;
+    directoryContinuation?: string;
+    resources?: Array<{ id: string; name: string }>;
+  };
+}
+
+describe("V2 fixed skill delivery", () => {
+  it("segments encoded UTF-8 instructions and only loads a requested resource through the final page", async () => {
+    const limit = 1350;
+    const instructions = '润色“好吗”\\保持原意。\n\n'.repeat(64) + "【正文尾端】";
+    const resource = '保留金额 "1280" 与日期。\n\n'.repeat(83) + "【末段独有规则】";
+    const seen: Record<string, string> = {};
+    const next: Responses[number] = context => {
+      const wire = lastResult(context);
+      expect(Buffer.byteLength(wire.wire)).toBeLessThanOrEqual(limit);
+      expect(wire.envelope.truncated).toBe(false);
+      const page = lastPage(context);
+      if (page.kind !== "directory") {
+        const prefix = seen[page.kind] ?? "";
+        expect(page.range[0]).toBe(Buffer.byteLength(prefix));
+        seen[page.kind] = prefix + page.text;
+        expect(page.range[1]).toBe(Buffer.byteLength(seen[page.kind]!));
+      }
+      if (page.kind === "instructions") {
+        return call("load_skill", { ...toolArgs, continuation: page.continuation ?? page.directoryContinuation });
+      }
+      if (page.kind === "directory") return call("read_skill_resource", { ...identity, resourceId: guide.id });
+      return page.complete ? answer() : call("read_skill_resource", { ...identity, resourceId: guide.id, continuation: page.continuation });
+    };
+    const adapter = fixtures({
+      load: vi.fn(async () => ({ descriptor, contentDigest: identity.contentDigest, instructions, resources: [guide, unused,
+        ...Array.from({ length: 20 }, (_, index) => ({
+          id: `reference-${index}`, name: `references/长说明${index}.md`, sizeBytes: 150,
+        })),
+      ] })),
+      readResource: vi.fn(async () => ({ text: resource })),
+    });
+    const input = await setup(adapter, [call("load_skill", toolArgs), ...Array.from({ length: 24 }, () => next)], {
+      budget: { toolOutputBytes: limit, modelTurns: 26, toolCalls: 25, attempts: 52, contextBytes: 64000 },
+    });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result.status).toBe("completed");
+    expect(seen).toEqual({ instructions, resource });
+    expect(result.deliveredSkillContent?.filter(row => row.kind === "instructions").length).toBeGreaterThan(1);
+    expect(result.deliveredSkillContent?.at(-1)).toMatchObject({ kind: "resource", resourceId: guide.id, endByte: Buffer.byteLength(resource), complete: true });
+    expect(vi.mocked(adapter.readResource).mock.calls.every(([args]) => args.resourceId === guide.id)).toBe(true);
+  });
+
+  it("delivers only the authorized shortlist on the first automatic model request and leaves loading optional", async () => {
+    const adapter = fixtures();
+    const input = await setup(adapter, [context => {
+      const result = lastResult(context);
+      expect(result.wire).not.toContain(body);
+      expect(JSON.parse(result.envelope.text)).toMatchObject({ kind: "candidates", items: [{ id: descriptor.id }] });
+      return answer("本轮无需使用该技能。");
+    }]);
+    const result = await new DelegateAgentV2().run(input);
+    expect(result.skillDiscovery).toBe("matched");
+    expect(adapter.discover).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ query: input.userText }));
+    expect(adapter.load).not.toHaveBeenCalled();
+    expect(result.deliveredSkillContent).toBeUndefined();
+  });
+
+  it("does not let model query changes override an explicit negative task or authorize direct loading", async () => {
+    const negative = "只提取日期，不要改写";
+    const discover = vi.fn(async ({ query }) => ({
+      items: query === negative ? [] : [{ ...descriptor, contentDigest: identity.contentDigest }], status: "complete" as const,
+    }));
+    const adapter = fixtures({ discover });
+    const input = await setup(adapter, [
+      context => {
+        expect(JSON.parse(lastResult(context).envelope.text)).toMatchObject({ items: [] });
+        return call("discover_skills", { query: "润色改写" });
+      },
+      context => {
+        expect(JSON.parse(lastResult(context).envelope.text)).toMatchObject({ items: [] });
+        return call("load_skill", toolArgs);
+      },
+      answer(),
+    ], { userText: negative });
+    const result = await new DelegateAgentV2().run(input);
+    expect(discover.mock.calls.map(([request]) => request.query)).toEqual([negative, negative]);
+    expect(result.skillDiscovery).toBe("no_match");
+    expect(result.skillDeliveryIssue).toBe("permission_denied");
+    expect(result.deliveredSkillContent).toBeUndefined();
+    expect(adapter.load).not.toHaveBeenCalled();
+  });
+
+  it("preloads the selected exact version before the first model request and skips an initial duplicate", async () => {
+    const adapter = fixtures();
+    const input = await setup(adapter, [
+      context => {
+        expect(lastPage(context)).toMatchObject({ kind: "instructions", text: body });
+        return call("load_skill", toolArgs);
+      },
+      context => {
+        expect(lastPage(context)).toMatchObject({ status: "already_loaded" });
+        return answer();
+      },
+    ], { selectedSkill: identity });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result.status).toBe("completed");
+    expect(adapter.load).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(toolArgs));
+    expect(result.deliveredSkillContent).toEqual([
+      expect.objectContaining({ ...identity, kind: "instructions", complete: true }),
+      expect.objectContaining({ ...identity, kind: "directory", complete: true }),
+    ]);
+  });
+
+  it("lists opaque resource IDs alongside small selected instructions and allows the required guide on the next turn", async () => {
+    const adapter = fixtures();
+    const input = await setup(adapter, [
+      context => {
+        const page = lastPage(context);
+        expect(page.resources).toContainEqual(expect.objectContaining({ id: guide.id, name: guide.name }));
+        expect(page.directoryContinuation).toBeUndefined();
+        return call("read_skill_resource", { ...identity, resourceId: guide.id });
+      },
+      context => {
+        expect(lastPage(context)).toMatchObject({ kind: "resource", text: '末段采用“先结论后依据”。' });
+        return answer();
+      },
+    ], { selectedSkill: identity });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result.status).toBe("completed");
+    expect(result.deliveredSkillContent?.map(item => item.kind)).toEqual(["instructions", "directory", "resource"]);
+    expect(adapter.readResource).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ resourceId: guide.id }));
+  });
+
+  it.each(["load_skill", "discover_skills"] as const)("withholds %s when revoked after acquisition without delivering evidence", async tool => {
+    let granted = true;
+    const adapter = fixtures({ authorize: vi.fn(async () => granted) });
+    const input = await setup(adapter, [
+      call(tool, tool === "load_skill" ? toolArgs : { query: "润色" }),
+      context => {
+        const result = lastResult(context);
+        expect(result.envelope.status).toBe("permission_denied");
+        expect(result.error).toBe(true);
+        expect(result.wire).not.toContain(body);
+        expect(result.wire).not.toContain(descriptor.name);
+        return answer();
+      },
+    ], { authorize: async boundary => { if (boundary === "tool_result") granted = false; } });
+    input.tools = input.tools.map(tool => {
+      const { fixedSkillDirectory: _skipInitialDirectory, ...manual } = tool;
+      return manual;
+    });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result.deliveredSkillContent).toBeUndefined();
+    expect(result.skillDeliveryIssue).toBe("permission_denied");
+  });
+
+  it("blocks serialization retries and subsequent turns when a delivered page is revoked", async () => {
+    let granted = true;
+    let attemptedHttp = 0;
+    const adapter = fixtures({ authorize: vi.fn(async () => granted) });
+    const input = await setup(adapter, [answer()], { selectedSkill: identity });
+    const underlying = input.model.streamFn;
+    input.model.createObservedStreamFn = (_observer, beforeRequest) => async (model, context, options) => {
+      await beforeRequest?.();
+      attemptedHttp++;
+      expect(lastPage(context)).toMatchObject({ kind: "instructions", text: body });
+      granted = false;
+      await beforeRequest?.();
+      attemptedHttp++;
+      return underlying(model, context, options);
+    };
+    const result = await new DelegateAgentV2().run(input);
+    expect(attemptedHttp).toBe(1);
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe("permission_denied");
+    // Historical fact: the first attempt was allowed. This failed run cannot yield a successful receipt.
+    expect(result.deliveredSkillContent).toHaveLength(2);
+  });
+
+  it("does not send previous turns when an embedded result was revoked and an assistant may have echoed it", async () => {
+    let granted = true;
+    const providerRetry = vi.fn(() => answer("unexpected transmission"));
+    const input = await setup(fixtures({ authorize: vi.fn(async () => granted) }), [
+      context => {
+        expect(lastPage(context)).toMatchObject({ text: body });
+        granted = false;
+        return fauxAssistantMessage(body, { stopReason: "stop" });
+      },
+      providerRetry,
+    ], { selectedSkill: identity, finalFeedback: () => "Confirm the same output." });
+    const result = await new DelegateAgentV2().run(input);
+    expect(providerRetry).not.toHaveBeenCalled();
+    expect(result.status).toBe("failed");
+    expect(result.text).not.toContain(body);
+  });
+
+  it("does not send external skill tool history without in-run delivery provenance", async () => {
+    const send = vi.fn(() => answer());
+    const input = await setup(fixtures(), [send], { history: [{
+      role: "toolResult", toolName: "load_skill", toolCallId: "external", isError: false, content: [{ type: "text", text: body }],
+      timestamp: Date.now(),
+    }] });
+    const result = await new DelegateAgentV2().run(input);
+    expect(send).not.toHaveBeenCalled();
+    expect(result.error).toBe("permission_denied");
+  });
+
+  it("rejects more pages when the task-wide model budget is exhausted", async () => {
+    const adapter = fixtures({ load: vi.fn(async () => ({
+      descriptor, contentDigest: identity.contentDigest, instructions: "后续内容不可声称已读。\n\n".repeat(3000), resources: [],
+    })) });
+    const input = await setup(adapter, [
+      context => {
+        expect(lastPage(context)).toMatchObject({ kind: "instructions", complete: false });
+        return answer("本轮只读取了首段。");
+      },
+    ], { selectedSkill: identity, budget: { toolOutputBytes: 1400, modelTurns: 2, toolCalls: 1 } });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result.deliveredSkillContent).toEqual([expect.objectContaining({ kind: "instructions", complete: false })]);
+    expect(result.status).toBe("partial");
+  });
+
+  it("rejects a continuation issued to another run even if the tool factory is reused", async () => {
+    const adapter = fixtures({ load: vi.fn(async () => ({
+      descriptor, contentDigest: identity.contentDigest, instructions: "长正文内容。\n\n".repeat(500), resources: [],
+    })) });
+    let token: string | undefined;
+    const first = await setup(adapter, [
+      call("load_skill", toolArgs),
+      context => { token = lastPage(context).continuation; return answer(); },
+    ], { budget: { toolOutputBytes: 1200 } });
+    await new DelegateAgentV2().run(first);
+    expect(token).toBeTruthy();
+    const loadCount = vi.mocked(adapter.load).mock.calls.length;
+    const second = await setup(adapter, [call("load_skill", { ...toolArgs, continuation: token }), answer()], {
+      requestId: "new-run", context: { ...first.context, runId: "new-run" }, tools: first.tools,
+    });
+    const result = await new DelegateAgentV2().run(second);
+    expect(adapter.load).toHaveBeenCalledTimes(loadCount);
+    expect(result.skillDeliveryIssue).toBe("permission_denied");
+    expect(result.deliveredSkillContent).toBeUndefined();
+  });
+
+  it("keeps raw content out of local traces even when the model echoes it in the output", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "skill-v2-trace-"));
+    vi.stubEnv("DELEGATE_LOCAL_TRACE_ENABLED", "1");
+    vi.stubEnv("DELEGATE_LOCAL_TRACE_DIR", directory);
+    try {
+      const input = await setup(fixtures(), [call("load_skill", toolArgs), () => answer(body)]);
+      const result = await withLocalTrace("worker", {}, () => new DelegateAgentV2().run(input));
+      expect(result.text).toBe(body);
+      const records = readFileSync(join(directory, readdirSync(directory)[0]!), "utf8");
+      expect(records).not.toContain(body);
+      expect(records).not.toContain(input.userText);
+      expect(records).toContain("skillContentRedacted");
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});

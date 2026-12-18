@@ -14,6 +14,9 @@ vi.mock("@delegate/web-data", async () => ({
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
   readPublishedServiceBoundaries: mocks.serviceRules, executeServiceRequestOperation: mocks.serviceExecute, queryServiceRequestOperation: mocks.serviceQuery, readServiceRequestLimit: () => 5,
   getPublicRepresentativeRuntime: mocks.publicRuntime,
+  hasClawHubSkillContent: (await import("../../../packages/web-data/src/clawhub-skill-adapter")).hasClawHubSkillContent,
+  parseClawHubSkillSelection: (await import("../../../packages/web-data/src/clawhub-skill-adapter")).parseClawHubSkillSelection,
+  recordRepresentativeSkillDiagnostic: vi.fn(async () => undefined),
   buildRepresentativeRuntimeProfile: () => ({ contract: { freeReplyLimit: 2 } }), buildSandboxAttachmentPath: () => "/attachments/a",
   createAgentContextAuthorization: mocks.contextAuthorization,
   loadSafeCitationHistory: mocks.safeHistory, allocateEpisodeCitationSource: mocks.allocate,
@@ -49,6 +52,29 @@ beforeEach(() => {
     events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
 });
 describe("V2 worker integration", () => {
+  it("passes a visible selected version to V2 and removes only its first-line control prefix", async () => {
+    const host = makeHost();
+    host.item.userText = "$@owner/rewrite 润色周报";
+    host.setup.skillPacks = [{
+      id: "pack", slug: "@owner/rewrite", source: "clawhub", displayName: "Rewrite", summary: "Rewrite",
+      enabled: true, installStatus: "installed", executesCode: false, capabilityTags: [],
+      version: "1.0.0", releaseId: "release", contentDigest: "sha256:" + "a".repeat(64),
+    }] as never[];
+    await processV2ConversationTurn(host as any);
+    expect(mocks.run).toHaveBeenCalledWith(expect.objectContaining({
+      userText: "润色周报", selectedSkill: { id: "@owner/rewrite", version: "1.0.0", contentDigest: "sha256:" + "a".repeat(64) },
+    }));
+  });
+
+  it("does not model-call or reveal candidates for a nonvisible explicit selection", async () => {
+    const host = makeHost();
+    host.item.userText = "$@other/hidden 润色周报";
+    await processV2ConversationTurn(host as any);
+    expect(mocks.run).not.toHaveBeenCalled();
+    expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+      replyText: "所选技能当前不可用。请重新从这个代表的可用技能中选择。",
+    }));
+  });
   it("persists a trusted FAQ action after the release check for a partial mixed reply", async () => {
     mocks.run.mockResolvedValueOnce({ ...(await mocks.run()), status: "partial", publicFaqLink: "also_answer" });
     mocks.publicRuntime.mockResolvedValue({ status: "available", setup: { id: "rep" }, publishedFaq: [{ question: "办理时间", answer: "工作日" }] });

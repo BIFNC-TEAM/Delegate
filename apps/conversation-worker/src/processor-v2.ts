@@ -1,6 +1,6 @@
 import { createServiceRequestReceiptGuard } from "./service-request-receipts";
 import { publishedServiceRequestText } from "./service-request-publication";
-import { localTraceEvent } from "@delegate/runtime/local-trace";
+import { localTraceEvent, markLocalTraceSensitive } from "@delegate/runtime/local-trace";
 import {
   V2Error, V2RecoverableToolError, createServiceRequestTools, buildServiceBoundaryInstructions,
   createV2Capabilities, createV2PairedConversationHistory, V2_REFERENCE_SYSTEM_PROMPT,
@@ -22,6 +22,7 @@ import {
   getPublicRepresentativeRuntime, getRepresentativeRuntimeAuthoritySnapshot, loadGenerationV2Task, readInterruptedV2Generation,
   projectPublicAnswerSources, readPublicExecution, suggestedActionsForError, ServiceRequestError,
   reserveGenerationConversationWalletUsage,
+  hasClawHubSkillContent, parseClawHubSkillSelection, recordRepresentativeSkillDiagnostic,
   updateGenerationPiProgress,
 } from "@delegate/web-data";
 import { createHash } from "node:crypto";
@@ -33,6 +34,9 @@ type HostInput = Pick<Parameters<typeof buildAgentCapabilities>[0], "config" | "
 
 export async function processV2ConversationTurn(input: HostInput & { onOutputCommitted?: (messageId: string) => void }) {
   const { item, setup, workLease, leaseGuard } = input;
+  const hasFixedSkills = hasClawHubSkillContent(setup.skillPacks ?? []) || setup.clawHubCatalogIncomplete === true;
+  if (hasFixedSkills || item.userText.startsWith("$@")) markLocalTraceSensitive();
+  const selection = parseClawHubSkillSelection(item.userText, setup.skillPacks ?? [], item.representativeVersionId ?? undefined);
   const suggestionCodes = new Set<string>();
   const budget = resolveV2Budget();
   localTraceEvent("worker.preparing", { runId: item.runId, userText: item.userText, budget });
@@ -42,6 +46,13 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   const model = binding.binding;
   const profile = buildRepresentativeRuntimeProfile(setup);
   await leaseGuard.confirmOwned();
+  if (selection.kind === "unavailable" || selection.kind === "explicit" && !item.representativeVersionId) {
+    await recordRepresentativeSkillDiagnostic({
+      representativeId: setup.id, runId: item.runId, mode: "public", selection: "explicit",
+      result: { status: "failed", skillDeliveryIssue: "permission_denied", calls: [], usage: { inputTokens: 0, outputTokens: 0 }, totalDurationMs: 0 },
+    }).catch(() => localTraceEvent("skill.diagnostic_unavailable"));
+    return complete("所选技能当前不可用。请重新从这个代表的可用技能中选择。", false, undefined, "other_notice");
+  }
   let allowed = item.accessMode === "FREE" || Boolean(item.walletReservation);
   if (!allowed) allowed = await authorizeGenerationRunFreeUsage({ runId: item.runId, ...workLease, freeReplyLimit: item.effectiveFreeReplyLimit ?? profile.contract.freeReplyLimit });
   if (!allowed && item.audienceIdentityId) allowed = Boolean(await reserveGenerationConversationWalletUsage({ runId: item.runId, ...workLease, audienceIdentityId: item.audienceIdentityId, representativeId: setup.id, tokenAmount: 1 }));
@@ -99,7 +110,8 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   // Current host approval persistence is tied to V1 checkpoints. Until a V2
   // durable approval bridge is implemented, no approval-required operation is dispatched.
   const context = { traceId: item.runId, runId: item.runId, sessionId: item.conversationId,
-    representativeId: setup.id, conversationId: item.conversationId, timezone: process.env.DELEGATE_V2_TIMEZONE ?? "Asia/Shanghai",
+    representativeId: setup.id, ...(item.representativeVersionId ? { representativeVersionId: item.representativeVersionId } : {}),
+    conversationId: item.conversationId, timezone: process.env.DELEGATE_V2_TIMEZONE ?? "Asia/Shanghai",
     idempotencyKey: item.runId, attachments: item.inputAttachments.map(a => ({ id: a.id, fileName: a.fileName, mimeType: a.mimeType, sizeBytes: a.sizeBytes, uri: buildSandboxAttachmentPath(a.id, a.fileName) })) };
   // Use the same effective-permission check for catalog exposure and dispatch.
   // The runtime's direct definitions and discover_tools both use this filtered
@@ -260,7 +272,8 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   const session: V2Session | undefined = previous ? { version: 1, scope, taskId: previous.record.taskId, status: "waiting_user",
     messages: modelHistory,
     usage: previous.record.usage, attemptedWrites: previous.record.attemptedWrites } : undefined;
-  const result = await delegateAgentV2.run({ requestId: item.runId, sessionId: item.conversationId, scope, userText: item.userText,
+  const result = await delegateAgentV2.run({ requestId: item.runId, sessionId: item.conversationId, scope, userText: selection.text,
+    ...(selection.kind === "explicit" ? { selectedSkill: selection.selectedSkill } : {}),
     ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}),
     timezone: context.timezone, context, model: binding.binding, budget, tools, ...(session ? { session } : {}),
     history: modelHistory, historyPairCount: safeHistory.proof.pairs.length,
@@ -313,7 +326,13 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     delete result.citedSourceReceipts;
     delete result.citationDiagnostics;
   }
-  const { citedSourceReceipts, ...traceResult } = result;
+  if (hasFixedSkills || selection.kind === "explicit") {
+    await recordRepresentativeSkillDiagnostic({
+      representativeId: setup.id, runId: item.runId, mode: "public", selection: selection.kind,
+      ...(selection.kind === "explicit" ? { target: selection.selectedSkill } : {}), result,
+    }).catch(() => localTraceEvent("skill.diagnostic_unavailable"));
+  }
+  const { citedSourceReceipts, deliveredSkillContent: _deliveredSkillContent, ...traceResult } = result;
   localTraceEvent("worker.runtime_result", traceResult);
   if (result.error === "permission_denied") throw new AgentContextAuthorizationError();
   if (result.error === "context_unavailable") throw new AgentContextUnavailableError();

@@ -1,5 +1,6 @@
 "use client";
 
+import { SkillPreview, releaseFailure } from "./skill-preview";
 import type { FormEvent } from "react";
 import { useEffect, useState, useTransition } from "react";
 
@@ -131,6 +132,7 @@ export function DashboardSkillPacks({
     }
 
     const payload = (await response.json()) as SearchResponse;
+    choose(undefined);
     setResults(payload.results);
   }
 
@@ -145,7 +147,8 @@ export function DashboardSkillPacks({
     });
   }
 
-  function handleInstall(skillPackSlug: string) {
+  const [candidate, choose] = useState<SearchResponse["results"][number]>();
+  function handleInstall(skillPackSlug: string, version: string, contentDigest: string) {
     setBusyKey(`install:${skillPackSlug}`);
     setMessage(null);
     setError(null);
@@ -158,18 +161,20 @@ export function DashboardSkillPacks({
             headers: {
               "Content-Type": "application/json",
             },
-            body: JSON.stringify({ skillPackSlug }),
+            body: JSON.stringify({ skillPackSlug, version, contentDigest }),
           },
         );
         if (!response.ok) {
-          throw new Error(await extractError(response));
+          const failure = await response.json();
+          throw new Error(failure.code?.startsWith("clawhub_") ? releaseFailure(failure, locale === "zh") : failure.error);
         }
 
         await Promise.all([
           refreshSnapshot(representativeSlug, setSnapshot, setError),
           loadResults(query),
         ]);
-        setMessage(t.installedMessage(skillPackSlug, representativeSlug));
+        choose(undefined);
+        setMessage(locale === "zh" ? "已安装到工作区，请到技能与工具中选择代表并绑定草稿。" : "Installed. Bind a draft from Skills and tools.");
       })()
         .catch((nextError: unknown) => {
           setError(nextError instanceof Error ? nextError.message : t.installError);
@@ -342,7 +347,7 @@ export function DashboardSkillPacks({
             <input
               className="text-input"
               name="query"
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => { choose(undefined); setQuery(event.target.value); }}
               placeholder={t.searchPlaceholder}
               value={query}
             />
@@ -351,6 +356,9 @@ export function DashboardSkillPacks({
             </button>
           </form>
 
+          {candidate && <SkillPreview key={representativeSlug+candidate.slug} rep={representativeSlug} slug={candidate.slug}
+            version={candidate.version} zh={locale === "zh"} busy={!!busyKey}
+            onInstall={item => handleInstall(item.slug, item.version, item.contentDigest)} />}
           <div className="row-list">
             {results.map((result) => {
               const alreadyTracked = snapshot?.skillPacks.some(
@@ -380,14 +388,14 @@ export function DashboardSkillPacks({
                       disabled={
                         isPending || alreadyTracked || busyKey === `install:${result.slug}`
                       }
-                      onClick={() => handleInstall(result.slug)}
+                      onClick={() => choose(result)}
                       type="button"
                     >
                       {alreadyTracked
                         ? t.tracked
                         : busyKey === `install:${result.slug}`
                           ? t.installing
-                          : t.install}
+                          : locale === "zh" ? "检查版本" : "Review release"}
                     </button>
                   </div>
                 </div>

@@ -108,7 +108,9 @@ export function DashboardRepresentativeOperations({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ changeSummary: "Published from dashboard readiness review." }),
         });
-        const payload = (await response.json()) as { error?: string; version?: { versionNumber: number } };
+        const payload = (await response.json()) as { error?: string; code?: string; version?: { versionNumber: number } };
+        if (zh && payload.code === "skill_trial_required") throw new Error("请到技能与工具，重新试用该代表的技能并确认草稿结果后再发布。");
+        if (zh && payload.code === "skill_verification_unavailable") throw new Error("暂时无法确认技能版本的信任状态，请检查技能来源后再发布。");
         if (!response.ok) throw new Error(payload.error || "Failed to publish representative.");
         const refreshed = await fetch(`/api/dashboard/representatives/${encodeURIComponent(activeSlug)}/versions`);
         const nextSnapshot = (await refreshed.json()) as RepresentativeOperationsSnapshot & { error?: string };

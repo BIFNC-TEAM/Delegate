@@ -88,7 +88,7 @@ describe("dashboard representative API auth coverage", () => {
   it("requires representative access on workspace skill reads and mutations", () => {
     const routeFiles = collectRouteFiles(fileURLToPath(workspaceSkillsRoutesRoot));
 
-    expect(routeFiles).toHaveLength(5);
+    expect(routeFiles).toHaveLength(7);
     for (const routeFile of routeFiles) {
       const source = readFileSync(routeFile, "utf8");
       expect(source, routeFile).toContain("requireDashboardRepresentativeAccess");

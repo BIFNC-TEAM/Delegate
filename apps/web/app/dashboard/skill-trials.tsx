@@ -1,0 +1,164 @@
+"use client";
+
+import { useState } from "react";
+import type { WorkspaceSkillSnapshot } from "@delegate/web-data";
+
+type Skill = WorkspaceSkillSnapshot["skills"][number];
+type Release = Skill["releases"][number];
+type Result = {
+  runId?: string; error?: string; trialId?: string; stage?: string; loaded?: string[];
+  files?: string[]; required?: string[]; version?: string; disabled?: boolean; complete?: boolean;
+  text?: string; durationMs?: number; usage?: { inputTokens: number; outputTokens: number };
+};
+type Evidence = {
+  runId: string; mode: string; createdAt: string;
+  evidence: { selection: string; stage: string; issue?: string; target?: { id: string; version: string };
+    delivered: Array<{ id: string; version: string; resourceId?: string; startByte: number; endByte: number; totalBytes: number }> };
+};
+const endpoint = "/api/dashboard/skills/trials";
+const stages: Record<string, [string, string]> = {
+  loaded: ["已加载", "Loaded"], denied: ["授权失效，请检查绑定和信任状态", "Check binding and trust"],
+  not_searched: ["未查找技能", "No search"], no_match: ["未匹配技能", "No match"],
+  candidate_only: ["仅发现候选，未使用目标", "Candidate only"],
+  incomplete: ["读取或生成未完成", "Incomplete read or generation"],
+};
+function stage(key: string | undefined, zh: boolean) {
+  return stages[key ?? ""]?.[zh ? 0 : 1] ?? (zh ? "未完成" : "Incomplete");
+}
+
+function Diagnostics({ rep, zh }: { rep: string; zh: boolean }) {
+  const [query, setQuery] = useState("");
+  const [records, setRecords] = useState<Evidence[]>();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function search() {
+    setBusy(true);
+    setFailed(false);
+    setRecords(undefined);
+    try {
+      const res = await fetch(endpoint + "?" + new URLSearchParams({ rep, runId: query.trim() }), { cache: "no-store" });
+      if (!res.ok) throw Error();
+      setRecords((await res.json()).records);
+    } catch { setFailed(true); }
+    finally { setBusy(false); }
+  }
+  return <details>
+    <summary>{zh ? "查看代表的技能诊断" : "Representative skill diagnostics"}</summary>
+    <div className="skills-detail-section">
+      <input aria-label="Run ID" placeholder={zh ? "运行 ID，留空显示最近记录" : "Run ID or blank for recent runs"}
+        disabled={busy} value={query} onChange={e => setQuery(e.target.value)} />
+      <button type="button" disabled={busy} className="dashboard-v2-button-secondary" onClick={search}>
+        {zh ? "查询诊断" : "Find runs"}</button>
+      {failed && <p role="alert">{zh ? "查询失败，请检查权限后重试。" : "Check access and retry."}</p>}
+      {records?.length === 0 && <p>{zh ? "没有匹配的记录。" : "No matching runs."}</p>}
+      {records?.map(({ runId, mode, createdAt, evidence }) => <article key={runId + mode}>
+        <strong>{mode} · {evidence.selection} · {stage(evidence.stage, zh)}</strong>
+        <div>{new Date(createdAt).toLocaleString()} · {runId}</div>
+        {evidence.target && <div>{zh ? "目标" : "Target"} · {evidence.target.id}@{evidence.target.version}</div>}
+        {evidence.issue && <div>{evidence.issue}</div>}
+        {evidence.delivered.map((d,i) => <div key={i}>{d.id}@{d.version} · {d.resourceId?.slice(0,12) ?? "SKILL"} · {d.startByte}–{d.endByte}/{d.totalBytes} B</div>)}
+      </article>)}
+    </div>
+  </details>;
+}
+
+function Output({ result, title, zh }: { result: Result; title: string; zh: boolean }) {
+  const unknown = zh ? "未知" : "Unknown";
+  return <article>
+    <strong>{title} · {result.disabled ? (zh ? "未启用目标" : "Target off") : result.version ? "v" + result.version : unknown}</strong>
+    <div>{result.error === "baseline_unavailable" ? (zh ? "旧版不可用" : "Previous version unavailable")
+      : result.error ? (zh ? "试用失败，请重试" : "Trial failed, retry")
+      : result.disabled && result.complete ? (zh ? "已完成" : "Completed") : stage(result.stage, zh)}</div>
+    <p>{result.text}</p>
+    <div>{zh ? "实际加载" : "Loaded"} · {result.loaded?.join(", ") || "—"}</div>
+    <div>{zh ? "所需资料" : "Required files"} · {result.required?.join(", ") || "—"}</div>
+    <div>{zh ? "完整读取" : "Fully read"} · {result.files?.join(", ") || "—"}</div>
+    <div>{result.durationMs == null ? unknown : result.durationMs + " ms"} · Token ↓/↑ {result.usage ? result.usage.inputTokens + "/" + result.usage.outputTokens : unknown}</div>
+    <small>{result.runId}</small>
+  </article>;
+}
+
+function Trial({ release, rep, zh, published }: { release: Release; rep: string; zh: boolean; published: boolean }) {
+  const [sample, setSample] = useState("");
+  const [explicit, setExplicit] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
+  const [message, setMessage] = useState("");
+  const [results, setResults] = useState<{ candidate: Result; baseline?: Result }>();
+  function reset() { setResults(undefined); setConfirmed(false); setMessage(""); }
+  async function submit(action: "try" | "compare" | "upgrade" | "confirm") {
+    if (action !== "confirm") reset();
+    setBusy(true);
+    setMessage("");
+    try {
+      const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(action === "confirm" ? { action, rep, id: results?.candidate.trialId } :
+          { action, rep, releaseId: release.id, contentDigest: release.contentDigest, explicit, text: sample }) });
+      if (!response.ok) {
+        setMessage(response.status === 409 ? (zh ? "草稿或授权已变更，请刷新后重新试用。" : "Draft or access changed. Refresh and try again.")
+          : (zh ? "请求失败，请检查权限与模型配置后重试。" : "Check permissions and model settings, then retry."));
+        return;
+      }
+      const data = await response.json();
+      if (action === "confirm") setConfirmed(data.confirmed === true);
+      else setResults(data);
+    } catch { setMessage(zh ? "连接中断，请重试。" : "Connection lost, retry."); }
+    finally { setBusy(false); }
+  }
+  return <>
+    <textarea maxLength={12000} rows={4} disabled={busy} value={sample} aria-label={zh ? "试用样例" : "Sample"}
+      placeholder={zh ? "输入试用任务和样稿。不会创建访客会话。" : "Enter a task and sample. No visitor chat will be created."}
+      onChange={e => { reset(); setSample(e.target.value); }} />
+    <label><input disabled={busy} type="checkbox" checked={explicit} onChange={e => { reset(); setExplicit(e.target.checked); }} />
+      {zh ? "明确指定此技能（默认自动选择）" : "Specify this skill (automatic by default)"}</label>
+    <button className="dashboard-v2-button-primary" type="button" disabled={!sample.trim() || busy} onClick={() => submit("try")}>
+      {zh ? "单次试用" : "Run trial"}</button>
+    <details>
+      <summary>{zh ? "对比效果 · 会额外调用模型" : "Compare · extra model usage"}</summary>
+      <button type="button" className="dashboard-v2-button-secondary" disabled={!sample.trim() || busy}
+        onClick={() => submit("compare")}>{zh ? "与关闭此技能对比" : "Compare with skill off"}</button>
+      {published && <button type="button" className="dashboard-v2-button-secondary" disabled={!sample.trim() || busy}
+        onClick={() => submit("upgrade")}>{zh ? "与已发布旧版对比" : "Compare with published version"}</button>}
+    </details>
+    {busy && <p role="status">{zh ? "处理中…" : "Working…"}</p>}
+    {message && <p role="alert">{message}</p>}
+    {results && <>
+      {results.baseline && (!results.candidate.complete || !results.baseline.complete) &&
+        <p role="alert">{zh ? "对比不完整，可重新对比或单次试用。" : "Incomplete comparison. Compare again or run a single trial."}</p>}
+      <div className="skills-trial-results" aria-live="polite">
+        {results.baseline && <Output result={results.baseline} title={zh ? "基准" : "Baseline"} zh={zh} />}
+        <Output result={results.candidate} title={zh ? "当前草稿" : "Draft"} zh={zh} />
+      </div>
+      {!results.candidate.trialId && <p>{zh ? "未完成目标技能试用。请核对绑定，调整样例或明确指定后重试。" : "Check binding, edit the sample or select the skill explicitly."}</p>}
+      {results.candidate.trialId && !confirmed && <button className="dashboard-v2-button-secondary" type="button"
+        disabled={busy} onClick={() => submit("confirm")}>{zh ? "确认草稿试用结果" : "Confirm draft result"}</button>}
+      {confirmed && <a className="skills-source-link" href={"/dashboard?" + new URLSearchParams({
+        rep, view: "representatives", repSection: "operations", lang: zh ? "zh" : "en" })}>
+        {zh ? "已确认，前往检查草稿并发布" : "Confirmed. Review draft and publish"} →</a>}
+    </>}
+  </>;
+}
+
+export function SkillTrials({ snapshot, skill, busy, bind, zh }: {
+  snapshot: WorkspaceSkillSnapshot; skill: Skill; busy: boolean; bind: (slug: string) => void; zh: boolean;
+}) {
+  const [selection, select] = useState(snapshot.activeRepresentative.slug);
+  const release = skill.releases.find(r => r.status === "installed");
+  if (!release?.contentDigest || skill.status === "archived") return null;
+  const rep = snapshot.representatives.find(r => r.slug === selection)?.slug;
+  const bound = skill.bindings.some(b => b.representativeSlug === rep && b.enabled);
+  const published = skill.impact.publishedRepresentatives.some(r => r.slug === rep && r.usesInstalledVersion === false);
+  return <section className="skills-detail-section skills-trials">
+    <h3>{zh ? "草稿试用" : "Draft trial"} · v{release.version}</h3>
+    {!snapshot.representatives.length ? <p>{zh ? "暂无可用代表。安装已保留。" : "No available representative. Installation retained."}</p> : <>
+      <select aria-label={zh ? "试用代表" : "Trial representative"} disabled={busy} value={rep || ""} onChange={e => select(e.target.value)}>
+        <option value="">{zh ? "稍后绑定" : "Bind later"}</option>
+        {snapshot.representatives.map(r => <option key={r.id} value={r.slug}>{r.displayName}</option>)}
+      </select>
+      {rep && (bound ? <Trial key={rep + release.id + release.contentDigest} release={release} rep={rep} published={published} zh={zh} />
+        : <button type="button" className="dashboard-v2-button-secondary" disabled={busy || skill.readiness === "blocked"}
+          onClick={() => bind(rep)}>{zh ? "确认绑定草稿" : "Confirm draft binding"}</button>)}
+      {rep && <Diagnostics key={rep} rep={rep} zh={zh} />}
+    </>}
+  </section>;
+}

@@ -1,5 +1,7 @@
 "use client";
 
+import { SkillTrials } from "./skill-trials";
+import { SkillPreview, releaseFailure } from "./skill-preview";
 import type { FormEvent } from "react";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 
@@ -9,6 +11,7 @@ import type { Locale } from "@delegate/web-ui";
 type Skill = WorkspaceSkillSnapshot["skills"][number];
 type SkillRelease = Skill["releases"][number];
 type Tab = "installed" | "registry" | "connections" | "policy";
+type Confirmation = { slug: string; version: string; contentDigest: string };
 type RegistrySkill = {
   slug: string;
   displayName: string;
@@ -85,6 +88,8 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
   useEffect(() => {
     const controller = new AbortController();
     registryRequestSequenceRef.current += 1;
+    setRegistryResults([]);
+    setRegistrySearched(false);
     void refreshSnapshot(activeSlug, controller.signal);
     return () => controller.abort();
   }, [activeSlug]);
@@ -160,7 +165,7 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
     });
   }
 
-  function syncRegistrySkill(skill: RegistrySkill, alreadyInstalled = false) {
+  function syncRegistrySkill(skill: Pick<RegistrySkill, "slug" | "displayName">, alreadyInstalled = false, confirmation?: Confirmation, completion = false) {
     setBusyKey(`install:${skill.slug}`);
     setMessage(null);
     setError(null);
@@ -169,16 +174,25 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
         const response = await fetch("/api/dashboard/skills", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ representativeSlug: activeSlug, skillPackSlug: skill.slug }),
+          body: JSON.stringify({ representativeSlug: activeSlug, skillPackSlug: confirmation?.slug ?? skill.slug,
+            version: confirmation?.version, contentDigest: confirmation?.contentDigest,
+            operation: alreadyInstalled ? "check_update" : completion ? "complete" : "install" }),
         });
-        if (!response.ok) throw new Error(await extractError(response));
+        if (!response.ok) {
+          const failure = await response.json();
+          throw new Error(failure.code?.startsWith("clawhub_") ? releaseFailure(failure, zh) : failure.error);
+        }
         const payload = (await response.json()) as {
-          install?: { status?: "installed" | "update_available" };
+          install?: { installId?: string; status?: "installed" | "update_available" };
         };
         await refreshSnapshot(activeSlug);
         if (activeSlugRef.current !== activeSlug) return;
+        setQuery("");
+        if (payload.install?.installId) setSelectedInstallId(payload.install.installId);
         setActiveTab("installed");
-        setMessage(alreadyInstalled
+        setMessage(completion
+          ? (zh ? "原版本正文与资料已补全。请检查绑定并试用草稿。" : "Original release completed. Check bindings and try the draft.")
+          : alreadyInstalled
           ? payload.install?.status === "update_available"
             ? (zh
                 ? `${skill.displayName} 已发现新版本，候选版本已进入审批。当前已安装版本继续可用。`
@@ -190,6 +204,7 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
               ? `${skill.displayName} 已安装到工作区；尚未绑定代表，也未新增任何运行权限。`
               : `${skill.displayName} is installed in the workspace, without a representative binding or new runtime authority.`));
       } catch (nextError) {
+        if (activeSlugRef.current !== activeSlug) return;
         setError(nextError instanceof Error ? nextError.message : (zh ? "安装失败。" : "Installation failed."));
       } finally {
         setBusyKey(null);
@@ -198,14 +213,7 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
   }
 
   function checkInstalledSkill(skill: Skill) {
-    syncRegistrySkill({
-      slug: skill.slug,
-      displayName: skill.displayName,
-      summary: skill.summary,
-      ...(skill.latestVersion ? { version: skill.latestVersion } : {}),
-      ...(skill.sourceUrl ? { sourceUrl: skill.sourceUrl } : {}),
-      capabilityTags: skill.capabilityTags,
-    }, true);
+    syncRegistrySkill(skill, true);
   }
 
   function checkAllUpdates() {
@@ -224,7 +232,7 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
         const response = await fetch("/api/dashboard/skills", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ representativeSlug: activeSlug, skillPackSlug: skill.slug }),
+          body: JSON.stringify({ representativeSlug: activeSlug, skillPackSlug: skill.slug, operation: "check_update" }),
         });
         if (!response.ok) throw new Error(`${skill.displayName}: ${await extractError(response)}`);
         return (await response.json()) as { install?: { status?: string } };
@@ -269,9 +277,9 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
         if (!response.ok) throw new Error(await extractError(response));
         await refreshSnapshot(activeSlug);
         if (activeSlugRef.current !== activeSlug) return;
-        setMessage(zh
-          ? `${enabled ? "已绑定" : "已停用"} ${skill.displayName}；变更已进入代表草稿，发布新版本后才影响公开运行时。`
-          : `${skill.displayName} ${enabled ? "bound" : "disabled"}. The draft change reaches the public runtime only after publishing a new version.`);
+        setMessage(enabled
+          ? (zh ? "已绑定到草稿，试用确认并发布新版本后才影响公开运行时。" : "Bound to the draft. Try it and publish to make it available.")
+          : (zh ? "已停用，后续读取将被拦截。" : "Disabled. Further reads are blocked."));
       } catch (nextError) {
         setError(nextError instanceof Error ? nextError.message : (zh ? "绑定更新失败。" : "Binding update failed."));
       } finally {
@@ -409,8 +417,8 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
       <div className="skills-trust-note">
         <strong>{zh ? "信任边界" : "Trust boundary"}</strong>
         <span>{zh
-          ? "第三方技能在当前阶段只导入声明与来源元数据；不会执行第三方代码，也不会绕过审批、网络或文件系统策略。"
-          : "Third-party skills currently import declarations and provenance only. They do not execute third-party code or bypass approval, network, or filesystem policy."}</span>
+          ? "ClawHub 技能只导入核验过的正文和只读资料。不会执行第三方代码，也不会绕过审批、网络或文件系统策略。"
+          : "ClawHub skills import verified instructions and read-only references. They do not execute third-party code or bypass approval, network, or filesystem policy."}</span>
       </div>
 
       {message ? <div className="skills-banner is-success" role="status">{message}</div> : null}
@@ -438,6 +446,7 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
           onArchiveChange={updateArchived}
           onBindingChange={updateBinding}
           onCheckUpdate={checkInstalledSkill}
+          onComplete={(skill, item) => syncRegistrySkill(skill, false, item, true)}
           onQueryChange={setQuery}
           onPolicyChange={updatePolicy}
           onReleaseAction={reviewRelease}
@@ -453,8 +462,22 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
           installedSlugs={new Set(snapshot.skills.map((skill) => skill.slug))}
           isPending={isPending}
           locale={locale}
+          key={activeSlug}
+          rep={activeSlug}
           onInstall={syncRegistrySkill}
-          onQueryChange={setRegistryQuery}
+          onOpen={slug => {
+            const install = snapshot.skills.find(item => item.slug === slug);
+            if (!install) return;
+            setQuery("");
+            setSelectedInstallId(install.installId);
+            setActiveTab("installed");
+          }}
+          onQueryChange={value => {
+            registryRequestSequenceRef.current++;
+            setRegistryQuery(value);
+            setRegistryResults([]);
+            setRegistrySearched(false);
+          }}
           onSubmit={searchRegistry}
           query={registryQuery}
           searched={registrySearched}
@@ -480,6 +503,7 @@ function InstalledSkills({
   onArchiveChange,
   onBindingChange,
   onCheckUpdate,
+  onComplete,
   onQueryChange,
   onPolicyChange,
   onReleaseAction,
@@ -494,6 +518,7 @@ function InstalledSkills({
   onArchiveChange: (skill: Skill, archived: boolean) => void;
   onBindingChange: (skill: Skill, representativeSlug: string, enabled: boolean) => void;
   onCheckUpdate: (skill: Skill) => void;
+  onComplete: (skill: Skill, item: Confirmation) => void;
   onQueryChange: (value: string) => void;
   onPolicyChange: (skill: Skill, updatePolicy: Skill["updatePolicy"]) => void;
   onReleaseAction: (skill: Skill, release: SkillRelease, action: "adopt" | "reject" | "rollback") => void;
@@ -504,6 +529,7 @@ function InstalledSkills({
   snapshot: WorkspaceSkillSnapshot;
 }) {
   const zh = locale === "zh";
+  const [completion, setCompletion] = useState<string>();
   return (
     <div className="skills-installed-layout">
       <section className="dashboard-v2-panel skills-list-panel">
@@ -563,9 +589,13 @@ function InstalledSkills({
               <div><dt>{zh ? "审核状态" : "Review"}</dt><dd>{reviewLabel(selectedSkill.reviewStatus, locale)}</dd></div>
               <div><dt>{zh ? "代码执行" : "Code execution"}</dt><dd>{selectedSkill.executesCode ? (zh ? "已阻止" : "Blocked") : (zh ? "不执行" : "Not executed")}</dd></div>
             </dl>
+            {selectedSkill.source === "clawhub" && <SkillTrials
+              key={snapshot.activeRepresentative.slug + ":" + selectedSkill.installId}
+              skill={selectedSkill} snapshot={snapshot} busy={!!busyKey} zh={zh}
+              bind={slug => onBindingChange(selectedSkill, slug, true)} />}
             <section className="skills-detail-section skills-update-policy">
               <h3>{zh ? "更新策略" : "Update policy"}</h3>
-              <p>{zh ? "更新检查与采纳策略彼此独立；自动补丁仍要求可信来源、语义版本仅增加 patch，且没有新增受治理能力。" : "Discovery and adoption are separate. Automatic patches still require a trusted source, a patch-only semantic version increase, and no new governed capability."}</p>
+              <p>{zh ? "正文或资料变化须审核。仅可信来源、无新增受治理能力且内容未变的补丁可自动采纳。" : "Text and resource changes need review. Only trusted patches with unchanged content and no new governed capabilities qualify."}</p>
               <select
                 aria-label={zh ? "技能更新策略" : "Skill update policy"}
                 disabled={busyKey === `policy:${selectedSkill.installId}`}
@@ -589,6 +619,13 @@ function InstalledSkills({
                 </button>
               ) : null}
             </section>
+            {selectedSkill.source === "clawhub" && selectedSkill.installedVersion && selectedSkill.status !== "archived" &&
+              selectedSkill.releases.some(r => r.status === "installed" && r.contentState === "metadata_only") &&
+              <details key={selectedSkill.installId} onToggle={e => setCompletion(e.currentTarget.open ? selectedSkill.installId : undefined)}>
+                <summary>{zh ? "仅有简介 · 补全原版本正文" : "Metadata only · Complete this version"}</summary>
+                {completion === selectedSkill.installId && <SkillPreview completion rep={snapshot.activeRepresentative.slug} slug={selectedSkill.slug}
+                  version={selectedSkill.installedVersion} zh={zh} busy={!!busyKey} onInstall={item => onComplete(selectedSkill, item)} />}
+              </details>}
             <SkillReleaseGovernance
               busyKey={busyKey}
               locale={locale}
@@ -711,8 +748,8 @@ function SkillReleaseGovernance({ busyKey, locale, onAction, skill }: {
     <section className="skills-detail-section skills-release-section">
       <h3>{zh ? "版本治理" : "Release governance"}</h3>
       <p>{zh
-        ? "候选版本不会覆盖已安装元数据；采纳或回滚后，代表仍需重新发布才会公开生效。"
-        : "Candidates never overwrite installed metadata. After adoption or rollback, representatives still require republishing."}</p>
+        ? "采纳或回滚后，请重新试用并发布。仍受信任的已发布版本可继续使用。"
+        : "After adoption or rollback, try the draft and republish. Trusted published versions stay available."}</p>
       <div className="skills-release-list">
         {ordered.map((release) => {
           const changedSummary = Boolean(installed && release.status === "candidate" && installed.summary !== release.summary);
@@ -725,8 +762,14 @@ function SkillReleaseGovernance({ busyKey, locale, onAction, skill }: {
                 <span><strong>v{release.version}</strong><small>{releaseStatusLabel(release.status, locale)}</small></span>
                 <time dateTime={release.discoveredAt}>{new Date(release.discoveredAt).toLocaleDateString(zh ? "zh-CN" : "en-US")}</time>
               </div>
+              {release.contentDigest && <details>
+                <summary>SKILL.md · {zh ? "只读资料" : "Read-only files"} ({release.textResources?.length ?? 0})</summary>
+                {release.textResources?.map(file => <div key={file.path}>{file.path} · {file.size} B</div>)}
+                <code title={release.contentDigest}>{release.contentDigest.slice(0,23)}…</code>
+              </details>}
               {release.status === "candidate" ? (
                 <div className="skills-release-diff">
+                  {release.contentChanged && <span>{zh ? "正文或资料已变化，需审核" : "Content changed, review required"}</span>}
                   <span>{changedSummary ? (zh ? "摘要已变化" : "Summary changed") : (zh ? "摘要未变化" : "Summary unchanged")}</span>
                   <span>{addedTags.length
                     ? `${zh ? "新增能力标签" : "Added capability tags"}: ${addedTags.join(", ")}`
@@ -819,12 +862,14 @@ function SkillReleaseGovernance({ busyKey, locale, onAction, skill }: {
   );
 }
 
-function RegistryPanel({ busyKey, installedSlugs, isPending, locale, onInstall, onQueryChange, onSubmit, query, results, searched }: {
+function RegistryPanel({ rep, busyKey, installedSlugs, isPending, locale, onInstall, onOpen, onQueryChange, onSubmit, query, results, searched }: {
   busyKey: string | null;
   installedSlugs: Set<string>;
+  onOpen: (slug: string) => void;
   isPending: boolean;
   locale: Locale;
-  onInstall: (skill: RegistrySkill, alreadyInstalled?: boolean) => void;
+  rep: string;
+  onInstall: (skill: RegistrySkill, alreadyInstalled?: boolean, check?: Confirmation) => void;
   onQueryChange: (value: string) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   query: string;
@@ -832,14 +877,17 @@ function RegistryPanel({ busyKey, installedSlugs, isPending, locale, onInstall, 
   searched: boolean;
 }) {
   const zh = locale === "zh";
+  const [candidate, choose] = useState<RegistrySkill>();
   return (
     <section className="dashboard-v2-panel skills-registry-panel">
-      <header><div><p>REGISTRY / CLAWHUB</p><h2>{zh ? "发现技能声明，不直接安装可执行代码" : "Discover skill declarations, not executable packages"}</h2></div></header>
-      <p className="dashboard-v2-panel-description">{zh ? "搜索结果来自 ClawHub。Delegate 保存来源、版本与能力标签；安装后仍需在详情中绑定代表。" : "Results come from ClawHub. Delegate stores provenance, version, and capability tags; representative binding remains a separate step."}</p>
-      <form className="skills-registry-search" onSubmit={onSubmit}>
-        <input aria-label={zh ? "搜索 ClawHub 技能" : "Search ClawHub skills"} onChange={(event) => onQueryChange(event.target.value)} placeholder={zh ? "例如：research、calendar、crm" : "Try research, calendar, or crm"} value={query} />
+      <header><div><p>REGISTRY / CLAWHUB</p><h2>{zh ? "选择技能并检查版本" : "Choose a skill and check a release"}</h2></div></header>
+      <p className="dashboard-v2-panel-description">{zh ? "搜索结果来自 ClawHub。选择版本并确认正文与资料后，再绑定到代表草稿试用。" : "Results come from ClawHub. Review the version and files, then bind the skill to a draft to try it."}</p>
+      <form className="skills-registry-search" onSubmit={e => { choose(undefined); onSubmit(e); }}>
+        <input aria-label={zh ? "搜索 ClawHub 技能" : "Search ClawHub skills"} onChange={(event) => { choose(undefined); onQueryChange(event.target.value); }} placeholder={zh ? "例如：research、calendar、crm" : "Try research, calendar, or crm"} value={query} />
         <button className="dashboard-v2-button-primary" disabled={isPending} type="submit">{isPending ? (zh ? "搜索中…" : "Searching…") : (zh ? "搜索" : "Search")}</button>
       </form>
+      {candidate && <SkillPreview key={candidate.slug} rep={rep} slug={candidate.slug} version={candidate.version}
+        zh={zh} busy={!!busyKey} onInstall={item => onInstall(candidate, false, item)} />}
       <div className="skills-registry-grid">
         {results.map((skill) => {
           const installed = installedSlugs.has(skill.slug);
@@ -849,10 +897,10 @@ function RegistryPanel({ busyKey, installedSlugs, isPending, locale, onInstall, 
               <h3>{skill.displayName}</h3>
               <p>{skill.summary}</p>
               <div className="skills-tag-row">{skill.capabilityTags.slice(0, 4).map((tag) => <span key={tag}>{tag}</span>)}</div>
-              <button disabled={busyKey === `install:${skill.slug}`} onClick={() => onInstall(skill, installed)} type="button">
+              <button disabled={busyKey === `install:${skill.slug}`} onClick={() => installed ? onOpen(skill.slug) : choose(skill)} type="button">
                 {busyKey === `install:${skill.slug}`
                   ? installed ? (zh ? "检查中…" : "Checking…") : (zh ? "安装中…" : "Installing…")
-                  : installed ? (zh ? "检查更新" : "Check update") : (zh ? "安装到工作区" : "Install to workspace")}
+                  : installed ? (zh ? "查看已安装版本" : "View installation") : (zh ? "查看版本与安装条件" : "Review version and files")}
               </button>
             </article>
           );

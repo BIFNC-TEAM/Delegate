@@ -73,6 +73,12 @@ export async function POST(
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
+    if (error instanceof Error && error.message.startsWith("Skill or draft changed.")) {
+      return NextResponse.json({ code: "skill_trial_required", error: error.message }, { status: 409 });
+    }
+    if (error instanceof Error && error.message.startsWith("Skill verification is unavailable.")) {
+      return NextResponse.json({ code: "skill_verification_unavailable", error: error.message }, { status: 409 });
+    }
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Failed to publish representative version." },
       { status: 500 },

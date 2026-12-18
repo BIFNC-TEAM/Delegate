@@ -176,6 +176,7 @@ describe("V2 fixed skill delivery", () => {
     const adapter = fixtures();
     const input = await setup(adapter, [
       context => {
+        expect(context.systemPrompt).toContain("Preserve time boundaries");
         expect(lastPage(context)).toMatchObject({ kind: "instructions", text: body });
         return call("load_skill", toolArgs);
       },

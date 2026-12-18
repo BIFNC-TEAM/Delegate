@@ -4,7 +4,13 @@ import { type SkillPack } from "@delegate/domain";
 import { clawHubSkillResourceId, createClawHubSkillAdapter } from "../../../web-data/src/clawhub-skill-adapter";
 
 const release = vi.hoisted(() => vi.fn());
-vi.mock("../../../web-data/src/clawhub-runtime-release", () => ({ resolveClawHubRuntimeRelease: release }));
+vi.mock("../../../web-data/src/clawhub-runtime-release", () => ({
+  inspectClawHubRuntimeRelease: async (input: unknown) => {
+    const content = await release(input);
+    if (content === "unavailable") return { status: "unavailable" };
+    return content ? { status: "available", content } : { status: "blocked" };
+  },
+}));
 
 const identity = { id: "@fixture/humanize", version: "1.0.0", contentDigest: "sha256:" + "a".repeat(64) };
 const pack: SkillPack = { id: "fixture", slug: identity.id, version: identity.version, displayName: "Humanize",

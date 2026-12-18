@@ -65,7 +65,7 @@ export function buildAgentCapabilities(input: {
   onPendingApproval(approvalId: string): void;
 }): V2CapabilityAdapters {
   const legacySkills = input.setup.skillPacks.filter(skill =>
-    skill.enabled && !(skill.source === "clawhub" && skill.contentDigest));
+    skill.enabled && skill.source !== "clawhub");
   const readCurrentArtifact = async (artifact: { id: string; sizeBytes: number }, executionId: string, maximumBytes: number) => {
     if(!input.item.audienceIdentityId || artifact.sizeBytes > maximumBytes) return null;
     const result = await getPublicConversationArtifactDownload({
@@ -688,6 +688,7 @@ export function buildAgentCapabilities(input: {
           representativeId: input.setup.id,
           publishedVersionId: input.item.representativeVersionId,
           catalogIncomplete: input.setup.clawHubCatalogIncomplete === true,
+          ...(input.setup.skillMatchingRules ? { matchingRules: input.setup.skillMatchingRules } : {}),
         }) } : {}),
     ...(legacySkills.length
       ? {

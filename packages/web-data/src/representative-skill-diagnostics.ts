@@ -1,3 +1,7 @@
+import type { SkillPack } from "@delegate/domain";
+import { resolveClawHubRuntimeRelease } from "./clawhub-runtime-release";
+import { clawHubSkillResourceId } from "./clawhub-skill-adapter";
+import { hasCompleteDelivery, requiredForSample } from "./skill-delivery";
 import { Prisma } from "@prisma/client";
 import { prisma } from "./prisma";
 import { runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
@@ -84,16 +88,53 @@ export function summarizeRepresentativeSkillDiagnostic(input: {
   };
 }
 
+type PublishedRead = {
+  versionId: string;
+  skills: SkillPack[];
+  query: string;
+};
+
+/** A public run can finish with a reply even if the model skipped a required guide. */
+async function checkPublicDelivery(
+  representativeId: string,
+  scope: PublishedRead,
+  evidence: ReturnType<typeof summarizeRepresentativeSkillDiagnostic>,
+) {
+  if (evidence.stage !== "loaded") return;
+  const used = new Set(evidence.delivered.filter(part => part.kind === "instructions").map(part => part.id));
+  for (const id of used) {
+    const pack = scope.skills.find(item => item.slug === id && item.enabled && item.source === "clawhub");
+    if (!pack?.releaseId || !pack.contentDigest) return "denied";
+    const content = await resolveClawHubRuntimeRelease({ representativeId, publishedVersionId: scope.versionId,
+      releaseId: pack.releaseId, contentDigest: pack.contentDigest }).catch(() => null);
+    if (!content) return "denied";
+    const ranges = evidence.delivered.filter(part => part.id === id && part.contentDigest === pack.contentDigest && part.version === pack.version);
+    if (!hasCompleteDelivery(ranges.filter(part => part.kind === "instructions"), Buffer.byteLength(content.instructions))) return "incomplete";
+    for (const path of requiredForSample(content.contentIndex, scope.query)) {
+      const resource = content.textResources.find(file => file.path === path);
+      const key = clawHubSkillResourceId(path);
+      if (!resource || !hasCompleteDelivery(ranges.filter(part => part.kind === "resource" && part.resourceId === key), resource.size)) {
+        return "incomplete";
+      }
+    }
+  }
+}
+
 export async function recordRepresentativeSkillDiagnostic(input: {
   representativeId: string;
   ownerId?: string;
   runId: string;
   mode: SkillDiagnosticMode;
+  publishedRead?: PublishedRead;
   selection: Selection;
   target?: SkillIdentity;
   result: SkillRunEvidence;
 }) {
   const evidence = summarizeRepresentativeSkillDiagnostic(input);
+  // Only the sanitized evidence below reaches Prisma. The query stays in memory.
+  if (input.mode === "public" && input.publishedRead) {
+    evidence.stage = await checkPublicDelivery(input.representativeId, input.publishedRead, evidence) ?? evidence.stage;
+  }
   return runWithPrismaWriteConflictRetry(() => prisma.$transaction(async tx => {
     const representative = await tx.representative.findFirst({
       where: { id: input.representativeId, ...(input.ownerId ? { ownerId: input.ownerId } : {}) },

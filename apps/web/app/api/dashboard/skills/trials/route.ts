@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import type { SkillPack } from "@delegate/domain";
-import { createV2Capabilities, createV2ModelBindingFromEnv, delegateAgentV2 } from "@delegate/model-runtime/v2";
+import { createV2Capabilities, createV2ModelBindingFromEnv, delegateAgentV2, resolveV2Budget } from "@delegate/model-runtime/v2";
 import {
   assertOwnerCanManageSkills, clawHubSkillResourceId, confirmSkillTrial,
   createClawHubSkillAdapter, getRepresentativeRuntimeSetupSnapshot, getRepresentativeSetupSnapshot,
@@ -63,6 +62,7 @@ export async function POST(request: Request) {
     const binding = createV2ModelBindingFromEnv();
     if (!binding.ok) return reply({ code: "trial_model_unavailable" }, 503);
     const model = binding.binding;
+    const budget = resolveV2Budget();
     const selection = body.explicit ? "explicit" as const : "automatic" as const;
     const contextOwner = { representativeId: rep.id, ownerId };
     const checkDraft = async () => {
@@ -82,29 +82,19 @@ export async function POST(request: Request) {
       const requested = chosen?.contentDigest && chosen.version
         ? { id: chosen.slug, version: chosen.version, contentDigest: chosen.contentDigest } : undefined;
       const other = packs.filter(p => p.id !== target.id);
-      const scoped = (skillPacks: SkillPack[], publishedId?: string) => createClawHubSkillAdapter({
-        ...contextOwner, skillPacks, ...(publishedId ? { publishedVersionId: publishedId } : {}),
+      const fixedSkills = createClawHubSkillAdapter({
+        ...contextOwner, skillPacks: chosen ? [...other, chosen] : other,
+        ...(old?.releaseId && publishedVersionId ? {
+          publishedTarget: { releaseId: old.releaseId, versionId: publishedVersionId },
+        } : {}),
       });
-      const current = scoped(chosen ? [...other, chosen] : other);
-      const previous = old && publishedVersionId ? scoped([old], publishedVersionId) : null;
-      // Only the target switches to its published authorization. Other draft bindings stay fixed.
-      const forId = (id: string) => previous && old?.slug === id ? previous : current;
-      const fixedSkills = previous && old ? {
-        discover: async (args: Parameters<typeof current.discover>[0]) => {
-          const [a,b] = await Promise.all([scoped(other).discover(args), previous.discover(args)]);
-          return { ...a, items: [...b.items,...a.items].slice(0,args.maximumResults) };
-        },
-        load: (args: Parameters<typeof current.load>[0]) => forId(args.id).load(args),
-        readResource: (args: Parameters<typeof current.readResource>[0]) => forId(args.id).readResource(args),
-        authorize: (args: Parameters<typeof current.authorize>[0]) => forId(args.id).authorize(args),
-      } : current;
       const timezone = process.env.DELEGATE_V2_TIMEZONE ?? "Asia/Shanghai";
       const context = { traceId: runId, runId, sessionId: runId, timezone, attachments: [],
         idempotencyKey: runId, representativeId: rep.id, userId: ownerId };
       const tools = await createV2Capabilities({ fixedSkills }, context, request.signal);
       const result = await delegateAgentV2.run({
         requestId: runId, sessionId: runId, scope: fingerprint + runId, userText: body.text,
-        timezone, context, model, tools, signal: request.signal,
+        timezone, context, model, tools, budget, signal: request.signal,
         ...(body.explicit && requested ? { selectedSkill: requested } : {}),
         instructions: [
           "This is an isolated owner draft trial. Respond to the supplied task using only permitted methods.",

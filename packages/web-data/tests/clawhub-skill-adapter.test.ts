@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { SkillPack } from "@delegate/domain";
 import {
-  clawHubSkillResourceId,
+  clawHubSkillResourceId, clawHubSkillMatchingRules,
   createClawHubSkillAdapter,
   describePublicClawHubSkillChoices,
   matchClawHubSkillPacks,
@@ -10,7 +10,13 @@ import {
 import { summarizeRepresentativeSkillDiagnostic } from "../src/representative-skill-diagnostics";
 
 const { resolveRelease } = vi.hoisted(() => ({ resolveRelease: vi.fn() }));
-vi.mock("../src/clawhub-runtime-release", () => ({ resolveClawHubRuntimeRelease: resolveRelease }));
+vi.mock("../src/clawhub-runtime-release", () => ({
+  inspectClawHubRuntimeRelease: async (input: unknown) => {
+    const content = await resolveRelease(input);
+    if (content === "unavailable") return { status: "unavailable" };
+    return content ? { status: "available", content } : { status: "blocked" };
+  },
+}));
 
 const digest = `sha256:${"a".repeat(64)}`;
 const skill: SkillPack = {
@@ -40,6 +46,34 @@ describe("ClawHub authorized runtime skill directory", () => {
     expect(matchClawHubSkillPacks([...variations, skill], "芝麻糊有多少热量？")).toEqual([]);
   });
 
+  it("matches editing intent across languages, without converting preservation into rewriting", () => {
+    const before = structuredClone(skill);
+    for (const q of ["润色这句：缓存只保留三天", "把广播稿的语气改成朋友聊天的风格", "这封信很生硬，帮忙改通顺", "读起来像模板，换个语气", "别有机器感，像朋友写的",
+      "Can you rephrase this?", "Please make the reply less stiff", "Give this a more conversational tone"]) {
+      expect(matchClawHubSkillPacks([...variations,skill], q)).toContain(skill);
+    }
+    for (const q of ["不用润色，仅统计字数", "请逐字保留这句：改变语气", "Classify without rewriting",
+      "Keep the original wording. Do not polish the sentence.", "这台机械的运转寿命有多久？"]) {
+      expect(matchClawHubSkillPacks([skill], q)).toEqual([]);
+    }
+    expect(skill).toEqual(before);
+    expect(clawHubSkillMatchingRules.version).toBe(2);
+  });
+
+  it("keeps one combined ranking and checks only the old target against its published version", async () => {
+    resolveRelease.mockReset().mockResolvedValue(approved);
+    const other = { ...skill, slug: "@other/humanize", releaseId: "other" };
+    const mixed = createClawHubSkillAdapter({ skillPacks: [other,skill], representativeId: "rep", ownerId: "workspace",
+      publishedTarget: { releaseId: "release", versionId: "published" } });
+    const first = await mixed.discover({ query: "润色", maximumResults: 1, signal });
+    const next = await mixed.discover({ query: "润色", maximumResults: 1, signal, continuation: first.continuation! });
+    expect([...first.items, ...next.items].map(item => item.id)).toEqual([skill.slug,other.slug]);
+    expect(resolveRelease.mock.calls.map(([request]) => request.publishedVersionId)).toEqual(["published",undefined]);
+    const unknown = createClawHubSkillAdapter({ skillPacks: [skill], representativeId: "rep", publishedVersionId: "published",
+      matchingRules: { version: 99, digest: "missing" } });
+    expect(await unknown.discover({ query: "润色", maximumResults: 1, signal })).toEqual({ items: [], status: "partial" });
+  });
+
   it("pins explicit selection to an exact visible identity and keeps mentions in subsequent lines ordinary text", () => {
     expect(parseClawHubSkillSelection("$@fixture/humanize 润色周报", [skill])).toEqual({
       kind: "explicit", text: "润色周报", selectedSkill: identity,
@@ -49,6 +83,15 @@ describe("ClawHub authorized runtime skill directory", () => {
     expect(parseClawHubSkillSelection("$@hidden/humanize 润色周报", [skill])).toEqual({ kind: "unavailable" });
     expect(parseClawHubSkillSelection("$@fixture/humanize 润色周报", [{ ...skill, enabled: false }])).toEqual({ kind: "unavailable" });
     expect(parseClawHubSkillSelection("$@fixture/humanize 润色周报", [skill, { ...skill, version: "2.0.0" }])).toEqual({ kind: "unavailable" });
+  });
+
+  it("qualifies older database slugs and preserves the exact internal identity", () => {
+    const legacy = { ...skill, slug: "writer.v1", ownerHandle: "same" };
+    const choice = describePublicClawHubSkillChoices([legacy], "v1")[0]!;
+    expect(choice.slug).toEqual("@same/writer.v1");
+    expect(parseClawHubSkillSelection("$" + choice.choice + " text", [legacy], "v1"))
+      .toMatchObject({ kind: "explicit", selectedSkill: { id: "writer.v1" } });
+    expect(parseClawHubSkillSelection("$" + choice.choice + " text", [legacy], "v2")).toEqual({kind:"unavailable"});
   });
 
   it("rejects a selected option after the published version changes", () => {
@@ -74,6 +117,22 @@ describe("ClawHub authorized runtime skill directory", () => {
     await expect(adapter.readResource({ ...identity, resourceId, signal })).rejects.toThrow("clawhub_resource_unavailable");
     expect(await adapter.discover({ query: "润色", maximumResults: 4, signal })).toMatchObject({ items: [] });
     await expect(adapter.readResource({ ...identity, contentDigest: `sha256:${"b".repeat(64)}`, resourceId, signal })).rejects.toThrow("clawhub_resource_unavailable");
+  });
+
+  it("distinguishes unavailable, revoked and recovered trust without disclosing a blocked match", async () => {
+    resolveRelease.mockReset().mockResolvedValueOnce("unavailable").mockResolvedValueOnce(null).mockResolvedValueOnce(approved);
+    const adapter = createClawHubSkillAdapter({ skillPacks: [skill], representativeId: "rep", ownerId: "owner" });
+    const request = { query: "自然一点", maximumResults: 1, signal };
+    expect(await adapter.discover(request)).toEqual({ items: [], status: "partial" });
+    expect(await adapter.discover(request)).toEqual({ items: [], status: "complete" });
+    expect(await adapter.discover(request)).toMatchObject({ status: "complete", items: [{ id: skill.slug }] });
+  });
+
+  it("never exposes metadata-only releases to the mixed catalog or the legacy loader", async () => {
+    const { contentDigest, releaseId, ...legacy } = skill;
+    const adapter = createClawHubSkillAdapter({ skillPacks: [legacy, ...variations], representativeId: "rep", ownerId: "owner" });
+    expect(await adapter.discover({ query: "润色", maximumResults: 4, signal })).toEqual({ items: [], status: "complete" });
+    await expect(adapter.load({ id: legacy.slug, signal })).rejects.toThrow("clawhub_release_unavailable");
   });
 
   it("reports partial candidate lookup without exposing unavailable candidates", async () => {

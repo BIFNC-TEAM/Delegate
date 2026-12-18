@@ -170,6 +170,19 @@ describe("governed V2 host capabilities", () => {
     });
   });
 
+  it("keeps old ClawHub metadata out of both method loaders without changing builtins", async () => {
+    const setup = await mocks.getSetup();
+    const metadata = { slug: "writer", source: "clawhub", displayName: "Writer", summary: "Never load this", enabled: true, capabilityTags: [] };
+    const builtin = { ...metadata, slug: "builtin", source: "builtin", instructions: "Existing method" };
+    const onlyOld = await capabilitiesFixture({ setup: { ...setup, skillPacks: [metadata] } });
+    expect(onlyOld.skills).toBeUndefined();
+    expect(onlyOld.fixedSkills).toBeUndefined();
+    const mixed = await capabilitiesFixture({ setup: { ...setup, skillPacks: [metadata, builtin] } });
+    const input = { context: toolContext, signal: new AbortController().signal };
+    await expect(mixed.skills!.load({ ...input, id: metadata.slug })).rejects.toThrow("not installed");
+    expect((await mixed.skills!.load({ ...input, id: builtin.slug })).instructions).toContain("Existing method");
+  });
+
   it("keeps candidate handles stable for the same evidence within a turn", async () => {
     mocks.recallContext.mockResolvedValue({ items: [], citations: [], memoryUseRunId: "use-run",
       publicKnowledgeCandidates: [{ projectionId: "published", contentHash: "a".repeat(64), memoryUseItemId: "ledger-entry", title: "Refund policy" }] });

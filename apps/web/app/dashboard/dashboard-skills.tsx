@@ -895,6 +895,7 @@ function RegistryPanel({ rep, busyKey, installedSlugs, isPending, locale, onInst
             <article key={skill.slug}>
               <div><span>CH</span><small>{skill.version ? `v${skill.version}` : (zh ? "版本未知" : "Version unknown")}</small></div>
               <h3>{skill.displayName}</h3>
+              <small>{skill.slug}</small>
               <p>{skill.summary}</p>
               <div className="skills-tag-row">{skill.capabilityTags.slice(0, 4).map((tag) => <span key={tag}>{tag}</span>)}</div>
               <button disabled={busyKey === `install:${skill.slug}`} onClick={() => installed ? onOpen(skill.slug) : choose(skill)} type="button">

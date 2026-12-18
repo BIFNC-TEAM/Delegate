@@ -329,6 +329,9 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   if (hasFixedSkills || selection.kind === "explicit") {
     await recordRepresentativeSkillDiagnostic({
       representativeId: setup.id, runId: item.runId, mode: "public", selection: selection.kind,
+      ...(item.representativeVersionId ? { publishedRead: {
+        versionId: item.representativeVersionId, skills: setup.skillPacks ?? [], query: selection.text,
+      } } : {}),
       ...(selection.kind === "explicit" ? { target: selection.selectedSkill } : {}), result,
     }).catch(() => localTraceEvent("skill.diagnostic_unavailable"));
   }
@@ -436,7 +439,8 @@ export function buildV2RuntimeCapabilityManifest(
     },
     knowledgeLabels: publishedKnowledgeLabels,
     enabledSkills: (setup.skillPacks ?? [])
-      .filter((skill) => skill.enabled)
+      // Fixed skill names are dispatched only through the live-authorized directory.
+      .filter((skill) => skill.enabled && skill.source !== "clawhub")
       .map((skill) => ({
         name: sanitizeCapabilityLabel(skill.displayName),
         executesCode: skill.executesCode,

@@ -9,11 +9,13 @@ vi.mock("../app/api/dashboard/auth", () => ({
   dashboardAuthErrorResponse: () => null, requireDashboardRepresentativeAccess: mocks.authorize,
 }));
 vi.mock("@delegate/model-runtime/v2", () => ({
+  resolveV2Budget: () => ({ modelTurns: 4 }),
   createV2ModelBindingFromEnv: () => ({ ok: true, binding: {} }),
   createV2Capabilities: async ({ fixedSkills }: { fixedSkills: unknown }) => fixedSkills,
   delegateAgentV2: { run: mocks.run },
 }));
 vi.mock("@delegate/web-data", async () => ({
+  ...await import("../../../packages/web-data/src/skill-delivery"),
   assertOwnerCanManageSkills: vi.fn(), confirmSkillTrial: vi.fn(),
   loadSkillTrialDraft: mocks.draft,
   getRepresentativeSetupSnapshot: () => ({ id: "rep", skillPacks: [pack] }),

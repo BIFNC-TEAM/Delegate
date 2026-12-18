@@ -213,6 +213,7 @@ export type RepresentativeSetupSnapshot = Pick<
 > & {
   knowledgePackRevision: number;
   clawHubCatalogIncomplete?: boolean;
+  skillMatchingRules?: { version: number; digest: string };
   publicMode: boolean;
   humanInLoop: boolean;
   handoffAccessMode: "FREE" | "PACKAGE_REQUIRED";
@@ -1597,6 +1598,7 @@ export function applyRepresentativeVersionSnapshot(
   const conversation = asJsonRecord(snapshot.conversation);
   const governance = asJsonRecord(snapshot.governance);
   const knowledge = asJsonRecord(snapshot.knowledge);
+  const matching = asJsonRecord(snapshot.skillMatchingRules);
   const parsedContract = conversationContractSchema.safeParse(conversation);
   const parsedGroupActivation = groupActivationSchema.safeParse(snapshot.groupActivation);
   const currentlyAllowedSkills = new Set(current.skills);
@@ -1650,6 +1652,8 @@ export function applyRepresentativeVersionSnapshot(
 
   return {
     ...currentWithoutBehavior,
+    ...(matching && typeof matching.version === "number" && typeof matching.digest === "string"
+      ? { skillMatchingRules: { version: matching.version, digest: matching.digest } } : {}),
     ...(publishedBehavior ? { agentBehavior: publishedBehavior } : {}),
     name: readSnapshotString(identity?.displayName) ?? current.name,
     tagline: readSnapshotString(identity?.roleSummary) ?? current.tagline,

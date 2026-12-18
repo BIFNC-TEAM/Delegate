@@ -83,6 +83,7 @@ describe("V2 fixed skill delivery", () => {
       const wire = lastResult(context);
       expect(Buffer.byteLength(wire.wire)).toBeLessThanOrEqual(limit);
       expect(wire.envelope.truncated).toBe(false);
+      expect(context.systemPrompt).toContain("one ready-to-use revision");
       const page = lastPage(context);
       if (page.kind !== "directory") {
         const prefix = seen[page.kind] ?? "";
@@ -119,6 +120,7 @@ describe("V2 fixed skill delivery", () => {
     const adapter = fixtures();
     const input = await setup(adapter, [context => {
       const result = lastResult(context);
+      expect(context.systemPrompt).not.toContain("one ready-to-use revision");
       expect(result.wire).not.toContain(body);
       expect(JSON.parse(result.envelope.text)).toMatchObject({ kind: "candidates", items: [{ id: descriptor.id }] });
       return answer("本轮无需使用该技能。");
@@ -130,10 +132,25 @@ describe("V2 fixed skill delivery", () => {
     expect(result.deliveredSkillContent).toBeUndefined();
   });
 
+  it("does not offer a model a load tool after a complete empty lookup", async () => {
+    const adapter = fixtures({ discover: vi.fn(async () => ({ items: [], status: "complete" as const })) });
+    let names: string[] | undefined;
+    const input = await setup(adapter, [context => {
+      names = context.tools?.map(tool => tool.name);
+      return answer("12月18日");
+    }], { userText: "只提取日期，不要改写：12月18日" });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result.status).toBe("completed");
+    expect(result.skillDiscovery).toBe("no_match");
+    expect(names).toBeDefined();
+    expect(names?.filter(name => name.includes("skill"))).toEqual([]);
+    expect(adapter.load).not.toHaveBeenCalled();
+  });
+
   it("does not let model query changes override an explicit negative task or authorize direct loading", async () => {
     const negative = "只提取日期，不要改写";
     const discover = vi.fn(async ({ query }) => ({
-      items: query === negative ? [] : [{ ...descriptor, contentDigest: identity.contentDigest }], status: "complete" as const,
+      items: query === negative ? [] : [{ ...descriptor, contentDigest: identity.contentDigest }], status: "partial" as const,
     }));
     const adapter = fixtures({ discover });
     const input = await setup(adapter, [
@@ -149,7 +166,7 @@ describe("V2 fixed skill delivery", () => {
     ], { userText: negative });
     const result = await new DelegateAgentV2().run(input);
     expect(discover.mock.calls.map(([request]) => request.query)).toEqual([negative, negative]);
-    expect(result.skillDiscovery).toBe("no_match");
+    expect(result.skillDiscovery).toBe("partial");
     expect(result.skillDeliveryIssue).toBe("permission_denied");
     expect(result.deliveredSkillContent).toBeUndefined();
     expect(adapter.load).not.toHaveBeenCalled();

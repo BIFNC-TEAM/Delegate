@@ -29,6 +29,13 @@ it("never leaks draft workbench permissions into a published version",()=>{
  expect(applyRepresentativeVersionSnapshot(draft,{knowledgeSettings:published}).knowledgeSettings).toEqual(published);
 });
 
+it("only shows an avatar from the published identity", () => {
+  const draft = { ...currentDraft(), avatarUrl: "/draft.png" };
+  expect(applyRepresentativeVersionSnapshot(draft, {}).avatarUrl).toBeNull();
+  const snapshot = { identity: { avatarUrl: "/published.png" } };
+  expect(applyRepresentativeVersionSnapshot(draft, snapshot).avatarUrl).toBe("/published.png");
+});
+
 function currentDraft(): RepresentativeSetupSnapshot {
   return {
     id: demoRepresentative.id,

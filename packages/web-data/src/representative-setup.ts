@@ -1779,6 +1779,7 @@ export function applyRepresentativeVersionSnapshot(
     ...(knowledgeSettingsSchema.safeParse(snapshot.knowledgeSettings).success ? {knowledgeSettings:knowledgeSettingsSchema.parse(snapshot.knowledgeSettings)} : {}),
     ...(publishedBehavior ? { agentBehavior: publishedBehavior } : {}),
     name: readSnapshotString(identity?.displayName) ?? current.name,
+    avatarUrl: readSnapshotString(identity?.avatarUrl) ?? null,
     tagline: readSnapshotString(identity?.roleSummary) ?? current.tagline,
     tone: readSnapshotString(identity?.tone) ?? current.tone,
     languages: identity?.languages

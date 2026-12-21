@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import type { Prisma } from "@prisma/client";
 import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import {
-  prepareWorkbenchPublication,
+  prepareWorkbenchPublication, WorkbenchPublicationConflict,
 } from "../src/workbench-publication";
 function fixture(rows: unknown[]) {
   const tx = {
@@ -42,7 +42,7 @@ describe("knowledge publication preparation", () => {
         settings: defaultKnowledgeSettings(["a"]),
         faq: [],
       }),
-    ).rejects.toThrow("未就绪");
+    ).rejects.toThrow(WorkbenchPublicationConflict);
   });
   it("rejects stale featured FAQ references", async () => {
     const { client } = fixture([]);
@@ -55,6 +55,6 @@ describe("knowledge publication preparation", () => {
         },
         faq: [],
       }),
-    ).rejects.toThrow("不存在");
+    ).rejects.toThrow(WorkbenchPublicationConflict);
   });
 });

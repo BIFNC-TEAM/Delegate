@@ -17,7 +17,7 @@ export async function prepareWorkbenchPublication(
     ? (input.faq as Array<{ id?: string }>)
     : [];
   if (settings.featuredFaqIds.some((id) => !faq.some((item) => item.id === id)))
-    throw new Error("常见问题展示项已不存在，请重新选择。");
+    throw new WorkbenchPublicationConflict("常见问题展示项已不存在，请重新选择。");
   const affected = await lockKnowledgeBindings(tx, input.ownerId, input.representativeId, settings.files.map(f => f.id));
   const rows = await tx.knowledgeAsset.findMany({
     where: {
@@ -30,7 +30,7 @@ export async function prepareWorkbenchPublication(
     select: { id: true, checksum: true, processingVersion: true },
   });
   if (rows.length !== settings.files.length)
-    throw new Error("部分知识文件未就绪或已不可用，请处理后再发布。");
+    throw new WorkbenchPublicationConflict("部分知识文件未就绪或已不可用，请等待处理完成，或检查文件后重试。");
   return {
     settings, affected,
     links: settings.files.map((file) => ({

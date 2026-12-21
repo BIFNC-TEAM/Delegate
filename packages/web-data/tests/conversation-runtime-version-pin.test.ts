@@ -2260,7 +2260,7 @@ describe("conversation runtime version pin", () => {
     });
   });
 
-  it("keeps Telegram operator outbox pending when worker does not own delivery", async () => {
+  function prepareTelegramOperatorReply() {
     tx.$queryRaw.mockResolvedValue([{
       id: "outbox-operator",
       attemptCount: 0,
@@ -2269,6 +2269,7 @@ describe("conversation runtime version pin", () => {
       .mockResolvedValueOnce({
         id: "outbox-operator",
         aggregateId: "message-operator",
+        attemptCount: 1,
         connectionId: "111111111",
       })
       .mockResolvedValueOnce({ id: "outbox-operator" });
@@ -2299,7 +2300,37 @@ describe("conversation runtime version pin", () => {
         },
       },
     });
+  }
 
+  it("claims the operator message before handing it to the provider", async () => {
+    prepareTelegramOperatorReply();
+    await expect(claimNextOperatorMessageWorkItem()).resolves.toMatchObject({
+      messageId: "message-operator",
+      leaseAttempt: 1,
+    });
+    expect(tx.message.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: "message-operator",
+        externalMessageId: null,
+        deliveryStatus: { in: ["QUEUED", "FAILED"] },
+      },
+      data: { deliveryStatus: "PROCESSING", failureCode: null, failureReason: null },
+    });
+  });
+
+  it("does not send an operator message that is no longer eligible", async () => {
+    prepareTelegramOperatorReply();
+    tx.message.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(claimNextOperatorMessageWorkItem()).resolves.toBeNull();
+    expect(tx.outboxEvent.update).toHaveBeenLastCalledWith({
+      where: { id: "outbox-operator" },
+      data: { status: "DEAD_LETTER", lastError: "operator_message_delivery_not_claimable" },
+    });
+    expect(tx.messageDeliveryAttempt.upsert).not.toHaveBeenCalled();
+  });
+
+  it("keeps Telegram operator outbox pending when worker does not own delivery", async () => {
+    prepareTelegramOperatorReply();
     await expect(claimNextOperatorMessageWorkItem({
       telegramWorkerEnabled: false,
       processingLeaseMs: 60_000,

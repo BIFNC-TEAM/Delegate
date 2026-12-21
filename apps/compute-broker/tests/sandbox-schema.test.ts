@@ -47,7 +47,9 @@ describe("per-user sandbox schema", () => {
 
     expect(block).toContain("creationKey");
     expect(block).toContain("SandboxProviderOperationState");
-    expect(block).toContain("@@unique([sandboxLeaseId, attemptNumber, operation])");
+    expect(block).toContain(
+      '@@unique([sandboxLeaseId, attemptNumber, operation], map: "SandboxProviderOperation_sandboxLeaseId_attemptNumber_operation")',
+    );
   });
 
   it("pins the normalized network policy on every sandbox lease", () => {

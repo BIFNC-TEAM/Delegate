@@ -1,3 +1,6 @@
 deploy/openviking/*.patch text eol=lf
 deploy/openviking/entrypoint.sh text eol=lf
 prisma/migrations/**/migration.sql text eol=lf
+deploy/staging/*.sh text eol=lf
+deploy/matrix/*.sh text eol=lf
+scripts/tests/matrix-synapse-smoke.sh text eol=lf

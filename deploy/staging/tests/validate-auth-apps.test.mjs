@@ -415,3 +415,12 @@ function prepareStagingEnv(extra = {}) {
     rmSync(root, { force: true, recursive: true });
   }
 }
+
+test("workbench publishing requires explicit dashboard opt-in", () => {
+  const name = "DELEGATE_WORKBENCH_PUBLICATION";
+  assert.equal(prepareStagingEnv().dashboard[name], "false");
+  const enabled = prepareStagingEnv({ [name]: "true" });
+  assert.equal(enabled.dashboard[name], "true");
+  assert.equal(enabled.app[name], undefined);
+  assert.throws(() => prepareStagingEnv({ [name]: "yes" }), /must be exactly true or false/);
+});

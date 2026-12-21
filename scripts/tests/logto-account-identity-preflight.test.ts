@@ -27,7 +27,7 @@ const runnerPath = resolve(
   "scripts/logto-account-identity-preflight.sh",
 );
 const matrixE2eFixture = readFileSync(
-  resolve(repoRoot, "scripts/tests/matrix-synapse-delegate.e2e.ts"),
+  resolve(repoRoot, "scripts/tests/matrix-synapse-delegate.e2e.mts"),
   "utf8",
 );
 

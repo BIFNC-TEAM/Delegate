@@ -306,6 +306,7 @@ writeEnv(`${values.output}/dashboard.env`, {
   ...paymentEnv,
   ...minerUEnv,
   ...sourceSubset(dashboardIntegrationKeys),
+  DELEGATE_WORKBENCH_PUBLICATION: sourceBoolean("DELEGATE_WORKBENCH_PUBLICATION", "false"),
   OWNER_PROFILE_INTERNAL_ENDPOINT: "http://workflow-runner:4020",
   OWNER_PROFILE_INTERNAL_TOKEN: state.OWNER_PROFILE_INTERNAL_TOKEN,
   CHANNEL_CREDENTIAL_MASTER_KEY: state.CHANNEL_CREDENTIAL_MASTER_KEY,

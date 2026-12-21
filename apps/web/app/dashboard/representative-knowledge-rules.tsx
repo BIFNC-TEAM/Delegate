@@ -1012,9 +1012,6 @@ export function RepresentativeKnowledgeRules(p: Props) {
           暂时跳过 →
         </button>
       </div>
-      <p className="d-knowledge-pending">
-        本批先保存新版配置草稿；文件关联发布、访客下载和常见问题展示将在发布链路接通后生效。
-      </p>
       {modal && (
         <Modal
           title={

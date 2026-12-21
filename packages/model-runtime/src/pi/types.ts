@@ -2,6 +2,7 @@ import type {
   StreamFn
 } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
+import type { TransportTiming } from "./transport-timing";
 
 
 
@@ -50,6 +51,7 @@ export type PiSpan = {
   coldStart?: boolean;
   resultRef?: string;
   error?: string;
+  transport?: TransportTiming;
 };
 
 export type PiRuntimeEvent = {
@@ -290,6 +292,8 @@ export type PiModelAttemptEvent = {
   attempt: number;
   status?: "ok" | "error" | "cancelled";
   httpStatus?: number;
+  timeoutMs?: number;
+  httpTimedOut?: true;
   error?: string;
   willRetry?: boolean;
 };

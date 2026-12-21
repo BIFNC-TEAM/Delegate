@@ -43,7 +43,8 @@ PrismaClient.prototype.$transaction = async fn => fn({
     contextSnapshot:{agentTrace:{runtime:"delegate-agent-v2", status: concurrent ? "completed" : "failed",
       spans: [
         {module:"tool",operation:"generate",error:"operation_timeout",resultRef:"http:429",durationMs:3},
-        {module:"model",operation:"generate",durationMs:16496.3,resultRef:"http:200",payload:"private-payload"},
+        {module:"model",operation:"generate",durationMs:16496.3,resultRef:"http:200",payload:"private-payload",
+          transport:{guardMs:2,timeoutMs:30000,fetchStartOffsetMs:11,headersOffsetMs:121,streamMs:16384,raw:"private-payload"}},
         {module:"model",operation:"other",error:"operation_cancelled",resultRef:"http:503"},
         ...concurrent ? [] : [{module:"model",operation:"generate",durationMs:12004.6,error:"operation_timeout"}],
       ]}},
@@ -101,7 +102,8 @@ it.each([["sending", 47], ["accepted", 48], ["settled", 2], ["concurrent", 2]] a
       if (phase === "settled" || concurrent) {
         expect(original).not.toContain("private-payload");
         expect(rows[0].modelDiagnostics).toEqual([
-          { durationMs: 16496.3, httpStatus: 200, errorCode: null },
+          { durationMs: 16496.3, httpStatus: 200, errorCode: null,
+            transport: { guardMs: 2, timeoutMs: 30000, fetchStartOffsetMs: 11, headersOffsetMs: 121, streamMs: 16384 } },
           ...concurrent ? [] : [{ durationMs: 12004.6, httpStatus: null, errorCode: "operation_timeout" }],
         ]);
       } else expect(rows[0]).not.toHaveProperty("modelDiagnostics");

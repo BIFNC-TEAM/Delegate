@@ -13,9 +13,12 @@ export function createV2ModelBindingFromEnv(env: NodeJS.ProcessEnv = process.env
   const modelEnv = resolveV2ModelEnv(env);
   const configuredContextWindow = env.DELEGATE_PI_CONTEXT_WINDOW_TOKENS?.trim();
   const contextWindow = z.coerce.number().int().positive().parse(configuredContextWindow || 32_768);
+  // Direct worker/evaluation processes do not inherit compose.yml's default.
+  const responseHeaderTimeoutMs = z.coerce.number().int().positive().max(2_147_483_647)
+    .catch(30_000).parse(modelEnv.DELEGATE_MODEL_TIMEOUT_MS);
   const created = createPiModelBindingFromEnv({
     ...modelEnv, DELEGATE_PI_MODEL_MAX_RETRIES: "0", DELEGATE_PI_MAX_OUTPUT_TOKENS: String(budget.outputTokens),
-  }, undefined, contextWindow);
+  }, undefined, contextWindow, responseHeaderTimeoutMs);
   if (!created.ok) return created;
   const result = { ...created, binding: withV2TransportCompatibility(created.binding) };
   const model = result.binding.model;

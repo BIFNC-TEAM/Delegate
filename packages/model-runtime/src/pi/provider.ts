@@ -21,6 +21,7 @@ export function createPiModelBindingFromEnv(
   processEnv: NodeJS.ProcessEnv = process.env,
   preferredProvider?: ModelProvider,
   contextWindow?: number,
+  responseHeaderTimeoutMs?: number,
 ): PiModelBindingResult {
   const env = resolveModelRuntimeEnv(processEnv);
   const piMaxOutputTokens = positiveInteger(
@@ -47,7 +48,8 @@ export function createPiModelBindingFromEnv(
     Boolean(provider) && values.indexOf(provider) === index);
   for (const provider of order) {
     const binding = createProviderBinding(provider, env, piMaxOutputTokens, piModelMaxRetries,
-      contextWindow ?? positiveInteger(processEnv.DELEGATE_PI_CONTEXT_WINDOW_TOKENS, Math.max(env.maxInputTokens + piMaxOutputTokens, 16_384)));
+      contextWindow ?? positiveInteger(processEnv.DELEGATE_PI_CONTEXT_WINDOW_TOKENS, Math.max(env.maxInputTokens + piMaxOutputTokens, 16_384)),
+      responseHeaderTimeoutMs);
     if (binding) return { ok: true, binding };
   }
   return {
@@ -63,6 +65,7 @@ function createProviderBinding(
   piMaxOutputTokens: number,
   piModelMaxRetries: number,
   contextWindow: number,
+  responseHeaderTimeoutMs?: number,
 ): PiModelBinding | null {
   const config = env[provider];
   if (!config.apiKey) return null;
@@ -135,11 +138,16 @@ function createProviderBinding(
         logicalCallId,
         maximumRetries: piModelMaxRetries,
         maximumRetryDelayMs: 2_000,
+        responseHeaderTimeoutMs,
+        callerSignal: options?.signal,
       });
+      // The SDK timer starts before our final skill review. V2 owns the short
+      // deadline inside fetch instead, under the caller's overall deadline.
+      const { timeoutMs: _ignored, ...streamOptions } = options ?? {};
       return models.streamSimple(selectedModel, context, {
-        ...options,
+        ...streamOptions,
         fetch: observedFetch,
-        timeoutMs: env.timeoutMs,
+        ...(responseHeaderTimeoutMs === undefined ? { timeoutMs: env.timeoutMs } : {}),
         maxTokens: Math.min(options?.maxTokens ?? piMaxOutputTokens, piMaxOutputTokens),
         maxRetries: piModelMaxRetries,
         maxRetryDelayMs: 2_000,
@@ -161,17 +169,31 @@ export function createObservedProviderFetch(input: {
   logicalCallId?: string | undefined;
   maximumRetries: number;
   maximumRetryDelayMs: number;
+  responseHeaderTimeoutMs?: number | undefined;
+  callerSignal?: AbortSignal | undefined;
 }): typeof fetch {
   const logicalCallId = input.logicalCallId ?? randomUUID();
   let attempt = 0;
   return async (request, init) => {
     // Runs for every provider HTTP attempt, including SDK-managed retries.
+    input.callerSignal?.throwIfAborted();
+    init?.signal?.throwIfAborted();
     await input.beforeRequest?.();
+    input.callerSignal?.throwIfAborted();
+    init?.signal?.throwIfAborted();
     attempt += 1;
     const currentAttempt = attempt;
-    input.observer?.({ type: "start", logicalCallId, attempt: currentAttempt });
+    const timeoutMs = input.responseHeaderTimeoutMs;
+    const deadline = timeoutMs !== undefined ? new AbortController() : undefined;
+    const signal = deadline ? AbortSignal.any([deadline.signal,
+      ...(init?.signal ? [init.signal] : []), ...(input.callerSignal ? [input.callerSignal] : []),
+    ]) : init?.signal;
+    input.observer?.({ type: "start", logicalCallId, attempt: currentAttempt,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}) });
+    const timer = deadline && setTimeout(() => deadline.abort(new DOMException("Request timed out", "AbortError")), timeoutMs);
     try {
-      const response = await input.fetch(request, init);
+      const response = await input.fetch(request, deadline && signal ? { ...init, signal } : init);
+      signal?.throwIfAborted();
       const willRetry = !response.ok && providerResponseWillRetry(
         response,
         currentAttempt,
@@ -188,16 +210,21 @@ export function createObservedProviderFetch(input: {
       });
       return response;
     } catch (error) {
-      const cancelled = init?.signal?.aborted === true;
+      const httpTimedOut = deadline?.signal.aborted && signal?.reason === deadline.signal.reason;
+      const cancelled = signal?.aborted === true && !httpTimedOut;
       input.observer?.({
         type: "end",
         logicalCallId,
         attempt: currentAttempt,
         status: cancelled ? "cancelled" : "error",
-        error: cancelled ? "request_aborted" : safeFetchError(error),
+        error: httpTimedOut ? "operation_timeout" : cancelled ? "request_aborted" : safeFetchError(error),
+        ...(httpTimedOut ? { httpTimedOut: true } : {}),
         ...(!cancelled && currentAttempt <= input.maximumRetries ? { willRetry: true } : {}),
       });
       throw error;
+    } finally {
+      // Keep the caller's signal connected to the stream after headers arrive.
+      clearTimeout(timer);
     }
   };
 }

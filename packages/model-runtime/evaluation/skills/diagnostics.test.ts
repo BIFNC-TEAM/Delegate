@@ -35,3 +35,14 @@ it("does not guess status from raw errors, nested metadata, or other operations"
 it("omits optional evidence for older runs or runs without a model span", () => {
   for (const spans of [undefined, null, {}, [], [{ module: "skill" }]]) expect(modelDiagnostics(spans)).toEqual({});
 });
+
+it("retains measured stages only and strips provider fields from nested evidence", () => {
+  const measured = { guardMs: 0, fetchStartOffsetMs: 1.4, timeoutMs: 30000, httpTimedOut: true };
+  expect(modelDiagnostics([
+    { ...generate, transport: { ...measured, url: "private", headers: { key: "hidden" } } },
+    { ...generate, transport: { guardMs: -1 } },
+    { ...generate, transport: { timeoutMs: "30000" } },
+    { ...generate, transport: { rawError: "hidden" } },
+  ])).toEqual({ modelDiagnostics: [{ ...unknown, transport: measured }, unknown, unknown, unknown] });
+  expect(modelDiagnosticSchema.safeParse({ ...unknown, transport: { ...measured, url: "private" } }).success).toBe(false);
+});

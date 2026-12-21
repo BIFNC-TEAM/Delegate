@@ -352,12 +352,20 @@ describe("V2 SDK context admission", () => {
       expect(body.messages.some((m: any) => m.role === "assistant" && m.content === "previous evidence")).toBe(true);
       return new Response('data: {"id":"fixture","choices":[{"index":0,"delta":{"content":"wire answer"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } });
     });
-    input.model = { ...binding.binding, model: { ...binding.binding.model, contextWindow: input.model.model.contextWindow },
-      streamFn: (model, context, options) => binding.binding.streamFn(model, context, { ...options, fetch }) };
-    const result = await new DelegateAgentV2().run(input);
-    expect(fetch).toHaveBeenCalledTimes(room < 64 ? 0 : 1);
-    expect(result.modelCalls).toBe(room < 64 ? 0 : 1);
-    if (room >= 64) expect(result.text).toBe("wire answer");
+    input.model = { ...binding.binding, model: { ...binding.binding.model, contextWindow: input.model.model.contextWindow } };
+    // Intercept the actual wire boundary for both plain and observed streams.
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const result = await new DelegateAgentV2().run(input);
+      expect(fetch).toHaveBeenCalledTimes(room < 64 ? 0 : 1);
+      expect(result.modelCalls).toBe(room < 64 ? 0 : 1);
+      if (room >= 64) {
+        expect(result.text).toBe("wire answer");
+        expect(result.spans).toContainEqual(expect.objectContaining({ module: "model", resultRef: "http:200" }));
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
   it("keeps defaults and deployment overrides independent", () => {
     const env = { DELEGATE_MODEL_PROVIDER: "bailian", DELEGATE_BAILIAN_API_KEY: "fixture" };

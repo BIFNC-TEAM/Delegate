@@ -154,12 +154,14 @@ describe("V2 fixed skill delivery", () => {
     const underlying = input.model.streamFn;
     input.model.createObservedStreamFn = (observe, beforeRequest) => async (model, context, options) => {
       await beforeRequest?.();
+      observe({ type: "start", logicalCallId: "hidden", attempt: 1, timeoutMs: 30000 });
       observe({ type: "end", logicalCallId: "hidden", attempt: 1, status: "error", httpStatus: 429, error: "sensitive-provider-body" });
       return underlying(model, context, options);
     };
     const result = await new DelegateAgentV2().run(input);
     expect(result).toMatchObject({ status: "failed", error: "model_failed", modelCalls: 1 });
-    expect(result.spans).toContainEqual(expect.objectContaining({ module: "model", status: "error", resultRef: "http:429" }));
+    expect(result.spans).toContainEqual(expect.objectContaining({ module: "model", status: "error", resultRef: "http:429",
+      transport: expect.objectContaining({ guardMs: expect.any(Number), fetchStartOffsetMs: expect.any(Number) }) }));
     expect(JSON.stringify(result)).not.toContain("sensitive-provider-body");
   });
 
@@ -371,12 +373,14 @@ describe("V2 fixed skill delivery", () => {
     const adapter = fixtures({ authorize: vi.fn(async () => granted) });
     const input = await setup(adapter, [answer()], { selectedSkill: identity });
     const underlying = input.model.streamFn;
-    input.model.createObservedStreamFn = (_observer, beforeRequest) => async (model, context, options) => {
+    input.model.createObservedStreamFn = (observe, beforeRequest) => async (model, context, options) => {
       await beforeRequest?.();
+      observe({ type: "start", logicalCallId: "hidden", attempt: 1 });
       attemptedHttp++;
       expect(lastPage(context)).toMatchObject({ kind: "instructions", text: body });
       granted = false;
       await beforeRequest?.();
+      observe({ type: "start", logicalCallId: "hidden", attempt: 2 });
       attemptedHttp++;
       return underlying(model, context, options);
     };

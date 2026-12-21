@@ -6,6 +6,7 @@ import { Type, type Message } from "@earendil-works/pi-ai";
 import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import { AgentContextTemporaryError, AgentContextUnavailableError, agentContextUnavailableMessage, auditErrorCode, auditReference, isAgentContextAuthorizationError, summarizeAuditArguments } from "@delegate/runtime";
 import { PiTelemetry } from "../pi/telemetry";
+import { ModelTransportTiming } from "../pi/transport-timing";
 import type { PiArtifact, PiCapabilityResult, PiSource } from "../pi/types";
 import { PI_THINKING_ANSWER_RESERVE_TOKENS, v2BudgetSchema } from "./config";
 import { bounded, byteLength, fingerprint, safeError, Semaphore, truncateUtf8 } from "./guards";
@@ -147,7 +148,7 @@ export class DelegateAgentV2 {
     let faqLink: { available: boolean; browseOnly: boolean } | undefined;
     let stopped: string | undefined;
     let modelSpan: string | undefined;
-    let modelHttpStatus: number | undefined;
+    let modelTiming: ModelTransportTiming | undefined;
     let modelInputCeiling = 0;
     let modelOutputCeiling = 0;
     let lastModelPrefix: { systemPrompt: string; toolsHash: string } | undefined;
@@ -744,7 +745,8 @@ export class DelegateAgentV2 {
             if (citationRecoveryUsed) citationDiagnostics.recoveryCount = 1;
             usage.modelTurns++;
             usage.attempts++;
-            modelHttpStatus = undefined;
+            const timing = new ModelTransportTiming(() => telemetry.offset());
+            modelTiming = timing;
             modelSpan = telemetry.start({ module: "model", operation: "generate", provider: input.model.provider, model: input.model.modelId });
             await telemetry.event({ type: "model.started", module: "model", spanId: modelSpan });
             const { reasoning, ...streamOptions } = options ?? {};
@@ -752,7 +754,9 @@ export class DelegateAgentV2 {
             localTraceEvent("model.input", { turn: totals().modelTurns, provider: input.model.provider, model: input.model.modelId,
               ...(skillSensitive ? { skillContentRedacted: true } : { context: projected }), options: { maxTokens, maxRetries: 0, temperature: budget.temperature, thinkingEnabled: canThink && !!reasoning }, usage: totals(), remaining: budgetSummary() });
             lastModelPrefix = { systemPrompt: projected.systemPrompt, toolsHash: dispatch.toolsHash };
-            const beforeRequest = async () => {
+            let pendingDispatch: Map<string, boolean> | undefined;
+            const beforeRequest = () => timing.review(async () => {
+              signal.throwIfAborted();
               const checked = await reviewSkillResults(projected.messages).catch(error => {
                 if (!signal.aborted) stopped = "permission_denied";
                 throw error;
@@ -765,14 +769,27 @@ export class DelegateAgentV2 {
                 stopped = "permission_denied";
                 throw new V2Error("permission_denied");
               }
-              recordSkillDispatch(admitted);
+              pendingDispatch = admitted;
+            });
+            const commitDispatch = () => {
+              signal.throwIfAborted();
+              if (reviewedSkills.size && !pendingDispatch) {
+                stopped = "permission_denied";
+                throw new V2Error("permission_denied");
+              }
+              if (pendingDispatch) recordSkillDispatch(pendingDispatch);
+              pendingDispatch = undefined;
             };
-            const guarded = reviewedSkills.size && input.model.createObservedStreamFn
-              ? input.model.createObservedStreamFn(event => {
-                // Only the numeric status belongs in the span. Never copy provider errors.
-                if (event.type === "end") modelHttpStatus = event.httpStatus;
-              }, beforeRequest) : undefined;
-            if (reviewedSkills.size && !guarded) await beforeRequest();
+            const guarded = input.model.createObservedStreamFn?.(event => {
+              // The provider checks both signals after the async review and
+              // emits start synchronously at the network dispatch boundary.
+              if (event.type === "start") commitDispatch();
+              timing.observe(event);
+            }, reviewedSkills.size ? beforeRequest : undefined);
+            if (reviewedSkills.size && !guarded) {
+              await beforeRequest();
+              commitDispatch();
+            }
             return await (guarded ?? baseStream)({ ...model, maxTokens: Math.min(model.maxTokens, maxTokens) }, projected, { ...streamOptions,
               ...(canThink && reasoning ? { reasoning } : {}), signal, maxTokens, maxRetries: 0, temperature: budget.temperature });
           } catch (error) {
@@ -967,14 +984,20 @@ export class DelegateAgentV2 {
               recordingUsage = recordingUsage.then(() => input.recordModelUsage!({ inputTokens, outputTokens, costUsd }))
                 .catch(() => { usageRecordingFailed = true; });
             }
+            const measured = modelTiming?.snapshot();
+            const failed = message.stopReason === "error";
+            const aborted = message.stopReason === "aborted";
             telemetry.end(modelSpan, {
-              status: message.stopReason === "error" ? "error" : "ok",
-              ...(modelHttpStatus !== undefined ? { resultRef: "http:" + modelHttpStatus } : {}),
-              ...(message.stopReason === "error" ? { error: auditErrorCode(message.errorMessage) } : {}),
+              status: failed ? "error" : aborted ? "cancelled" : "ok",
+              ...measured,
+              ...(measured?.transport?.httpTimedOut ? { error: "operation_timeout" }
+                : failed ? { error: auditErrorCode(message.errorMessage) }
+                : aborted ? { error: "operation_cancelled" } : {}),
               inputTokens: message.usage.input + message.usage.cacheRead + message.usage.cacheWrite,
               outputTokens: message.usage.output, totalTokens: message.usage.totalTokens,
             });
             modelSpan = undefined;
+            modelTiming = undefined;
           }
           finishReason = message.stopReason;
           if (!message.content.some(c => c.type === "toolCall")) answer = message.content.filter(c => c.type === "text").map(c => c.text).join("");
@@ -1055,6 +1078,17 @@ export class DelegateAgentV2 {
       settled = true;
       clearTimeout(timer); signal.removeEventListener("abort", abort); agent?.abort(); this.active.delete(input.sessionId);
       usage.activeMs = telemetry.offset();
+      // A task cancellation can win the race against Pi's message_end.
+      if (modelSpan) {
+        const expired = controller.signal.aborted && controller.signal.reason instanceof V2Error
+          && controller.signal.reason.code === "timeout";
+        telemetry.end(modelSpan, {
+          status: expired ? "timeout" : signal.aborted ? "cancelled" : "error",
+          ...(signal.aborted ? { error: expired ? "operation_timeout" : "operation_cancelled" } : {}),
+          ...modelTiming?.snapshot(),
+        });
+        modelSpan = undefined;
+      }
       telemetry.closeOpen(signal.aborted ? "cancelled" : "error");
     }
     const invalidCitations: string[] = [];

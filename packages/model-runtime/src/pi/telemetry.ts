@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { auditErrorCode, auditReference, minimizeAuditMetadata } from "@delegate/runtime";
+import { transportTimingSchema } from "./transport-timing";
 
 import type {
   PiModule,
@@ -101,6 +102,7 @@ export class PiTelemetry {
     outputTokens?: number;
     totalTokens?: number;
     cacheHit?: boolean;
+    transport?: PiSpan["transport"];
     resultRef?: string;
     error?: string;
   }): PiSpan | null {
@@ -116,6 +118,7 @@ export class PiTelemetry {
       ...(input.outputTokens !== undefined ? { outputTokens: input.outputTokens } : {}),
       ...(input.totalTokens !== undefined ? { totalTokens: input.totalTokens } : {}),
       ...(input.cacheHit !== undefined ? { cacheHit: input.cacheHit } : {}),
+      ...(input.transport ? { transport: input.transport } : {}),
       ...(input.resultRef ? { resultRef: input.resultRef } : {}),
       ...(input.error ? { error: input.error } : {}),
     });
@@ -166,9 +169,11 @@ export function sanitizePiRuntimeEvent(event: PiRuntimeEvent): PiRuntimeEvent {
 }
 
 export function sanitizePiSpan(span: PiSpan): PiSpan {
-  const { error, resultRef, ...safe } = span;
+  const { error, resultRef, transport, ...safe } = span;
+  const timing = transport && transportTimingSchema.safeParse(transport).data;
   return {
     ...safe,
+    ...(timing && Object.keys(timing).length ? { transport: timing } : {}),
     ...(error ? { error: auditErrorCode(error) } : {}),
     ...(resultRef ? { resultRef: auditReference(resultRef) } : {}),
   };

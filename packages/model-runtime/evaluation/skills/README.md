@@ -20,6 +20,19 @@ pnpm exec vitest run packages/model-runtime/evaluation/skills/harness.test.ts
 
 例如，`{"errorCode":"operation_timeout","durationMs":12004.6,"httpStatus":null}` 表示模型调用被归类为超时，未记录 HTTP 状态。不能据此判断上游限额或计费。成功的流式响应也可能持续超过 12 秒。工具返回的 HTTP 状态不进入此数组。诊断不改变评分和派发策略。
 
+每次生成还可带有 `transport`。V2 直接启动与 Compose 默认均为 30,000 ms，显式设置的有效 `DELEGATE_MODEL_TIMEOUT_MS` 优先。最终权限复核结束后才开始等待响应头。任务总时限和主动取消覆盖所有阶段。模型不会自动重试。
+
+| 字段 | 含义 |
+| --- | --- |
+| `guardMs` | 发送前最后一次技能复核耗时。无技能时可省略 |
+| `timeoutMs` | 本次 HTTP 等待上限 |
+| `fetchStartOffsetMs` | 调用 fetch 相对 V2 本次运行起点的毫秒数，不能证明上游已受理 |
+| `headersOffsetMs` | 收到响应头相对同一起点的毫秒数。减去上项得到等待时间 |
+| `streamMs` | 成功响应头到模型消息结束或取消的时间，含客户端流处理 |
+| `httpTimedOut` | 仅本地 HTTP 等待计时器先触发时记录 true。单独的 operation_timeout 也可能是网关或任务总时限 |
+
+缺失的阶段不补零。未收到响应头时没有 HTTP 状态，无法据此推断上游收费情况。历史记录不回填。
+
 ## 停派后只读清点
 
 从 Delegate 根目录运行，REPORT 指向某一批的 run.json。无需数据库、Owner 会话、模型凭据或网络。该入口不写文件、不调用模型，也不触发恢复。检查命令执行成功只表示清点成功，完整验收仍由评分命令判断。

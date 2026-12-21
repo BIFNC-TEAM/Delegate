@@ -216,6 +216,16 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       return complete(text, true, undefined, "business_receipt");
     }
   }
+  // A featured question is a published, creator-authored response. It still
+  // goes through the same usage reservation, release check and message commit.
+  if (visitorWeb && !messageBinding && !previous && !item.inputAttachments.length &&
+      !item.clarificationInputFromPreviousEpisode && authority?.representativeVersionId === item.representativeVersionId) {
+    const featured = authority?.featuredAnswers?.find(q => q.title === item.userText.trim());
+    if (featured) {
+      await contextAuthorization.check("release");
+      return complete(featured.summary, true, undefined, "answer");
+    }
+  }
   // The catalog controls model tools, never whether a trusted command is seen.
   // Publication itself checks current policy and can replay its saved receipt.
   const serviceRules = item.representativeVersionId ? await readPublishedServiceBoundaries(setup.id, item.representativeVersionId) : null;
@@ -386,7 +396,8 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     }
     // A failed lookup is not evidence for a specific warranty, phone number or workflow.
     // Leave general advice, mixed tool results and verified answers alone.
-    if (knowledgeRead && !memoryItems.size && !preparedServiceRequest && !serviceHandoffAttempted
+    if ((knowledgeRead || result.calls.some(call => call.toolName === "retrieve_authorized_knowledge"))
+      && !memoryItems.size && !preparedServiceRequest && !serviceHandoffAttempted
       && result.calls.every(call => call.toolName === "retrieve_authorized_knowledge")
       && unsupportedServiceClaim(reply)) {
       reply = chinese
@@ -399,6 +410,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   function unsupportedServiceClaim(text: string) {
     return [
       /(?:保修|质保|包修)(?:期|时长)?(?:为|是|[:：])?\s*\d+\s*(?:年|个月|天)/u,
+      /(?:拨打|致电|联系)\s*\d{3}[-\d ]{5,}/u,
       /(?:客服|热线|电话)[^。\n]{0,15}\d{3}[-\d xX]{5,}/u,
       /(?:申请|报修|维修|订单|下单|售后|付款)[^。\n]{0,24}自动(?:触发|发放|寄出|开通)/u,
       /(?:warranty of|warranty lasts)\s+\d+/iu,

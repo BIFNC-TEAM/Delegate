@@ -519,6 +519,47 @@ it.each([
   expect(mocks.complete.mock.calls.at(-1)![0].replyText).toBe(keep ? text : "暂时无法核实这项具体服务政策。");
 });
 
+it("delivers the exact published featured answer through the normal usage and delivery path", async () => {
+  const host = makeHost();
+  host.setup.id = "onboarding-test";
+  Object.assign(host.item, { representativeSlug: "1234567", userText: "维修要多久？" });
+  mocks.authority.mockResolvedValue({
+    representativeVersionId: "version", knowledgeResources: [],
+    featuredAnswers: [{ title: "维修要多久？", summary: "七天。" }],
+  });
+  await processV2ConversationTurn(host as never);
+  expect(mocks.run).not.toHaveBeenCalled();
+  expect(mocks.gate).toHaveBeenCalledWith("release");
+  expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+    replyText: "七天。", countUsage: true, deliveryKind: "answer",
+  }));
+});
+
+it.each([
+  ["another version", "old", "维修要多久？"],
+  ["a related question", "version", "维修要多久？能加急吗？"],
+])("does not use a featured response for %s", async (_, representativeVersionId, userText) => {
+  const host = makeHost();
+  host.setup.id = "onboarding-test";
+  Object.assign(host.item, { representativeSlug: "1234567", userText });
+  mocks.authority.mockResolvedValue({
+    representativeVersionId, knowledgeResources: [],
+    featuredAnswers: [{ title: "维修要多久？", summary: "七天。" }],
+  });
+  await processV2ConversationTurn(host as never);
+  expect(mocks.run).toHaveBeenCalledOnce();
+});
+
+it("does not invent phone numbers when lookup fails before any ledger result", async () => {
+  const result = await mocks.run();
+  mocks.run.mockResolvedValueOnce({ ...result, text: "拨打400-800-1797客服热线",
+    calls: [{ toolName: "retrieve_authorized_knowledge", status: "error" }] });
+  const host = makeHost();
+  host.item.userText = "维修要多久？";
+  await processV2ConversationTurn(host as never);
+  expect(mocks.complete.mock.calls.at(-1)![0].replyText).not.toContain("400-800");
+});
+
 it.each(["draft", "clarifying"])("only renders confirmation instructions for a saved web draft (%s)", async status => {
   mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
   mocks.servicePrepare.mockResolvedValueOnce({ id: "draft", mode: "initial", status, payload: { items: [] } });

@@ -1,5 +1,5 @@
 import { randomInt } from "node:crypto";
-import { defaultKnowledgeSettings, knowledgeSettingsSchema, normalizeFaqQuestion, type KnowledgeSettings, ownerChangeSchema, type OwnerChange } from "@delegate/domain/representative-knowledge-settings";
+import { defaultKnowledgeSettings, knowledgeSettingsSchema, featuredQuestions, normalizeFaqQuestion, type KnowledgeSettings, ownerChangeSchema, type OwnerChange } from "@delegate/domain/representative-knowledge-settings";
 import { onboardingCreateSchema, generateRepresentativeBasics } from "@delegate/domain/representative-onboarding";
 import { managedAvatarObjectKey } from "./owner-avatar-storage";
 import { createHash } from "node:crypto";
@@ -288,6 +288,7 @@ export type RepresentativeRuntimeMcpBindingGrant = {
   }>;
 };
 export type RepresentativeRuntimeAuthoritySnapshot = {
+  featuredAnswers?: Array<{ title: string; summary: string }>;
   representativeVersionId: string;
   compute: RepresentativeSetupSnapshot["compute"];
   mcpBindings: RepresentativeRuntimeMcpBindingGrant[];
@@ -1083,6 +1084,20 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
   if (!version) return null;
 
   const snapshot = asJsonRecord(version.snapshot);
+  // Only the creator's explicitly featured, currently public answers. Never
+  // fall back to the editable draft when a version lacks settings or content.
+  const publishedSettings = knowledgeSettingsSchema.safeParse(snapshot?.knowledgeSettings);
+  const publishedFaq = asJsonRecord(snapshot?.knowledge)?.faq;
+  const featuredAnswers = representative.id.startsWith("onboarding-") &&
+    representative.activeVersionId === version.id && publishedSettings.success &&
+    publishedSettings.data.featuredFaqIds.length && Array.isArray(publishedFaq)
+    ? featuredQuestions(publishedFaq.flatMap(entry => {
+        const row = asJsonRecord(entry);
+        return row?.kind === "faq" && typeof row.id === "string" &&
+          typeof row.title === "string" && typeof row.summary === "string" && row.summary.trim()
+          ? [{ id: row.id, title: row.title.trim(), summary: row.summary.trim() }] : [];
+      }), publishedSettings.data.featuredFaqIds).map(({ title, summary }) => ({ title, summary }))
+    : [];
   const currentCompute: RepresentativeSetupSnapshot["compute"] = {
     enabled: representative.computeEnabled,
     defaultPolicyMode: mapPolicyDecisionFromDb(
@@ -1105,6 +1120,7 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
   };
   return {
     representativeVersionId: version.id,
+    ...(featuredAnswers.length ? { featuredAnswers } : {}),
     compute: resolvePublishedComputeCeiling(currentCompute, snapshot?.compute),
     mcpBindings: resolveRepresentativeRuntimeMcpBindings(
       representative.mcpBindings,

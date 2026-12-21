@@ -8,7 +8,7 @@ import { PiTelemetry } from "../pi/telemetry";
 import type { PiArtifact, PiCapabilityResult, PiSource } from "../pi/types";
 import { PI_THINKING_ANSWER_RESERVE_TOKENS, v2BudgetSchema } from "./config";
 import { bounded, byteLength, fingerprint, safeError, Semaphore, truncateUtf8 } from "./guards";
-import { V2_REFERENCE_SYSTEM_PROMPT, V2_SYSTEM_PROMPT } from "./prompt";
+import { KNOWLEDGE_ANSWER_INSTRUCTIONS, V2_REFERENCE_SYSTEM_PROMPT, V2_SYSTEM_PROMPT } from "./prompt";
 import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type CitationDiagnostics, type CitationParseResult } from "./citations";
 import { emptyV2Usage, V2ContextLimitError, V2Error, V2RecoverableToolError, type V2RunInput, type V2RunResult, type V2Session, type V2Tool, type V2TraceCall } from "./types";
 
@@ -143,7 +143,9 @@ export class DelegateAgentV2 {
       completedToolResultsThisRequest: calls.filter(call => call.attempts > 0).map(call => ({
         tool: call.toolName, status: call.status, sourceCount: (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length,
       })),
-      attachments: input.context.attachments, remainingBudget: { ...budgetSummary(), finalAnswerOnly: short || finalMode || citationRecoveryUsed } })}\n${input.instructions ?? ""}${short ? `\n${SHORT_ANSWER_INSTRUCTIONS}` : ""}`;
+      attachments: input.context.attachments, remainingBudget: { ...budgetSummary(), finalAnswerOnly: short || finalMode || citationRecoveryUsed } })}\n${input.instructions ?? ""}${calls.some(call =>
+        call.toolName === "retrieve_authorized_knowledge" && (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length > 0
+      ) ? `\n${KNOWLEDGE_ANSWER_INSTRUCTIONS}` : ""}${short ? `\n${SHORT_ANSWER_INSTRUCTIONS}` : ""}`;
     const authorizeBoundary = async <T>(boundary: Parameters<V2RunInput["authorize"]>[0], check: () => Promise<T>, tool?: V2Tool): Promise<T> => {
       try {
         localTraceEvent("authorization.started", { boundary, tool: tool?.name });

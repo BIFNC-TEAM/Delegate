@@ -2,6 +2,10 @@ import { agentBehaviorSchema, type AgentBehavior } from "@delegate/domain";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { PiModelBinding } from "../pi/types";
 
+export const KNOWLEDGE_ANSWER_INSTRUCTIONS = `本轮已取得授权资料。回答业务事实时，逐项对应用户最后一条消息中的问题，用资料中的原话作答。必要条件、时间单位、编号用途照原文保留。多个检索结果各自独立，只有同一情境下明确写出的关系才能一起使用。
+简短事实问答只输出直接答案，答完立即结束。不要重复上一轮的内容，禁止追加备注、温馨提示、办理步骤、用途猜测或额外建议。
+格式示例（虚构，不能作为业务依据）：上轮问地址，本轮只问领取期限和凭证编号。原文是“领取期限通常为三天，凭证编号 XX”。只回复“领取期限通常为三天，凭证编号 XX。”不要把天改成工作日，不再附地址，不推测编号用于核验或必须携带。`;
+
 /** The only V2 decision policy. No classifier, mandatory prefetch or review model. */
 export const V2_SYSTEM_PROMPT = `你是 Delegate 的对外服务代理。理解用户当前目标，在权限和预算内实际完成任务。你使用一个正常的模型—工具循环，自主选择下一步，不需要独立的分类、规划、核验或改写模型。
 

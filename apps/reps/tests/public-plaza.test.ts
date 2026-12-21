@@ -60,6 +60,16 @@ describe("public plaza discovery", () => {
       searchCards(cards, "https://another.example/reps/1234567", origin),
     ).toEqual([]);
   });
+  it("matches unlisted service phrases with an explicit budget and no inferred free offers", () => {
+    const light = { ...consultant, intro: "提供星桥台灯使用指导和维修服务" };
+    const query = "需要星桥台灯使用指导，预算 20 元";
+    expect(matchTask([light], query, origin)[0]?.card).toBe(light);
+    expect(matchTask([light], "台灯维修，预算 1 元", origin)).toEqual([]);
+    expect(matchTask([light], "需要星桥台灯使用指导，预算 10 元", origin)).toEqual([]);
+    expect(matchTask([{ ...light, offers: [] }], query, origin)).toEqual([]);
+    expect(matchTask([light], "星桥台灯 船舶维修", origin)).toEqual([]);
+    expect(matchTask([light], "预算 20 元", origin)).toEqual([]);
+  });
   it("compares public topics and whole-package starting prices including free service", () => {
     expect(
       matchTask(cards, "产品设计，预算 19.99 元", origin).map((m) => m.card),

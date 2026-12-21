@@ -125,6 +125,12 @@ export function matchTask(
     text.match(
       /预算\s*(?:不超过|最多|约|为|是|[:：])?\s*[¥￥]?\s*(\d+(?:\.\d{1,2})?)/,
     ) ?? text.match(/(\d+(?:\.\d{1,2})?)\s*(?:元|块)\s*(?:以内|以下)/);
+  // For services outside the topic dictionary match the visitor's actual phrase.
+  // All fragments must occur in public service text, never in private draft data.
+  const phrases = requested.length ? [] : (budget ? text.replace(budget[0], "") : text)
+    .replace(/^(?:我想找|我需要|我想要|我想|帮我找|想找|需要|希望)\s*/, "")
+    .split(/[\s,。!?、;]+/u)
+    .filter(part => /[\p{L}]/u.test(part) && Array.from(part).length >= 2);
   return cards
     .flatMap((card) => {
       const service = normalize(
@@ -142,11 +148,12 @@ export function matchTask(
         card.mode === "FREE"
           ? 0
           : Math.min(...card.offers.map((o) => o.amountCents));
-      if (!matches.length || (budget && price > Math.round(Number(budget[1]) * 100)))
-        return [];
-      const reasons = matches.map(
-        (t) => "公开资料包含「" + t.label + "」相关内容",
-      );
+      if (budget && (!Number.isFinite(price) || price > Math.round(Number(budget[1]) * 100))) return [];
+      const literalMatch = phrases.length > 0 && phrases.every(part => service.includes(part));
+      if (!matches.length && !literalMatch) return [];
+      const reasons = literalMatch
+        ? ["公开资料包含「" + phrases.join("、") + "」"]
+        : matches.map(t => "公开资料包含「" + t.label + "」相关内容");
       if (budget)
         reasons.push(
           price === 0

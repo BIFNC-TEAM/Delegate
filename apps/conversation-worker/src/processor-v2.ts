@@ -40,8 +40,18 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   localTraceEvent("worker.preparing", { runId: item.runId, userText: item.userText, budget });
   // Disable hidden SDK retries. Explicit tool retries are counted by V2.
   const binding = createV2ModelBindingFromEnv();
-  if (!binding.ok) throw new Error(binding.reason);
-  const model = binding.binding;
+  const visitorWeb = item.channel === "web" && setup.id.startsWith("onboarding-") && /^\d{7}$/.test(item.representativeSlug);
+  const mayUseFeatured = visitorWeb && !item.inputAttachments.length && !item.clarificationInputFromPreviousEpisode;
+  // When models are disabled only a matching published FAQ may proceed.
+  // Reject other turns before reserving quota, just as for a missing binding.
+  const readAuthority = () => getRepresentativeRuntimeAuthoritySnapshot(item.representativeSlug, item.representativeVersionId);
+  const featuredAnswer = (snapshot: Awaited<ReturnType<typeof readAuthority>>) =>
+    mayUseFeatured && snapshot?.representativeVersionId === item.representativeVersionId
+      ? snapshot?.featuredAnswers?.find(q => q.title === item.userText.trim())
+      : undefined;
+  const offlineSnapshot = !binding.ok && binding.state === "disabled" && mayUseFeatured
+    ? await readAuthority() : undefined;
+  if (!binding.ok && (!offlineSnapshot || !featuredAnswer(offlineSnapshot))) throw new Error(binding.reason);
   const profile = buildRepresentativeRuntimeProfile(setup);
   await leaseGuard.confirmOwned();
   let allowed = item.accessMode === "FREE" || Boolean(item.walletReservation);
@@ -54,7 +64,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
 
   const scope = createHash("sha256").update(JSON.stringify([setup.id, item.representativeVersionId, item.conversationId, item.contactId, item.audienceIdentityId, item.channel])).digest("hex");
   const [authority, previous] = await Promise.all([
-    getRepresentativeRuntimeAuthoritySnapshot(item.representativeSlug, item.representativeVersionId),
+    offlineSnapshot ?? readAuthority(),
     item.clarificationInputFromPreviousEpisode ? Promise.resolve(null)
       : loadGenerationV2Task({ conversationId: item.conversationId, representativeId: setup.id, representativeVersionId: item.representativeVersionId ?? null, beforeMessageId: item.inputMessageId, scope }),
   ]);
@@ -110,7 +120,6 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   // Use the same effective-permission check for catalog exposure and dispatch.
   // The runtime's direct definitions and discover_tools both use this filtered
   // catalog. Broker preflight and live context authorization still apply later.
-  const visitorWeb = item.channel === "web" && setup.id.startsWith("onboarding-") && /^\d{7}$/.test(item.representativeSlug);
   const canReadAttachment = visitorWeb && item.inputAttachments.length > 0
     && setup.compute.capabilityModes.read === "allow" && authority?.compute?.capabilityModes.read === "allow";
   const replyFormat = visitorWeb ? requestedReplyFormat(item.userText) : undefined;
@@ -193,6 +202,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       await contextAuthorization.check("release");
       return complete(`当前申请草稿已变化或不可操作，原因：${error.code}。请检查最新草稿后重新确认。`, false);
     }
+    if (!binding.ok && messageBinding) throw new Error(binding.reason);
     if (messageBinding?.type === "confirmation") {
       // A trusted confirmation is a command, not a fresh model interpretation.
       // Execute the same idempotent host tool; its transaction publishes the
@@ -218,14 +228,13 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   }
   // A featured question is a published, creator-authored response. It still
   // goes through the same usage reservation, release check and message commit.
-  if (visitorWeb && !messageBinding && !previous && !item.inputAttachments.length &&
-      !item.clarificationInputFromPreviousEpisode && authority?.representativeVersionId === item.representativeVersionId) {
-    const featured = authority?.featuredAnswers?.find(q => q.title === item.userText.trim());
-    if (featured) {
-      await contextAuthorization.check("release");
-      return complete(featured.summary, true, undefined, "answer");
-    }
+  const featured = !messageBinding && !previous && featuredAnswer(authority);
+  if (featured) {
+    await contextAuthorization.check("release");
+    return complete(featured.summary, true, undefined, "answer");
   }
+  if (!binding.ok) throw new Error(binding.reason);
+  const model = binding.binding;
   // The catalog controls model tools, never whether a trusted command is seen.
   // Publication itself checks current policy and can replay its saved receipt.
   const serviceRules = item.representativeVersionId ? await readPublishedServiceBoundaries(setup.id, item.representativeVersionId) : null;
@@ -427,7 +436,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       ...(sourceIndependentRecovery ? { sourceIndependentPublicRecovery: { reasonCode: "worker_interrupted" } } : {}),
       ...(!result && deliveryKind ? { runtimeOutcome: {
         mode: "fallback" as const, fallbackStrategy: "deterministic_preview" as const,
-        modelRuntimeState: "ready" as const, fallbackReason: "policy_fallback" as const,
+        modelRuntimeState: binding.ok ? "ready" as const : "disabled" as const, fallbackReason: "policy_fallback" as const,
       } } : {}),
       ...(result ? {
         provider: model.provider, model: model.modelId, inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,

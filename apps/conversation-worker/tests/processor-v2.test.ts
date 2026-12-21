@@ -3,11 +3,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentContextTemporaryError } from "@delegate/runtime";
 import { DelegateAgentV2, type V2RunInput } from "@delegate/model-runtime/v2";
 import { createModels, fauxAssistantMessage, fauxProvider } from "../../../packages/model-runtime/tests/faux-source-fixture";
-const mocks = vi.hoisted(() => ({ run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
+const mocks = vi.hoisted(() => ({ binding: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
 vi.mock("@delegate/model-runtime/v2", async original => ({ ...await original<typeof import("@delegate/model-runtime/v2")>(),
-  createV2ModelBindingFromEnv: () => ({ ok: true, binding: { provider: "faux", modelId: "faux", model: { api: "faux" } } }), delegateAgentV2: { run: mocks.run } }));
+  createV2ModelBindingFromEnv: mocks.binding, delegateAgentV2: { run: mocks.run } }));
 vi.mock("@delegate/web-data", async () => ({
   serviceRequestMessageBinding: mocks.serviceBinding, prepareInitialRequestTool: mocks.servicePrepare, publishConfirmedInitial: mocks.servicePublish, requestServiceHandoffs: mocks.serviceHandoff,
   suggestedActionsForError: (await import("../../../packages/web-data/src/public-agent-presentation")).suggestedActionsForError,
@@ -29,6 +29,7 @@ const makeHost = () => ({ config: {}, item: { runId: "run", conversationId: "con
   setup: { id: "rep", ownerName: "Owner", name: "Test", tagline: "Assistant", tone: "concise", languages: ["zh-CN", "en"], skillPacks: [], knowledgePack: { faq: [], materials: [], policies: [] }, compute: { enabled: true } }, leaseGuard: { confirmOwned: vi.fn(async () => undefined) }, workLease: { outboxId: "outbox", leaseAttempt: 1 } });
 const usage = { modelTurns: 1, toolCalls: 0, attempts: 0, tokens: 10, inputTokens: 8, outputTokens: 2, costUsd: 0, activeMs: 5 };
 beforeEach(() => {
+  mocks.binding.mockReturnValue({ ok: true, binding: { provider: "faux", modelId: "faux", model: { api: "faux" } } });
   vi.mocked(readInterruptedV2Generation).mockResolvedValue(null);
   mocks.serviceBinding.mockResolvedValue(null);
   mocks.servicePrepare.mockResolvedValue({ status: "draft" });
@@ -519,7 +520,8 @@ it.each([
   expect(mocks.complete.mock.calls.at(-1)![0].replyText).toBe(keep ? text : "暂时无法核实这项具体服务政策。");
 });
 
-it("delivers the exact published featured answer through the normal usage and delivery path", async () => {
+it.each([true, false])("delivers the exact published featured answer with model enabled=%s", async enabled => {
+  if (!enabled) mocks.binding.mockReturnValue({ ok: false, state: "disabled", reason: "model disabled" });
   const host = makeHost();
   host.setup.id = "onboarding-test";
   Object.assign(host.item, { representativeSlug: "1234567", userText: "维修要多久？" });
@@ -532,7 +534,52 @@ it("delivers the exact published featured answer through the normal usage and de
   expect(mocks.gate).toHaveBeenCalledWith("release");
   expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
     replyText: "七天。", countUsage: true, deliveryKind: "answer",
+    runtimeOutcome: expect.objectContaining({ modelRuntimeState: enabled ? "ready" : "disabled" }),
   }));
+});
+
+it.each(["revoked", "quota", "attachment", "stale"] as const)(
+  "enforces %s checks for featured questions without a model", async scenario => {
+    const host = makeHost();
+    host.setup.id = "onboarding-test";
+    Object.assign(host.item, {
+      representativeSlug: "1234567", userText: "维修要多久？",
+      ...(scenario === "quota" ? { accessMode: "TRIAL_THEN_CREDITS", audienceIdentityId: null } : {}),
+      ...(scenario === "attachment" ? { inputAttachments: [{ id: "file" }] } : {}),
+    });
+    mocks.binding.mockReturnValue({ ok: false, state: "disabled", reason: "model disabled" });
+    mocks.authority.mockResolvedValue({
+      representativeVersionId: scenario === "stale" ? "old" : "version",
+      knowledgeResources: [], featuredAnswers: [{ title: "维修要多久？", summary: "七天。" }],
+    });
+    if (scenario === "quota") {
+      await processV2ConversationTurn(host as never);
+      expect(mocks.authorizeUsage).toHaveBeenCalledOnce();
+      expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+        countUsage: false, replyText: expect.stringContaining("没有可用服务额度"),
+      }));
+    } else {
+      if (scenario === "revoked") mocks.gate.mockRejectedValueOnce(new Error("release revoked"));
+      await expect(processV2ConversationTurn(host as never)).rejects.toThrow(
+        scenario === "revoked" ? "release revoked" : "model disabled",
+      );
+      expect(mocks.complete).not.toHaveBeenCalled();
+    }
+    expect(mocks.run).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps unrelated questions blocked when the model is disabled", async () => {
+  const host = makeHost();
+  host.setup.id = "onboarding-test";
+  Object.assign(host.item, { representativeSlug: "1234567", userText: "维修要多久？能加急吗？" });
+  mocks.binding.mockReturnValue({ ok: false, state: "disabled", reason: "model disabled" });
+  mocks.authority.mockResolvedValue({ representativeVersionId: "version",
+    featuredAnswers: [{ title: "维修要多久？", summary: "七天。" }] });
+  await expect(processV2ConversationTurn(host as never)).rejects.toThrow("model disabled");
+  expect(mocks.run).not.toHaveBeenCalled();
+  expect(mocks.complete).not.toHaveBeenCalled();
+  expect(mocks.authorizeUsage).not.toHaveBeenCalled();
 });
 
 it.each([

@@ -1383,7 +1383,7 @@ export async function extractKnowledgeFile(input: {
   throw new KnowledgeLibraryError(`不支持 ${kind} 类型的知识文件。`, 422);
 }
 
-async function extractDocxTextLocally(bytes: Uint8Array): Promise<string> {
+export async function extractDocxTextLocally(bytes: Uint8Array): Promise<string> {
   try {
     const zip = await JSZip.loadAsync(bytes);
     const documentXml = await zip.file("word/document.xml")?.async("string");

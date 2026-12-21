@@ -756,9 +756,17 @@
   background: var(--d-bg);
 }
 .representative-workbench .d-faq-import-box > svg {
-  width: 30px;
-  height: 30px;
   color: var(--d-accent);
+}
+.representative-workbench .d-faq-import-box svg {
+  width: 16px;
+  height: 16px;
+}
+.representative-workbench .d-faq-import-box h3 {
+  line-height: 1.55556;
+}
+.representative-workbench .d-modal:has(.d-faq-import-box) .d-modal-head h2 {
+  line-height: 1.4;
 }
 .representative-workbench .d-faq-import-box p {
   font-size: 12px;
@@ -1187,11 +1195,6 @@
 }
 .representative-workbench .d-modal {
   overflow-y: auto;
-}
-.representative-workbench .d-knowledge-pending {
-  font-size: 12px;
-  color: var(--d-muted);
-  margin: 12px 0;
 }
 .representative-workbench .d-kb-picker-item input {
   width: auto;

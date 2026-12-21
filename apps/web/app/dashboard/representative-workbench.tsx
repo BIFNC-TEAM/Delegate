@@ -7,11 +7,12 @@ import { dashboardNavigation, localize } from "./dashboard-ui-data";
 import type { Locale } from "@delegate/web-ui";
 import "./representative-basic-info.css";
 
-import { Compass, FolderOpen, FileText, Files, ShieldCheck, LockKeyhole, Sparkles, Upload, Bot, UserRound, ArrowLeft, Plus, Copy, LayoutDashboard, BookOpen, MessagesSquare, CircleAlert, CircleCheck, CircleDot, Blocks, Wallet, Send, ScrollText, Settings, Settings2, ChartNoAxesCombined, ArrowUpRight, Info, X } from "lucide-react";
+import { Compass, FolderOpen, FileUp, FileText, Files, ShieldCheck, LockKeyhole, Sparkles, Upload, Bot, UserRound, ArrowLeft, Plus, Copy, LayoutDashboard, BookOpen, MessagesSquare, CircleAlert, CircleCheck, CircleDot, Blocks, Wallet, Send, ScrollText, Settings, Settings2, ChartNoAxesCombined, ArrowUpRight, Info, X } from "lucide-react";
 
 const icons = {
   folder: FolderOpen,
   file: FileText,
+  fileUp: FileUp,
   files: Files,
   shield: ShieldCheck,
   lock: LockKeyhole,

@@ -748,7 +748,7 @@ export function DashboardRepresentativeSetup({
             {activeSection === "knowledge" ? <RepresentativeKnowledgeRules
               initialTab={knowledgeView.tab} key={representativeSlug+":"+knowledgeView.sequence}
               representativeSlug={representativeSlug}
-              name={draft.name} description={draft.tagline} initialSetup={draft.knowledgePackRevision === 0}
+              name={draft.name} description={draft.tagline} initialSetup={!activeVersion && draft.knowledgePackRevision === 0}
               settings={draft.knowledgeSettings ?? defaultKnowledgeSettings(knowledgeAssetIds)}
               faq={draft.knowledgePack.faq} handoffPrompt={draft.handoffPrompt} hours={draft.contract.handoffWindowHours}
               onChange={(patch) => updateDraft(value => ({...value, ...patch, knowledgeSettings:patch.knowledgeSettings ?? value.knowledgeSettings ?? defaultKnowledgeSettings(knowledgeAssetIds), ...(patch.faq ? {knowledgePack:{...value.knowledgePack,faq:patch.faq}} : {}), ...(patch.hours !== undefined ? {contract:{...value.contract,handoffWindowHours:patch.hours}} : {})}))}

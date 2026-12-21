@@ -18,6 +18,7 @@ import {
   WorkbenchPanelHeading,
 } from "./representative-workbench";
 import { uploadKnowledgeFile } from "./knowledge-file-upload";
+import { readFaqPairs, type DocumentPair } from "./faq-document";
 import "./representative-knowledge-rules.css";
 import { RepresentativeBoundaryExample } from "./representative-boundary-example";
 
@@ -167,8 +168,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
   const mounted = useRef(true),
     autoStarted = useRef(false),
     activeRequest = useRef<AbortController | null>(null);
-  const fileInput = useRef<HTMLInputElement>(null),
-    faqInput = useRef<HTMLInputElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const latest = useRef(p);
   latest.current = p;
   const linked = p.settings.files.map(
@@ -374,7 +374,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
           id: crypto.randomUUID(),
           kind: "faq",
           title: item.question,
-          summary: item.answer,
+          summary: item.answer ?? "",
           source: (item.sourceIds ?? [])
             .map((id: string) =>
               id === "representative"
@@ -393,15 +393,17 @@ export function RepresentativeKnowledgeRules(p: Props) {
         setError(`生成未完成：${failed.map((r: { title: string }) => r.title).join("、")}。原候选已保留，请稍后重试。`);
         return;
       }
-      setCandidates(rows);
+      if (rows.length) setCandidates(rows);
       setNote([
         rows.length ? "请核对答案与来源，确认后再采用。" : "没有新的可用建议，可以调整来源或补充资料后重试。",
         rows.some(q => !q.summary.trim()) ? "缺少可靠答案的条目未默认勾选，请补充答案后采用。" : "",
         failed.length ? `未完成生成：${failed.map((r: { title: string }) => r.title).join("、")}。可在调整来源中仅选择这些资料重试。` : "",
         empty.length ? `暂无可用问答：${empty.map((r: { title: string }) => r.title).join("、")}。` : "",
-        ids.length ? "每次最多参考5份资料，每份前2000字，不代表覆盖全文。" : "本次仅依据基本信息生成。",
+        (body.results ?? []).some((item: { usage: string }) => item.usage === "partial")
+          ? "较长资料仅参考了前 2,000 字。" : !ids.length ? "本次仅依据基本信息生成。" : "",
       ].filter(Boolean).join(" "));
-      if (review) setModal("review");
+      if (review && rows.length) setModal("review");
+      else if (review && !rows.length) setError("没有新的可用建议，请调整来源或补充资料后重试。");
     } catch (e) {
       if (mounted.current)
         setError(
@@ -511,44 +513,56 @@ export function RepresentativeKnowledgeRules(p: Props) {
     setError("");
   }
   async function importFaq(file: File) {
+    if (busy) return;
+    setError("");
     if (file.size > KNOWLEDGE_FILE_BYTES) {
-      setError("文件超过150MB，请拆分后导入。");
+      setError("文件超过 150 MB，请拆分后导入。");
       return;
     }
-    if (!/\.(txt|md|markdown)$/i.test(file.name)) {
-      setError(
-        "问答文档目前支持TXT和Markdown；PDF、Word的问答整理接口尚未接入。",
-      );
+    if (!/\.(txt|md|markdown|pdf|docx)$/i.test(file.name)) {
+      setError("请使用 TXT、Markdown、PDF 或 Word（.docx）文档。");
       return;
     }
-    const text = await file.text();
-    if (text.length > KNOWLEDGE_TEXT_CHARACTERS) {
-      setError("正文超过200万字符，请拆分后导入。");
-      return;
-    }
-    const rows: Candidate[] = [];
-    const pattern =
-      /(?:^|\n)\s*(?:#{1,6}\s*)?(?:Q|问|问题)\s*[:：]\s*([^\n]+)\n\s*(?:A|答|答案)\s*[:：]\s*([\s\S]*?)(?=\n\s*(?:#{1,6}\s*)?(?:Q|问|问题)\s*[:：]|$)/gi;
-    for (const m of text.matchAll(pattern)) {
-      rows.push({
-        id: crypto.randomUUID(),
-        kind: "faq",
-        title: m[1]!.trim(),
-        summary: m[2]!.trim(),
-        source: file.name,
-        selected: true,
+    activity(true);
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    const timeout = setTimeout(() => controller.abort(), 180000);
+    try {
+      let pairs: DocumentPair[];
+      if (/\.(pdf|docx)$/i.test(file.name)) {
+        const form = new FormData();
+        form.set("file", file);
+        const response = await fetch("/api/dashboard/faq-import", {
+          method: "POST", body: form, signal: controller.signal,
+        });
+        const body = await response.json();
+        if (!response.ok) throw Error(body.error || "暂时无法读取文档，请重试。");
+        pairs = body.pairs;
+      } else {
+        if (file.size > KNOWLEDGE_TEXT_CHARACTERS * 3 + 3)
+          throw Error("正文超过200万字符，请拆分后导入。");
+        pairs = readFaqPairs(await file.text());
+      }
+      if (!mounted.current || activeRequest.current !== controller) return;
+      const seen = new Set(latest.current.faq.map(q => normalizeFaqQuestion(q.title)));
+      const rows = pairs.map(({ title, summary }): Candidate => {
+        const key = normalizeFaqQuestion(title);
+        const selected = !!summary && !seen.has(key) &&
+          Array.from(title).length <= 100 && Array.from(summary).length <= 2000;
+        if (selected) seen.add(key);
+        return { id: crypto.randomUUID(), kind: "faq", title, summary, source: file.name, selected };
       });
-      if (rows.length >= 50) break;
+      setCandidates(rows);
+      setNote("从文档整理出 " + rows.length + " 条问答，请核对原文后采用。" +
+        (rows.some(q => !q.selected) ? "重复、缺少答案或超长的条目未勾选，请检查后再选择。" : ""));
+      setModal("review");
+    } catch (error) {
+      if (mounted.current) setError(controller.signal.aborted ? "读取超时，请拆分文档后重试。"
+        : error instanceof Error && !(error instanceof TypeError) ? error.message : "读取文档失败，请重试。");
+    } finally {
+      clearTimeout(timeout);
+      if (mounted.current && activeRequest.current === controller) activity(false);
     }
-    if (!rows.length) {
-      setError(
-        "未识别到问答，请按“问：… 换行 答：…”或“Q: … 换行 A: …”整理文件。",
-      );
-      return;
-    }
-    setCandidates(rows);
-    setNote("从文档读取问答，请检查后采用；每批最多50条。");
-    setModal("review");
   }
   const errorNode = error ? (
     <p className="d-error" role="alert" style={{ whiteSpace: "pre-wrap" }}>
@@ -788,7 +802,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
               <div className="d-faq-discovery">
                 <div>
                   <strong>从服务记录发现高频问题</strong>
-                  <p>服务记录分析尚未接入，当前不会自动生成或提醒。</p>
+                  <p>暂未开放，暂不自动生成建议。</p>
                 </div>
               </div>
             )}
@@ -856,6 +870,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                               faq: p.faq.filter((f) => f.id !== q.id),
                               knowledgeSettings: {
                                 ...p.settings,
+                                faqSources: Object.fromEntries(Object.entries(p.settings.faqSources ?? {}).filter(([id]) => id !== q.id)),
                                 featuredFaqIds:
                                   p.settings.featuredFaqIds.filter(
                                     (id) => id !== q.id,
@@ -879,9 +894,9 @@ export function RepresentativeKnowledgeRules(p: Props) {
                   <button
                     type="button"
                     className="d-button"
-                    onClick={() => setModal("import")}
+                    disabled={busy} onClick={() => { setError(""); setModal("import"); }}
                   >
-                    导入问答文档
+                    <Icon name="fileUp" /> 导入问答文档
                   </button>
                   <button
                     type="button"
@@ -896,7 +911,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                       setModal("edit");
                     }}
                   >
-                    ＋ 手动添加
+                    <Icon name="plus" /> 手动添加
                   </button>
                 </div>
               </details>
@@ -947,11 +962,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
               <p className="d-help">
                 需要你作决定时先审批；需要持续沟通时申请人工接手。
               </p>
-              <p className="d-knowledge-pending">
-                当前可保存配置；按场景自动审批、接手及拒绝服务尚待 Agent
-                执行端接入。
-              </p>
-            </Panel>
+                    </Panel>
             <Panel
               title="人工接待说明"
               icon="user"
@@ -1221,7 +1232,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                 </label>
               ))}
               <p className="d-faq-footnote">
-                接口每份参考前2000字。生成结果需要检查，不代表覆盖全文。
+                每次最多选择 5 份资料，每份参考前 2,000 字。
               </p>
             </>
           )}
@@ -1276,7 +1287,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                           )
                         }
                       />
-                      采用
+                      采用这条问答
                     </label>
                     <span className="d-faq-source">{q.source}</span>
                   </div>
@@ -1353,33 +1364,30 @@ export function RepresentativeKnowledgeRules(p: Props) {
             </>
           )}
           {modal === "import" && (
-            <div className="d-faq-import-box">
-              <Icon name="file" />
-              <strong>导入已有问答文档</strong>
-              <p>使用“问：… 答：…”或“Q: … A: …”格式。</p>
-              <button
-                type="button"
-                className="d-button"
-                onClick={() => faqInput.current?.click()}
-              >
-                选择问答文档
-              </button>
-              <input
-                hidden
-                type="file"
-                ref={faqInput}
-                accept=".txt,.md,.markdown"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f)
-                    void importFaq(f).catch(() =>
-                      setError("读取文件失败，请重试。"),
-                    );
-                  e.target.value = "";
-                }}
-              />
-              <p>目前可读取 TXT、Markdown；PDF、Word 问答整理尚未接入。</p>
-            </div>
+            <>
+              <div className="d-faq-import-box">
+                <Icon name="file" />
+                <h3>已有问答文档？直接整理为问答对</h3>
+                <p>TXT / Markdown 支持本地识别“问：… 答：…”或“Q: … A: …”。</p>
+                <label className="d-button d-secondary d-faq-upload">
+                  <Icon name="fileUp" /> {busy ? "正在读取文档…" : "选择问答文档"}
+                  <input
+                    type="file"
+                    aria-label="选择问答文档"
+                    accept=".txt,.md,.markdown,.pdf,.docx"
+                    disabled={busy}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void importFaq(file);
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+              </div>
+              <p className="d-faq-footnote">
+                单个文件最大 150 MB。PDF / Word（.docx）临时上传解析，不加入知识库。
+              </p>
+            </>
           )}
           {modal === "boundaries" && (
             <>

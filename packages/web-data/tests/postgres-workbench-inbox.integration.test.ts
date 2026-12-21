@@ -7,10 +7,11 @@ import { prepareInitialRequestTool, confirmInitialPreparation, publishConfirmedI
 import { executeConversationRequestOperation } from "../src/conversation-service-request-api";
 import { registeredRequestVisitor } from "./c008-postgres-fixture";
 import { prisma } from "../src/prisma";
+import { WorkbenchPublicationConflict } from "../src/workbench-publication";
 import { processRepresentativeOpenVikingSyncJob } from "../src/openviking";
-import { createRepresentative, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
+import { createRepresentative, getPublicRepresentativeRuntime, getRepresentativeRuntimeSetupSnapshot, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
 import {
-  acceptInboundConversationMessage, publishRepresentativeVersion, inboxListRevision,
+  acceptInboundConversationMessage, activateRepresentativeVersion, publishRepresentativeVersion, inboxListRevision,
   getConversationDetailSnapshot,
   listConversationInboxSnapshot,
   getPublicConversationHistory,
@@ -86,6 +87,69 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     expect(await readPublishedServiceBoundaries(rep.id, version.id)).toEqual(rules);
     return { owner, rep, actor, version, rules, asset };
   }
+  it("isolates draft channel rules, disables public access and restores the pinned rules", async () => {
+    const { owner, rep, version } = await publish();
+    const target = { representativeSlug: rep.slug, ownerId: owner.id };
+    const read = () => prisma.representative.findUniqueOrThrow({
+      where: { id: rep.id }, select: { groupActivation: true, publicMode: true, activeVersionId: true },
+    });
+    const save = async (publicMode: boolean, groupActivation: "mention_only" | "reply_or_mention") => {
+      const pack = await prisma.knowledgePack.findUniqueOrThrow({ where: { representativeId: rep.id } });
+      return saveRepresentativeChannelDraft(rep.slug, pack.revision, { publicMode, groupActivation });
+    };
+    const release = (revision: number, latest: number) => publishRepresentativeVersion({
+      ...target, publishedBy: owner.id, expectedRevision: revision, expectedLatestVersion: latest,
+    });
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    try {
+      const privateDraft = await save(false, "mention_only");
+      expect(await getPublicRepresentativeRuntime(rep.slug)).toMatchObject({
+        status: "available", setup: { groupActivation: "always" },
+      });
+      const v2 = await release(privateDraft.knowledgePackRevision, 1);
+      expect(await read()).toEqual({ activeVersionId: v2.id, publicMode: false, groupActivation: "MENTION_ONLY" });
+      expect((await getPublicRepresentativeRuntime(rep.slug)).status).not.toBe("available");
+      expect(await getRepresentativeRuntimeSetupSnapshot(rep.slug, v2.id)).toMatchObject({ groupActivation: "mention_only" });
+      const draft = await save(true, "reply_or_mention");
+      expect((await getPublicRepresentativeRuntime(rep.slug)).status).not.toBe("available");
+      await release(draft.knowledgePackRevision, 2);
+      expect(await getPublicRepresentativeRuntime(rep.slug)).toMatchObject({
+        status: "available", setup: { groupActivation: "reply_or_mention" },
+      });
+      await activateRepresentativeVersion({ ...target, versionId: version.id, activatedBy: owner.id });
+      expect(await read()).toEqual({ activeVersionId: version.id, publicMode: true, groupActivation: "ALWAYS" });
+      expect(await getPublicRepresentativeRuntime(rep.slug)).toMatchObject({
+        status: "available", setup: { groupActivation: "always" },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("preserves the current release when a historical version has a pending document", async () => {
+    const { rep, owner, version, asset } = await publish(true);
+    const target = { ownerId: owner.id, representativeSlug: rep.slug };
+    const activate = () => activateRepresentativeVersion({ ...target, versionId: version.id, activatedBy: owner.id });
+    const where = { id: asset!.id };
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    try {
+      await prisma.knowledgeAsset.update({ where, data: { status: "READY" } });
+      const pack = await prisma.knowledgePack.findUniqueOrThrow({ where: { representativeId: rep.id } });
+      const draft = await saveRepresentativeChannelDraft(rep.slug, pack.revision,
+        { publicMode: true, groupActivation: "mention_only" });
+      const second = await publishRepresentativeVersion({
+        ...target, publishedBy: owner.id, expectedRevision: draft.knowledgePackRevision, expectedLatestVersion: 1,
+      });
+      await prisma.knowledgeAsset.update({ where, data: { status: "PROCESSING" } });
+      await expect(activate()).rejects.toThrow(WorkbenchPublicationConflict);
+      const unchanged = await prisma.representative.findUniqueOrThrow({ where: { id: rep.id } });
+      expect(unchanged.activeVersionId).toBe(second.id);
+      expect(unchanged.groupActivation).toBe("MENTION_ONLY");
+      await prisma.knowledgeAsset.update({ where, data: { status: "READY" } });
+      await expect(activate()).resolves.toMatchObject({ id: version.id });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
   it("pins approved document bytes before starting a binding-only index refresh", async () => {
     const { rep, version, asset } = await publish(true);
     const assetId = asset!.id;

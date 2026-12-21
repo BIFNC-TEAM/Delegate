@@ -8491,6 +8491,32 @@ export async function claimNextOperatorMessageWorkItem(
       channel === "telegram"
         ? message.channelBinding.representativeBinding?.connectionId || null
         : null;
+    // Complete, defer and retry all require the message to hold the same
+    // processing lease as the outbox and attempt before any provider call.
+    const prepared = await tx.message.updateMany({
+      where: {
+        id: message.id,
+        externalMessageId: null,
+        deliveryStatus: {
+          in: [MessageDeliveryStatus.QUEUED, MessageDeliveryStatus.FAILED],
+        },
+      },
+      data: {
+        deliveryStatus: MessageDeliveryStatus.PROCESSING,
+        failureCode: null,
+        failureReason: null,
+      },
+    });
+    if (prepared.count !== 1) {
+      await tx.outboxEvent.update({
+        where: { id: outbox.id },
+        data: {
+          status: "DEAD_LETTER",
+          lastError: "operator_message_delivery_not_claimable",
+        },
+      });
+      return null;
+    }
     await transitionMessageDeliveryAttemptInTransaction(tx, {
       messageId: message.id,
       conversationId: message.conversationId,

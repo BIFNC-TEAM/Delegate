@@ -64,5 +64,5 @@ printf 'phase=run_delegate_matrix_synapse_e2e\n'
 DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/delegate_matrix_e2e" \
 NODE_ENV=test \
 DELEGATE_MODEL_ENABLED=false \
-  pnpm --dir "$REPO_ROOT" exec tsx \
-  scripts/tests/matrix-synapse-delegate.e2e.ts
+  pnpm --dir "$REPO_ROOT" exec tsx --tsconfig tsconfig.base.json \
+  scripts/tests/matrix-synapse-delegate.e2e.mts

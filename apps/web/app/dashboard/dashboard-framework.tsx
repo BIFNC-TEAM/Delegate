@@ -136,7 +136,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
   if (props.activeView === "representatives" || workbenchInbox) {
     return <RepresentativeWorkbench representativeBaseUrl={props.representativeBaseUrl} workbenchChannels={newRepresentative} accountLabel={props.accountLabel} representativeName={props.representatives.find(rep => rep.slug === props.activeSlug)?.name || "我的对外代理"} count={props.representatives.length} activeSlug={props.activeSlug} locale={props.locale} loginHref={props.loginHref}>
       {workbenchInbox ? <WorkbenchInbox key={props.activeSlug} initial={workbenchInbox} initialDetail={props.conversationDetail} ownerId={props.ownerId} locale={props.locale}/> :
-      <DashboardRepresentativeOperations ownerId={props.ownerId} accountLabel={props.accountLabel} activeSlug={props.activeSlug} initialSnapshot={props.representativeOperations} locale={props.locale} representativeBaseUrl={props.representativeBaseUrl} representatives={props.representatives}/>
+      <DashboardRepresentativeOperations key={JSON.stringify([props.ownerId, props.activeSlug])} ownerId={props.ownerId} accountLabel={props.accountLabel} activeSlug={props.activeSlug} initialSnapshot={props.representativeOperations} locale={props.locale} representativeBaseUrl={props.representativeBaseUrl} representatives={props.representatives}/>
       }
     </RepresentativeWorkbench>;
   }

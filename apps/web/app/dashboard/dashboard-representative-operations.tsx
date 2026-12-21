@@ -17,6 +17,7 @@ import {
 import {
   commitRepresentativeSectionNavigation,
   planRepresentativeSectionNavigation,
+  resolveRepresentativeSection,
   type RepresentativeSection,
 } from "./representative-section-navigation";
 import { formatVersionDateTime } from "./dashboard-time";
@@ -50,7 +51,10 @@ export function DashboardRepresentativeOperations({
   const [isPending, startTransition] = useTransition();
   const completed = snapshot?.readiness.filter((item) => item.complete).length ?? 0;
   const readyToPublish = Boolean(snapshot && completed === snapshot.readiness.length);
-  const requestedSection = parseRepresentativeSection(searchParams.get("repSection"));
+  const requestedSection = resolveRepresentativeSection(
+    searchParams.get("repSection"),
+    initialSnapshot?.representative.id.startsWith("onboarding-") ?? false,
+  );
   const activeSection: RepresentativeSection = snapshot
     ? requestedSection
     : "directory";
@@ -344,12 +348,6 @@ const readinessSetupSection: Record<string, RepresentativeSetupSectionId> = {
   pricing: "pricing",
   skills: "compute",
 };
-
-function parseRepresentativeSection(value: string | null): RepresentativeSection {
-  return value === "directory" || value === "setup" || value === "operations"
-    ? value
-    : "operations";
-}
 
 function parseSetupSection(value: string | null): RepresentativeSetupSectionId {
   if (value === "contract") return "pricing";

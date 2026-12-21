@@ -1,5 +1,13 @@
 export type RepresentativeSection = "directory" | "operations" | "setup";
 
+export function resolveRepresentativeSection(
+  value: string | null,
+  workbench: boolean,
+): RepresentativeSection {
+  if (value === "directory" || value === "setup" || value === "operations") return value;
+  return workbench ? "directory" : "operations";
+}
+
 export type RepresentativeSetupSection =
   | "publication"
   | "basics"

@@ -9,6 +9,14 @@ import "./representative-basic-info.css";
 
 import { Compass, FolderOpen, FileUp, FileText, Files, ShieldCheck, LockKeyhole, Sparkles, Upload, Bot, UserRound, ArrowLeft, Plus, Copy, LayoutDashboard, BookOpen, MessagesSquare, CircleAlert, CircleCheck, CircleDot, Blocks, Wallet, Send, ScrollText, Settings, Settings2, ChartNoAxesCombined, ArrowUpRight, Info, X } from "lucide-react";
 
+const prototypeLabels: Record<string, string> = {
+  inbox: "会话与待处理",
+  channels: "发布与渠道",
+  approvals: "待审批事项",
+  skills: "技能与工具",
+  wallet: "钱包与账单",
+};
+
 const icons = {
   folder: FolderOpen,
   file: FileText,
@@ -126,6 +134,7 @@ export function RepresentativeWorkbench({
   const href = (view: string) =>
     `/dashboard?rep=${encodeURIComponent(activeSlug)}&view=${view}&lang=${locale}`;
   const search = useSearchParams();
+  const prototypeMenu = workbenchChannels || !activeSlug;
   const inPublication = workbenchChannels && search.get("repSection") === "setup" && search.get("setupSection") === "publication";
   const inbox = search.get("view") === "inbox";
   const currentItem = inbox ? "inbox" : inPublication ? "channels" : "representatives";
@@ -150,19 +159,27 @@ export function RepresentativeWorkbench({
           {dashboardNavigation.map((group, index) => (
             <div key={group.label.en}>
               <div className="d-nav-label">{localize(locale, group.label)}</div>
-              {group.items.map((item) => (
-                <Link
-                  key={item.id}
-                  className={`d-side-item${item.id === currentItem ? " active" : ""}`}
-                  href={workbenchChannels && item.id === "channels" ? href("representatives") + "&repSection=setup&setupSection=publication" : href(item.id)}
-                  aria-current={
-                    item.id === currentItem ? "page" : undefined
-                  }
-                >
-                  <WorkbenchIcon name={item.id} />
-                  {workbenchChannels && item.id === "inbox" && locale === "zh" ? "会话与待处理" : workbenchChannels && item.id === "channels" && locale === "zh" ? "发布与渠道" : localize(locale, item.label)}
-                </Link>
-              ))}
+              {group.items.map((item) => {
+                const label = prototypeMenu && locale === "zh"
+                  ? prototypeLabels[item.id] ?? localize(locale, item.label)
+                  : localize(locale, item.label);
+                const content = <><WorkbenchIcon name={item.id} />{label}</>;
+                const needsRepresentative = item.id === "inbox" || item.id === "channels";
+                if (prototypeMenu && item.id !== "representatives" && !(workbenchChannels && needsRepresentative)) {
+                  return <button type="button" key={item.id} className="d-side-item" disabled>{content}</button>;
+                }
+                const target = workbenchChannels && item.id === "channels"
+                  ? href("representatives") + "&repSection=setup&setupSection=publication"
+                  : href(item.id);
+                return (
+                  <Link
+                    key={item.id}
+                    className={`d-side-item${item.id === currentItem ? " active" : ""}`}
+                    href={target}
+                    aria-current={item.id === currentItem ? "page" : undefined}
+                  >{content}</Link>
+                );
+              })}
               {index === 0 && <a className="d-side-item" href={representativeBaseUrl+"/plaza"}><Compass size={16} strokeWidth={1.6}/>对外代理广场</a>}
             </div>
           ))}

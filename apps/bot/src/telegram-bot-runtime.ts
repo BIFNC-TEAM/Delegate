@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { readBotMention } from "./telegram-mention";
 
 import { demoRepresentative } from "@delegate/domain";
 import {
@@ -785,9 +786,7 @@ bot.on("message:text", async (ctx) => {
 
   const isPrivate = ctx.chat.type === "private";
   const isReplyToBot = ctx.message.reply_to_message?.from?.id === me.id;
-  const mentionsBot =
-    typeof me.username === "string" &&
-    rawText.toLowerCase().includes(`@${me.username.toLowerCase()}`);
+  const mention = readBotMention(ctx.message, me);
   const representativeSlug = await resolveRepresentativeSlugForChat(
     ctx.chat.type,
     ctx.chat.id,
@@ -797,7 +796,7 @@ bot.on("message:text", async (ctx) => {
   const groupHandling = resolveTelegramGroupHandling({
     chatType: ctx.chat.type,
     activation: representative.groupActivation,
-    wasMentioned: mentionsBot,
+    wasMentioned: mention.matched,
     isReplyToRepresentative: isReplyToBot,
   });
 
@@ -805,7 +804,7 @@ bot.on("message:text", async (ctx) => {
     return;
   }
 
-  const text = stripBotMention(rawText, me.username);
+  const text = mention.text;
   const channel = mapMessageToChannel(ctx.chat.type, isReplyToBot);
   const normalizedText = text.length > 0 ? text : rawText;
 
@@ -1145,15 +1144,6 @@ async function sendWebRechargeEntry(
       ? { reply_markup: rechargeKeyboard }
       : {},
   );
-}
-
-function stripBotMention(text: string, username: string | undefined): string {
-  if (!username) {
-    return text;
-  }
-
-  const escaped = username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return text.replace(new RegExp(`@${escaped}`, "ig"), "").trim();
 }
 
 function buildPlansKeyboard(

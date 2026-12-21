@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 const source = readFileSync(
   new URL("../src/telegram-bot-runtime.ts", import.meta.url),
   "utf8",
-);
+).replace(/\r\n/g, "\n");
 
 describe("Telegram memory runtime wiring", () => {
   it("delivers the notice before /start purchase and welcome flows", () => {

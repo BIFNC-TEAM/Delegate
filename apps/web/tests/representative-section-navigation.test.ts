@@ -58,11 +58,10 @@ describe("representative section navigation", () => {
     ]);
   });
 
-  it("opens the workbench directory without overriding legacy or explicit sections", () => {
-    expect(resolveRepresentativeSection(null, true)).toBe("directory");
-    expect(resolveRepresentativeSection(null, false)).toBe("operations");
-    expect(resolveRepresentativeSection("operations", true)).toBe("operations");
-    expect(resolveRepresentativeSection("setup", true)).toBe("setup");
+  it("uses the right default for unknown sections and preserves explicit directory links", () => {
+    expect(resolveRepresentativeSection("obsolete", true)).toBe("directory");
+    expect(resolveRepresentativeSection("obsolete", false)).toBe("operations");
+    expect(resolveRepresentativeSection("directory", false)).toBe("directory");
   });
 
   it("does nothing when the active setup subsection is selected again", () => {

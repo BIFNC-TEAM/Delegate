@@ -21,6 +21,7 @@ const bootstrap = `
 import { readFileSync, readdirSync } from "node:fs";
 import { PrismaClient } from "${prisma}";
 const concurrent = process.env.FAULT === "concurrent";
+const incomplete = ["partial", "cancelled", "unknown", "mismatch"].includes(process.env.FAULT);
 let release;
 const blocked = new Promise(resolve => { release = resolve; });
 const report = () => {
@@ -38,15 +39,18 @@ PrismaClient.prototype.$transaction = async fn => fn({
     } } };
   }},
   generationRun: {findFirst: async () => ({
-    status:"COMPLETED", model:"qwen3.8-max", provider:"agicto",
+    status:"COMPLETED", model:process.env.FAULT === "mismatch" ? "wrong" : "qwen3.8-max", provider:"agicto",
     inputMessage:{text:${JSON.stringify(getExample("explicit-01").input)}}, outputMessage:{text:"fallback"},
-    contextSnapshot:{agentTrace:{runtime:"delegate-agent-v2", status: concurrent ? "completed" : "failed",
+    contextSnapshot:{agentTrace:{runtime:"delegate-agent-v2",
+      status: concurrent ? "completed" : process.env.FAULT === "mismatch" ? "partial" : incomplete ? process.env.FAULT : "failed",
       spans: [
         {module:"tool",operation:"generate",error:"operation_timeout",resultRef:"http:429",durationMs:3},
         {module:"model",operation:"generate",durationMs:16496.3,resultRef:"http:200",payload:"private-payload",
           transport:{guardMs:2,timeoutMs:30000,fetchStartOffsetMs:11,headersOffsetMs:121,streamMs:16384,raw:"private-payload"}},
         {module:"model",operation:"other",error:"operation_cancelled",resultRef:"http:503"},
-        ...concurrent ? [] : [{module:"model",operation:"generate",durationMs:12004.6,error:"operation_timeout"}],
+        ...concurrent ? [] : [{module:"model",operation:"generate",durationMs:12004.6,
+          error:process.env.FAULT === "cancelled" ? "operation_cancelled" : "operation_timeout",
+          transport:{guardMs:2,timeoutMs:30000,fetchStartOffsetMs:17000,raw:"private-payload"}}],
       ]}},
     inputTokens:0, outputTokens:0,
   })},
@@ -74,7 +78,8 @@ globalThis.fetch = async (url, init) => {
 };
 `;
 
-it.each([["sending", 47], ["accepted", 48], ["settled", 2], ["concurrent", 2]] as const)(
+it.each([["sending", 47], ["accepted", 48], ["settled", 2], ["concurrent", 2],
+  ["partial", 2], ["cancelled", 2], ["unknown", 2], ["mismatch", 2]] as const)(
   "keeps the last durable state in the CLI on %s", async (phase, code) => {
     const cwd = await mkdtemp(join(tmpdir(), "c014-dispatch-"));
     try {
@@ -97,14 +102,23 @@ it.each([["sending", 47], ["accepted", 48], ["settled", 2], ["concurrent", 2]] a
         expect(rows[0]).toMatchObject({ arm: "A", status: "completed" });
         expect(rows[1]).toMatchObject({ arm: "B", issue: "evaluation_rate_or_quota_limit", dispatch: { phase: "sending" } });
       }
-      expect(rows[0].dispatch.phase).toBe(concurrent ? "settled" : phase);
+      const pendingTrace = phase === "partial" || phase === "cancelled";
+      const rejectedTrace = phase === "unknown" || phase === "mismatch";
+      expect(rows[0].dispatch.phase).toBe(concurrent ? "settled" : pendingTrace || rejectedTrace ? "accepted" : phase);
+      if (pendingTrace || rejectedTrace) {
+        expect(rows[0]).toMatchObject({ status: "failed",
+          issue: phase === "mismatch" ? "qa_run_pin_model_or_output_mismatch" : "v2_runtime_not_completed" });
+        expect(rows[0]).not.toHaveProperty("answer");
+      }
       expect(rows[0].runId).toBe(phase === "sending" ? undefined : "fixture123");
-      if (phase === "settled" || concurrent) {
+      if (phase === "settled" || concurrent || pendingTrace) {
         expect(original).not.toContain("private-payload");
         expect(rows[0].modelDiagnostics).toEqual([
           { durationMs: 16496.3, httpStatus: 200, errorCode: null,
             transport: { guardMs: 2, timeoutMs: 30000, fetchStartOffsetMs: 11, headersOffsetMs: 121, streamMs: 16384 } },
-          ...concurrent ? [] : [{ durationMs: 12004.6, httpStatus: null, errorCode: "operation_timeout" }],
+          ...concurrent ? [] : [{ durationMs: 12004.6, httpStatus: null,
+            errorCode: phase === "cancelled" ? "operation_cancelled" : "operation_timeout",
+            transport: { guardMs: 2, timeoutMs: 30000, fetchStartOffsetMs: 17000 } }],
         ]);
       } else expect(rows[0]).not.toHaveProperty("modelDiagnostics");
       const inspect = () => exec(process.execPath, ["--import", loader, cli, "--inventory", path], { cwd, env: {} });

@@ -177,10 +177,17 @@ export function openSkillsProduct(env: NodeJS.ProcessEnv = process.env) {
       throw Error("qa_run_pin_model_or_output_mismatch");
     }
     const trace = z.object({ agentTrace: z.object({
-      runtime: z.literal("delegate-agent-v2"), status: z.enum(["completed", "failed"]), spans: z.unknown().optional(),
+      runtime: z.literal("delegate-agent-v2"), status: z.enum(["completed", "failed", "partial", "cancelled"]),
+      spans: z.unknown().optional(),
     }) }).safeParse(dbRun.contextSnapshot);
     if (!trace.success) throw Error("v2_runtime_not_completed");
     const diagnostics = modelDiagnostics(trace.data.agentTrace.spans);
+    if (trace.data.agentTrace.status === "partial" || trace.data.agentTrace.status === "cancelled") {
+      // Admission already saved the run ID. Returning it here would mark
+      // this observation settled in DispatchLog.finish instead of pending.
+      return { caseId: example.id, arm, status: "failed", issue: signal.aborted ? "cancelled" : "v2_runtime_not_completed",
+        ...diagnostics };
+    }
     if (trace.data.agentTrace.status === "failed") {
       return { ...identity, status: "failed", issue: "v2_runtime_not_completed", model: dbRun.model,
         durationMs, ...metrics, ...diagnostics };

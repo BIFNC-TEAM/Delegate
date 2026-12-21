@@ -33,6 +33,8 @@ pnpm exec vitest run packages/model-runtime/evaluation/skills/harness.test.ts
 
 缺失的阶段不补零。未收到响应头时没有 HTTP 状态，无法据此推断上游收费情况。历史记录不回填。
 
+外层运行已完成且身份核验通过时，V2 的部分完成（`partial`）和取消（`cancelled`）也保留上述诊断。此时已受理的请求仍列为待查，停止后续派发，不计为完成。未知状态或运行身份不符时不采信调用记录。
+
 ## 停派后只读清点
 
 从 Delegate 根目录运行，REPORT 指向某一批的 run.json。无需数据库、Owner 会话、模型凭据或网络。该入口不写文件、不调用模型，也不触发恢复。检查命令执行成功只表示清点成功，完整验收仍由评分命令判断。

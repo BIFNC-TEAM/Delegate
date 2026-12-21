@@ -1,3 +1,4 @@
+import { modelDiagnostics } from "./diagnostics";
 import type { Admission } from "./dispatch";
 import { PrismaClient } from "@prisma/client";
 import { agentContextBlockedMessage } from "@delegate/runtime";
@@ -176,18 +177,19 @@ export function openSkillsProduct(env: NodeJS.ProcessEnv = process.env) {
       throw Error("qa_run_pin_model_or_output_mismatch");
     }
     const trace = z.object({ agentTrace: z.object({
-      runtime: z.literal("delegate-agent-v2"), status: z.enum(["completed", "failed"]),
+      runtime: z.literal("delegate-agent-v2"), status: z.enum(["completed", "failed"]), spans: z.unknown().optional(),
     }) }).safeParse(dbRun.contextSnapshot);
     if (!trace.success) throw Error("v2_runtime_not_completed");
+    const diagnostics = modelDiagnostics(trace.data.agentTrace.spans);
     if (trace.data.agentTrace.status === "failed") {
       return { ...identity, status: "failed", issue: "v2_runtime_not_completed", model: dbRun.model,
-        durationMs, ...metrics };
+        durationMs, ...metrics, ...diagnostics };
     }
     return {
       ...identity, status: "completed", model: dbRun.model,
       selection: runSelection(arm, example), answer: chat.answer,
       delivered: (evidence?.delivered ?? []).map(({ resourceId, ...part }) => ({ ...part, ...(resourceId ? { resourceId } : {}) })),
-      ...metrics, durationMs,
+      ...metrics, ...diagnostics, durationMs,
       ...(evidence?.stage === "denied" || evidence?.stage === "incomplete" ? { issue: evidence.stage } : {}),
     };
   }

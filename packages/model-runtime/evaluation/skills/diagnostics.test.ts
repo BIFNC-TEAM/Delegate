@@ -1,0 +1,37 @@
+import { expect, it } from "vitest";
+import { modelDiagnostics, modelDiagnosticSchema } from "./diagnostics";
+
+const generate = { module: "model", operation: "generate" };
+const unknown = { errorCode: null, durationMs: null, httpStatus: null };
+
+it("keeps only explicit model evidence, independent of elapsed time", () => {
+  expect(modelDiagnostics([
+    { ...generate, error: "operation_timeout", durationMs: 12007.1 },
+    { ...generate, resultRef: "http:429", error: "operation_failed", durationMs: 0 },
+    { ...generate, resultRef: "http:200", durationMs: 27563.1 },
+    { ...generate, error: "operation_cancelled" },
+  ])).toEqual({ modelDiagnostics: [
+    { ...unknown, errorCode: "operation_timeout", durationMs: 12007.1 },
+    { errorCode: "operation_failed", httpStatus: 429, durationMs: 0 },
+    { ...unknown, httpStatus: 200, durationMs: 27563.1 },
+    { ...unknown, errorCode: "operation_cancelled" },
+  ] });
+});
+
+it("does not guess status from raw errors, nested metadata, or other operations", () => {
+  const evidence = modelDiagnostics([
+    null, {}, { module: "tool", operation: "generate", resultRef: "http:429" },
+    { ...generate, operation: "embed", resultRef: "http:502" },
+    { ...generate, durationMs: -1, resultRef: "http:429 private", error: "timeout with private text", httpStatus: 429 },
+    { ...generate, durationMs: "12000", resultRef: "http:600", error: "private_cause" },
+    { ...generate, durationMs: Infinity, resultRef: "https://private", error: "Maximum Agent steps (3) reached before a final answer." },
+  ]);
+  expect(evidence).toEqual({ modelDiagnostics: [unknown, unknown, unknown] });
+  for (const invalid of [{ errorCode: "private" }, { headers: {} }, { durationMs: -1 }, { httpStatus: 99 }]) {
+    expect(modelDiagnosticSchema.safeParse({ ...unknown, ...invalid }).success).toBe(false);
+  }
+});
+
+it("omits optional evidence for older runs or runs without a model span", () => {
+  for (const spans of [undefined, null, {}, [], [{ module: "skill" }]]) expect(modelDiagnostics(spans)).toEqual({});
+});

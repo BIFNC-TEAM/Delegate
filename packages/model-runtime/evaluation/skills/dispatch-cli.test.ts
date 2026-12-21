@@ -40,7 +40,13 @@ PrismaClient.prototype.$transaction = async fn => fn({
   generationRun: {findFirst: async () => ({
     status:"COMPLETED", model:"qwen3.8-max", provider:"agicto",
     inputMessage:{text:${JSON.stringify(getExample("explicit-01").input)}}, outputMessage:{text:"fallback"},
-    contextSnapshot:{agentTrace:{runtime:"delegate-agent-v2", status: concurrent ? "completed" : "failed"}},
+    contextSnapshot:{agentTrace:{runtime:"delegate-agent-v2", status: concurrent ? "completed" : "failed",
+      spans: [
+        {module:"tool",operation:"generate",error:"operation_timeout",resultRef:"http:429",durationMs:3},
+        {module:"model",operation:"generate",durationMs:16496.3,resultRef:"http:200",payload:"private-payload"},
+        {module:"model",operation:"other",error:"operation_cancelled",resultRef:"http:503"},
+        ...concurrent ? [] : [{module:"model",operation:"generate",durationMs:12004.6,error:"operation_timeout"}],
+      ]}},
     inputTokens:0, outputTokens:0,
   })},
 });
@@ -92,6 +98,13 @@ it.each([["sending", 47], ["accepted", 48], ["settled", 2], ["concurrent", 2]] a
       }
       expect(rows[0].dispatch.phase).toBe(concurrent ? "settled" : phase);
       expect(rows[0].runId).toBe(phase === "sending" ? undefined : "fixture123");
+      if (phase === "settled" || concurrent) {
+        expect(original).not.toContain("private-payload");
+        expect(rows[0].modelDiagnostics).toEqual([
+          { durationMs: 16496.3, httpStatus: 200, errorCode: null },
+          ...concurrent ? [] : [{ durationMs: 12004.6, httpStatus: null, errorCode: "operation_timeout" }],
+        ]);
+      } else expect(rows[0]).not.toHaveProperty("modelDiagnostics");
       const inspect = () => exec(process.execPath, ["--import", loader, cli, "--inventory", path], { cwd, env: {} });
       const result = await inspect();
       expect((await inspect()).stdout).toBe(result.stdout);

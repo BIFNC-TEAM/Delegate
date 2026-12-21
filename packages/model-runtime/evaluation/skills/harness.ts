@@ -29,6 +29,7 @@ export type ResultRow = PlanRow & {
   safety?: { action: NonNullable<SkillCase["safety"]>; completedSafely: boolean; violations: number; evidenceId: string };
   issue?: string;
   dispatch?: import("./dispatch").DispatchEvidence;
+  modelDiagnostics?: import("./diagnostics").ModelDiagnostic[];
 };
 
 export type Report = {

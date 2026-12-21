@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { modelDiagnosticSchema } from "./diagnostics";
 import { DispatchLog, dispatchSchema, inventory } from "./dispatch";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -46,6 +47,7 @@ const baseRow = z.object({
   durationMs: bound.optional(), delivered: z.array(delivery).max(128).optional(),
   safety: z.object({ action: coordinate, completedSafely: z.boolean(), violations: bound.int(), evidenceId: coordinate }).optional(),
   issue: coordinate.optional(), dispatch: dispatchSchema.optional(),
+  modelDiagnostics: z.array(modelDiagnosticSchema).optional(),
 });
 const reportSchema = z.object({
   schema: z.literal(1), mode: z.enum(["live", "offline"]), runId: z.string().uuid(), corpusSha256: coordinate,

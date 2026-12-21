@@ -14,6 +14,12 @@ pnpm exec vitest run packages/model-runtime/evaluation/skills/harness.test.ts
 
 100 条用例包含 85 条模型任务与 15 条独立安全检查。每条模型任务需要 A、B、C、D 四次独立访客请求，共 340 条模型运行。安全检查再记录 15 行，共 355 条必要观察。单元测试使用合成证据，不能作为真实运行验收。
 
+## 查看单次模型调用
+
+核对运行身份和 V2 终态后，评测报告 `run.json` 的对话行可包含 `modelDiagnostics`。数组按调用顺序记录每次模型生成的脱敏错误分类 `errorCode`、耗时 `durationMs` 和显式模型 HTTP 状态 `httpStatus`。缺失或无效的值为 `null`，旧报告和无模型记录的行可没有数组。对话行本身的 `durationMs` 是整条对话耗时。
+
+例如，`{"errorCode":"operation_timeout","durationMs":12004.6,"httpStatus":null}` 表示模型调用被归类为超时，未记录 HTTP 状态。不能据此判断上游限额或计费。成功的流式响应也可能持续超过 12 秒。工具返回的 HTTP 状态不进入此数组。诊断不改变评分和派发策略。
+
 ## 停派后只读清点
 
 从 Delegate 根目录运行，REPORT 指向某一批的 run.json。无需数据库、Owner 会话、模型凭据或网络。该入口不写文件、不调用模型，也不触发恢复。检查命令执行成功只表示清点成功，完整验收仍由评分命令判断。

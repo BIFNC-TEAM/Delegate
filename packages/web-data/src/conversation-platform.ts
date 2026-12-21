@@ -1325,6 +1325,13 @@ export async function listConversationInboxSnapshot(
       });
     }
 
+    const handledIds = new Set(handled.map(item => item.id));
+    const activeLeads = workbench ? leads.filter(lead => {
+      if (lead.ignoredAt || lead.status === LeadStatus.WON || lead.status === LeadStatus.LOST ||
+          lead.status === LeadStatus.ARCHIVED) return false;
+      const taskId = lead.inboxTask?.id ?? lead.handoffRequestId;
+      return !taskId || !handledIds.has(taskId);
+    }).length : leads.length;
     return {
       representative: {
         id: representative.id,
@@ -1338,7 +1345,7 @@ export async function listConversationInboxSnapshot(
         humanActive: items.filter((item) => item.episodeState === "human_active").length,
         failed: conversations.filter((conversation) => conversation.generationRuns.length > 0).length,
         pending: pending.length,
-        activeLeads: leads.length,
+        activeLeads,
       },
       conversations: items,
       pending,
@@ -11660,6 +11667,20 @@ export async function assignConversationOperator(input: {
     if (!conversation) throw new Error("Conversation not found.");
     const episode = conversation.episodes[0];
     if (!episode) throw new Error("Conversation has no active episode.");
+    // The conversation lock serializes retries from separate workbench tabs.
+    // Return the existing receipt before accepting any additional entitlement.
+    if (conversation.state === "HUMAN_ACTIVE" && episode.status === "HUMAN_ACTIVE"
+        && conversation.assignedOperatorId === input.operatorId) {
+      const active = await tx.conversationAssignment.findFirst({
+        where: {
+          conversationId: conversation.id,
+          episodeId: episode.id,
+          operatorId: input.operatorId,
+          status: ConversationAssignmentStatus.ACTIVE,
+        },
+      });
+      if (active) return active;
+    }
     assertConversationEpisodeTransition(episodeStateMap[episode.status], "human_active");
     await acceptConversationHandoffInTransaction({
       conversationId: conversation.id,
@@ -11960,6 +11981,10 @@ export async function returnConversationToAi(input: {
     if (!conversation) throw new Error("Conversation not found.");
     const episode = conversation.episodes[0];
     if (!episode) throw new Error("Conversation has no active episode.");
+    if (conversation.state === "ACTIVE" && episode.status === "ACTIVE"
+        && conversation.assignedOperatorId === null) {
+      return { returnedToAi: true };
+    }
     assertConversationEpisodeTransition(episodeStateMap[episode.status], "active");
 
     await tx.conversationAssignment.updateMany({

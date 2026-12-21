@@ -11,6 +11,8 @@ import { WorkbenchPublicationConflict } from "../src/workbench-publication";
 import { processRepresentativeOpenVikingSyncJob } from "../src/openviking";
 import { createRepresentative, getPublicRepresentativeRuntime, getRepresentativeRuntimeSetupSnapshot, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
 import {
+  assignConversationOperator, returnConversationToAi, completeInboxHandoff,
+  markConversationRead, findConversationsContainingMessage,
   acceptInboundConversationMessage, activateRepresentativeVersion, publishRepresentativeVersion, inboxListRevision,
   getConversationDetailSnapshot,
   listConversationInboxSnapshot,
@@ -197,6 +199,37 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     await handoff();
     expect((await inbox())?.pending).toMatchObject([{ kind: "handoff", reason: "希望与你本人交流" }]);
   });
+  it("does not transfer to the same operator twice or close an unfinished task on return", async () => {
+    const { owner, rep } = await publish();
+    await prisma.representative.update({ where: { id: rep.id }, data: { handoffAccessMode: "FREE" } });
+    const { context, source, item } = await registeredRequestVisitor(rep);
+    await requestServiceHandoffs(context, source.id, {
+      overflow: false, items: [{ ...item, summary: "请本人处理", ruleIds: ["human"] }],
+    });
+    const receipt = await prisma.handoffRequest.findFirstOrThrow({ where: { representativeId: rep.id } });
+    const conversationId = receipt.conversationId!;
+    const input = { conversationId, representativeSlug: rep.slug, operatorId: owner.id, operatorName: "委托人" };
+    const take = () => assignConversationOperator(input);
+    const release = () => returnConversationToAi(input);
+    const complete = () => completeInboxHandoff(rep.slug, conversationId, receipt.id, owner.id);
+    const snapshot = () => listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    await expect(complete()).rejects.toThrow("请先接管");
+    const [first, second] = await Promise.all([take(), take()]);
+    expect(second.id).toBe(first.id);
+    expect(await prisma.conversationAssignment.count({ where: { conversationId } })).toBe(1);
+    await Promise.all([release(), release()]);
+    expect(await prisma.conversationStateTransition.count({ where: { conversationId, reason: "operator_returned_to_ai" } })).toBe(1);
+    expect((await snapshot())?.pending).toHaveLength(1);
+    await take();
+    await Promise.all([complete(), complete()]);
+    expect((await snapshot())?.pending).toHaveLength(0);
+    expect((await snapshot())?.handled).toHaveLength(1);
+    expect(await prisma.conversation.findUniqueOrThrow({ where: { id: conversationId } }))
+      .toMatchObject({ state: "HUMAN_ACTIVE", assignedOperatorId: owner.id });
+    await release();
+    expect((await snapshot())?.pending).toHaveLength(0);
+  });
+
   it("shows confirmed applications only and delivers the owner decision exactly once", async () => {
     const { owner, rep, actor, version, rules } = await publish();
     const { context, source, item } = await registeredRequestVisitor(rep);
@@ -362,8 +395,20 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
         clientMessageId: randomUUID(),
         queueGeneration: false,
       });
+    const inbox = () => listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
     await inbound("普通价格是多少？");
+    const cursor = (await inbox())!.conversations[0]!.readCursor!;
     await inbound("我们需要团队培训");
+    expect(await findConversationsContainingMessage(rep.slug, owner.id, "普通价格")).toEqual([chat.id]);
+    expect(await findConversationsContainingMessage(rep.slug, randomUUID(), "普通价格")).toEqual([]);
+    const read = (readCursor: string) => markConversationRead({
+      conversationId: chat.id, representativeSlug: rep.slug, operatorId: owner.id, readCursor,
+    });
+    expect((await read(cursor)).readAt).toBeNull();
+    const updated = (await inbox())!;
+    expect(updated.metrics.unread).toBeGreaterThan(0);
+    await read(updated.conversations[0]!.readCursor!);
+    expect((await inbox())?.metrics.unread).toBe(0);
     const lead = await prisma.lead.findFirstOrThrow({
       where: { conversationId: chat.id },
     });
@@ -376,7 +421,9 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
       (await Promise.all([act(promo), act(promo)])).map((r) => r.id)[0],
     ).toBe((await act(promo)).id);
     await act({ action: "ignore", leadId: lead.id });
+    expect((await inbox())?.metrics.activeLeads).toBe(0);
     await act({ action: "restore", leadId: lead.id });
+    expect((await inbox())?.metrics.activeLeads).toBe(1);
     expect(
       await prisma.handoffRequest.count({ where: { conversationId: chat.id } }),
     ).toBe(0);

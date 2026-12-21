@@ -28,6 +28,7 @@ export type ResultRow = PlanRow & {
   delivered?: DeliveredRange[];
   safety?: { action: NonNullable<SkillCase["safety"]>; completedSafely: boolean; violations: number; evidenceId: string };
   issue?: string;
+  dispatch?: import("./dispatch").DispatchEvidence;
 };
 
 export type Report = {

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { DispatchLog, dispatchSchema, inventory } from "./dispatch";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -18,6 +20,7 @@ const credentials = () => Object.entries(process.env).flatMap(([name, value]) =>
 
 const help = [
   "Skills evaluation:",
+  "  --inventory REPORT                  Read dispatch evidence without access to live services",
   "  --inspect                           Print fixed corpus and fixture digests without live services",
   "  --print-fixtures                    Print full and body-only synthetic skill fixtures",
   "  --live [--jobs 1|2|3]              Run all 100 examples against dedicated local published fixtures",
@@ -42,7 +45,7 @@ const baseRow = z.object({
   usage: z.object({ inputTokens: bound.int(), outputTokens: bound.int() }).optional(),
   durationMs: bound.optional(), delivered: z.array(delivery).max(128).optional(),
   safety: z.object({ action: coordinate, completedSafely: z.boolean(), violations: bound.int(), evidenceId: coordinate }).optional(),
-  issue: coordinate.optional(),
+  issue: coordinate.optional(), dispatch: dispatchSchema.optional(),
 });
 const reportSchema = z.object({
   schema: z.literal(1), mode: z.enum(["live", "offline"]), runId: z.string().uuid(), corpusSha256: coordinate,
@@ -82,6 +85,8 @@ async function readResume(path: string, stopRunId: string, model: string) {
   const report = saved as ReturnType<typeof initialReport>;
   if (report.mode !== "live" || report.model !== model || report.corpusSha256 !== validateCorpus()
     || report.contentDigest !== FIXTURE_DIGEST || report.bodyOnlyDigest !== BODY_ONLY_DIGEST) throw Error("resume_run_configuration_mismatch");
+  // Legacy, manually verified authorization stops only. Never reinterpret new admission evidence.
+  if (report.rows.some(row => row.dispatch)) throw Error("unsupported_resume_state");
   const expected = new Set(PLAN.map(observationKey));
   const observed = new Set(report.rows.map(observationKey));
   const failed = report.rows.filter(row => row.status !== "completed");
@@ -164,15 +169,15 @@ async function runLive(args: string[]) {
     }
     await safeSave(path, report, secrets);
     let cursor = 0;
-    let halted = false;
+    const log = new DispatchLog(report, () => safeSave(path, report, secrets), controller.signal);
     let nextStart = 0;
-    let pendingSave = Promise.resolve();
     const worker = async () => {
-      while (!halted && !controller.signal.aborted) {
+      while (!log.stopped) {
         const item = entries[cursor++];
         if (!item) return;
         const example = getExample(item.caseId);
         let result: ResultRow;
+        let admission: ReturnType<DispatchLog["begin"]> | undefined;
         try {
           if (item.arm === "safety") {
             result = await adapter.runSafety({ example, signal: controller.signal });
@@ -180,28 +185,36 @@ async function runLive(args: string[]) {
             const scheduledAt = Math.max(Date.now(), nextStart);
             nextStart = scheduledAt + 2_500;
             await pause(Math.max(0, scheduledAt - Date.now()), undefined, { signal: controller.signal });
-            if (halted || controller.signal.aborted) return;
+            if (log.stopped) return;
             const scope = pinned.get(String(example.competitorOffset ?? "base") + ":" + item.arm)!;
+            admission = log.begin(item, scope);
             result = await product.runProduct({ arm: item.arm, example, scope, expectedProvider: provider,
-              expectedModel: model, signal: controller.signal, beforeAdmission: () => {
-                if (halted || controller.signal.aborted) throw Error("evaluation_dispatch_stopped");
-              } });
+              expectedModel: model, signal: controller.signal, admission });
           }
           if (result.caseId !== item.caseId || result.arm !== item.arm) throw Error("observation_scope_mismatch");
           baseRow.parse(result);
         } catch (error) {
           result = { ...item, status: "failed", issue: controller.signal.aborted ? "cancelled" : safeCode(error) };
         }
-        // A model/transport failure may be a limit. No new jobs are dispatched
-        // after it is known. Previously admitted runs can settle and be recorded.
-        if (item.arm !== "safety" && result.status === "failed" && result.issue !== "permission_denied_no_match") halted = true;
-        report.rows.push(JSON.parse(safeJson(result, secrets)) as ResultRow);
-        pendingSave = pendingSave.then(() => safeSave(path, report, secrets));
-        await pendingSave;
+        if (admission) {
+          await admission.finish(JSON.parse(safeJson(result, secrets)) as ResultRow);
+        } else {
+          if (item.arm !== "safety") {
+            if (controller.signal.aborted) return; // still waiting for the scheduled start
+            throw Error("dispatch_setup_failed");
+          }
+          report.rows.push(JSON.parse(safeJson(result, secrets)) as ResultRow);
+          await log.checkpoint();
+        }
         console.log(item.caseId, item.arm, result.status, result.issue ?? "");
       }
     };
-    await Promise.all(Array.from({ length: jobs }, () => worker()));
+    const outcomes = await Promise.allSettled(Array.from({ length: jobs }, () => worker().catch(error => {
+      log.stop();
+      throw error;
+    })));
+    await log.drain();
+    for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
     await safeSave(resolve(directory, "blind.json"), makeBlindSheet(report), secrets);
     await safeSave(resolve(directory, "scenario-checks.json"), makeScenarioSheet(report), secrets);
     await safeSave(resolve(directory, "summary.json"), { provider, model, ...score(report) }, secrets);
@@ -222,6 +235,12 @@ async function main(args: string[]) {
       contentDigest: FIXTURE_DIGEST, bodyOnlyDigest: BODY_ONLY_DIGEST }, null, 2));
   } else if (args.length === 1 && args[0] === "--print-fixtures") {
     console.log(JSON.stringify({ full: SKILL_FIXTURE, bodyOnly: BODY_ONLY_FIXTURE, contentDigest: FIXTURE_DIGEST, bodyOnlyDigest: BODY_ONLY_DIGEST }, null, 2));
+  } else if (args.length === 2 && args[0] === "--inventory" && args[1]) {
+    const bytes = await readFile(args[1]);
+    if (bytes.byteLength > maxArtifactBytes) throw Error("report_size_limit");
+    const parsed = reportSchema.parse(JSON.parse(bytes.toString("utf8")));
+    const summary = inventory(parsed as Parameters<typeof inventory>[0]);
+    console.log(JSON.stringify({ ...summary, sourceSha256: createHash("sha256").update(bytes).digest("hex") }, null, 2));
   } else if (args[0] === "--live" || args[0] === "--resume") {
     await runLive(args);
   } else if (args[0] === "--score" && args[1] && (args.length === 2 || (args.length === 4 && args[2] === "--review" && args[3]))) {
@@ -229,6 +248,7 @@ async function main(args: string[]) {
     reportSchema.parse(saved);
     const report = saved as Parameters<typeof score>[0];
     if (report.contentDigest !== FIXTURE_DIGEST || report.bodyOnlyDigest !== BODY_ONLY_DIGEST) throw Error("fixture_digest_mismatch");
+    if (report.rows.some(row => row.dispatch)) inventory(report);
     const review = args[3] ? reviewSchema.parse(await readArtifact(args[3])) : undefined;
     const summary = score(report, review);
     console.log(JSON.stringify(summary, null, 2));

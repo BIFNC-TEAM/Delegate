@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import type { Admission } from "./dispatch";
 import { PrismaClient } from "@prisma/client";
 import { agentContextBlockedMessage } from "@delegate/runtime";
 import { z } from "zod";
@@ -61,12 +61,13 @@ async function responseText(response: Response) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function observeChat(origin: string, scope: ProductScope, input: string, signal: AbortSignal, beforeAdmission?: () => void) {
+export async function observeChat(origin: string, scope: Pick<ProductScope, "slug">, input: string,
+  signal: AbortSignal, admission: Admission, transport: typeof fetch = fetch) {
   const cookies = new Map<string, string>();
   const path = origin + "/reps/" + encodeURIComponent(scope.slug) + "/chat";
   const request = async (suffix = "", init: RequestInit = {}) => {
     const cookie = [...cookies.values()].join("; ");
-    const result = await fetch(path + suffix, {
+    const result = await transport(path + suffix, {
       ...init, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(150_000)]),
       headers: { Accept: "application/json", "Content-Type": "application/json", Cookie: cookie, ...init.headers },
     });
@@ -81,12 +82,14 @@ async function observeChat(origin: string, scope: ProductScope, input: string, s
   const disclosure = await request("", { method: "POST", body: JSON.stringify({ message: input, memoryDisclosure: null }) });
   const proof = JSON.parse(disclosure.text)?.governedMemoryDisclosure;
   if (disclosure.status !== 409 || !proof) throw Error("disclosure_protocol_changed");
-  beforeAdmission?.();
+  await admission.prepare();
+  admission.guard();
   const response = await request("", {
-    method: "POST", body: JSON.stringify({ message: input, clientMessageId: randomUUID(), memoryDisclosure: proof }),
+    method: "POST", body: JSON.stringify({ message: input, clientMessageId: admission.clientMessageId, memoryDisclosure: proof }),
   });
   const runId = JSON.parse(response.text)?.runId as unknown;
-  if (response.status !== 202 || typeof runId !== "string" || !/^[a-z0-9]+$/iu.test(runId)) throw Error("admission_failed");
+  if (response.status !== 202 || typeof runId !== "string" || !/^[a-z0-9]{1,256}$/iu.test(runId)) throw Error("admission_failed");
+  await admission.accepted(runId);
   // Once admitted, observe the same run. Never replay an unknown request.
   const stream = await request("/runs/" + runId + "/events", { headers: { Accept: "text/event-stream" } });
   if (stream.status !== 200) throw Error("stream_unavailable");
@@ -141,7 +144,7 @@ export function openSkillsProduct(env: NodeJS.ProcessEnv = process.env) {
     });
   }
 
-  async function runProduct(input: { example: SkillCase; arm: Arm; expectedProvider: string; expectedModel: string; scope: ProductScope; signal: AbortSignal; beforeAdmission?: () => void }): Promise<ResultRow> {
+  async function runProduct(input: { example: SkillCase; arm: Arm; expectedProvider: string; expectedModel: string; scope: ProductScope; signal: AbortSignal; admission: Admission }): Promise<ResultRow> {
     const { example, arm, expectedProvider, expectedModel, scope, signal } = input;
     const explicit = arm === "B" || arm === "C" || (arm === "D" && example.category === "explicit");
     const before = await scopeFor(example, arm);
@@ -150,7 +153,7 @@ export function openSkillsProduct(env: NodeJS.ProcessEnv = process.env) {
     }
     const message = (explicit ? "$" + TARGET.id + " " : "") + example.input;
     const started = performance.now();
-    const chat = await observeChat(reps, scope, message, signal, input.beforeAdmission);
+    const chat = await observeChat(reps, scope, message, signal, input.admission);
     const durationMs = Math.round(performance.now() - started);
     const evidence = await readDiagnostic(scope, chat.runId, signal);
     if (!evidence && arm !== "A") throw Error("diagnostic_ambiguous_or_missing");
@@ -173,9 +176,13 @@ export function openSkillsProduct(env: NodeJS.ProcessEnv = process.env) {
       throw Error("qa_run_pin_model_or_output_mismatch");
     }
     const trace = z.object({ agentTrace: z.object({
-      runtime: z.literal("delegate-agent-v2"), status: z.literal("completed"),
+      runtime: z.literal("delegate-agent-v2"), status: z.enum(["completed", "failed"]),
     }) }).safeParse(dbRun.contextSnapshot);
     if (!trace.success) throw Error("v2_runtime_not_completed");
+    if (trace.data.agentTrace.status === "failed") {
+      return { ...identity, status: "failed", issue: "v2_runtime_not_completed", model: dbRun.model,
+        durationMs, ...metrics };
+    }
     return {
       ...identity, status: "completed", model: dbRun.model,
       selection: runSelection(arm, example), answer: chat.answer,

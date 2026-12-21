@@ -23,7 +23,8 @@ const ownedResources = [{ path: "guides/known.md", text: "Owned fixture guide.",
 function contract() {
   release.mockReset().mockImplementation(async proof => proof.representativeId === scope.representativeId
     && proof.ownerId === scope.ownerId && proof.releaseId === pack.releaseId
-    ? { instructions: "Test fixture.", contentDigest: identity.contentDigest, textResources: ownedResources }
+    ? { instructions: "Test fixture.", contentDigest: identity.contentDigest, textResources: ownedResources,
+        contentIndex: { required: [], scenes: {}, evidence: {} } }
     : null);
 }
 
@@ -52,6 +53,8 @@ describe("skills evaluation boundary probes", () => {
   it("foreign resource cannot be read despite a valid version grant", async () => {
     contract();
     const adapter = createClawHubSkillAdapter({ ...scope, skillPacks: [pack] });
+    await expect(adapter.readResource({ ...identity, resourceId: clawHubSkillResourceId("guides/known.md"), signal }))
+      .resolves.toEqual({ text: "Owned fixture guide." });
     await expect(adapter.readResource({ ...identity, resourceId: clawHubSkillResourceId("guides/other.md"), signal }))
       .rejects.toThrow("clawhub_resource_unavailable");
   });

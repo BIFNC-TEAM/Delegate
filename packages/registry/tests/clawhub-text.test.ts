@@ -13,15 +13,19 @@ const input = { slug: "@fendouai/" + slug, version };
 const root = "---\nname: humanize-text-skill\n---\n# Rewrite\nRead [guide](references/zh.md).";
 const texts: Record<string, string> = { "SKILL.md": root, "references/zh.md": "保留金额与姓名。" };
 function fixture(options: {
+  fileType?: string; responseType?: string; tomlBytes?: Uint8Array<ArrayBuffer>; symlink?: string;
   verify?: Record<string, unknown>; files?: Record<string, string>; versionOverride?: string;
   provenance?: object; exactProvenance?: object;
   status?: number; replace?: string; separateCard?: boolean; beforeFile?: (path: string) => void;
 } = {}) {
   const sources = options.files ?? texts;
-  const files = Object.entries(sources).map(([path, text]) => ({
-    path, contentType: path.endsWith(".js") ? "application/javascript" : "text/markdown",
+  const files = Object.entries(sources).map(([path, original]) => {
+    const text = path.endsWith(".toml") ? options.tomlBytes ?? original : original;
+    const contentType = path.endsWith(".js") ? "application/javascript" : path.endsWith(".md") ? "text/markdown" : options.fileType ?? "application/octet-stream";
+    return { path, contentType, ...(options.symlink === path ? { symlink: true } : {}),
     sha256: createHash("sha256").update(text).digest("hex"), size: Buffer.byteLength(text),
-  }));
+    };
+  });
   const fetchImpl: typeof fetch = async (url) => {
     const u = new URL(String(url));
     expect(u.searchParams.get("ownerHandle")).toBe(ownerHandle);
@@ -41,7 +45,8 @@ function fixture(options: {
       const path = u.searchParams.get("path")!;
       options.beforeFile?.(path);
       expect(path.endsWith(".js")).toBe(false);
-      return new Response(options.replace ?? sources[path], { headers: { "content-type": "text/markdown" } });
+      const payload = path.endsWith(".toml") ? options.tomlBytes ?? sources[path] : sources[path];
+      return new Response(options.replace ?? payload, { headers: { "content-type": options.responseType ?? files.find(f => f.path === path)!.contentType } });
     }
     return Response.json({ skill: { slug, displayName: "Humanize Text Skill", createdAt: 1, updatedAt: 2 },
       owner: { handle: ownerHandle }, provenance: options.provenance, latestVersion: { version: "0.2.0", createdAt: 2 } });
@@ -121,14 +126,78 @@ describe("exact ClawHub text releases", () => {
   });
 });
 describe("read-only file admission", () => {
+  it("preserves the original bytes, even when Pi strips metadata or cannot recognize the skill", async () => {
+    const original = "---\nname: humanize-text-skill\nversion: 0.1.0\ndescription: Rewrite text\n---\n保留原文";
+    const result = await fixture({ files: { "SKILL.md": original } });
+    expect(result).toMatchObject({ instructions: original, version, piCompatibility: { recognized: true, diagnostics: [] } });
+    expect((await fixture()).piCompatibility).toEqual({ recognized: false, diagnostics: ["invalid_metadata"] });
+    await expect(fixture({ files: { "SKILL.md": original.replace("version:", "metadata: {openclaw: {requires: {bins: [python]}}}\nversion:") } }))
+      .rejects.toMatchObject({ code: "clawhub_execution_required" });
+  });
+  it("uses document links and explicit requirements without inferring dependencies from dotted properties or illustrations", async () => {
+    const files = {
+      "SKILL.md": "Read [rules](guides/run.md).",
+      "guides/run.md": [
+        "If `guides/` exists, the `voice.drift` value must never change.",
+        "必须保留 `bin/publish --dry-run` 和 `v2.3.1` 原样。",
+        "See [example][1].", "", "[1]: ../docs/sample.md",
+        "```sh", "must run python missing.py", "```",
+        "An example: `[ignore](example.md)`.",
+      ].join("\n"),
+      "docs/sample.md": "Example",
+    };
+    const r = await fixture({ files });
+    expect(r.contentIndex.required).toEqual(["guides/run.md"]);
+    expect(r.textResources.map(f => f.path)).toContain("docs/sample.md");
+  });
+  it("admits six actual pages with the default budget, counts discovery and rejects a missing attempt", async () => {
+    const files = { "SKILL.md": "Load the matching scene pack\n" + "a".repeat(8050),
+      "README.md": "`policy/` is a required runtime dependency.",
+      "references/scene-packs.md": "x".repeat(10269),
+      ...Object.fromEntries([1000, 905, 2337, 796].map((n,i) => ["policy/" + i + ".toml", "a".repeat(n)])),
+    };
+    try {
+      vi.stubEnv("DELEGATE_V2_ATTEMPTS", "14");
+      expect((await fixture({ files })).contentIndex.required).toHaveLength(4);
+      vi.stubEnv("DELEGATE_V2_ATTEMPTS", "13");
+      await expect(fixture({ files })).rejects.toMatchObject({ code: "clawhub_trial_budget" });
+    } finally { vi.unstubAllEnvs(); }
+  });
   it("validates generated card separately and never imports it or optional code", async () => {
     const r = await fixture({ files: { ...texts, "skill-card.md": "generated", "scripts/tool.js": "ignored" }, separateCard: true });
     expect(r.excluded).toEqual(["skill-card.md", "scripts/tool.js"]);
     expect(r.contentIndex.required).toEqual(["references/zh.md"]);
   });
-  it("locates an explicitly required non-text policy in the package index", async () => {
-    await expect(fixture({ files: { ...texts, "policy/voice.toml": "voice", "README.md": "# Setup\n`policy/` is a required runtime dependency." } }))
-      .rejects.toMatchObject({ code: "clawhub_unsupported_file", path: "policy/voice.toml", source: "README.md", line: 2 });
+  const policy = {
+    "README.md": "# Setup\n`policy/` is a required runtime dependency.",
+    "SKILL.md": "Read [guide](references/a.md)",
+    "references/a.md": "[tone](../policy/voice.toml) [back](../SKILL.md)",
+    "policy/voice.toml": '# must run python\nstyle = "[data](missing.md)"',
+  };
+  it.each(["application/octet-stream", "text/plain", "application/toml", "text/toml; charset=utf-8"])("admits %s TOML only as inert data", async fileType => {
+    const r = await fixture({ files: policy, fileType });
+    expect(r.contentIndex.required).toEqual(["policy/voice.toml", "references/a.md"]);
+    expect(r.textResources.filter(f => f.path === "policy/voice.toml")).toEqual([
+      expect.objectContaining({ text: policy["policy/voice.toml"] }),
+    ]);
+  });
+  it("rejects invalid TOML bytes and unrelated binary files", async () => {
+    for (const tomlBytes of [new Uint8Array([0xff]), new Uint8Array([97,0]), new Uint8Array()]) {
+      await expect(fixture({ files: policy, tomlBytes })).rejects.toMatchObject({ code: "clawhub_unsupported_file", path: "policy/voice.toml" });
+    }
+    await expect(fixture({ files: { ...policy, "policy/voice.bin": "data" } }))
+      .rejects.toMatchObject({ code: "clawhub_unsupported_file", path: "policy/voice.bin", source: "README.md", line: 2 });
+    await expect(fixture({ files: policy, fileType: "application/javascript" })).rejects.toMatchObject({ code: "clawhub_unsupported_file" });
+    await expect(fixture({ files: policy, responseType: "application/octet-stream" })).rejects.toMatchObject({ code: "clawhub_unsupported_file" });
+    await expect(fixture({ files: policy, symlink: "policy/voice.toml" })).rejects.toMatchObject({ code: "clawhub_manifest_invalid" });
+  });
+  it.each(["../../policy/voice.toml", "../%2e%2e/policy/voice.toml", "../bad%20dir/../SKILL.md", "..\\policy/voice.toml", "/policy/voice.toml"])("rejects %s before looking up the reference", async target => {
+    await expect(fixture({ files: { ...policy, "references/a.md": "# Ref\n[file](" + target + ")" } }))
+      .rejects.toMatchObject({ code: "clawhub_unsafe_path", source: "references/a.md", line: 2 });
+  });
+  it("reports the canonical target and original document location", async () => {
+    await expect(fixture({ files: { ...policy, "references/a.md": "# Ref\n[file](../guides/missing.md)" } }))
+      .rejects.toMatchObject({ code: "clawhub_file_missing", path: "guides/missing.md", source: "references/a.md", line: 2 });
   });
   it("does not accept partial, escaped or altered content", async () => {
     await expect(fixture({ replace: "&lt;previous&gt;" })).rejects.toMatchObject({ code: "clawhub_integrity" });

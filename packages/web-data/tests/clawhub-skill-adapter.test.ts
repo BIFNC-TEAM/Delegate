@@ -103,12 +103,16 @@ describe("ClawHub authorized runtime skill directory", () => {
   });
 
   it("uses representative and published version boundaries on every read, including late revocation", async () => {
-    resolveRelease.mockReset().mockResolvedValue(approved);
+    resolveRelease.mockReset().mockResolvedValue({ ...approved, contentIndex: {
+      ...approved.contentIndex, required: ["references/guide.md"],
+    } });
     const adapter = createClawHubSkillAdapter({ skillPacks: [skill], representativeId: "rep", publishedVersionId: "pub-v1" });
     expect(await adapter.discover({ query: "润色", maximumResults: 4, signal })).toMatchObject({
       items: [expect.objectContaining({ id: skill.slug, contentDigest: digest })], status: "complete",
     });
-    expect(await adapter.load({ id: skill.slug, version: skill.version!, signal })).toMatchObject({ instructions: approved.instructions });
+    expect(await adapter.load({ id: skill.slug, version: skill.version!, signal })).toMatchObject({
+      instructions: approved.instructions, resources: [{ name: "references/guide.md", required: true }],
+    });
     const resourceId = clawHubSkillResourceId("references/guide.md");
     expect(await adapter.readResource({ ...identity, resourceId, signal })).toEqual({ text: "Guide content." });
     expect(resolveRelease).toHaveBeenLastCalledWith({ representativeId: "rep", publishedVersionId: "pub-v1", releaseId: "release", contentDigest: digest });

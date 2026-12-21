@@ -288,10 +288,13 @@ describe("V2 fixed skill delivery", () => {
   });
 
   it("lists opaque resource IDs alongside small selected instructions and allows the required guide on the next turn", async () => {
-    const adapter = fixtures();
+    const adapter = fixtures({ load: async () => ({ descriptor, contentDigest: identity.contentDigest,
+      instructions: body, resources: [{ ...guide, required: true }, unused] }) });
     const input = await setup(adapter, [
       context => {
         const page = lastPage(context);
+        expect(page.resources?.[0]).toMatchObject({ name: guide.name, required: true });
+        expect(page.resources?.[1]).not.toHaveProperty("required");
         const resourceId = page.resources?.find(entry => entry.name === guide.name)?.id;
         expect(resourceId).toMatch(/^r_[0-9a-f]{12}$/u);
         expect(lastResult(context).wire).not.toContain(identity.contentDigest);

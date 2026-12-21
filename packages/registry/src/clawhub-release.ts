@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { inspectPiCompatibility, parseDelegateMarkdown, planSkillDelivery, readOnlySkillPackage, skillDescriptor } from "@delegate/model-runtime/skill-package";
+export { readOnlySkillPackage, skillDescriptor, skillResourceId, requiredForSample } from "@delegate/model-runtime/skill-package";
 import { skillPackSchema } from "@delegate/domain";
 import {
   buildCanonicalSkillUrl, buildRegistryTrust, buildUrl, ClawHubRequestError,
@@ -21,6 +23,7 @@ type TextContent = { instructions: string; textResources: ClawHubTextResource[];
 export type ClawHubTextRelease = ClawHubRepresentativeSkill & TextContent & {
   version: string; ownerHandle: string; contentDigest: string;
   scanCheckedAt: number; verdictObservedAt: number; verdictExpiresAt?: number; excluded: string[];
+  piCompatibility?: Awaited<ReturnType<typeof inspectPiCompatibility>>;
 };
 export class ClawHubTextReleaseError extends Error {
   evidence?: Exact & { scanCheckedAt: number; verdictObservedAt: number; verdictExpiresAt?: number };
@@ -130,10 +133,34 @@ const maxTotal = 1024 * 1024;
 const maxFiles = 64;
 // Keep admitted display paths within the V2 MAX_RESOURCE_NAME_BYTES limit.
 const maxResourceNameBytes = 256;
-function validatePath(path: unknown): asserts path is string {
+function validatePath(path: unknown, source?: string, line?: number): asserts path is string {
   if (typeof path !== "string" || !path || path.length > 320 ||
       /[\\%?#:\x00-\x1f\x7f]/u.test(path) || path.normalize("NFC") !== path ||
-      path.split("/").some(p => !p || p === "." || p === ".." || p !== p.trim())) reject("clawhub_unsafe_path");
+      path.split("/").some(p => !p || p === "." || p === ".." || p !== p.trim())) {
+    reject("clawhub_unsafe_path", undefined, line, source);
+  }
+}
+
+// Resolve only within the virtual package. Validate a segment even if a later ".." removes it.
+function resolveReference(target: string, source: string, line: number) {
+  const raw = target.split("#")[0]!;
+  const fromRoot = raw.startsWith("{baseDir}/");
+  const relative = fromRoot ? raw.slice("{baseDir}/".length) : raw;
+  if (/[{}$*]/.test(relative)) reject("clawhub_dependency_unclear", undefined, line, source);
+  const parts = fromRoot ? [] : source.split("/").slice(0, -1);
+  const directory = relative.endsWith("/");
+  for (const part of relative.replace(/\/$/, "").split("/")) {
+    if (part === ".") continue;
+    if (part === "..") {
+      if (!parts.pop()) reject("clawhub_unsafe_path", undefined, line, source);
+    } else {
+      validatePath(part, source, line);
+      parts.push(part);
+    }
+  }
+  const path = parts.join("/");
+  validatePath(path, source, line);
+  return directory ? path + "/" : path;
 }
 function manifest(raw: unknown) {
   if (!Array.isArray(raw) || !raw.length || raw.length > 1024) reject("clawhub_manifest_invalid");
@@ -154,7 +181,13 @@ function manifest(raw: unknown) {
   return byPath;
 }
 const textType = /^text\/(markdown|plain)(?:\s*;\s*charset=utf-8)?$/i;
-const isText = (file: FileEntry) => /\.(md|markdown|txt)$/i.test(file.path) && textType.test(file.contentType);
+const tomlType = /^(?:application\/(?:octet-stream|toml)|text\/toml)(?:\s*;\s*charset=utf-8)?$/i;
+const isToml = (path: string) => /\.toml$/i.test(path);
+function acceptsText(path: string, type: string) {
+  if (isToml(path)) return textType.test(type) || tomlType.test(type);
+  return /\.(md|markdown|txt)$/i.test(path) && textType.test(type);
+}
+const isText = (file: FileEntry) => acceptsText(file.path, file.contentType);
 const supported = /^(references|examples|guides|policy)\//;
 
 async function download(conn: Connection, id: Exact, file: FileEntry): Promise<ClawHubTextResource> {
@@ -167,7 +200,7 @@ async function download(conn: Connection, id: Exact, file: FileEntry): Promise<C
     await response.body?.cancel();
     throw new ClawHubRequestError({ path: url.pathname, status: response.status, body: "file unavailable" });
   }
-  if (!response.body || !textType.test(response.headers.get("content-type") ?? "") ||
+  if (!response.body || !acceptsText(file.path, response.headers.get("content-type") ?? "") ||
       Number(response.headers.get("content-length")) > maxFile) {
     await response.body?.cancel();
     reject("clawhub_unsupported_file", file.path);
@@ -194,30 +227,77 @@ async function download(conn: Connection, id: Exact, file: FileEntry): Promise<C
   return { path: file.path, size: length, sha256: file.sha256, text };
 }
 
+// Use the same Markdown syntax tree as V2, including reference-style links.
+// No code block or definition text participates in prose-based dependency checks.
+function documentReferences(text: string) {
+  const tree = parseDelegateMarkdown(text);
+  type Node = typeof tree | (typeof tree.children)[number];
+  const excluded = new Set<number>();
+  const links = new Map<number, Map<string, string>>();
+  const definitions = new Map<string, string>();
+  const references: { line: number; identifier: string; label: string }[] = [];
+  function add(line: number, url: string, label: string) {
+    const targets = links.get(line) ?? new Map<string, string>();
+    targets.set(url, label);
+    links.set(line, targets);
+  }
+  function visit(node: Node) {
+    const first = node.position?.start.line ?? 1;
+    if (node.type === "code" || node.type === "definition") {
+      for (let n = first; n <= (node.position?.end.line ?? first); n++) excluded.add(n);
+      if (node.type === "definition" && !definitions.has(node.identifier)) definitions.set(node.identifier, node.url);
+    } else if (node.type === "link" || node.type === "linkReference") {
+      const label = node.children.map(c => "value" in c ? c.value : "").join("");
+      if (node.type === "link") add(first, node.url, label);
+      else references.push({ line: first, identifier: node.identifier, label });
+    } else if ("children" in node) {
+      for (const child of node.children) visit(child);
+    }
+  }
+  visit(tree);
+  for (const ref of references) {
+    const url = definitions.get(ref.identifier);
+    if (url) add(ref.line, url, ref.label);
+  }
+  return { links, excluded };
+}
+
 // Resolve explicit documents only. Links outside the package never become network requests.
 function dependencies(file: ClawHubTextResource) {
-  const links: Array<{ path: string; line: number; required: boolean; scene?: string }> = [];
-  let inFence = false;
+  const links: Array<{ path: string; line: number; required: boolean; scene?: string; label?: string }> = [];
+  if (isToml(file.path)) return links;
+  const doc = documentReferences(file.text);
   for (const [i, line] of file.text.split("\n").entries()) {
-    if (/^\s*(?:```|~~~)/.test(line)) { inFence = !inFence; continue; }
-    if (inFence) continue;
-    const optional = /\b(?:not required|optional|no .*required)\b|可选|不需要|非必需|无需/i.test(line);
+    if (doc.excluded.has(i + 1)) continue;
+    // Inline literals are often examples (flags such as --dry-run, version numbers, metrics).
+    // Only use prose for obligation detection. Inspect literal paths separately below.
+    const prose = line.replace(/`[^`]*`/g, " ");
+    const optional = /\b(?:not required|optional|no .*required)\b|可选|不需要|非必需|无需/i.test(prose);
     const required = !optional
-      && /\b(?:required|requires?|mandatory|must|only works with)\b|必须|必需|务必/i.test(line);
+      && /\b(?:required|requires?|mandatory|must(?!\s+(?:never|not)\b)|only works with)\b|必须|必需|务必/i.test(prose);
     const asksToRead = /\b(?:read|load|consult|fetch|open|access|download)\b|读取|阅读|查阅|访问|下载/i.test(line);
     const readCommand = /(?:^|[!?.。！？；;:：])\s*(?:[-*]\s*)?(?:(?:please|first)\s+)*(?:read|load|consult|fetch|download)\b|(?:^|[。！？；;:：])\s*(?:[-*]\s*)?(?:请|先|再|必须|务必)*(?:读取|阅读|查阅|访问|下载)/iu.test(line);
     const requiredExternal = !optional && (readCommand || (required && asksToRead));
-    if (required && /\b(?:run|execute|install|npm|pip|python|bash|node)\b|执行|运行|安装|\.(?:js|py|sh)\b/i.test(line) &&
-        !/required runtime dependency/i.test(line)) reject("clawhub_execution_required", undefined, i + 1, file.path);
+    const execution = /\b(?:run|execute|install|npm|pip|python|bash|node)\b|执行|运行|安装|\.(?:js|py|sh)\b/i;
+    if (required && line.split(/(?<=[.!?。！？])\s+/u).some(sentence =>
+      /\b(?:required|requires?|mandatory|must|only works with)\b|必须|必需|务必/i.test(sentence) &&
+      execution.test(sentence.replace(/`([^`]+)`/g, (_, literal: string) =>
+        /^(?:(?:npm|pip|python\d*|bash|node)\b|\S+\.(?:js|py|sh)\b)/i.test(literal) ? literal : " ")))) {
+      reject("clawhub_execution_required", undefined, i + 1, file.path);
+    }
     // Only an explicit condition may narrow a required link to one task.
     const scene = line.match(/^\s*(?:[-*]\s*)?(?:for|when (?:writing|rewriting))\s+([\p{L}\p{N} _-]{1,48})[:,，：]/iu)?.[1]?.trim().toLowerCase();
-    const targets = [...line.matchAll(/\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)]
-      .map(match => match[1]!.replace(/^<|>$/g, ""));
+    const labels = doc.links.get(i + 1);
+    const targets = [...(labels?.keys() ?? [])];
     if (requiredExternal && /(?:https?:\/\/|mailto:)\S+/iu.test(line)) {
       reject("clawhub_unsupported_file", undefined, i + 1, file.path);
     }
     if (required || asksToRead || /\bsee\b|参考/i.test(line)) {
-      for (const m of line.matchAll(/`([^`\n]+(?:\/|\.[a-z0-9]+))`/gi)) targets.push(m[1]!);
+      for (const m of line.matchAll(/`([^`\n]+(?:\/|\.[a-z0-9]+))`/gi)) {
+        const value = m[1]!;
+        // A dotted field in a rule ("score.total must ...") is not a package path.
+        if (asksToRead || value.includes("/") || /\.(?:md|markdown|txt|toml|js|sh|py|json|yaml)$/i.test(value)) targets.push(value);
+      }
     }
     if (required || asksToRead || /参考/u.test(line)) {
       const plain = line
@@ -226,25 +306,23 @@ function dependencies(file: ClawHubTextResource) {
       const paths = /(?:^|[\s(（【《“：:])((?:[.\p{L}\p{N}\p{M}_{}$-]+\/)*[\p{L}\p{N}\p{M}_{}$-]+\.(?:markdown|md|txt|js|sh|py|toml|json|yaml))(?=[\s,.:;!?，。；：！？、）】》”]|才|后|以便|即可|$)/giu;
       for (const match of plain.matchAll(paths)) targets.push(match[1]!);
     }
-    for (const target of targets) {
+    for (const target of new Set(targets)) {
       if (/^(?:#|https?:|mailto:)/i.test(target)) {
         if (requiredExternal && !target.startsWith("#")) reject("clawhub_unsupported_file", undefined, i + 1, file.path);
         continue;
       }
       if (!required && (/\/$/.test(target) || /\.(?:js|py|sh)$/i.test(target))) continue;
-      const raw = target.split("#")[0]!.replace(/^\.\//, "").replace(/^\{baseDir\}\//,"");
-      if (/[{}$*]/.test(raw)) reject("clawhub_dependency_unclear", undefined, i + 1, file.path);
-      const parent = target.startsWith("{baseDir}/") ? "" : file.path.slice(0, file.path.lastIndexOf("/") + 1);
-      const path = parent + raw;
-      if (target.startsWith("/") || !raw) reject("clawhub_unsafe_path");
-      validatePath(path.replace(/\/$/, ""));
-      links.push({ path, line: i + 1, required, ...(scene ? { scene } : {}) });
+      const path = resolveReference(target, file.path, i + 1);
+      const label = labels?.get(target);
+      links.push({ path, line: i + 1, required, ...(label ? { label } : {}), ...(scene ? { scene } : {}) });
     }
   }
   return links;
 }
 
 async function collect(conn: Connection, id: Exact, entries: Map<string, FileEntry>) {
+  const indexNames = new Map<string, Set<string>>();
+  const byName = (s: string) => s.toLowerCase().replace(/\.(?:md|markdown|txt)$/g, "").replace(/[-_ ]+/g, " ").replace(/s$/, "").trim();
   const read = new Map<string, ClawHubTextResource>();
   const pending = new Set<string>();
   const required = new Set<string>();
@@ -289,6 +367,11 @@ async function collect(conn: Connection, id: Exact, entries: Map<string, FileEnt
           }
           continue;
         }
+        if (file.path === "README.md" && ref.label) {
+          const key = byName(ref.label);
+          if (!indexNames.has(key)) indexNames.set(key, new Set());
+          indexNames.get(key)!.add(ref.path);
+        }
         if (indexOnly && !ref.required) continue;
         add(ref.path, file.path, ref.line);
         allowed.add(ref.path);
@@ -301,36 +384,14 @@ async function collect(conn: Connection, id: Exact, entries: Map<string, FileEnt
   }
   const instructions = read.get("SKILL.md")!.text;
   const textResources = [...read.values()].filter(f => f.path !== "SKILL.md" && allowed.has(f.path));
-  const byName = (s: string) => s.toLowerCase().replace(/\.md$|\.txt$/g, "").replace(/[-_ ]+/g, " ").replace(/s$/, "").trim();
-  const indexNames = new Map<string, Set<string>>();
-  for (const match of (read.get("README.md")?.text ?? "").matchAll(/\[([^\]\n]+)\]\(([^)\s]+)\)/g)) {
-    const key = byName(match[1]!);
-    const mapped = match[2]!.split("#")[0]!.replace(/^\.\//, "");
-    if (!allowed.has(mapped)) continue;
-    if (!indexNames.has(key)) indexNames.set(key, new Set());
-    indexNames.get(key)!.add(mapped);
-  }
   for (const match of instructions.matchAll(/(?:read|load|consult) (?:the )?(?:matching )?((?:[a-z][a-z -]{0,60} )?(?:guide|scene pack|manual|checklist)s?)\b/gi)) {
     const name = byName(match[1]!);
     const matches = textResources.filter(r => byName(r.path.split("/").pop()!) === name ||
-      byName(r.text.match(/^# (.+)$/m)?.[1] ?? "") === name || indexNames.get(name)?.has(r.path));
+      (!isToml(r.path) && byName(r.text.match(/^# (.+)$/m)?.[1] ?? "") === name) || indexNames.get(name)?.has(r.path));
     if (matches.length !== 1) reject("clawhub_dependency_unclear", undefined, instructions.slice(0, match.index).split("\n").length, "SKILL.md");
     scenes[name] = [matches[0]!.path];
   }
   required.delete("SKILL.md");
-  const bytes = (text: string) => Buffer.byteLength(JSON.stringify(JSON.stringify(text)));
-  const unconditional = new Set([...required, ...Object.entries(scenes).flatMap(([key,paths]) => key.startsWith("when:") ? [] : paths)]);
-  const sizes = [bytes(instructions), ...[...unconditional].map(path => bytes(read.get(path)!.text))];
-  // Reserve space for the tool envelope, directory, selection and final answer.
-  const limit = (key: string, fallback: number) => Number(process.env["DELEGATE_V2_" + key] ?? fallback);
-  const pageBytes = limit("TOOL_OUTPUT_BYTES", 12000) - 2000;
-  const maxPages = Math.min(limit("MODEL_TURNS", 8) - 2, limit("TOOL_CALLS", 12) - 1, limit("ATTEMPTS",16) - 1);
-  const context = limit("CONTEXT_BYTES", 64000) - 14000 - Math.max(2000, 4 * limit("FINAL_RESERVE_TOKENS", 512));
-  const pages = sizes.reduce((n, size) => n + Math.ceil(size / pageBytes), 0);
-  if (![pageBytes, maxPages, context].every(n => Number.isSafeInteger(n) && n > 0) ||
-      pages > maxPages || sizes.reduce((n, size) => n + size, 0) + pages * 1024 > context) {
-    reject("clawhub_trial_budget", "SKILL.md");
-  }
   const contentIndex = { required: [...required].sort(), scenes, evidence };
   return { instructions, textResources, contentIndex, excluded: [...entries.keys()].filter(p => !allowed.has(p)) };
 }
@@ -397,7 +458,15 @@ export async function fetchClawHubTextRelease(params: Connection & { slug: strin
     // An unversioned extension on the detail endpoint belongs only to its latest release.
     const registryProvenance = normalizeRegistryProvenance(releaseVersion.provenance ??
       (detail.latestVersion?.version === version ? detail.provenance : undefined));
-    return { ...pack, ...content, version, ownerHandle, ...verdictEvidence,
+    const view = readOnlySkillPackage(content);
+    try {
+      planSkillDelivery(view, skillDescriptor(pack), true);
+    } catch (error) {
+      if (error instanceof Error && error.message === "budget_exhausted") reject("clawhub_trial_budget", "SKILL.md");
+      throw error;
+    }
+    const piCompatibility = await inspectPiCompatibility(id.slug, view);
+    return { ...pack, ...content, piCompatibility, version, ownerHandle, ...verdictEvidence,
       ...(registryProvenance ? { registryProvenance } : {}),
       registryTrust: { ...trust, ...verdictEvidence }, runtimeRequirements: req,
       contentDigest: clawHubContentDigest(content) };

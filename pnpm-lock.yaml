@@ -446,6 +446,9 @@ importers:
       '@delegate/domain':
         specifier: workspace:*
         version: link:../domain
+      '@delegate/model-runtime':
+        specifier: workspace:*
+        version: link:../model-runtime
       yaml:
         specifier: ^2.9.0
         version: 2.9.0

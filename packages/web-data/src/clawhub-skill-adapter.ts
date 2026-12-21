@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import type { SkillPack } from "@delegate/domain";
+import { readOnlySkillPackage, skillDescriptor as descriptor, skillResourceId as clawHubSkillResourceId } from "@delegate/registry";
 import { inspectClawHubRuntimeRelease } from "./clawhub-runtime-release";
 import { publicSkillSelectionPrefix } from "./public-skill-selection";
 
 type SkillIdentity = { id: string; version: string; contentDigest: string };
 type FixedSkillPack = SkillPack & { version: string; releaseId: string; contentDigest: string };
 type RuntimeScope = {
+  taskText?: string;
   skillPacks: SkillPack[];
   representativeId: string;
   ownerId?: string;
@@ -115,17 +117,7 @@ function isFixed(skill: SkillPack): skill is FixedSkillPack {
     && typeof fields.contentDigest === "string" && /^(?:sha256:)?[a-f0-9]{64}$/u.test(fields.contentDigest);
 }
 
-function descriptor(skill: SkillPack) {
-  const characters = Array.from(skill.displayName);
-  while (Buffer.byteLength(characters.join("")) > 256) characters.pop();
-  return { id: skill.slug, version: skill.version ?? "1", name: characters.join(""),
-    description: Array.from(skill.summary).slice(0, 300).join("") };
-}
-
-/** Stable for the exact release; the URL or filename never becomes a runtime lookup parameter. */
-export function clawHubSkillResourceId(path: string): string {
-  return createHash("sha256").update(path, "utf8").digest("hex");
-}
+export { clawHubSkillResourceId };
 
 function skillSelectionProof(representativeVersionId: string, skill: FixedSkillPack) {
   return createHash("sha256").update(JSON.stringify([representativeVersionId, skill.slug, skill.releaseId,
@@ -257,21 +249,20 @@ export function createClawHubSkillAdapter(scope: RuntimeScope) {
       if (!isFixed(skill)) return undefined;
       const release = await readExact(skill, input.signal);
       if (!release) throw new Error("clawhub_release_unavailable");
+      const view = readOnlySkillPackage(release, scope.taskText);
       return {
         descriptor: descriptor(skill),
         contentDigest: release.contentDigest,
-        instructions: release.instructions,
-        resources: release.textResources.map(resource => ({
-          id: clawHubSkillResourceId(resource.path), name: resource.path, sizeBytes: resource.size,
-        })),
+        instructions: view.instructions,
+        resources: view.directory,
       };
     },
 
     async readResource(input: SkillIdentity & { resourceId: string; signal: AbortSignal }) {
       const release = await readForIdentity(input, input.signal);
-      const resource = release?.textResources.find(item => clawHubSkillResourceId(item.path) === input.resourceId);
-      if (!resource) throw new Error("clawhub_resource_unavailable");
-      return { text: resource.text };
+      const text = release && readOnlySkillPackage(release).read(input.resourceId);
+      if (!text) throw new Error("clawhub_resource_unavailable");
+      return { text };
     },
 
     async authorize(input: SkillIdentity & { signal: AbortSignal }) {

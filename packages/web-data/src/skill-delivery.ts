@@ -10,12 +10,4 @@ export function hasCompleteDelivery(ranges: Range[], expectedBytes: number) {
   return expectedBytes > 0 && end === expectedBytes;
 }
 
-export function requiredForSample(index: {required: string[]; scenes: Record<string, string[]>}, text: string) {
-  const query = text.normalize("NFKC").toLowerCase();
-  const relevant = Object.entries(index.scenes).flatMap(([key, paths]) => {
-    if (!key.startsWith("when:")) return paths;
-    const scene = key.slice(5).normalize("NFKC").toLowerCase();
-    return query.includes(scene) ? paths : [];
-  });
-  return [...new Set([...index.required, ...relevant])];
-}
+export { requiredForSample } from "@delegate/registry";

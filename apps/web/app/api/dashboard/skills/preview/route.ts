@@ -17,6 +17,7 @@ async function preview(slug: string, version: string) {
           Object.values(result.contentIndex.scenes).some(paths => paths.includes(path)) ? "scene" : "reference" })),
     ],
     excluded: result.excluded,
+    piCompatibility: result.piCompatibility,
   };
 }
 

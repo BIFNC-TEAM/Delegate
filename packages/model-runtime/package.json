@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./v2": "./src/v2/index.ts",
+    "./skill-package": "./src/skill-package.ts",
     "./markdown": "./src/markdown.ts"
   },
   "scripts": {

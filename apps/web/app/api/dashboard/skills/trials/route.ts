@@ -83,6 +83,7 @@ export async function POST(request: Request) {
         ? { id: chosen.slug, version: chosen.version, contentDigest: chosen.contentDigest } : undefined;
       const other = packs.filter(p => p.id !== target.id);
       const fixedSkills = createClawHubSkillAdapter({
+        taskText: body.text,
         ...contextOwner, skillPacks: chosen ? [...other, chosen] : other,
         ...(old?.releaseId && publishedVersionId ? {
           publishedTarget: { releaseId: old.releaseId, versionId: publishedVersionId },

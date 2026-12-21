@@ -684,6 +684,7 @@ export function buildAgentCapabilities(input: {
     ...(input.item.representativeVersionId && (hasClawHubSkillContent(input.setup.skillPacks)
       || input.setup.clawHubCatalogIncomplete)
       ? { fixedSkills: createClawHubSkillAdapter({
+          taskText: input.item.userText,
           skillPacks: input.setup.skillPacks,
           representativeId: input.setup.id,
           publishedVersionId: input.item.representativeVersionId,

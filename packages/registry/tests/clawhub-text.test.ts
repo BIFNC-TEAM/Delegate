@@ -150,6 +150,25 @@ describe("read-only file admission", () => {
     expect(r.contentIndex.required).toEqual(["guides/run.md"]);
     expect(r.textResources.map(f => f.path)).toContain("docs/sample.md");
   });
+  it("ignores named guides in examples and keeps the original line number for real requests", async () => {
+    const example = "# Example\n~~~text\nRead the release checklist.\n~~~\nExample: `Read the missing manual.`";
+    const files = { "SKILL.md": example + "\nRead guides/intro.md.", "guides/intro.md": "Body" };
+    expect((await fixture({ files })).contentIndex.required).toEqual(["guides/intro.md"]);
+    await expect(fixture({ files: { "SKILL.md": example + "\nRead the release checklist." } }))
+      .rejects.toMatchObject({ code: "clawhub_dependency_unclear", line: 6, source: "SKILL.md" });
+  });
+  it.each([
+    "Optional notes. You must run python before replying.",
+    "可选说明。必须运行脚本。",
+    "You must run `python3 setup.py`. More details are optional.",
+  ])("blocks required execution independently of optional text in %s", async body => {
+    await expect(fixture({ files: { "SKILL.md": body } }))
+      .rejects.toMatchObject({ code: "clawhub_execution_required", source: "SKILL.md", line: 1 });
+  });
+  it("does not infer mandatory execution from an optional step next to a writing rule", async () => {
+    const files = { "SKILL.md": "The headline is required. Optional: run Python to check style." };
+    expect((await fixture({ files })).contentIndex.required).toEqual([]);
+  });
   it("admits six actual pages with the default budget, counts discovery and rejects a missing attempt", async () => {
     const files = { "SKILL.md": "Load the matching scene pack\n" + "a".repeat(8050),
       "README.md": "`policy/` is a required runtime dependency.",

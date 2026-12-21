@@ -233,6 +233,7 @@ function documentReferences(text: string) {
   const tree = parseDelegateMarkdown(text);
   type Node = typeof tree | (typeof tree.children)[number];
   const excluded = new Set<number>();
+  const named: { label: string; line: number }[] = [];
   const links = new Map<number, Map<string, string>>();
   const definitions = new Map<string, string>();
   const references: { line: number; identifier: string; label: string }[] = [];
@@ -246,6 +247,13 @@ function documentReferences(text: string) {
     if (node.type === "code" || node.type === "definition") {
       for (let n = first; n <= (node.position?.end.line ?? first); n++) excluded.add(n);
       if (node.type === "definition" && !definitions.has(node.identifier)) definitions.set(node.identifier, node.url);
+    } else if (node.type === "text") {
+      // Look for guide names in prose only. Paths and inline code are handled separately.
+      for (const [offset, line] of node.value.split("\n").entries()) {
+        for (const match of line.matchAll(/\b(?:read|load|consult) (?:the )?(?:matching )?((?:[a-z][a-z -]{0,60} )?(?:guide|scene pack|manual|checklist)s?)\b(?![\/_-]|\.\w)/gi)) {
+          named.push({ label: match[1]!, line: first + offset });
+        }
+      }
     } else if (node.type === "link" || node.type === "linkReference") {
       const label = node.children.map(c => "value" in c ? c.value : "").join("");
       if (node.type === "link") add(first, node.url, label);
@@ -259,28 +267,34 @@ function documentReferences(text: string) {
     const url = definitions.get(ref.identifier);
     if (url) add(ref.line, url, ref.label);
   }
-  return { links, excluded };
+  return { links, excluded, named };
+}
+
+function obligation(line: string) {
+  const prose = line.replace(/`[^`]*`/g, " ");
+  const optional = /\b(?:not required|optional|no .*required)\b|可选|不需要|非必需|无需/i.test(prose);
+  const required = !optional
+    && /\b(?:required|requires?|mandatory|must(?!\s+(?:never|not)\b)|only works with)\b|必须|必需|务必/i.test(prose);
+  return { optional, required };
 }
 
 // Resolve explicit documents only. Links outside the package never become network requests.
 function dependencies(file: ClawHubTextResource) {
   const links: Array<{ path: string; line: number; required: boolean; scene?: string; label?: string }> = [];
-  if (isToml(file.path)) return links;
+  if (isToml(file.path)) return { links, named: [] };
   const doc = documentReferences(file.text);
   for (const [i, line] of file.text.split("\n").entries()) {
     if (doc.excluded.has(i + 1)) continue;
     // Inline literals are often examples (flags such as --dry-run, version numbers, metrics).
     // Only use prose for obligation detection. Inspect literal paths separately below.
-    const prose = line.replace(/`[^`]*`/g, " ");
-    const optional = /\b(?:not required|optional|no .*required)\b|可选|不需要|非必需|无需/i.test(prose);
-    const required = !optional
-      && /\b(?:required|requires?|mandatory|must(?!\s+(?:never|not)\b)|only works with)\b|必须|必需|务必/i.test(prose);
+    const { optional, required } = obligation(line);
     const asksToRead = /\b(?:read|load|consult|fetch|open|access|download)\b|读取|阅读|查阅|访问|下载/i.test(line);
     const readCommand = /(?:^|[!?.。！？；;:：])\s*(?:[-*]\s*)?(?:(?:please|first)\s+)*(?:read|load|consult|fetch|download)\b|(?:^|[。！？；;:：])\s*(?:[-*]\s*)?(?:请|先|再|必须|务必)*(?:读取|阅读|查阅|访问|下载)/iu.test(line);
     const requiredExternal = !optional && (readCommand || (required && asksToRead));
     const execution = /\b(?:run|execute|install|npm|pip|python|bash|node)\b|执行|运行|安装|\.(?:js|py|sh)\b/i;
-    if (required && line.split(/(?<=[.!?。！？])\s+/u).some(sentence =>
-      /\b(?:required|requires?|mandatory|must|only works with)\b|必须|必需|务必/i.test(sentence) &&
+    // An optional sentence cannot cancel a separate requirement on the same line.
+    if (line.split(/(?<=[.!?])\s+|[。！？；;]/u).some(sentence =>
+      obligation(sentence).required &&
       execution.test(sentence.replace(/`([^`]+)`/g, (_, literal: string) =>
         /^(?:(?:npm|pip|python\d*|bash|node)\b|\S+\.(?:js|py|sh)\b)/i.test(literal) ? literal : " ")))) {
       reject("clawhub_execution_required", undefined, i + 1, file.path);
@@ -317,11 +331,12 @@ function dependencies(file: ClawHubTextResource) {
       links.push({ path, line: i + 1, required, ...(label ? { label } : {}), ...(scene ? { scene } : {}) });
     }
   }
-  return links;
+  return { links, named: doc.named };
 }
 
 async function collect(conn: Connection, id: Exact, entries: Map<string, FileEntry>) {
   const indexNames = new Map<string, Set<string>>();
+  const guides: { label: string; line: number }[] = [];
   const byName = (s: string) => s.toLowerCase().replace(/\.(?:md|markdown|txt)$/g, "").replace(/[-_ ]+/g, " ").replace(/s$/, "").trim();
   const read = new Map<string, ClawHubTextResource>();
   const pending = new Set<string>();
@@ -357,7 +372,9 @@ async function collect(conn: Connection, id: Exact, entries: Map<string, FileEnt
       read.set(file.path, file);
       const indexOnly = file.path === "README.md" && !allowed.has(file.path);
       if (indexOnly) evidence[file.path] = file.sha256;
-      for (const ref of dependencies(file)) {
+      const refs = dependencies(file);
+      if (file.path === "SKILL.md") guides.push(...refs.named);
+      for (const ref of refs.links) {
         if (ref.path.endsWith("/")) {
           const members = [...entries.values()].filter(x => x.path.startsWith(ref.path));
           if (!members.length) reject("clawhub_file_missing", ref.path, ref.line, file.path);
@@ -384,11 +401,11 @@ async function collect(conn: Connection, id: Exact, entries: Map<string, FileEnt
   }
   const instructions = read.get("SKILL.md")!.text;
   const textResources = [...read.values()].filter(f => f.path !== "SKILL.md" && allowed.has(f.path));
-  for (const match of instructions.matchAll(/(?:read|load|consult) (?:the )?(?:matching )?((?:[a-z][a-z -]{0,60} )?(?:guide|scene pack|manual|checklist)s?)\b/gi)) {
-    const name = byName(match[1]!);
+  for (const guide of guides) {
+    const name = byName(guide.label);
     const matches = textResources.filter(r => byName(r.path.split("/").pop()!) === name ||
       (!isToml(r.path) && byName(r.text.match(/^# (.+)$/m)?.[1] ?? "") === name) || indexNames.get(name)?.has(r.path));
-    if (matches.length !== 1) reject("clawhub_dependency_unclear", undefined, instructions.slice(0, match.index).split("\n").length, "SKILL.md");
+    if (matches.length !== 1) reject("clawhub_dependency_unclear", undefined, guide.line, "SKILL.md");
     scenes[name] = [matches[0]!.path];
   }
   required.delete("SKILL.md");

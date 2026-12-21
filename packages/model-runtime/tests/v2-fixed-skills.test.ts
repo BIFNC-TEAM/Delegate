@@ -75,6 +75,94 @@ function lastPage(context: Context) {
 }
 
 describe("V2 fixed skill delivery", () => {
+  const rewrite = "请把这封客服回信改得自然一点：退回39元，预计8月19日到账，运费不退。";
+  const unsupported = "我们会做什么\n您好，您的退款已受理。如到账时间有变化，我们会再与您联系。";
+
+  it("corrects unsupported service claims once without replaying tools or releasing a draft", async () => {
+    const adapter = fixtures();
+    const corrected = "我们会做什么\n将退回39元，预计8月19日到账。运费不退。";
+    const input = await setup(adapter, [
+      call("load_skill", toolArgs), answer(unsupported),
+      context => {
+        expect(context.tools ?? []).toEqual([]);
+        expect(context.messages.at(-1)?.content).toContain("source text");
+        return answer(corrected);
+      },
+    ], { userText: rewrite });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result).toMatchObject({ status: "completed", text: corrected, modelCalls: 3 });
+    expect(adapter.load).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(result)).not.toContain("已受理");
+  });
+
+  it.each([
+    [rewrite, "已受理您的退款。"],
+    ["请润色：申请尚未受理，我们不会主动与您联系。", "我们将主动与您联系。"],
+    ["Rewrite the reply: Your request is pending.", "Your request has been approved."],
+    ["Polish this note: Please check back later.", "We'll get back to you."],
+  ])("withholds repeated unsupported statements in %s", async (userText, bad) => {
+    const input = await setup(fixtures(), [answer(bad), answer(bad)], { userText, selectedSkill: identity });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result).toMatchObject({ status: "failed", error: "invalid_result", modelCalls: 2 });
+    expect(result.text).not.toContain(bad);
+  });
+
+  it.each([
+    ["润色：申请已受理，我们会再与您联系。", "申请已经受理，我们将联系您。"],
+    ["帮我改写：我们不会再与您联系。", "我们不会再与您联系。"],
+    ["Rewrite this: We'll contact you.", "We will get back to you."],
+    ["查询申请进度", "申请已受理。"],
+  ])("keeps supported statements and unrelated tasks in %s", async (userText, text) => {
+    const input = await setup(fixtures(), [answer(text)], { userText, selectedSkill: identity });
+    expect(await new DelegateAgentV2().run(input)).toMatchObject({ status: "completed", text, modelCalls: 1 });
+  });
+
+  it("does not apply rewrite checks to a shortlist alone", async () => {
+    const input = await setup(fixtures(), [answer(unsupported)], { userText: rewrite });
+    expect(await new DelegateAgentV2().run(input)).toMatchObject({ status: "completed", text: unsupported, modelCalls: 1 });
+  });
+
+  it("will not replay tools on the answer-only correction", async () => {
+    const adapter = fixtures();
+    const input = await setup(adapter, [answer(unsupported), call("load_skill", toolArgs)], { userText: rewrite, selectedSkill: identity });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result).toMatchObject({ status: "failed", error: "invalid_result", modelCalls: 2 });
+    expect(adapter.load).toHaveBeenCalledTimes(1);
+    expect(result.text).not.toContain("已受理");
+  });
+
+  it("rechecks permission before sending a draft back for correction", async () => {
+    let allowed = true;
+    const adapter = fixtures({ authorize: vi.fn(async () => allowed) });
+    const input = await setup(adapter, [() => { allowed = false; return answer(unsupported); }], { userText: rewrite, selectedSkill: identity });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result).toMatchObject({ status: "failed", error: "permission_denied", modelCalls: 1 });
+    expect(result.text).not.toContain("已受理");
+  });
+
+  it("does not release a bad draft or exceed a depleted correction budget", async () => {
+    const input = await setup(fixtures(), [call("load_skill", toolArgs), answer(unsupported)], { userText: rewrite, budget: { modelTurns: 2 } });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result).toMatchObject({ status: "failed", error: "invalid_result", modelCalls: 2 });
+    expect(result.text).not.toContain("已受理");
+  });
+
+  it("records a failed provider HTTP status without provider text or a retry", async () => {
+    const adapter = fixtures({ discover: vi.fn(async () => ({ items: [], status: "complete" as const })) });
+    const input = await setup(adapter, [fauxAssistantMessage("", { stopReason: "error", errorMessage: "sensitive-provider-body" })],
+      { userText: "Extract only the dates: May 8 and May 10." });
+    const underlying = input.model.streamFn;
+    input.model.createObservedStreamFn = (observe, beforeRequest) => async (model, context, options) => {
+      await beforeRequest?.();
+      observe({ type: "end", logicalCallId: "hidden", attempt: 1, status: "error", httpStatus: 429, error: "sensitive-provider-body" });
+      return underlying(model, context, options);
+    };
+    const result = await new DelegateAgentV2().run(input);
+    expect(result).toMatchObject({ status: "failed", error: "model_failed", modelCalls: 1 });
+    expect(result.spans).toContainEqual(expect.objectContaining({ module: "model", status: "error", resultRef: "http:429" }));
+    expect(JSON.stringify(result)).not.toContain("sensitive-provider-body");
+  });
+
   it("segments encoded UTF-8 instructions and only loads a requested resource through the final page", async () => {
     const limit = 1350;
     const instructions = '润色“好吗”\\保持原意。\n\n'.repeat(64) + "【正文尾端】";

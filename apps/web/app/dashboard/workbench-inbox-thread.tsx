@@ -24,6 +24,7 @@ import type {
 } from "@delegate/web-data";
 import type { Locale } from "@delegate/web-ui";
 import { formatMessageTime } from "./dashboard-time";
+import { inboxSystemText } from "./inbox-system-text";
 import { inboxRequest } from "./workbench-inbox-list";
 import {
   FeedbackDialog,
@@ -710,7 +711,7 @@ export function InboxThread({
               return (
                 <div key={m.id} className="d-inbox-message system">
                   <time>{messageTime(m.createdAt)}</time>
-                  {m.text}
+                  {m.senderType === "system" ? inboxSystemText(m.text, locale) : m.text}
                 </div>
               );
             const author =

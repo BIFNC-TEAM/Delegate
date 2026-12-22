@@ -5,12 +5,34 @@ import { prepareWebServiceRequestContext, prepareInitialRequestTool, getPreparat
   submitServiceRequestForm, previewRequestSuccessor, confirmRequestSuccessor, answerClarification, listPreparations } from "../src/service-request-preparations";
 import { serviceRequestPublicResult } from "../src/service-request-api";
 import { getServiceRequest, resolveServiceRequest, createServiceRequestBatch } from "../src/service-requests";
-import { getPublicConversationHistory } from "../src/conversation-platform";
+import { acceptInboundConversationMessage, getPublicConversationHistory } from "../src/conversation-platform";
 import { c008Fixture, serviceRequestPostgresEnabled } from "./c008-postgres-fixture";
 
 const enabled = serviceRequestPostgresEnabled();
 afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 describe.skipIf(!enabled)("c008 PostgreSQL", () => {
+  it("queues a single generation event across concurrent Web submissions and a later replay", async () => {
+    const f = await c008Fixture();
+    const send = () => acceptInboundConversationMessage({
+      representativeSlug: f.rep.slug, conversationId: f.context.conversationId, channel: "web",
+      sourceIdentityLinkId: f.context.sourceIdentityLinkId, clientMessageId: "same-input", text: "普通咨询",
+    });
+    const accepted = await Promise.all([send(), send()]);
+    expect(accepted.filter(result => result.replayed)).toHaveLength(1);
+    const run = accepted[0]!.run;
+    if (!run) throw Error("expected a queued run");
+    expect(accepted[1]!.run?.id).toBe(run.id);
+    const where = { conversationId: f.context.conversationId, eventType: "generation.requested" };
+    const event = await prisma.outboxEvent.findFirstOrThrow({ where });
+    expect(event).toMatchObject({ idempotencyKey: `generation.requested:${run.id}`,
+      payload: { runId: run.id, conversationId: where.conversationId, messageId: run.inputMessageId } });
+    const claimed = await prisma.outboxEvent.update({
+      where: { id: event.id }, data: { status: "PROCESSING", attemptCount: 1 },
+    });
+    expect(await send()).toMatchObject({ replayed: true, run: { id: run.id } });
+    expect(await prisma.outboxEvent.findMany({ where })).toEqual([claimed]);
+  });
+
   it("requires typed details and preserves the selected option plus actual supplemental text", async () => {
     const f = await c008Fixture();
     const p = await prepareInitialRequestTool(f.context, f.source.id, { overflow: false, items: [f.item], question: "期望时间？", choices: [{ id: "morning", label: "上午", requiresText: true, inputPlaceholder: "具体日期时间" }] });

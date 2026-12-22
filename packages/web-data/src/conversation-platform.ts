@@ -2249,9 +2249,10 @@ async function acceptConversationInput(
           },
         });
       }
-      await tx.outboxEvent.upsert({
-        where: { idempotencyKey: `generation.requested:${run.id}` },
-        create: {
+      // No returned row is needed. Avoid a read-before-insert in this serializable transaction.
+      await tx.outboxEvent.createMany({
+        skipDuplicates: true,
+        data: {
           conversationId: conversation.id,
           aggregateType: "generation_run",
           aggregateId: run.id,
@@ -2266,7 +2267,6 @@ async function acceptConversationInput(
           payload: { runId: run.id, conversationId: conversation.id, messageId: message.id },
           idempotencyKey: `generation.requested:${run.id}`,
         },
-        update: {},
       });
 
       await tx.conversation.update({

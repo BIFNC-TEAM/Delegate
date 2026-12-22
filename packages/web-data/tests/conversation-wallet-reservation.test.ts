@@ -44,6 +44,7 @@ const mocks = vi.hoisted(() => {
       findUnique: vi.fn(),
     },
     outboxEvent: {
+      createMany: vi.fn(),
       create: vi.fn(),
       findMany: vi.fn(),
       findFirst: vi.fn(),
@@ -1025,6 +1026,7 @@ describe("generation wallet reservation lifecycle", () => {
     );
     expect(mocks.tx.generationRun.upsert).not.toHaveBeenCalled();
     expect(mocks.tx.outboxEvent.upsert).not.toHaveBeenCalled();
+    expect(mocks.tx.outboxEvent.createMany).not.toHaveBeenCalled();
   });
 
   it("pins CREDITS_ONLY and reserves from the first reply", async () => {
@@ -1260,8 +1262,15 @@ describe("generation wallet reservation lifecycle", () => {
     expect(
       mocks.tx.generationRun.update.mock.invocationCallOrder[0]!,
     ).toBeLessThan(
-      mocks.tx.outboxEvent.upsert.mock.invocationCallOrder[0]!,
+      mocks.tx.outboxEvent.createMany.mock.invocationCallOrder[0]!,
     );
+    expect(mocks.tx.outboxEvent.createMany).toHaveBeenCalledExactlyOnceWith({
+      data: expect.objectContaining({
+        idempotencyKey: "generation.requested:run-new", eventType: "generation.requested",
+        aggregateId: "run-new", payload: expect.objectContaining({ runId: "run-new", messageId: "message-in" }),
+      }),
+      skipDuplicates: true,
+    });
   });
 
   it("keeps a retryable failed free run occupying its quota slot during backoff", async () => {
@@ -1386,6 +1395,7 @@ describe("generation wallet reservation lifecycle", () => {
     if (provenance === null) await expect(request).resolves.toMatchObject({ run: { id: existing.id }, replayed: true });
     else await expect(request).rejects.toMatchObject({ code: "identity_provenance_invalid" });
     expect(mocks.tx.outboxEvent.upsert).not.toHaveBeenCalled();
+    expect(mocks.tx.outboxEvent.createMany).not.toHaveBeenCalled();
     expect(mocks.reserveConversationWalletUsage).not.toHaveBeenCalled();
   });
 
@@ -1422,6 +1432,7 @@ describe("generation wallet reservation lifecycle", () => {
       },
     })).rejects.toBeInstanceOf(ServiceCreditRequiredError);
     expect(mocks.tx.outboxEvent.upsert).not.toHaveBeenCalled();
+    expect(mocks.tx.outboxEvent.createMany).not.toHaveBeenCalled();
   });
 
   it("keeps a legacy pending-credit run out of the free lane", async () => {

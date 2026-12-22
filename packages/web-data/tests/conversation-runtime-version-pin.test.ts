@@ -59,6 +59,7 @@ vi.hoisted(() => {
       updateMany: vi.fn(),
     },
     outboxEvent: {
+      createMany: vi.fn(),
       create: vi.fn(),
       upsert: vi.fn(),
       update: vi.fn(),

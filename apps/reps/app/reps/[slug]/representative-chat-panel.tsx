@@ -198,7 +198,7 @@ export function RepresentativeChatPanel(props: {
     setPendingAttachments([]);
     setInput("");
   }, []);
-  const files = useFileTasks(props.representativeSlug, Boolean(props.audienceAuthenticated), clearFileDraft);
+  const files = useFileTasks(props.representativeSlug, Boolean(props.audienceAuthenticated), clearFileDraft, input);
   const csvPending = pendingAttachments.some(isCsv);
   const fileQuestions = files.tasks?.filter(task => task.status === "waiting_user").length ?? 0;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -737,6 +737,8 @@ export function RepresentativeChatPanel(props: {
       setError(props.locale === "zh" ? "请先登录再上传 CSV。" : "Sign in before uploading a CSV.");
       return;
     }
+    const confirming = props.audienceAuthenticated && isRequestConfirmationText(text);
+    const expectedKey = confirming ? requestPromptRef.current?.confirmationKey() : undefined;
     if (props.audienceAuthenticated) {
       const outcome = files.compose(text, pendingAttachments);
       const fileResult = typeof outcome === "string" ? outcome : await outcome;
@@ -749,13 +751,13 @@ export function RepresentativeChatPanel(props: {
         return;
       }
     }
-    if (props.audienceAuthenticated && isRequestConfirmationText(text)) {
-      if (!requestPromptRef.current) {
+    if (confirming) {
+      if (!requestPromptRef.current || expectedKey === undefined) {
         setError(props.locale === "zh" ? "正在读取当前申请草稿，请稍后再确认。" : "Loading the current request draft. Try confirming again in a moment.");
         return;
       }
-      const outcome = await requestPromptRef.current.confirmText(text, pendingAttachments.length > 0);
-      if (outcome === "submitted") { setInput(""); return; }
+      const outcome = await requestPromptRef.current.confirmText(text, pendingAttachments.length > 0, expectedKey);
+      if (outcome === "submitted") { setInput(current => current.trim() === text ? "" : current); return; }
       if (outcome !== "not_applicable") return;
     }
     const submittedAttachments = [...pendingAttachments];

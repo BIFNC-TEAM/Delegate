@@ -38,7 +38,7 @@ const messages: Record<string, readonly [string,string]> = {
   invalid_answer:["请核对选项和文字，补充缺失或相互冲突的内容。","Check your choices and text for missing or conflicting answers."],
   invalid_csv:["无法解析文件，请检查 UTF-8 编码、表头和数据格式。","Check that the CSV uses UTF-8, unique headers and consistent rows."],
   rate_limited:["操作频繁，请稍后重试。","Too many requests. Try again shortly."],
-  credit_required:status.credit_required, blocked:status.blocked, not_found:status.blocked,
+  expired:status.expired, credit_required:status.credit_required, blocked:status.blocked, not_found:status.blocked,
 };
 
 const labels: Record<string,readonly [string,string]> = {

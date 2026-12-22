@@ -1,10 +1,9 @@
 "use client";
 
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { fileOperation } from "@delegate/web-data/file-task-fields";
 import { isRequestConfirmationText } from "./request-text-confirmation";
 import { fileSessionExit } from "./file-session-link";
-import { fileRequestKey, isCsv, routeFileInput, shouldCheckFileInput, type FileTask, type FileOperation } from "./file-task-composer";
+import { fileRequestKey, isCsv, needsFileSelection, routeFileInput, shouldCheckFileInput, type FileTask, type FileOperation } from "./file-task-composer";
 
 type Snapshot = { session: string; tasks: FileTask[] };
 type Action =
@@ -32,7 +31,7 @@ async function encodeAction(command: Action, session: string) {
     body:JSON.stringify({...command, session, requestId:key?.id}) }, key };
 }
 
-export function useFileTasks(slug: string, authenticated: boolean, clearDraft: () => void) {
+export function useFileTasks(slug: string, authenticated: boolean, clearDraft: () => void, draft: string) {
   const endpoint = `/reps/${encodeURIComponent(slug)}/chat/file-tasks`;
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [open, setOpen] = useState(false);
@@ -44,12 +43,20 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
   const session = useRef("");
   const active = useRef(false);
   const previous = useRef<FileTask[] | null>(null);
+  const draftQuestions = useRef<FileTask[] | null>(null);
+  // Keep the questions visible when typing began, even after successful polls.
+  // The current list alone cannot distinguish a stale answer from new chat.
+  useLayoutEffect(() => {
+    if (!draft.trim() || !authenticated || invalid) draftQuestions.current = null;
+    else draftQuestions.current ??= previous.current ?? [];
+  }, [draft, authenticated, invalid]);
   const flight = useRef<AbortController | null>(null);
   const submitting = useRef(false);
   const scope = useRef({endpoint, authenticated});
 
   const invalidate = useCallback(() => {
     previous.current = null;
+    draftQuestions.current = null;
     active.current = false;
     flight.current?.abort();
     setSnapshot(null);
@@ -93,6 +100,7 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
     if (scope.current.endpoint !== endpoint || scope.current.authenticated !== authenticated) clearDraft();
     scope.current = {endpoint, authenticated};
     previous.current = null;
+    draftQuestions.current = null;
     active.current = authenticated;
     session.current = "";
     includeHistory.current = false;
@@ -138,7 +146,14 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
     return () => window.clearInterval(timer);
   }, [authenticated, fast, refresh, invalid]);
 
-  async function submit(command: Action | {action:"route"; text:string}): Promise<"submitted"|"blocked"|"chat"> {
+  function blockRoute(route: Exclude<ReturnType<typeof routeFileInput>, {kind:"chat" | "answer"}>) {
+    if (route.kind === "expired") setSelected(route.taskId);
+    setNotice(route.kind);
+    setOpen(true);
+    return "blocked" as const;
+  }
+
+  async function submit(command: Action | {action:"route"; text:string; questions:FileTask[]}): Promise<"submitted"|"blocked"|"chat"> {
     if (!active.current || submitting.current) return "blocked";
     submitting.current = true;
     setBusy(true);
@@ -149,17 +164,14 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
     const current = () => !controller.signal.aborted && active.current;
     try {
       if (command.action === "route") {
-        const guard = snapshot?.tasks ?? previous.current ?? [];
+        const guard = command.questions;
         const latest = await read(controller);
         if (!latest || !current()) return "blocked";
         // Never auto-bind to a task the visitor did not see. On the first
         // read an unrelated message can proceed after checking both domains.
         const route = routeFileInput(command.text, guard, latest.tasks);
         if (route.kind === "chat") return "chat";
-        if (route.kind !== "answer") {
-          setNotice(route.kind); setOpen(true);
-          return "blocked";
-        }
+        if (route.kind !== "answer") return blockRoute(route);
         command = {action:"answer", taskId:route.taskId, version:route.version, choices:{}, text:command.text};
       }
       if (!snapshot) {
@@ -209,13 +221,20 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
       }
       return submit({action:"upload", file:csv, text});
     }
+    const shown = snapshot?.tasks ?? previous.current;
+    const questions = text === draft.trim() ? draftQuestions.current ?? shown : shown;
+    if (questions && shown) {
+      const route = routeFileInput(text, questions, shown);
+      if (route.kind === "choose" || route.kind === "expired") return blockRoute(route);
+      if (route.kind === "answer" && attachments.length) return blockRoute({kind:"choose"});
+    }
     if (attachments.length && !isRequestConfirmationText(text)) return "chat";
-    if (fileOperation(text) && /csv|文件|附件|这份|那份|上次|刚才|\bfile\b|attachment/i.test(text)) {
+    if (needsFileSelection(text)) {
       setOpen(true); setNotice("select");
       return "blocked";
     }
     if (shouldCheckFileInput(text, snapshot?.tasks ?? null, previous.current)) {
-      return submit({action:"route", text});
+      return submit({action:"route", text, questions:questions ?? []});
     }
     return "chat";
   }

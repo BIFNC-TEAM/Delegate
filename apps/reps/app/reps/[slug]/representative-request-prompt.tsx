@@ -72,7 +72,10 @@ const copy = {
   },
 };
 
-export type RequestPromptApi = { confirmText(text: string, hasAttachments?: boolean): Promise<"submitted" | "blocked" | "not_applicable"> };
+export type RequestPromptApi = {
+  confirmationKey(): string;
+  confirmText(text: string, hasAttachments: boolean, expectedKey: string): Promise<"submitted" | "blocked" | "not_applicable">;
+};
 
 type Snapshot = { preparations: Preparation[]; requests: { items: RequestRow[] } };
 export type RequestPromptTarget = { key: string; versionKey: string; label: string; compact: boolean } & (
@@ -265,7 +268,18 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
     } finally { if (current()) { busyRef.current = false; setBusy(false); } }
   };
 
-  useImperativeHandle(apiRef, () => ({ confirmText: async (text, hasAttachments = false) => {
+  // A file lookup can span several draft polls. Compare the displayed target
+  // and eligibility, not the React ref (which changes on every render).
+  const confirmationKey = () => JSON.stringify([
+    scopeKey, selected, target?.versionKey, readyScope.current, editingDraft.current, busyRef.current,
+    targets.filter(item => item.preparation?.status === "draft").map(item => item.versionKey),
+  ]);
+  useImperativeHandle(apiRef, () => ({ confirmationKey, confirmText: async (text, hasAttachments, expectedKey) => {
+    if (expectedKey !== confirmationKey()) {
+      setError(locale === "zh" ? "申请已变化，请检查当前草稿后重新确认。" : "The request changed. Review the current draft and confirm again.");
+      if (target) setExpandedVersion(target.versionKey);
+      return "blocked";
+    }
     const decision = routeRequestTextConfirmation({ preparations: snapshot.preparations, selectedKey: selected, displayedKey: target?.key ?? null,
       text, editing: editingDraft.current, busy: busyRef.current,
       ready: authenticated && readyScope.current === scopeKey && activeScope.current === scopeKey, hasAttachments, locale });

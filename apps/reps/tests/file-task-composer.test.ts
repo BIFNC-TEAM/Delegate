@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fileRequestKey, routeFileInput, shouldCheckFileInput, type FileTask } from "../app/reps/[slug]/file-task-composer";
+import { needsFileSelection, fileRequestKey, routeFileInput, shouldCheckFileInput, type FileTask } from "../app/reps/[slug]/file-task-composer";
 
 const task: FileTask = {
   id: "file-a", createdAt: "2026-12-22T01:00:00Z", fileName: "measurements.csv",
@@ -71,4 +71,24 @@ it("keeps greetings and questions usable before the first snapshot, but checks p
   expect(shouldCheckFileInput("你好", null)).toBe(false);
   expect(shouldCheckFileInput("今天的天气怎么样？", null)).toBe(false);
   expect(shouldCheckFileInput("体重", null)).toBe(true);
+});
+
+describe("drafts across successful refreshes", () => {
+  it("identifies the expired original even with a new matching question", () => {
+    const expired = { ...task, status: "expired" as const };
+    const other = { ...task, id: "other" };
+    expect(routeFileInput("体重", [task], [other, expired])).toEqual({kind:"expired", taskId:task.id});
+    expect(routeFileInput("体重", [task], [other])).toEqual({kind:"choose"});
+  });
+  it("does not turn a paused, completed or previous-stage answer into chat", () => {
+    for (const update of [{status:"paused" as const}, {status:"queued" as const}, {current:false}]) {
+      expect(routeFileInput("体重", [task], [{...task, ...update}])).toEqual({kind:"choose"});
+    }
+  });
+  it.each(["CSV 里的平均值和中位数有什么区别？", "CSV 的平均值怎么算？", "What is an average in a CSV?"])(
+    "keeps conceptual questions in chat: %s", text => expect(needsFileSelection(text)).toBe(false),
+  );
+  it.each(["用刚才那份文件求均值", "帮我计算 CSV 平均值", "What is the average in this CSV?"])(
+    "requires selection for an operation on an attachment: %s", text => expect(needsFileSelection(text)).toBe(true),
+  );
 });

@@ -1,4 +1,4 @@
-import { fileAnswerMatches, type FileField } from "@delegate/web-data/file-task-fields";
+import { fileOperation, fileAnswerMatches, type FileField } from "@delegate/web-data/file-task-fields";
 import { isRequestConfirmationText } from "./request-text-confirmation";
 
 export type FileOperation = "mean" | "weekly" | "count" | "edges";
@@ -33,6 +33,13 @@ function match(text: string, tasks: FileTask[]) {
   return {kind:"chat"} as const;
 }
 
+// Explanations about CSV/statistics do not require a specific attachment.
+export function needsFileSelection(text: string) {
+  if (!fileOperation(text) || !/csv|文件|附件|这份|那份|上次|刚才|\bfile\b|attachment/iu.test(text)) return false;
+  if (/这份|那份|这个文件|我的文件|刚才|上次|已上传|\b(?:this|that|my|uploaded)\b/iu.test(text)) return true;
+  return !/区别|差异|不同|什么意思|是什么|怎么(?:计算|算|求)|如何(?:计算|求)|定义|原理|\b(?:difference|explain|what (?:is|are)|how (?:do|does|to))\b/iu.test(text);
+}
+
 // Confirmations must always check both domains. Unrelated chat does not
 // depend on the file endpoint being available.
 export function shouldCheckFileInput(text: string, shown: FileTask[] | null, previous: FileTask[] | null = null) {
@@ -48,6 +55,9 @@ export function shouldCheckFileInput(text: string, shown: FileTask[] | null, pre
 export function routeFileInput(text: string, shown: FileTask[] | null, latest = shown) {
   if (!shown || !latest) return {kind:"unavailable"} as const;
   const before = match(text, shown);
+  if (before.kind === "answer" && latest.some(t => t.id === before.taskId && t.status === "expired")) {
+    return {kind:"expired", taskId:before.taskId} as const;
+  }
   const after = match(text, latest);
   if (before.kind !== after.kind || (before.kind === "answer" && after.kind === "answer"
     && (before.taskId !== after.taskId || before.version !== after.version))) {

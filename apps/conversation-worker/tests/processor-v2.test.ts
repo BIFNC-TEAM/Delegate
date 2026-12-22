@@ -58,6 +58,7 @@ describe("V2 worker integration", () => {
     const { instructions, tools } = mocks.run.mock.calls[0]![0];
     expect(instructions).toContain("Never invent a URL or infer download availability");
     expect(instructions).toContain("Do not infer that the document is absent");
+    expect(instructions).toContain("如有下载按钮即可下载原件");
     expect(tools.map((tool: { name: string }) => tool.name)).not.toContain("format_reply_as_file");
   });
 

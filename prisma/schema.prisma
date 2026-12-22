@@ -2312,6 +2312,7 @@ model CustomerAccount {
 }
 
 model Representative {
+  publicationSequence Int @default(0)
   id                                    String                                 @id @default(cuid())
   ownerId                               String
   slug                                  String                                 @unique
@@ -5402,4 +5403,77 @@ model KnowledgeSourceCleanup {
 
   @@unique([bucket, objectKey])
   @@index([availableAt, leaseExpiresAt])
+}
+
+/// Private upload. Never promoted to ordinary conversation history.
+model FileTaskSource {
+  id               String @id @default(cuid())
+  conversationId   String
+  identityId       String
+  representativeId String
+  episodeId        String
+  fileName         String
+  objectKey        String @unique
+  sizeBytes        Int
+  checksum         String
+  columns          Json
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  createdAt        DateTime @default(now())
+  tasks            FileTask[]
+
+  @@unique([id, conversationId, identityId, representativeId])
+  @@index([expiresAt])
+}
+
+model FileTask {
+  id                  String @id @default(cuid())
+  identityId          String
+  accountId           String?
+  linkId              String
+  ownerId             String
+  representativeId    String
+  conversationId      String
+  episodeId           String
+  versionId           String
+  publicationSequence Int
+  workspaceSnapshotId String?
+  sourceId            String
+  source              FileTaskSource @relation(fields: [sourceId, conversationId, identityId, representativeId], references: [id, conversationId, identityId, representativeId], onDelete: Restrict)
+  requestId           String
+  fingerprint         String
+  originalText        String
+  operation           String?
+  status              String
+  step                String
+  confirmed           Json
+  questionVersion     Int @default(0)
+  questions           FileTaskQuestion[]
+  firstWaitAt         DateTime?
+  waitUntil           DateTime?
+  stepDeadline        DateTime?
+  pausedFrom          String?
+  cancelledAt         DateTime?
+  restartedFrom       String?
+  executionId         String? @unique
+  resultId            String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@unique([identityId, representativeId, requestId])
+  @@unique([restartedFrom, publicationSequence])
+  @@index([identityId, representativeId, createdAt])
+  @@index([conversationId, status])
+}
+
+model FileTaskQuestion {
+  taskId     String
+  version    Int
+  task       FileTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  fields     Json
+  answer     Json?
+  answeredAt DateTime?
+  createdAt  DateTime @default(now())
+
+  @@id([taskId, version])
 }

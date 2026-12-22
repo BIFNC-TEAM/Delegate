@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./file-task-fields": "./src/file-task-fields.ts",
     "./notion": "./src/notion/service.ts",
     "./notion-content": "./src/notion/content.ts",
     "./notion-types": "./src/notion/types.ts",

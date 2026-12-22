@@ -14,7 +14,7 @@ import { V2_REFERENCE_SYSTEM_PROMPT, V2_SYSTEM_PROMPT } from "./prompt";
 import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type CitationDiagnostics, type CitationParseResult } from "./citations";
 import { REWRITE_FEEDBACK, unsupportedRewriteClaim } from "./rewrite";
 import { observeSkillDenial } from "./skill-denial";
-import { isSkillToolName, skillEnvelope, type V2DeliveredSkillContent, type V2SkillDelivery } from "./skill-tools";
+import { isSkillToolName, REQUIRED_RESOURCE_INSTRUCTIONS, skillEnvelope, type V2DeliveredSkillContent, type V2SkillDelivery } from "./skill-tools";
 import { emptyV2Usage, V2ContextLimitError, V2Error, V2RecoverableToolError, type V2RunInput, type V2RunResult, type V2Session, type V2Tool, type V2TraceCall } from "./types";
 
 function isEmptyFaqAnswer(raw: string) {
@@ -108,6 +108,8 @@ export class DelegateAgentV2 {
     let skillDiscovery: V2RunResult["skillDiscovery"];
     let initialSkillTurn: Message[] = [];
     let selectedSkillCallId: string | undefined;
+    let selectedLoadComplete = false;
+    const advertiseTool = (tool: { name: string }) => !(selectedLoadComplete && tool.name === "load_skill");
     const pendingPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
     const knowledgeCandidateBatches = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
     let dispatchedPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
@@ -520,10 +522,14 @@ export class DelegateAgentV2 {
         parameters: Type.Object({ query: Type.String({ maxLength: 500 }), offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 512 })) }),
         execute: async (_id, args) => {
           const terms = String(args.query).toLowerCase().split(/\s+/u).filter(Boolean);
-          const ranked = input.tools.filter(tool => !emptySkillDirectory || !isSkillToolName(tool.name)).map(tool => ({ tool, score: terms.filter(q => `${tool.name} ${tool.description}`.toLowerCase().includes(q)).length })).sort((a, b) => b.score - a.score);
+          const ranked = input.tools.filter(tool => advertiseTool(tool) && (!emptySkillDirectory || !isSkillToolName(tool.name)))
+            .map(tool => ({ tool, score: terms.filter(q => `${tool.name} ${tool.description}`.toLowerCase().includes(q)).length })).sort((a, b) => b.score - a.score);
           const selected = ranked.slice(args.offset ?? 0, (args.offset ?? 0) + 4);
-          // Keep only the current discovery page plus core knowledge/control tools.
-          for (const name of exposed) if (!["knowledge", "control"].includes(registry.get(name)!.category)) exposed.delete(name);
+          // Keep the selected skill's execution path across discovery pages, including continuation checks.
+          for (const name of exposed) {
+            if (input.selectedSkill && (name === "load_skill" || name === "read_skill_resource")) continue;
+            if (!["knowledge", "control"].includes(registry.get(name)!.category)) exposed.delete(name);
+          }
           for (const { tool } of selected) exposed.add(tool.name);
           return { text: JSON.stringify({ enabledToolNames: selected.map(({ tool }) => tool.name), total: ranked.length,
             nextOffset: (args.offset ?? 0) + selected.length < ranked.length ? (args.offset ?? 0) + selected.length : null }) };
@@ -609,7 +615,11 @@ export class DelegateAgentV2 {
               messages.splice(history.length + 1, 0, ...initialSkillTurn);
             }
             const reviewedSkills = await reviewSkillResults(messages, "review");
-            const baseRequest = { ...context, messages, systemPrompt: hostPrompt(), tools: finalMode || citationRecoveryUsed || rewriteRecovery ? [] : context.tools ?? [] };
+            // Include this request's preloaded page. Keep Pi's execution registry and tool history intact.
+            selectedLoadComplete = !!input.selectedSkill && [...reviewedSkills].some(([callId, allowed]) =>
+              allowed && skillResults.get(callId)?.delivery.loadComplete);
+            const baseRequest = { ...context, messages, systemPrompt: hostPrompt(),
+              tools: finalMode || citationRecoveryUsed || rewriteRecovery ? [] : (context.tools ?? []).filter(advertiseTool) };
             type ModelRequest = typeof baseRequest;
             const calculateModelBudget = (request: ModelRequest, short: boolean) => {
               if (totals().modelTurns >= budget.modelTurns || totals().attempts >= budget.attempts || remainingMs() <= 0) {
@@ -644,7 +654,9 @@ export class DelegateAgentV2 {
                 const dropped = leadingPairCount - pairCount;
                 const hasMethod = [...reviewedSkills].some(([callId, allowed]) =>
                   allowed && skillResults.get(callId)?.delivery.evidence?.kind === "instructions");
-                const systemPrompt = hostPrompt(prepared.traceUpdates, short, hasMethod);
+                const systemPrompt = hostPrompt(prepared.traceUpdates, short, hasMethod)
+                  + (selectedLoadComplete && !short && baseRequest.tools.some(tool => tool.name === "read_skill_resource")
+                    ? "\n" + REQUIRED_RESOURCE_INSTRUCTIONS : "");
                 const toolsHash = short ? noToolsHash : baseToolsHash;
                 const prefixChanged = lastModelPrefix && (lastModelPrefix.systemPrompt !== systemPrompt || lastModelPrefix.toolsHash !== toolsHash);
                 const messages = baseRequest.messages.slice(dropped * 2).map(message => {

@@ -179,7 +179,7 @@ describe("V2 fixed skill delivery", () => {
     expect(JSON.stringify(result)).not.toContain("sensitive-provider-body");
   });
 
-  it("segments encoded UTF-8 instructions and only loads a requested resource through the final page", async () => {
+  it.each([false, true])("keeps the loader through the last UTF-8 body and directory page, explicit=%s", async explicit => {
     const limit = 1350;
     const instructions = '润色“好吗”\\保持原意。\n\n'.repeat(64) + "【正文尾端】";
     const resource = '保留金额 "1280" 与日期。\n\n'.repeat(83) + "【末段独有规则】";
@@ -197,13 +197,11 @@ describe("V2 fixed skill delivery", () => {
         seen[page.kind] = prefix + page.text;
         expect(page.range[1]).toBe(Buffer.byteLength(seen[page.kind]!));
       }
-      if (page.kind === "instructions") {
-        return call("load_skill", { ...toolArgs, continuation: page.continuation ?? page.directoryContinuation });
-      }
-      if (page.kind === "directory") {
-        resourceId = page.items?.find(item => item.name === guide.name)?.id;
-        return call("read_skill_resource", { resourceId });
-      }
+      const more = page.kind !== "resource" && (page.continuation ?? page.directoryContinuation);
+      expect(context.tools?.some(tool => tool.name === "load_skill")).toBe(!explicit || !!more);
+      if (page.kind === "directory") resourceId ??= page.items?.find(item => item.name === guide.name)?.id;
+      if (more) return call("load_skill", { ...toolArgs, continuation: more });
+      if (page.kind === "directory") return call("read_skill_resource", { resourceId });
       return page.complete ? answer() : call("read_skill_resource", { resourceId, continuation: page.continuation });
     };
     const adapter = fixtures({
@@ -214,12 +212,15 @@ describe("V2 fixed skill delivery", () => {
       ] })),
       readResource: vi.fn(async () => ({ text: resource })),
     });
-    const input = await setup(adapter, [call("load_skill", toolArgs), ...Array.from({ length: 24 }, () => next)], {
+    const pages = Array.from({ length: 24 }, () => next);
+    const input = await setup(adapter, explicit ? pages : [call("load_skill", toolArgs), ...pages], {
+      ...(explicit ? { selectedSkill: identity } : {}),
       budget: { toolOutputBytes: limit, modelTurns: 26, toolCalls: 25, attempts: 52, contextBytes: 64000 },
     });
     const result = await new DelegateAgentV2().run(input);
     expect(result.status).toBe("completed");
     expect(seen).toEqual({ instructions, resource });
+    expect(result.deliveredSkillContent?.filter(row => row.kind === "directory").length).toBeGreaterThan(1);
     expect(result.deliveredSkillContent?.filter(row => row.kind === "instructions").length).toBeGreaterThan(1);
     expect(result.deliveredSkillContent?.at(-1)).toMatchObject({ kind: "resource", resourceId: guide.id, endByte: Buffer.byteLength(resource), complete: true });
     expect(vi.mocked(adapter.readResource).mock.calls.every(([args]) => args.resourceId === guide.id)).toBe(true);
@@ -281,6 +282,34 @@ describe("V2 fixed skill delivery", () => {
     expect(adapter.load).not.toHaveBeenCalled();
   });
 
+  it("hides the completed loader for an empty directory, including subsequent tool discovery", async () => {
+    const adapter = fixtures({ load: vi.fn(async () => ({ descriptor, contentDigest: identity.contentDigest, instructions: body, resources: [] })) });
+    const advertised: string[][] = [];
+    const input = await setup(adapter, [
+      context => {
+        advertised.push(context.tools!.map(tool => tool.name));
+        return call("discover_tools", { query: "load_skill" });
+      },
+      context => {
+        advertised.push(JSON.parse(lastResult(context).envelope.text).enabledToolNames, context.tools!.map(tool => tool.name));
+        return answer();
+      },
+    ], { selectedSkill: identity, budget: { directTools: 1 } });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result.status).toBe("completed");
+    expect(advertised).toHaveLength(3);
+    for (const tools of advertised) expect(tools).not.toContain("load_skill");
+  });
+
+  it("still rejects an unsolicited continuation after explicit delivery", async () => {
+    const adapter = fixtures();
+    const input = await setup(adapter, [call("load_skill", { ...toolArgs, continuation: "not-issued" }), answer()],
+      { selectedSkill: identity });
+    const result = await new DelegateAgentV2().run(input);
+    expect(result.skillDeliveryIssue).toBe("permission_denied");
+    expect(adapter.load).toHaveBeenCalledTimes(1);
+  });
+
   it("preloads the selected exact version before the first model request and skips an initial duplicate", async () => {
     const adapter = fixtures();
     const input = await setup(adapter, [
@@ -309,6 +338,8 @@ describe("V2 fixed skill delivery", () => {
     const input = await setup(adapter, [
       context => {
         const page = lastPage(context);
+        expect(context.tools?.some(tool => tool.name === "load_skill")).toBe(false);
+        expect(context.systemPrompt).toContain("read every resource marked required");
         expect(page.resources?.[0]).toMatchObject({ name: guide.name, required: true });
         expect(page.resources?.[1]).not.toHaveProperty("required");
         const resourceId = page.resources?.find(entry => entry.name === guide.name)?.id;
@@ -318,6 +349,8 @@ describe("V2 fixed skill delivery", () => {
         return call("read_skill_resource", { resourceId });
       },
       context => {
+        expect(context.tools?.some(tool => tool.name === "load_skill")).toBe(false);
+        expect(context.tools?.some(tool => tool.name === "read_skill_resource")).toBe(true);
         expect(lastPage(context)).toMatchObject({ kind: "resource", text: '末段采用“先结论后依据”。' });
         return answer();
       },

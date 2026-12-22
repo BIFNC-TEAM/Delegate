@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { needsFileSelection, fileRequestKey, routeFileInput, shouldCheckFileInput, type FileTask } from "../app/reps/[slug]/file-task-composer";
+import { trackFileDraft, needsFileSelection, fileRequestKey, routeFileInput, shouldCheckFileInput, type FileTask } from "../app/reps/[slug]/file-task-composer";
 
 const task: FileTask = {
   id: "file-a", createdAt: "2026-12-22T01:00:00Z", fileName: "measurements.csv",
@@ -101,3 +101,52 @@ describe("drafts across successful refreshes", () => {
     "requires selection for an operation on an attachment: %s", text => expect(needsFileSelection(text)).toBe(true),
   );
 });
+
+describe("attachment requests and conceptual questions", () => {
+  it.each([
+    "请用附件计算体重均值并解释结果", "请计算附件里的平均值并解释计算过程",
+    "请计算附件中体重的平均值和记录数", "请用附件做周报并解释结果", "CSV 求均值并解释原因",
+    "Calculate the average in the file and explain the result",
+    "Please count rows and calculate the average in the CSV",
+    "请用附件算平均值，告诉我为什么偏高", "附件的平均值是多少？", "能帮我算一下附件的平均值吗？", "请用文件算平均值并解释结果",
+  ])("requires a file before processing %s", text => expect(needsFileSelection(text)).toBe(true));
+
+  it.each([
+    "CSV 的平均值能代表所有数据吗？", "CSV 中平均值和中位数哪个更合适？",
+    "CSV 中平均值和中位数哪个更合适", "CSV 里平均值能代表所有数据吗",
+    "Can an average represent all values in a CSV?", "Which is better in a CSV, mean or median?",
+    "CSV 的平均值计算公式是什么？", "CSV 的平均值计算方法有哪些？", "解释一下如何计算 CSV 的平均值", "不要计算附件平均值", "CSV 的平均值和记录数有什么区别？",
+  ])("keeps general questions in chat: %s", text => expect(needsFileSelection(text)).toBe(false));
+});
+
+describe("questions arriving mid-draft", () => {
+  const next = {...task, id:"file-b"};
+  it("binds a reply completed after a question arrived, even with other unrelated questions", () => {
+    const unrelated = {...next, fields:[{key:"tail", label:"尾周", options:["保留","舍弃"]}]};
+    const start = trackFileDraft(null, "体", [unrelated]);
+    const visible = trackFileDraft(start, "体", [unrelated, task]);
+    const typed = trackFileDraft(visible, "体重", [unrelated, task]);
+    expect(typed?.needsChoice).toBe(false);
+    expect(routeFileInput("体重", typed!.questions, [task])).toMatchObject({kind:"answer", taskId:task.id});
+    const replaced = trackFileDraft(typed, "体重", [next]);
+    expect(routeFileInput("体重", replaced!.questions, [next])).toEqual({kind:"choose"});
+    const expired = {...task, status:"expired" as const};
+    const last = trackFileDraft(replaced, "体重", [next, expired]);
+    expect(routeFileInput("体重", last!.questions, [next, expired])).toEqual({kind:"expired", taskId:task.id});
+    expect(routeFileInput("什么是体重？", last!.questions, [next])).toEqual({kind:"chat"});
+  });
+
+  it("never lets a refresh silently authorize text already typed", () => {
+    const start = trackFileDraft(null, "体重", []);
+    const late = trackFileDraft(start, "体重", [task]);
+    expect(late?.needsChoice).toBe(true);
+    expect(trackFileDraft(late, "体重", [task])?.needsChoice).toBe(true);
+    const cleared = trackFileDraft(late, "  ", [task]);
+    expect(cleared).toBeNull();
+    expect(trackFileDraft(cleared, "体重", [next])?.needsChoice).toBe(false);
+  });
+});
+
+it.each(["请计算附件中不同年龄组的平均值", "用附件求体重均值并给出解释", "请用附件计算平均值，再说明为什么有差异"])(
+  "retains a concrete command even if the result needs explanation: %s", text => expect(needsFileSelection(text)).toBe(true),
+);

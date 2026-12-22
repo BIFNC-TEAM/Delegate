@@ -75,8 +75,8 @@ export function inspectCsv(bytes: Buffer): Columns {
   };
 }
 
-export function fileOperation(text: string): FileOperation | null {
-  if (text.length > 4000 || /不要|不用|别算|不求|\b(?:not|don't|never)\b/iu.test(text)) return null;
+export function requestedFileOperations(text: string): FileOperation[] {
+  if (text.length > 4000 || /不要|不用|别算|不求|\b(?:not|don't|never)\b/iu.test(text)) return [];
   const operations: FileOperation[] = [];
   if (/周报|(?:按周|每周).*(?:均|平均|报告)|周均|\bweekly\b.*\b(?:averages?|means?|reports?)\b/iu.test(text))
     operations.push("weekly");
@@ -85,7 +85,12 @@ export function fileOperation(text: string): FileOperation | null {
   if (/计数|记录数|行数|多少(?:行|条)|几(?:行|条)|\b(?:count|how many (?:rows|records))\b/iu.test(text))
     operations.push("count");
   if (/首尾|第一.*最后|\bfirst\b.*\blast\b/iu.test(text)) operations.push("edges");
-  // Multiple independent operations require a separate execution plan.
+  return operations;
+}
+
+export function fileOperation(text: string): FileOperation | null {
+  // Selection can be necessary even when no single operation can be executed.
+  const operations = requestedFileOperations(text);
   return operations.length === 1 ? operations[0]! : null;
 }
 

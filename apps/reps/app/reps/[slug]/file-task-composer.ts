@@ -1,4 +1,4 @@
-import { fileOperation, fileAnswerMatches, type FileField } from "@delegate/web-data/file-task-fields";
+import { requestedFileOperations, fileAnswerMatches, type FileField } from "@delegate/web-data/file-task-fields";
 import { isRequestConfirmationText } from "./request-text-confirmation";
 
 export type FileOperation = "mean" | "weekly" | "count" | "edges";
@@ -33,14 +33,41 @@ function match(text: string, tasks: FileTask[]) {
   return {kind:"chat"} as const;
 }
 
-// Explanations about CSV/statistics do not require a specific attachment.
+export type FileDraft = { text: string; questions: FileTask[]; needsChoice: boolean };
+
+// A question may become visible halfway through typing. Remember the first
+// match even if a later poll removes it. A poll alone cannot authorize an
+// answer that was already in the input before the question appeared.
+export function trackFileDraft(previous: FileDraft | null, draft: string, visible: FileTask[]): FileDraft | null {
+  const text = draft.trim();
+  if (!text) return null;
+  if (!previous) return {text, questions: visible, needsChoice: false};
+  if (match(text, previous.questions).kind !== "chat") {
+    return {...previous, text};
+  }
+  const matched = match(text, visible).kind !== "chat";
+  return {
+    text,
+    questions: matched || !previous.questions.length ? visible : previous.questions,
+    needsChoice: matched && text === previous.text,
+  };
+}
+
+// Decide whether we need input data independently of whether the request
+// can be executed as one operation. An explanation may be a second request.
 export function needsFileSelection(text: string) {
-  if (!fileOperation(text) || !/csv|文件|附件|这份|那份|上次|刚才|\bfile\b|attachment/iu.test(text)) return false;
-  const specific = /这份|那份|这个文件|我的文件|刚才|上次|已上传|\b(?:this|that|my|uploaded)\b/iu.test(text);
-  if (specific || /多少(?:行|条)|几(?:行|条)|\bhow many (?:rows|records)\b/iu.test(text)) return true;
-  // fileOperation already recognized an operation. A second verb check would
-  // miss requests with a column between the verb and the statistic.
-  return !/怎么|如何|为什么|为何|解释|区别|差异|不同|什么意思|什么是|是什么|定义|原理|\b(?:why|how|explain|difference|what (?:is|are))\b/iu.test(text);
+  if (!/csv|文件|附件|这份|那份|上次|刚才|\bfiles?\b|\battachments?\b/iu.test(text)
+    || !requestedFileOperations(text).length) return false;
+  if (/这份|那份|这个文件|我的文件|刚才|上次|已上传|\b(?:this|that|my|uploaded)\b/iu.test(text)
+    || /多少(?:行|条)|几(?:行|条)|是多少|\bhow many (?:rows|records)\b/iu.test(text)) return true;
+
+  // The leading intent decides: "explain how to calculate" asks for a
+  // method, while "calculate ... and explain" still needs the file.
+  const operation = text.search(/计算(?!方法|方式|公式|原理)|统计出|求|算出|读取|生成|做周报|(?:请|帮我|用(?:附件|文件|CSV))算|\b(?:calculate|compute|generate|count)\b/iu);
+  const explanation = text.search(/怎么|如何|为什么|为何|解释|区别|差异|不同|什么意思|什么是|是什么|定义|原理|计算方法|计算公式|哪[个种项]|是否|\b(?:why|how|which|explain|difference|what (?:is|are))\b/iu);
+  if (explanation >= 0 && (operation < 0 || explanation < operation)) return false;
+  if (operation >= 0) return true;
+  return !/(?:[?？]|[吗呢][。！!]?)$/u.test(text.trim());
 }
 
 // Confirmations must always check both domains. Unrelated chat does not

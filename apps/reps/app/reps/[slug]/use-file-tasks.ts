@@ -3,7 +3,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { isRequestConfirmationText } from "./request-text-confirmation";
 import { fileSessionExit } from "./file-session-link";
-import { fileRequestKey, isCsv, needsFileSelection, routeFileInput, shouldCheckFileInput, type FileTask, type FileOperation } from "./file-task-composer";
+import { fileRequestKey, isCsv, needsFileSelection, routeFileInput, shouldCheckFileInput, trackFileDraft, type FileDraft, type FileTask, type FileOperation } from "./file-task-composer";
 
 type Snapshot = { session: string; tasks: FileTask[] };
 type Action =
@@ -43,20 +43,19 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
   const session = useRef("");
   const active = useRef(false);
   const previous = useRef<FileTask[] | null>(null);
-  const draftQuestions = useRef<FileTask[] | null>(null);
-  // Keep the questions visible when typing began, even after successful polls.
-  // The current list alone cannot distinguish a stale answer from new chat.
+  const binding = useRef<FileDraft | null>(null);
   useLayoutEffect(() => {
-    if (!draft.trim() || !authenticated || invalid) draftQuestions.current = null;
-    else draftQuestions.current ??= previous.current ?? [];
-  }, [draft, authenticated, invalid]);
+    binding.current = authenticated && !invalid
+      ? trackFileDraft(binding.current, draft, previous.current ?? [])
+      : null;
+  }, [draft, snapshot, authenticated, invalid]);
   const flight = useRef<AbortController | null>(null);
   const submitting = useRef(false);
   const scope = useRef({endpoint, authenticated});
 
   const invalidate = useCallback(() => {
     previous.current = null;
-    draftQuestions.current = null;
+    binding.current = null;
     active.current = false;
     flight.current?.abort();
     setSnapshot(null);
@@ -100,7 +99,7 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
     if (scope.current.endpoint !== endpoint || scope.current.authenticated !== authenticated) clearDraft();
     scope.current = {endpoint, authenticated};
     previous.current = null;
-    draftQuestions.current = null;
+    binding.current = null;
     active.current = authenticated;
     session.current = "";
     includeHistory.current = false;
@@ -222,11 +221,12 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
       return submit({action:"upload", file:csv, text});
     }
     const shown = snapshot?.tasks ?? previous.current;
-    const questions = text === draft.trim() ? draftQuestions.current ?? shown : shown;
+    const bound = binding.current?.text === text ? binding.current : null;
+    const questions = bound?.questions ?? shown;
     if (questions && shown) {
       const route = routeFileInput(text, questions, shown);
       if (route.kind === "choose" || route.kind === "expired") return blockRoute(route);
-      if (route.kind === "answer" && attachments.length) return blockRoute({kind:"choose"});
+      if (route.kind === "answer" && (bound?.needsChoice || attachments.length)) return blockRoute({kind:"choose"});
     }
     if (attachments.length && !isRequestConfirmationText(text)) return "chat";
     if (needsFileSelection(text)) {

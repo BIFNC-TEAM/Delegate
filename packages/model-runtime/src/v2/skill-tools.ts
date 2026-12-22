@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { Type } from "@earendil-works/pi-ai";
 import type { PiCapabilityAdapters, PiSkillDescriptor, PiToolContext } from "../pi/types";
 import { byteLength } from "./guards";
+import { observeSkillDenial } from "./skill-denial";
 import { V2Error, type V2Tool } from "./types";
 
 export type V2SkillIdentity = { id: string; version: string; contentDigest: string };
@@ -78,9 +79,14 @@ function scopeKey(context: PiToolContext) {
     context.representativeVersionId, context.conversationId, context.userId]);
 }
 
-function assertOpaqueResourceId(resourceId: string) {
+function denied(...event: Parameters<typeof observeSkillDenial>) {
+  observeSkillDenial(...event);
+  return new V2Error("permission_denied");
+}
+
+function assertOpaqueResourceId(resourceId: string, context: PiToolContext) {
   if (!/^[a-zA-Z0-9_.-]{1,128}$/u.test(resourceId) || resourceId === "." || resourceId === "..") {
-    throw new V2Error("permission_denied");
+    throw denied(context, "load_skill", "lookup", "invalid_descriptor");
   }
 }
 
@@ -196,8 +202,8 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
     for (const resource of resources) references.get(resource.id)!.listed = true;
   }
 
-  async function authorize(identity: V2SkillIdentity, context: PiToolContext, signal: AbortSignal) {
-    if (!await adapter.authorize({ ...identity, context, signal })) throw new V2Error("permission_denied");
+  async function authorize(identity: V2SkillIdentity, context: PiToolContext, signal: AbortSignal, tool: "load_skill" | "read_skill_resource") {
+    if (!await adapter.authorize({ ...identity, context, signal })) throw denied(context, tool, "access", "authorization_denied");
   }
 
   function hasIdentity(state: Map<string, Set<string>>, scope: string, identity: string) {
@@ -210,18 +216,18 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
     identities.add(identity);
   }
 
-  function readPosition(cursor: string | undefined, context: PiToolContext) {
+  function readPosition(cursor: string | undefined, context: PiToolContext, tool: "load_skill" | "read_skill_resource") {
     if (!cursor) return undefined;
     const entry = positions.get(cursor);
-    if (!entry || entry.scope !== scopeKey(context)) throw new V2Error("permission_denied");
+    if (!entry || entry.scope !== scopeKey(context)) throw denied(context, tool, "lookup", "invalid_continuation");
     return entry.value;
   }
 
-  function checkedResources(resources: V2SkillResource[], identity: V2SkillIdentity, scope: string) {
+  function checkedResources(resources: V2SkillResource[], identity: V2SkillIdentity, scope: string, context: PiToolContext) {
     if (resources.length > 256) throw new V2Error("invalid_result");
     const checked = new Set<string>();
     return resources.map(resource => {
-      assertOpaqueResourceId(resource.id);
+      assertOpaqueResourceId(resource.id, context);
       if (!resource.name || byteLength(resource.name) > MAX_RESOURCE_NAME_BYTES || !Number.isSafeInteger(resource.sizeBytes)
         || resource.sizeBytes < 1 || checked.has(resource.id)) throw new V2Error("invalid_result");
       checked.add(resource.id);
@@ -273,7 +279,7 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
       const query = budget?.automaticSkillQuery ?? args.query;
       const resume = args.continuation === undefined ? undefined : directoryTokens.get(args.continuation);
       if (args.continuation !== undefined && (!resume || resume.scope !== scope || resume.query !== query)) {
-        throw new V2Error("permission_denied");
+        throw denied(context, "discover_skills", "lookup", "invalid_continuation");
       }
       const maximumResults = args.maximumResults ?? 4;
       const found = await adapter.discover({ query, maximumResults, context, signal,
@@ -314,48 +320,52 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
     execute: async (_id, args, signal, context, budget) => {
       const limit = budget?.toolOutputBytes ?? DEFAULT_TOOL_OUTPUT_BYTES;
       const scope = scopeKey(context);
-      const resume = readPosition(args.continuation, context);
+      const resume = readPosition(args.continuation, context, "load_skill");
       if (resume && (resume.kind === "resource" || resume.identity.id !== args.id
-        || args.version !== undefined && args.version !== resume.identity.version)) throw new V2Error("permission_denied");
+        || args.version !== undefined && args.version !== resume.identity.version)) {
+        throw denied(context, "load_skill", "lookup",
+          args.version !== undefined && args.version !== resume.identity.version ? "version_mismatch" : "invalid_continuation");
+      }
       const target = budget?.selectedSkill;
       if (target && (args.id !== target.id || args.version !== undefined && args.version !== target.version)) {
-        throw new V2Error("permission_denied");
+        throw denied(context, "load_skill", "selection", args.id !== target.id ? "skill_mismatch" : "version_mismatch");
       }
       const version = target?.version ?? resume?.identity.version ?? args.version;
       if (!resume && !target && budget?.automaticSkillQuery !== undefined
         && !hasIdentity(offered, scope, JSON.stringify(version === undefined ? [args.id] : [args.id, version]))) {
-        throw new V2Error("permission_denied");
+        throw denied(context, "load_skill", "selection", "not_offered");
       }
       // Subsequent calls with the same exact target need a cursor, not another initial load.
       if (!resume && target && hasIdentity(started, scope, key(target))) {
         return { text: JSON.stringify({ status: hasIdentity(loaded, scope, key(target)) ? "already_loaded" : "continue_original_load" }) };
       }
-      if (resume) await authorize(resume.identity, context, signal);
-      else if (target) await authorize(target, context, signal);
+      if (resume) await authorize(resume.identity, context, signal, "load_skill");
+      else if (target) await authorize(target, context, signal, "load_skill");
       const skill = await adapter.load({ id: args.id, ...(version === undefined ? {} : { version }), context, signal });
       if (!skill) {
-        if (resume || target || !legacy) throw new V2Error("permission_denied");
+        if (resume || target || !legacy) throw denied(context, "load_skill", "selection", "missing_release");
         return { text: JSON.stringify(await legacy.load({ id: args.id, ...(version === undefined ? {} : { version }), context, signal })) };
       }
       assertDescriptor(skill.descriptor);
       const identity = checkedIdentity(skill.descriptor.id, skill.descriptor.version, skill.contentDigest);
       if (identity.id !== args.id || version !== undefined && identity.version !== version
         || resume && key(identity) !== key(resume.identity) || target && key(identity) !== key(target)) {
-        throw new V2Error("permission_denied");
+        throw denied(context, "load_skill", "selection",
+          version !== undefined && identity.version !== version ? "version_mismatch" : "identity_mismatch");
       }
       if (!resume && !target && budget?.automaticSkillQuery !== undefined && !hasIdentity(discovered, scope, key(identity))) {
-        throw new V2Error("permission_denied");
+        throw denied(context, "load_skill", "selection", "not_offered");
       }
       if (!resume && hasIdentity(started, scope, key(identity))) {
         return { text: JSON.stringify({ status: hasIdentity(loaded, scope, key(identity)) ? "already_loaded" : "continue_original_load" }) };
       }
-      if (!resume && !target) await authorize(identity, context, signal);
-      const resources = checkedResources(skill.resources, identity, scope);
+      if (!resume && !target) await authorize(identity, context, signal, "load_skill");
+      const resources = checkedResources(skill.resources, identity, scope, context);
       if (resume?.kind !== "directory") {
         return finishPage({ kind: "instructions", text: skill.instructions, identity, name: skill.descriptor.name,
           resources, context, limit, offset: resume?.offset ?? 0 });
       }
-      if (!hasIdentity(loaded, scope, key(identity))) throw new V2Error("permission_denied");
+      if (!hasIdentity(loaded, scope, key(identity))) throw denied(context, "load_skill", "lookup", "not_loaded");
       const { offset } = resume;
       const token = randomUUID();
       const { page, wire, complete, endByte } = skillDirectoryPage(resources, identity, offset, limit, token);
@@ -381,17 +391,22 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
     execute: async (_id, args, signal, context, budget) => {
       const scope = scopeKey(context);
       const ref = references.get(args.resourceId);
-      if (!ref?.listed || ref.scope !== scope || !hasIdentity(loaded, scope, key(ref.identity))
-        || Object.keys(args).some(k => k !== "resourceId" && k !== "continuation")
-        || budget?.selectedSkill && key(budget.selectedSkill) !== key(ref.identity)) {
-        throw new V2Error("permission_denied");
+      if (!ref?.listed) throw denied(context, "read_skill_resource", "lookup", "unknown_reference");
+      if (ref.scope !== scope) throw denied(context, "read_skill_resource", "lookup", "scope_mismatch");
+      if (!hasIdentity(loaded, scope, key(ref.identity))) throw denied(context, "read_skill_resource", "lookup", "not_loaded");
+      if (Object.keys(args).some(k => k !== "resourceId" && k !== "continuation")) {
+        throw denied(context, "read_skill_resource", "lookup", "unexpected_fields");
+      }
+      if (budget?.selectedSkill && key(budget.selectedSkill) !== key(ref.identity)) {
+        throw denied(context, "read_skill_resource", "selection",
+          budget.selectedSkill.version !== ref.identity.version ? "version_mismatch" : "identity_mismatch");
       }
       const { identity, resourceId } = ref;
-      const resume = readPosition(args.continuation, context);
+      const resume = readPosition(args.continuation, context, "read_skill_resource");
       if (resume && (resume.kind !== "resource" || resume.resourceId !== resourceId || key(resume.identity) !== key(identity))) {
-        throw new V2Error("permission_denied");
+        throw denied(context, "read_skill_resource", "lookup", "invalid_continuation");
       }
-      await authorize(identity, context, signal);
+      await authorize(identity, context, signal, "read_skill_resource");
       const resource = await adapter.readResource({ ...identity, resourceId, context, signal });
       return finishPage({ kind: "resource", text: resource.text, identity, resourceId, handle: args.resourceId, context,
         offset: resume?.offset ?? 0, limit: budget?.toolOutputBytes ?? DEFAULT_TOOL_OUTPUT_BYTES });

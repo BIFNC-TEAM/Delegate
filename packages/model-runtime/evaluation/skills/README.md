@@ -56,6 +56,30 @@ node --import tsx packages/model-runtime/evaluation/skills/cli.ts --inventory "$
 
 新报告将派发记录放在对应行的 `dispatch` 下。正式提交前持久化 `sending` 和客户端消息编号，收到有效 202 后先写入 `accepted` 和行上的 `runId`，再读取事件流。核实终态后才变为 `settled`。报告写入失败会阻止新的提交并保留非成功退出状态，已受理请求仍会尝试写回。若磁盘持续不可写，最后一次成功保存的报告只能说明当时状态。发生异常请保留原件，先用只读清点核对。不要把 `--ids` 用作按组续跑，它会为选中的题目派发四组请求。新报告不会进入旧的授权拒绝恢复入口。
 
+## 本地技能拒绝诊断
+
+默认不启用。仅在已发布合成代表的独立测试库使用。启动专用 worker 前，确保 `DATABASE_URL` 和 `AGENT_TEST_DATABASE_URL` 完全相同，指向本机可丢弃测试库。保留原有 worker 环境和模型加载步骤，在 Node 入口前附加下面的预加载模块。记录目录用本批专属、尚不存在的绝对路径，父目录应私有。生产模式、现有目录、长期库和未找到已发布夹具时不能启用。
+
+```sh
+# 在 Delegate 根目录，使用已配置好独立 QA 环境的终端
+DELEGATE_SKILLS_EVAL_DENIAL_DIR="$PWD/reports/denials-<batch>" \
+  node --import tsx --import ./packages/model-runtime/evaluation/skills/denial-preload.ts apps/conversation-worker/src/index.ts
+# 另一终端只读清点，目录与上一步一致
+node --import tsx packages/model-runtime/evaluation/skills/cli.ts --inventory "$REPORT" --skill-denials "$PWD/reports/denials-<batch>"
+```
+
+预加载只读核对合成 Owner、代表和当前发布版本。若夹具重新发布，需要用新目录重新启动诊断 worker。每次运行仅保留首次观察到的拒绝。文件名由受理编号与发布版本的组合摘要生成，文件内容只有 `tool`、`stage`、`reason`。仅在原始报告已记录受理编号和同一发布版本时关联。归档时保留本批记录目录，禁止修改 run.json。
+
+| 清点结果示例 | 含义 |
+| --- | --- |
+| read_skill_resource / lookup / unknown_reference | 短编号不在本次已交付的目录内，未读取资料 |
+| load_skill / selection / version_mismatch | 指定版本不符 |
+| read_skill_resource / access / authorization_denied | 读取前授权检查未通过，不能直接推断具体撤权原因 |
+| load_skill / review / authorization_error | 发送准备阶段复核出现异常 |
+| load_skill / dispatch / authorization_denied | 实际发送前的复核未通过 |
+
+`skillDenials` 是附加线索。并行工具或同一技能共享复核时，首次报告的工具可能与最后停止的位置不同。写入异常只提示固定错误，缺失、损坏或无法关联的记录不纳入清点。空列表不能证明没有拒绝。历史报告不回填。诊断不改变待查、评分、停止派发和禁止自动重试规则。
+
 ## 准备隔离夹具
 
 1. 仅使用专用本地 QA 栈。Reps 绑定 `127.0.0.1:13002`，Dashboard 绑定 `127.0.0.1:13001`，`AGENT_TEST_DATABASE_URL` 限本地 `127.0.0.1:15432/delegate`。按本地约定将隔离 worker 模型对齐 `agicto qwen3.8-max`，整个运行期间维持同一 worker 配置和模型。用独立环境变量提供 `DELEGATE_SKILLS_EVAL_OWNER_COOKIE`；只须具备管理评测代表的权限。工具不会输出凭据。

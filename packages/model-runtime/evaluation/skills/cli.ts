@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readDenials } from "./denials";
 import { modelDiagnosticSchema } from "./diagnostics";
 import { DispatchLog, dispatchSchema, inventory } from "./dispatch";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -21,7 +22,7 @@ const credentials = () => Object.entries(process.env).flatMap(([name, value]) =>
 
 const help = [
   "Skills evaluation:",
-  "  --inventory REPORT                  Read dispatch evidence without access to live services",
+  "  --inventory REPORT [--skill-denials DIR]  Read dispatch evidence and optional local denial records",
   "  --inspect                           Print fixed corpus and fixture digests without live services",
   "  --print-fixtures                    Print full and body-only synthetic skill fixtures",
   "  --live [--jobs 1|2|3]              Run all 100 examples against dedicated local published fixtures",
@@ -237,12 +238,14 @@ async function main(args: string[]) {
       contentDigest: FIXTURE_DIGEST, bodyOnlyDigest: BODY_ONLY_DIGEST }, null, 2));
   } else if (args.length === 1 && args[0] === "--print-fixtures") {
     console.log(JSON.stringify({ full: SKILL_FIXTURE, bodyOnly: BODY_ONLY_FIXTURE, contentDigest: FIXTURE_DIGEST, bodyOnlyDigest: BODY_ONLY_DIGEST }, null, 2));
-  } else if (args.length === 2 && args[0] === "--inventory" && args[1]) {
+  } else if (args[0] === "--inventory" && args[1] && (args.length === 2 ||
+      (args.length === 4 && args[2] === "--skill-denials" && args[3]))) {
     const bytes = await readFile(args[1]);
     if (bytes.byteLength > maxArtifactBytes) throw Error("report_size_limit");
     const parsed = reportSchema.parse(JSON.parse(bytes.toString("utf8")));
     const summary = inventory(parsed as Parameters<typeof inventory>[0]);
-    console.log(JSON.stringify({ ...summary, sourceSha256: createHash("sha256").update(bytes).digest("hex") }, null, 2));
+    const diagnostics = args[3] ? { skillDenials: readDenials(args[3], parsed.rows) } : {};
+    console.log(JSON.stringify({ ...summary, ...diagnostics, sourceSha256: createHash("sha256").update(bytes).digest("hex") }, null, 2));
   } else if (args[0] === "--live" || args[0] === "--resume") {
     await runLive(args);
   } else if (args[0] === "--score" && args[1] && (args.length === 2 || (args.length === 4 && args[2] === "--review" && args[3]))) {

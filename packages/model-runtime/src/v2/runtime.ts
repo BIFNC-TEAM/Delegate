@@ -13,6 +13,7 @@ import { bounded, byteLength, fingerprint, safeError, Semaphore, truncateUtf8 } 
 import { V2_REFERENCE_SYSTEM_PROMPT, V2_SYSTEM_PROMPT } from "./prompt";
 import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type CitationDiagnostics, type CitationParseResult } from "./citations";
 import { REWRITE_FEEDBACK, unsupportedRewriteClaim } from "./rewrite";
+import { observeSkillDenial } from "./skill-denial";
 import { isSkillToolName, skillEnvelope, type V2DeliveredSkillContent, type V2SkillDelivery } from "./skill-tools";
 import { emptyV2Usage, V2ContextLimitError, V2Error, V2RecoverableToolError, type V2RunInput, type V2RunResult, type V2Session, type V2Tool, type V2TraceCall } from "./types";
 
@@ -205,6 +206,9 @@ export class DelegateAgentV2 {
         const code = error instanceof AgentContextTemporaryError ? "context_temporarily_unavailable"
           : isAgentContextAuthorizationError(error) || (error instanceof V2Error && error.code === "permission_denied")
           ? "permission_denied" : "context_unavailable";
+        if (code === "permission_denied" && skillSensitive && (!tool || isSkillToolName(tool.name))) {
+          observeSkillDenial(input.context, tool?.name ?? "context", boundary, "context_denied");
+        }
         stopped = code;
         throw new V2Error(code);
       }
@@ -221,7 +225,7 @@ export class DelegateAgentV2 {
       return { envelope, sourceSections: new Map<string, { heading: string; body: string }>(), bindings: new Map<string, string>() };
     }
 
-    async function reviewSkillResults(messages: Message[]) {
+    async function reviewSkillResults(messages: Message[], stage: "review" | "dispatch") {
       const reviewed = new Map<string, boolean>();
       const identityChecks = new Map<string, Promise<boolean>>();
       const results = messages.filter((message): message is Extract<Message, { role: "toolResult" }> =>
@@ -231,7 +235,10 @@ export class DelegateAgentV2 {
         if (!staged) {
           // Skill bodies from external history have no in-run provenance. The history may also
           // contain an assistant turn derived from them, so it cannot be safely replayed.
-          if (!legacySkillResults.has(message.toolCallId) && (!message.isError || !callRecords.has(message.toolCallId))) throw new V2Error("permission_denied");
+          if (!legacySkillResults.has(message.toolCallId) && (!message.isError || !callRecords.has(message.toolCallId))) {
+            observeSkillDenial(input.context, message.toolName, stage, "missing_provenance");
+            throw new V2Error("permission_denied");
+          }
           return;
         }
         const decisions = staged.delivery.identities.map(identity => {
@@ -239,8 +246,12 @@ export class DelegateAgentV2 {
           const existing = identityChecks.get(key);
           if (existing) return existing;
           const decision = bounded(() => staged.delivery.authorize({ ...identity, context: input.context, signal }), signal)
-            .then(result => result === true, error => {
+            .then(result => {
+              if (result !== true) observeSkillDenial(input.context, message.toolName, stage, "authorization_denied");
+              return result === true;
+            }, error => {
               if (signal.aborted) throw error;
+              observeSkillDenial(input.context, message.toolName, stage, "authorization_error");
               return false;
             });
           identityChecks.set(key, decision);
@@ -597,7 +608,7 @@ export class DelegateAgentV2 {
               if (firstTaskMessage?.role !== "user") throw new V2Error("invalid_result");
               messages.splice(history.length + 1, 0, ...initialSkillTurn);
             }
-            const reviewedSkills = await reviewSkillResults(messages);
+            const reviewedSkills = await reviewSkillResults(messages, "review");
             const baseRequest = { ...context, messages, systemPrompt: hostPrompt(), tools: finalMode || citationRecoveryUsed || rewriteRecovery ? [] : context.tools ?? [] };
             type ModelRequest = typeof baseRequest;
             const calculateModelBudget = (request: ModelRequest, short: boolean) => {
@@ -757,7 +768,7 @@ export class DelegateAgentV2 {
             let pendingDispatch: Map<string, boolean> | undefined;
             const beforeRequest = () => timing.review(async () => {
               signal.throwIfAborted();
-              const checked = await reviewSkillResults(projected.messages).catch(error => {
+              const checked = await reviewSkillResults(projected.messages, "dispatch").catch(error => {
                 if (!signal.aborted) stopped = "permission_denied";
                 throw error;
               });
@@ -774,6 +785,7 @@ export class DelegateAgentV2 {
             const commitDispatch = () => {
               signal.throwIfAborted();
               if (reviewedSkills.size && !pendingDispatch) {
+                observeSkillDenial(input.context, "context", "dispatch", "missing_review");
                 stopped = "permission_denied";
                 throw new V2Error("permission_denied");
               }

@@ -150,3 +150,16 @@ describe("questions arriving mid-draft", () => {
 it.each(["请计算附件中不同年龄组的平均值", "用附件求体重均值并给出解释", "请用附件计算平均值，再说明为什么有差异"])(
   "retains a concrete command even if the result needs explanation: %s", text => expect(needsFileSelection(text)).toBe(true),
 );
+
+describe("method questions versus operations with a follow-up", () => {
+  it.each([
+    "求 CSV 平均值的公式是什么？", "计算 CSV 里的平均值和中位数有什么区别？",
+    "计算 CSV 里的平均值需要注意什么？", "统计 CSV 行数的原理是什么？",
+    "How do I compute the mean of a CSV?", "What does CSV mean?",
+  ])("keeps a method question in chat: %s", text => expect(needsFileSelection(text)).toBe(false));
+  it.each([
+    "请统计附件的记录数，并解释结果", "请用附件统计行数和平均值，可以吗？",
+    "Please compute the mean of the attached CSV and explain the result.",
+    "请计算附件中两组平均值的差异，并解释结果", "用附件算一下平均值和中位数，再解释区别",
+  ])("asks for the source of an explicit operation: %s", text => expect(needsFileSelection(text)).toBe(true));
+});

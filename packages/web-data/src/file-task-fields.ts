@@ -80,7 +80,7 @@ export function requestedFileOperations(text: string): FileOperation[] {
   const operations: FileOperation[] = [];
   if (/周报|(?:按周|每周).*(?:均|平均|报告)|周均|\bweekly\b.*\b(?:averages?|means?|reports?)\b/iu.test(text))
     operations.push("weekly");
-  else if (/平均|均值|\baverages?\b|^(?:please )?(?:calculate (?:the )?)?mean\b/iu.test(text.trim()))
+  else if (/平均|均值|\baverages?\b|^(?:please )?mean\b|\b(?:calculate|compute|find) (?:the )?mean\b/iu.test(text.trim()))
     operations.push("mean");
   if (/计数|记录数|行数|多少(?:行|条)|几(?:行|条)|\b(?:count|how many (?:rows|records))\b/iu.test(text))
     operations.push("count");

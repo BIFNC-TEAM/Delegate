@@ -61,13 +61,18 @@ export function needsFileSelection(text: string) {
   if (/这份|那份|这个文件|我的文件|刚才|上次|已上传|\b(?:this|that|my|uploaded)\b/iu.test(text)
     || /多少(?:行|条)|几(?:行|条)|是多少|\bhow many (?:rows|records)\b/iu.test(text)) return true;
 
-  // The leading intent decides: "explain how to calculate" asks for a
-  // method, while "calculate ... and explain" still needs the file.
-  const operation = text.search(/计算(?!方法|方式|公式|原理)|统计出|求|算出|读取|生成|做周报|(?:请|帮我|用(?:附件|文件|CSV))算|\b(?:calculate|compute|generate|count)\b/iu);
-  const explanation = text.search(/怎么|如何|为什么|为何|解释|区别|差异|不同|什么意思|什么是|是什么|定义|原理|计算方法|计算公式|哪[个种项]|是否|\b(?:why|how|which|explain|difference|what (?:is|are))\b/iu);
+  // A request to explain a result does not change the preceding command.
+  // Conversely, "求平均值的公式是什么" asks about the method even though
+  // the sentence starts with a verb.
+  const primary = text.split(/(?:并且?|再|然后|同时|[，,;；]|\band\b)\s*(?:请|帮我|给出)?(?:解释|说明|告诉|分析|explain\b|describe\b)/iu, 1)[0]!.trim();
+  const asksAboutMethod = /怎么|如何|为什么|为何|什么意思|什么是|是什么|定义|原理|公式|计算方法|计算方式|哪[个种项]|是否|注意什么|有(?:什么|何|哪些)(?:不同|区别|差异)|\b(?:why|how|which|difference|what (?:is|are))\b/iu;
+  if (asksAboutMethod.test(primary)) return false;
+
+  const operation = primary.search(/计算|统计|求|算出|读取|生成|做周报|(?:请|帮我|用(?:附件|文件|CSV))算|\b(?:calculate|compute|find|generate|count)\b/iu);
+  const explanation = primary.search(/解释|区别|差异|不同|\bexplain\b/iu);
   if (explanation >= 0 && (operation < 0 || explanation < operation)) return false;
   if (operation >= 0) return true;
-  return !/(?:[?？]|[吗呢][。！!]?)$/u.test(text.trim());
+  return !/(?:[?？]|[吗呢][。！!]?)$/u.test(primary);
 }
 
 // Confirmations must always check both domains. Unrelated chat does not

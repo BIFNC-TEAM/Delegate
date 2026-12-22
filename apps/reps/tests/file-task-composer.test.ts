@@ -88,11 +88,13 @@ describe("drafts across successful refreshes", () => {
   it.each([
     "CSV 里的平均值和中位数有什么区别？", "CSV 的平均值怎么算？", "What is an average in a CSV?",
     "CSV 的平均值为什么会受极端值影响？", "Why is the average in a CSV sensitive to outliers?",
+    "CSV 平均值与中位数有何不同？", "CSV 里的均值是什么意思？",
     "如何计算 CSV 的平均值", "Explain how to calculate an average in CSV files",
   ])(
     "keeps conceptual questions in chat: %s", text => expect(needsFileSelection(text)).toBe(false),
   );
   it.each([
+    "用附件求体重均值", "请用附件算平均值", "请用附件做周报", "请读取附件的记录数",
     "用刚才那份文件求均值", "帮我计算 CSV 平均值", "What is the average in this CSV?",
     "能帮我计算 CSV 的平均值吗？", "Can you calculate the average in a CSV?", "CSV 求均值", "How many rows in the CSV?",
   ])(

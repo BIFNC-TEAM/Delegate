@@ -38,11 +38,9 @@ export function needsFileSelection(text: string) {
   if (!fileOperation(text) || !/csv|文件|附件|这份|那份|上次|刚才|\bfile\b|attachment/iu.test(text)) return false;
   const specific = /这份|那份|这个文件|我的文件|刚才|上次|已上传|\b(?:this|that|my|uploaded)\b/iu.test(text);
   if (specific || /多少(?:行|条)|几(?:行|条)|\bhow many (?:rows|records)\b/iu.test(text)) return true;
-  // Keep both direct commands and polite requests for an operation. A topic
-  // and a statistic alone don't establish that the user wants to use a file.
-  if (/怎么|如何|为什么|为何|解释|区别|差异|什么是|是什么|定义|原理|\b(?:why|how|explain|difference|what (?:is|are))\b/iu.test(text)) return false;
-  return /计算|求(?:平均|均值)|生成|统计|帮我|取首尾|\b(?:calculate|compute|generate|count|find|average the)\b/iu.test(text)
-    || /^(?:请)?\s*(?:csv|文件|附件)\s*(?:的)?(?:平均值|均值|周报|记录数|行数|首尾值)\s*$/iu.test(text);
+  // fileOperation already recognized an operation. A second verb check would
+  // miss requests with a column between the verb and the statistic.
+  return !/怎么|如何|为什么|为何|解释|区别|差异|不同|什么意思|什么是|是什么|定义|原理|\b(?:why|how|explain|difference|what (?:is|are))\b/iu.test(text);
 }
 
 // Confirmations must always check both domains. Unrelated chat does not

@@ -46,3 +46,16 @@ it("retains measured stages only and strips provider fields from nested evidence
   ])).toEqual({ modelDiagnostics: [{ ...unknown, transport: measured }, unknown, unknown, unknown] });
   expect(modelDiagnosticSchema.safeParse({ ...unknown, transport: { ...measured, url: "private" } }).success).toBe(false);
 });
+
+it("distinguishes missing headers only on measured, otherwise unclassified fetch failures", () => {
+  const call = { ...generate, error: "operation_failed", transport: { fetchStartOffsetMs: 0 } };
+  const result = modelDiagnostics([call, { ...generate, error: "operation_failed" },
+    { ...call, resultRef: "http:503" }, { ...call, error: "operation_timeout" },
+    { ...call, transport: { ...call.transport, headersOffsetMs: 20 } },
+    { ...call, transport: { ...call.transport, httpTimedOut: true } }]);
+  expect(result.modelDiagnostics?.map(c => c.errorCode)).toEqual([
+    "operation_failed_before_headers", "operation_failed", "operation_failed",
+    "operation_timeout", "operation_failed", "operation_failed",
+  ]);
+  for (const entry of result.modelDiagnostics!) expect(modelDiagnosticSchema.parse(entry)).toEqual(entry);
+});

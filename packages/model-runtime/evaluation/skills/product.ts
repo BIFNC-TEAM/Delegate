@@ -92,7 +92,11 @@ export async function observeChat(origin: string, scope: Pick<ProductScope, "slu
   if (response.status !== 202 || typeof runId !== "string" || !/^[a-z0-9]{1,256}$/iu.test(runId)) throw Error("admission_failed");
   await admission.accepted(runId);
   // Once admitted, observe the same run. Never replay an unknown request.
-  const stream = await request("/runs/" + runId + "/events", { headers: { Accept: "text/event-stream" } });
+  const stream = await request("/runs/" + runId + "/events", { headers: { Accept: "text/event-stream" } })
+    .catch(error => {
+      if (error instanceof Error && ["evaluation_rate_or_quota_limit", "response_too_large"].includes(error.message)) throw error;
+      throw Error("stream_read_failed");
+    });
   if (stream.status !== 200) throw Error("stream_unavailable");
   return { runId, ...parseSse(stream.text) };
 }
@@ -156,10 +160,13 @@ export function openSkillsProduct(env: NodeJS.ProcessEnv = process.env) {
     const started = performance.now();
     const chat = await observeChat(reps, scope, message, signal, input.admission);
     const durationMs = Math.round(performance.now() - started);
-    const evidence = await readDiagnostic(scope, chat.runId, signal);
+    const evidence = await readDiagnostic(scope, chat.runId, signal).catch(error => {
+      if (error instanceof Error && ["diagnostic_unavailable", "diagnostic_ambiguous_or_missing", "response_too_large"].includes(error.message)) throw error;
+      throw Error("diagnostic_read_failed");
+    });
     if (!evidence && arm !== "A") throw Error("diagnostic_ambiguous_or_missing");
     if (evidence && evidence.selection !== (explicit ? "explicit" : "automatic")) throw Error("diagnostic_selection_mismatch");
-    const dbRun = await readRun(scope, chat.runId);
+    const dbRun = await readRun(scope, chat.runId).catch(() => { throw Error("result_read_failed"); });
     const after = await scopeFor(example, arm);
     if (after.publishedVersionId !== scope.publishedVersionId || after.comparisonFingerprint !== scope.comparisonFingerprint) {
       throw Error("comparison_fixture_changed");

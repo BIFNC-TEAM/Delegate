@@ -11,7 +11,7 @@ const signal = new AbortController().signal;
 const runId = "cmxws0l8002xe1quiaxwf93ns";
 
 describe("local dispatch evidence", () => {
-  it.each(["lost", "no-id", "stream", "rate"])("persists admission boundaries on %s without replay", async fault => {
+  it.each(["lost", "no-id", "stream", "rate"] as const)("persists admission boundaries on %s without replay", async fault => {
     const report = batch();
     const saved: Report[] = [];
     const log = new DispatchLog(report, async () => { saved.push(structuredClone(report)); }, signal);
@@ -31,8 +31,10 @@ describe("local dispatch evidence", () => {
       return Response.json(fault === "no-id" ? { status: "waiting_human" } : { runId }, { status: 202 });
     });
     const attempt = log.begin(item, scope);
+    const errors = { rate: "evaluation_rate_or_quota_limit", "no-id": "admission_failed",
+      stream: "stream_read_failed", lost: "offline disconnect" };
     await expect(observeChat("http://127.0.0.1:1", scope, "fixture", signal, attempt, fetchLocal))
-      .rejects.toThrow(fault === "rate" ? "evaluation_rate_or_quota_limit" : fault === "no-id" ? "admission_failed" : "offline disconnect");
+      .rejects.toThrow(errors[fault]);
     await attempt.finish({ ...item, status: "failed", issue: "transport_failure" });
     expect(submissions).toBe(1);
     expect(log.stopped).toBe(true);

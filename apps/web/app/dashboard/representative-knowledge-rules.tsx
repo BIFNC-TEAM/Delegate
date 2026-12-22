@@ -18,6 +18,7 @@ import {
   WorkbenchPanelHeading,
 } from "./representative-workbench";
 import { uploadKnowledgeFile } from "./knowledge-file-upload";
+import { processingErrorText } from "./knowledge-processing-error";
 import { readFaqPairs, type DocumentPair } from "./faq-document";
 import "./representative-knowledge-rules.css";
 import { RepresentativeBoundaryExample } from "./representative-boundary-example";
@@ -72,11 +73,6 @@ const statusLabels: Record<string, string> = {
   failed: "解析失败",
   archived: "已归档",
 };
-function processingErrorText(message: string) {
-  return message.includes("Client network socket disconnected before secure TLS connection was established")
-    ? "处理文件时网络连接中断，请重试。"
-    : message;
-}
 
 function Panel({
   title,

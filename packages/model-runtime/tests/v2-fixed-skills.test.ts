@@ -97,6 +97,8 @@ describe("V2 fixed skill delivery", () => {
 
   it.each([
     [rewrite, "已受理您的退款。"],
+    [rewrite, "我们已为您办理退款。"],
+    ["请润色：申请已受理。", "申请已办理。"],
     ["改写：超期不再受理了。", "材料已经受理。"],
     ["润色：超期不予受理了。", "材料受理了。"],
     ["润色：超期不受理。", "超期无法受理了，但这份材料受理了。"],
@@ -113,6 +115,8 @@ describe("V2 fixed skill delivery", () => {
   it.each([
     ["润色：申请已受理，我们会再与您联系。", "申请已经受理，我们将联系您。"],
     ["润色：材料受理了。", "您的材料已受理。"],
+    ["润色：已办理登记。", "已经为您办理登记。"],
+    ["润色：尚未办理。", "还没有办理。"],
     ["帮我改写：我们不会再与您联系。", "我们不会再与您联系。"],
     ["Rewrite this: We'll contact you.", "We will get back to you."],
     ["查询申请进度", "申请已受理。"],
@@ -298,7 +302,45 @@ describe("V2 fixed skill delivery", () => {
     const result = await new DelegateAgentV2().run(input);
     expect(result.status).toBe("completed");
     expect(advertised).toHaveLength(3);
-    for (const tools of advertised) expect(tools).not.toContain("load_skill");
+    for (const tools of advertised) {
+      expect(tools).not.toContain("load_skill");
+      expect(tools).not.toContain("read_skill_resource");
+    }
+  });
+
+  it("offers no file lookup for a body-only skill, even when its text mentions guides", async () => {
+    const adapter = fixtures({ load: async () => ({ descriptor, contentDigest: identity.contentDigest,
+      instructions: "Read the matching package guide when available.", resources: [] }) });
+    const input = await setup(adapter, [context => {
+      expect(context.tools?.map(t => t.name)).not.toContain("read_skill_resource");
+      expect(context.systemPrompt).not.toContain("read every resource marked required");
+      expect(context.systemPrompt).toContain("no attached resources");
+      return answer();
+    }], { selectedSkill: identity });
+    expect((await new DelegateAgentV2().run(input)).status).toBe("completed");
+    expect(adapter.readResource).not.toHaveBeenCalled();
+  });
+
+  it("still denies unlisted handles when the selected skill has no files", async () => {
+    const adapter = fixtures({ load: async () => ({ descriptor, contentDigest: identity.contentDigest, instructions: body, resources: [] }) });
+    const input = await setup(adapter, [call("read_skill_resource", { resourceId: "r_000000000000" })], { selectedSkill: identity });
+    expect((await new DelegateAgentV2().run(input)).skillDeliveryIssue).toBe("permission_denied");
+    expect(adapter.readResource).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("keeps optional guides available without directing a search, explicit=%s", async explicit => {
+    const adapter = fixtures();
+    const check: Responses[number] = context => {
+      expect(context.tools?.some(t => t.name === "read_skill_resource")).toBe(true);
+      expect(context.systemPrompt).toContain("Keep the original structure");
+      expect(context.systemPrompt).toContain("Do not browse");
+      expect(context.systemPrompt).not.toContain("no attached resources");
+      return answer("仅开放十个名额。");
+    };
+    const input = await setup(adapter, explicit ? [check] : [call("load_skill", toolArgs), check],
+      { userText: "帮我润色：仅开放十个名额。", ...(explicit ? { selectedSkill: identity } : {}) });
+    expect((await new DelegateAgentV2().run(input)).status).toBe("completed");
+    expect(adapter.readResource).not.toHaveBeenCalled();
   });
 
   it("still rejects an unsolicited continuation after explicit delivery", async () => {

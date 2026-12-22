@@ -43,7 +43,7 @@ export type V2SkillDelivery = {
   evidence?: V2DeliveredSkillContent;
   additionalEvidence?: V2DeliveredSkillContent[];
   /** Final load_skill page, including an empty, inline or separately paginated directory. */
-  loadComplete?: boolean;
+  completedDirectory?: "empty" | "nonempty";
   discovery?: "matched" | "no_match" | "partial";
   onDispatch?: () => void;
 };
@@ -257,7 +257,9 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
       skillDelivery: {
         identities: [identity], authorize: adapter.authorize,
         evidence: { ...identity, kind, ...(resourceId === undefined ? {} : { resourceId }), startByte: offset, endByte, totalBytes: byteLength(options.text), complete },
-        loadComplete: kind === "instructions" && !next,
+        ...(kind === "instructions" && !next
+          ? { completedDirectory: resourceCount === 0 ? "empty" as const : "nonempty" as const }
+          : {}),
         ...(inlinedResources.length ? { additionalEvidence: [{
           ...identity, kind: "directory" as const, startByte: 0, endByte: inlinedResources.length,
           totalBytes: inlinedResources.length, complete: true,
@@ -378,7 +380,7 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
         text: wire,
         skillDelivery: {
           identities: [identity], authorize: adapter.authorize,
-          loadComplete: complete,
+          ...(complete ? { completedDirectory: "nonempty" as const } : {}),
           evidence: { ...identity, kind: "directory", startByte: offset, endByte, totalBytes: resources.length, complete },
           onDispatch: () => {
             markListed(page);
@@ -389,7 +391,7 @@ export function createFixedSkillTools(adapter: V2FixedSkillAdapter, legacy: PiCa
     },
   }, {
     name: "read_skill_resource", label: "读取技能资料", category: "skill", effect: "read",
-    description: "Read a relevant guide from the directory returned by load_skill. Pass only resourceId, the short r_ ID beside that file. Do not pass a path, digest, skill name or version. To continue, use the same resourceId and the continuation returned by the last page. Never guess an ID.",
+    description: "Read a required file or a guide matched by the loaded method. Pass only resourceId, the short r_ ID beside that file. Do not pass a path, digest, skill name or version. To continue, use the same resourceId and the continuation returned by the last page. Never guess an ID.",
     parameters: Type.Object({
       resourceId: Type.String({ pattern: "^r_[a-f0-9]{12}$" }),
       continuation: Type.Optional(cursorSchema),

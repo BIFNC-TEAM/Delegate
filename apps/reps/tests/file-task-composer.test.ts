@@ -85,10 +85,17 @@ describe("drafts across successful refreshes", () => {
       expect(routeFileInput("体重", [task], [{...task, ...update}])).toEqual({kind:"choose"});
     }
   });
-  it.each(["CSV 里的平均值和中位数有什么区别？", "CSV 的平均值怎么算？", "What is an average in a CSV?"])(
+  it.each([
+    "CSV 里的平均值和中位数有什么区别？", "CSV 的平均值怎么算？", "What is an average in a CSV?",
+    "CSV 的平均值为什么会受极端值影响？", "Why is the average in a CSV sensitive to outliers?",
+    "如何计算 CSV 的平均值", "Explain how to calculate an average in CSV files",
+  ])(
     "keeps conceptual questions in chat: %s", text => expect(needsFileSelection(text)).toBe(false),
   );
-  it.each(["用刚才那份文件求均值", "帮我计算 CSV 平均值", "What is the average in this CSV?"])(
+  it.each([
+    "用刚才那份文件求均值", "帮我计算 CSV 平均值", "What is the average in this CSV?",
+    "能帮我计算 CSV 的平均值吗？", "Can you calculate the average in a CSV?", "CSV 求均值", "How many rows in the CSV?",
+  ])(
     "requires selection for an operation on an attachment: %s", text => expect(needsFileSelection(text)).toBe(true),
   );
 });

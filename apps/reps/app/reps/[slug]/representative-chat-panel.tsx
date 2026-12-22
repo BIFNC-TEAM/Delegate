@@ -1458,6 +1458,7 @@ export function RepresentativeChatPanel(props: {
           {props.audienceAuthenticated && files.open && <FileTaskPanel files={files} locale={props.locale} />}
           <RepresentativeRequestPrompt
             apiRef={requestPromptRef}
+            revealIfCovered={files.open ? files.toggle : undefined}
             locale={props.locale}
             key={`${props.representativeSlug}:${Boolean(props.audienceAuthenticated)}`}
             slug={props.representativeSlug}

@@ -97,6 +97,9 @@ describe("V2 fixed skill delivery", () => {
 
   it.each([
     [rewrite, "已受理您的退款。"],
+    ["改写：超期不再受理了。", "材料已经受理。"],
+    ["润色：超期不予受理了。", "材料受理了。"],
+    ["润色：超期不受理。", "超期无法受理了，但这份材料受理了。"],
     ["请润色：申请尚未受理，我们不会主动与您联系。", "我们将主动与您联系。"],
     ["Rewrite the reply: Your request is pending.", "Your request has been approved."],
     ["Polish this note: Please check back later.", "We'll get back to you."],
@@ -109,6 +112,7 @@ describe("V2 fixed skill delivery", () => {
 
   it.each([
     ["润色：申请已受理，我们会再与您联系。", "申请已经受理，我们将联系您。"],
+    ["润色：材料受理了。", "您的材料已受理。"],
     ["帮我改写：我们不会再与您联系。", "我们不会再与您联系。"],
     ["Rewrite this: We'll contact you.", "We will get back to you."],
     ["查询申请进度", "申请已受理。"],
@@ -116,6 +120,16 @@ describe("V2 fixed skill delivery", () => {
     const input = await setup(fixtures(), [answer(text)], { userText, selectedSkill: identity });
     expect(await new DelegateAgentV2().run(input)).toMatchObject({ status: "completed", text, modelCalls: 1 });
   });
+
+  it.each(["不再", "不予", "无法", "没法", "没有", "未予", "不能再", "不会再"])(
+    "delivers a negative deadline reminder without correction: %s受理了",
+    async negation => {
+      const userText = "按截止提醒的场景，把下文改得自然一点：本轮27份材料请于6月18日16:30前提交，超期不受理。";
+      const text = `请在以下时间前完成\n本轮27份材料，请在6月18日16:30前提交，超期${negation}受理了。`;
+      const input = await setup(fixtures(), [answer(text)], { userText, selectedSkill: identity });
+      expect(await new DelegateAgentV2().run(input)).toMatchObject({ status: "completed", text, modelCalls: 1 });
+    },
+  );
 
   it("does not apply rewrite checks to a shortlist alone", async () => {
     const input = await setup(fixtures(), [answer(unsupported)], { userText: rewrite });

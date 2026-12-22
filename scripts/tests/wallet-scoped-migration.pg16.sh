@@ -35,9 +35,10 @@ command -v rg >/dev/null 2>&1 || {
 
 mkdir -p \
   "$FIXTURE_ROOT/pre/prisma/migrations" \
+  "$FIXTURE_ROOT/wallet/prisma/migrations" \
   "$FIXTURE_ROOT/full/prisma/migrations"
 
-for STAGE in pre full; do
+for STAGE in pre wallet full; do
   cp "$REPO_ROOT/prisma/schema.prisma" "$FIXTURE_ROOT/$STAGE/prisma/schema.prisma"
   cp \
     "$REPO_ROOT/prisma/migrations/migration_lock.toml" \
@@ -47,6 +48,10 @@ done
 for MIGRATION_DIR in "$REPO_ROOT"/prisma/migrations/20*; do
   MIGRATION_NAME="${MIGRATION_DIR##*/}"
   cp -R "$MIGRATION_DIR" "$FIXTURE_ROOT/full/prisma/migrations/$MIGRATION_NAME"
+  # Exercise the legacy withdrawal checks before new rows require payout snapshots.
+  if [[ "$MIGRATION_NAME" < "20260729170000_add_owner_billing_controls_and_payout_profiles" ]]; then
+    cp -R "$MIGRATION_DIR" "$FIXTURE_ROOT/wallet/prisma/migrations/$MIGRATION_NAME"
+  fi
   if [[ "$MIGRATION_NAME" < "20260723230000_wallet_transaction_scoped_balances" ]]; then
     cp -R "$MIGRATION_DIR" "$FIXTURE_ROOT/pre/prisma/migrations/$MIGRATION_NAME"
   fi
@@ -313,7 +318,7 @@ printf 'phase=insert_reconcilable_legacy_wallet\n'
 insert_legacy_wallet_fixture "delegate_wallet_ok" "60"
 
 printf 'phase=deploy_wallet_migration\n'
-deploy_stage "delegate_wallet_ok" "full"
+deploy_stage "delegate_wallet_ok" "wallet"
 
 printf 'phase=verify_scoped_wallet_backfill\n'
 docker exec -i "$FIXTURE_CONTAINER" \
@@ -634,6 +639,36 @@ BEGIN
         'withdraw_paid_wallet_fixture',
         CURRENT_TIMESTAMP
     );
+END
+$verify$;
+SQL
+
+printf 'phase=verify_legacy_withdrawal_after_upgrade_to_head\n'
+deploy_stage "delegate_wallet_ok" "full"
+docker exec -i "$FIXTURE_CONTAINER" \
+  psql -U postgres -d delegate_wallet_ok -X --set ON_ERROR_STOP=1 <<'SQL' >/dev/null
+DO $verify$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM "WithdrawRequest"
+        WHERE "id" = 'withdraw_paid_wallet_fixture' AND "status" = 'PAID'
+          AND "amountCents" = 8 AND "payoutProfileId" IS NULL
+    ) THEN
+        RAISE EXCEPTION 'legacy paid withdrawal did not survive the upgrade';
+    END IF;
+    BEGIN
+        INSERT INTO "WithdrawRequest" (
+            "id", "ownerId", "status", "amountCents", "idempotencyKey", "updatedAt"
+        ) VALUES (
+            'withdraw_missing_snapshot', 'owner_wallet_fixture', 'PENDING_REVIEW',
+            8, 'withdraw_missing_snapshot', CURRENT_TIMESTAMP
+        );
+        RAISE EXCEPTION 'new withdrawal without a payout snapshot was accepted';
+    EXCEPTION WHEN raise_exception THEN
+        IF SQLERRM <> 'New WithdrawRequest rows require an active verified payout destination snapshot' THEN
+            RAISE;
+        END IF;
+    END;
 END
 $verify$;
 SQL

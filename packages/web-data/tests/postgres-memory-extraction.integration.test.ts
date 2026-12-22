@@ -266,6 +266,7 @@ describePostgres("Memory extraction PostgreSQL pipeline", () => {
       where: { representativeId: fixture.representativeId },
       data: {
         contactMemoryEnabled: false,
+        contactMemoryCrossChannelEnabled: false,
         representativeExperienceEnabled: true,
         autoExtract: true,
         webExtractEnabled: true,

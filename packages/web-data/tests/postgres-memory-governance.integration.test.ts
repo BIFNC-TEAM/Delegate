@@ -180,6 +180,7 @@ describePostgres("Memory System T4 PostgreSQL governance guards", () => {
       data: {
         webRecallEnabled: false,
         contactMemoryEnabled: false,
+        contactMemoryCrossChannelEnabled: false,
       },
     });
     await expect(prisma.governedMemory.update({
@@ -190,6 +191,7 @@ describePostgres("Memory System T4 PostgreSQL governance guards", () => {
       where: { representativeId: policyFixture.representativeId },
       data: {
         contactMemoryEnabled: true,
+        contactMemoryCrossChannelEnabled: true,
         webRecallEnabled: true,
       },
     });

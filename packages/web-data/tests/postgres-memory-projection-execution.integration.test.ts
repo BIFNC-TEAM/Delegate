@@ -237,6 +237,7 @@ describePostgres("Memory projection PostgreSQL execution", () => {
       data: {
         longTermMemoryEnabled: false,
         contactMemoryEnabled: false,
+        contactMemoryCrossChannelEnabled: false,
         autoExtract: false,
         webRecallEnabled: false,
         webExtractEnabled: false,
@@ -261,6 +262,7 @@ describePostgres("Memory projection PostgreSQL execution", () => {
       data: {
         longTermMemoryEnabled: true,
         contactMemoryEnabled: true,
+        contactMemoryCrossChannelEnabled: true,
         autoExtract: true,
         webRecallEnabled: true,
         webExtractEnabled: true,
@@ -311,6 +313,7 @@ describePostgres("Memory projection PostgreSQL execution", () => {
         data: {
           longTermMemoryEnabled: false,
           contactMemoryEnabled: false,
+          contactMemoryCrossChannelEnabled: false,
           autoExtract: false,
           webRecallEnabled: false,
           webExtractEnabled: false,
@@ -344,6 +347,7 @@ describePostgres("Memory projection PostgreSQL execution", () => {
         data: {
           longTermMemoryEnabled: true,
           contactMemoryEnabled: true,
+          contactMemoryCrossChannelEnabled: true,
           autoExtract: true,
           webRecallEnabled: true,
           webExtractEnabled: true,

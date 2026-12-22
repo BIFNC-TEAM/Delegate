@@ -44,6 +44,7 @@ describePostgres("Memory System namespace-key lock", () => {
         data: {
           representativeId: representative.id,
           namespaceKey,
+          contactMemoryCrossChannelEnabled: false,
         },
       });
 

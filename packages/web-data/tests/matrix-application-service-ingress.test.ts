@@ -47,7 +47,7 @@ const {
       updateMany: vi.fn(),
     },
     outboxEvent: {
-      upsert: vi.fn(),
+      createMany: vi.fn(),
       findFirst: vi.fn(),
       updateMany: vi.fn(),
     },
@@ -323,7 +323,7 @@ describe("Matrix application service ingress", () => {
     });
     tx.message.upsert.mockResolvedValue({ id: "message-1" });
     tx.generationRun.upsert.mockResolvedValue({ id: "run-1" });
-    tx.outboxEvent.upsert.mockResolvedValue({ id: "outbox-1" });
+    tx.outboxEvent.createMany.mockResolvedValue({ count: 1 });
     tx.conversation.update.mockResolvedValue({ id: "conversation-1" });
   });
 
@@ -1059,6 +1059,15 @@ describe("Matrix application service ingress", () => {
       ...mockPrisma.channelEventInbox.updateMany.mock.invocationCallOrder,
     );
     expect(lastPersistCall).toBeLessThan(firstClaimCall);
+    expect(tx.outboxEvent.createMany).toHaveBeenCalledTimes(1);
+    expect(tx.outboxEvent.createMany).toHaveBeenCalledWith({
+      skipDuplicates: true,
+      data: expect.objectContaining({
+        eventType: "generation.requested",
+        aggregateId: "run-1",
+        idempotencyKey: "generation.requested:run-1",
+      }),
+    });
     expect(tx.message.upsert).toHaveBeenCalledTimes(1);
   });
 

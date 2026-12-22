@@ -1,0 +1,239 @@
+"use client";
+
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { fileOperation } from "@delegate/web-data/file-task-fields";
+import { isRequestConfirmationText } from "./request-text-confirmation";
+import { fileSessionExit } from "./file-session-link";
+import { fileRequestKey, isCsv, routeFileInput, shouldCheckFileInput, type FileTask, type FileOperation } from "./file-task-composer";
+
+type Snapshot = { session: string; tasks: FileTask[] };
+type Action =
+  | { action: "upload"; file: File; text: string }
+  | { action: "answer"; taskId: string; version: number; choices: Record<string,string>; text: string }
+  | { action: "restart"; taskId: string; revision: number }
+  | { action: "start"; taskId: string; operation: FileOperation; text?: string }
+  | { action: "resume" | "cancel"; taskId: string };
+
+async function encodeAction(command: Action, session: string) {
+  if (command.action === "upload") {
+    const {file, text} = command;
+    const key = await fileRequestKey(sessionStorage, session, ["upload", text, file.name], file);
+    const form = new FormData();
+    form.set("action", "upload");
+    form.set("file", file);
+    form.set("text", text);
+    form.set("requestId", key.id);
+    form.set("session", session);
+    return { init: {body:form}, key };
+  }
+  const key = command.action === "start" || command.action === "restart"
+    ? await fileRequestKey(sessionStorage, session, [JSON.stringify(command)]) : undefined;
+  return { init: { headers: {"Content-Type":"application/json"},
+    body:JSON.stringify({...command, session, requestId:key?.id}) }, key };
+}
+
+export function useFileTasks(slug: string, authenticated: boolean, clearDraft: () => void) {
+  const endpoint = `/reps/${encodeURIComponent(slug)}/chat/file-tasks`;
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [selected, setSelected] = useState("");
+  const [invalid, setInvalid] = useState(false);
+  const includeHistory = useRef(false);
+  const session = useRef("");
+  const active = useRef(false);
+  const previous = useRef<FileTask[] | null>(null);
+  const flight = useRef<AbortController | null>(null);
+  const submitting = useRef(false);
+  const scope = useRef({endpoint, authenticated});
+
+  const invalidate = useCallback(() => {
+    previous.current = null;
+    active.current = false;
+    flight.current?.abort();
+    setSnapshot(null);
+    setNotice("");
+    setSelected("");
+    setBusy(false);
+    setInvalid(true);
+    clearDraft();
+  }, [clearDraft]);
+
+  // A single in-flight operation per tab. A navigation, logout or replacement
+  // read invalidates even a response that was already delivered to fetch().
+  const read = useCallback(async (controller: AbortController) => {
+    const url = endpoint + (includeHistory.current ? "?recover=1" : "");
+    const response = await fetch(url, {signal: controller.signal, cache:"no-store"});
+    const result = await response.json();
+    if (controller.signal.aborted || !active.current) return null;
+    if (response.status === 401 || response.status === 403) { invalidate(); return null; }
+    if (!response.ok || !result.session || !Array.isArray(result.tasks)) throw Error("unavailable");
+    if (session.current && result.session !== session.current) { invalidate(); return null; }
+    session.current = result.session;
+    if (!includeHistory.current) result.tasks = result.tasks.filter((task: FileTask) => task.current);
+    previous.current = result.tasks.filter((task: FileTask) => task.current && task.status === "waiting_user");
+    setSnapshot(result);
+    return result as Snapshot;
+  }, [endpoint, invalidate]);
+
+  const refresh = useCallback(async () => {
+    if (!active.current || submitting.current || document.hidden) return;
+    flight.current?.abort();
+    const controller = new AbortController();
+    flight.current = controller;
+    try {
+      await read(controller);
+    } catch {
+      if (!controller.signal.aborted) setSnapshot(null);
+    }
+  }, [read]);
+
+  useLayoutEffect(() => {
+    if (scope.current.endpoint !== endpoint || scope.current.authenticated !== authenticated) clearDraft();
+    scope.current = {endpoint, authenticated};
+    previous.current = null;
+    active.current = authenticated;
+    session.current = "";
+    includeHistory.current = false;
+    submitting.current = false;
+    setSnapshot(null);
+    setInvalid(false);
+    setSelected("");
+    setBusy(false);
+    setNotice("");
+    setOpen(false);
+    if (!authenticated) return;
+    const storage = (event: StorageEvent) => { if (event.key === fileSessionExit) invalidate(); };
+    const hide = () => {
+      flight.current?.abort();
+      submitting.current = false;
+      setBusy(false);
+      setSnapshot(null);
+    };
+    const visible = () => document.hidden ? hide() : void refresh();
+    window.addEventListener("storage", storage);
+    window.addEventListener(fileSessionExit, invalidate);
+    window.addEventListener("pagehide", hide);
+    window.addEventListener("pageshow", refresh);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", visible);
+    void refresh();
+    return () => {
+      active.current = false;
+      flight.current?.abort();
+      window.removeEventListener("storage", storage);
+      window.removeEventListener(fileSessionExit, invalidate);
+      window.removeEventListener("pagehide", hide);
+      window.removeEventListener("pageshow", refresh);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [authenticated, endpoint, invalidate, refresh, clearDraft]);
+
+  const fast = snapshot?.tasks.some(task => task.status === "queued" || task.status === "processing");
+  useLayoutEffect(() => {
+    if (!authenticated || invalid) return;
+    const timer = window.setInterval(refresh, fast ? 1500 : 7000);
+    return () => window.clearInterval(timer);
+  }, [authenticated, fast, refresh, invalid]);
+
+  async function submit(command: Action | {action:"route"; text:string}): Promise<"submitted"|"blocked"|"chat"> {
+    if (!active.current || submitting.current) return "blocked";
+    submitting.current = true;
+    setBusy(true);
+    setNotice("");
+    flight.current?.abort();
+    const controller = new AbortController();
+    flight.current = controller;
+    const current = () => !controller.signal.aborted && active.current;
+    try {
+      if (command.action === "route") {
+        const guard = snapshot?.tasks ?? previous.current ?? [];
+        const latest = await read(controller);
+        if (!latest || !current()) return "blocked";
+        // Never auto-bind to a task the visitor did not see. On the first
+        // read an unrelated message can proceed after checking both domains.
+        const route = routeFileInput(command.text, guard, latest.tasks);
+        if (route.kind === "chat") return "chat";
+        if (route.kind !== "answer") {
+          setNotice(route.kind); setOpen(true);
+          return "blocked";
+        }
+        command = {action:"answer", taskId:route.taskId, version:route.version, choices:{}, text:command.text};
+      }
+      if (!snapshot) {
+        await read(controller);
+        if (current()) { setOpen(true); setNotice("unavailable"); }
+        return "blocked";
+      }
+      const {init, key} = await encodeAction(command, snapshot.session);
+      if (!current()) return "blocked";
+      const response = await fetch(endpoint, {...init,method:"POST",signal:controller.signal,cache:"no-store"});
+      const result = await response.json();
+      if (!current()) return "blocked";
+      if (response.status === 401 || (result.session && result.session !== snapshot.session)) {
+        invalidate(); return "blocked";
+      }
+      // A successful late POST never paints its response directly. Re-read
+      // through the current cookie and match its session before changing the UI.
+      const latest = await read(controller);
+      if (!latest || !current()) return "blocked";
+      setOpen(true);
+      if (!response.ok || !result.task || result.session !== latest.session) {
+        setNotice(result.code || "retry");
+        return "blocked";
+      }
+      key?.acknowledge();
+      setSelected(result.task.id);
+      if (!latest.tasks.some(t => t.id === result.task.id)) setNotice("recover");
+      return "submitted";
+    } catch {
+      if (current()) {
+        setSnapshot(null);
+        setOpen(true);
+        setNotice("retry");
+      }
+      return "blocked";
+    } finally {
+      if (current()) { submitting.current = false; setBusy(false); }
+    }
+  }
+
+  function compose(text: string, attachments: File[]) {
+    if (invalid || !active.current) return "blocked";
+    const csv = attachments.find(isCsv);
+    if (csv) {
+      if (attachments.length > 1 || csv.size > 1024 * 1024) {
+        setOpen(true); setNotice("single"); return "blocked";
+      }
+      return submit({action:"upload", file:csv, text});
+    }
+    if (attachments.length && !isRequestConfirmationText(text)) return "chat";
+    if (fileOperation(text) && /csv|文件|附件|这份|那份|上次|刚才|\bfile\b|attachment/i.test(text)) {
+      setOpen(true); setNotice("select");
+      return "blocked";
+    }
+    if ((!snapshot && !previous.current) || shouldCheckFileInput(text, snapshot?.tasks ?? null, previous.current)) {
+      return submit({action:"route", text});
+    }
+    return "chat";
+  }
+
+  return {
+    tasks:snapshot?.tasks, open, invalid, busy, notice, selected, compose, submit,
+    toggle() {
+      setOpen(!open);
+      setNotice("");
+      if (open && includeHistory.current) {
+        includeHistory.current = false;
+        setSnapshot(previous => previous && {...previous, tasks:previous.tasks.filter(task => task.current)});
+        setSelected("");
+      }
+      if (!open) void refresh();
+    },
+    recover() { includeHistory.current = true; setNotice(""); void refresh(); },
+    select(id: string) { setSelected(id); setNotice(""); },
+    refresh,
+  };
+}

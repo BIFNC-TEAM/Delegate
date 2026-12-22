@@ -1,0 +1,68 @@
+import { describe, expect, it } from "vitest";
+import { fileRequestKey, routeFileInput, shouldCheckFileInput, type FileTask } from "../app/reps/[slug]/file-task-composer";
+
+const task: FileTask = {
+  id: "file-a", createdAt: "2026-12-22T01:00:00Z", fileName: "measurements.csv",
+  status: "waiting_user", operation: "mean", version: 2, revision: 8,
+  fields: [{key: "value", label: "数值列", options: ["体重", "年龄"]}],
+  confirmed: {}, deadline: "2099-12-22T02:00:00Z", human: false, current: true,
+};
+
+describe("routing file answers before service request confirmation", () => {
+  it("does not treat missing state as an empty list", () => {
+    expect(routeFileInput("确认", null)).toEqual({kind: "unavailable"});
+    expect(routeFileInput("确认", [])).toEqual({kind: "chat"});
+  });
+  it("keeps ordinary chat independent of file read failures but always checks confirmations", () => {
+    expect(shouldCheckFileInput("你好", null)).toBe(false);
+    expect(shouldCheckFileInput("你好", [task])).toBe(false);
+    expect(shouldCheckFileInput("确认", null)).toBe(true);
+    expect(shouldCheckFileInput("确认", [])).toBe(true);
+    expect(shouldCheckFileInput("体重", [task])).toBe(true);
+    expect(shouldCheckFileInput("体重", [{...task,current:false}])).toBe(false);
+  });
+  it.each(["确认", "确 认。", "Confirm."])("leaves both domains untouched for %s", text => {
+    expect(routeFileInput(text, [task])).toEqual({kind: "choose"});
+  });
+  it("accepts a unique answer, never a stale version or arbitrary last task", () => {
+    expect(routeFileInput("体重", [task])).toEqual({kind:"answer", taskId:"file-a", version:2});
+    expect(routeFileInput("体重", [task, {...task,id:"file-b"}])).toEqual({kind:"choose"});
+    expect(routeFileInput("体重", [task], [{...task,version:3}])).toEqual({kind:"choose"});
+    expect(routeFileInput("体重", [task], [])).toEqual({kind:"choose"});
+    expect(routeFileInput("确认", [], [task])).toEqual({kind:"choose"});
+  });
+  it("accepts bundled free text but not an unrelated chat question", () => {
+    const weekly = {...task, fields: [...task.fields,
+      {key: "date", label:"日期列", options:["记录时间", "填写日期"]},
+      {key: "weekStart", label:"起始日", options:["周一","周日"]}]};
+    expect(routeFileInput("日期用记录时间，计算体重，每周从周一开始。", [weekly])).toHaveProperty("kind","answer");
+    for (const text of ["明天天气如何？","体重是什么？","你能介绍一下你自己吗？"])
+      expect(routeFileInput(text, [weekly])).toEqual({kind:"chat"});
+  });
+  it("does not target explicitly recovered earlier sessions, expired or paused questions", () => {
+    for (const change of [{current:false}, {human:true}, {status:"paused" as const}, {status:"expired" as const}]) {
+      expect(routeFileInput("体重", [{...task,...change}])).not.toHaveProperty("kind","answer");
+    }
+  });
+});
+
+it("keeps an opaque retry key until acknowledged and separates bytes, operation and login", async () => {
+  const cache = new Map<string,string>();
+  const storage = { getItem:(k:string)=>cache.get(k) ?? null,
+    setItem:(k:string,v:string)=>{ cache.set(k,v); }, removeItem:(k:string)=>{ cache.delete(k); } };
+  const key = (session="session",text="均值",bytes="体重,60") =>
+    fileRequestKey(storage, session, ["upload",text,"measurements.csv"], new Blob([bytes]));
+  const first = await key();
+  expect((await key()).id).toBe(first.id);
+  expect((await key("other")).id).not.toBe(first.id);
+  expect((await key("session","周报")).id).not.toBe(first.id);
+  expect((await key("session","均值","体重,61")).id).not.toBe(first.id);
+  expect(JSON.stringify([...cache])).not.toMatch(/session|周报|体重|measurements/);
+  first.acknowledge();
+  expect((await key()).id).not.toBe(first.id);
+});
+
+it("keeps a previously seen answer away from chat during a failed read", () => {
+  expect(shouldCheckFileInput("体重", null, [task])).toBe(true);
+  expect(shouldCheckFileInput("今天的天气呢？", null, [task])).toBe(false);
+});

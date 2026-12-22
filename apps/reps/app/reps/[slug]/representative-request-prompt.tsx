@@ -72,7 +72,10 @@ const copy = {
   },
 };
 
-export type RequestPromptApi = { confirmText(text: string, hasAttachments?: boolean): Promise<"submitted" | "blocked" | "not_applicable"> };
+export type RequestPromptApi = {
+  confirmationKey(): string;
+  confirmText(text: string, hasAttachments: boolean, expectedKey: string): Promise<"submitted" | "blocked" | "not_applicable">;
+};
 
 type Snapshot = { preparations: Preparation[]; requests: { items: RequestRow[] } };
 export type RequestPromptTarget = { key: string; versionKey: string; label: string; compact: boolean } & (
@@ -123,7 +126,16 @@ export function acknowledgeRequestPrompt(snapshot: Snapshot, body: Record<string
 
 /** The existing chat owns the conversation; this component only supplies its
  * pending, explicitly bound interactions above that chat's input composer. */
-export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, apiRef, locale = "zh" }: { slug: string; authenticated: boolean; refreshKey: string; apiRef?: Ref<RequestPromptApi>; locale?: Locale }) {
+export function RepresentativeRequestPrompt({
+  slug, authenticated, refreshKey, apiRef, locale = "zh", revealIfCovered,
+}: {
+  slug: string;
+  authenticated: boolean;
+  refreshKey: string;
+  apiRef?: Ref<RequestPromptApi>;
+  locale?: Locale;
+  revealIfCovered?: (() => void) | undefined;
+}) {
   const t = copy[locale];
   const [snapshot, setSnapshot] = useState<Snapshot>(empty);
   const [selected, setSelected] = useState<string | null>(null);
@@ -265,12 +277,28 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
     } finally { if (current()) { busyRef.current = false; setBusy(false); } }
   };
 
-  useImperativeHandle(apiRef, () => ({ confirmText: async (text, hasAttachments = false) => {
+  // A file lookup can span several draft polls. Compare the displayed target
+  // and eligibility, not the React ref (which changes on every render).
+  const confirmationKey = () => JSON.stringify([
+    scopeKey, selected, target?.versionKey, readyScope.current, editingDraft.current, busyRef.current,
+    Boolean(target && (revealIfCovered || !open)),
+    targets.filter(item => item.preparation?.status === "draft").map(item => item.versionKey),
+  ]);
+  useImperativeHandle(apiRef, () => ({ confirmationKey, confirmText: async (text, hasAttachments, expectedKey) => {
+    if (expectedKey !== confirmationKey() || (target && (revealIfCovered || !open))) {
+      // The file panel hides this prompt without unmounting it. A hidden
+      // revision must be shown for review before it can be confirmed.
+      revealIfCovered?.();
+      setError(locale === "zh" ? "请检查当前申请内容后重新确认。" : "Review the current request and confirm again.");
+      if (target) setExpandedVersion(target.versionKey);
+      return "blocked";
+    }
     const decision = routeRequestTextConfirmation({ preparations: snapshot.preparations, selectedKey: selected, displayedKey: target?.key ?? null,
       text, editing: editingDraft.current, busy: busyRef.current,
       ready: authenticated && readyScope.current === scopeKey && activeScope.current === scopeKey, hasAttachments, locale });
     if (decision.type === "chat") return "not_applicable";
     if (decision.type === "blocked") {
+      revealIfCovered?.();
       setError(decision.error);
       if (target) setExpandedVersion(target.versionKey);
       return "blocked";

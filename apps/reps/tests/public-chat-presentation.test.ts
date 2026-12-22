@@ -99,7 +99,12 @@ describe("public chat presentation", () => {
     );
     expect(panelSource).toContain('className="representative-chat-composer-body"');
     expect(panelSource).toContain("event.nativeEvent.isComposing");
-    expect(panelSource).toContain("if (!text || busy || hydrating) return");
+    expect(panelSource).toContain("if ((!text && !csvPending) || busy || hydrating || files.busy) return");
+    expect(panelSource).toContain("(!input.trim() && !csvPending)");
+    expect(panelSource.indexOf("files.compose(text, pendingAttachments)")).toBeGreaterThan(0);
+    expect(panelSource.indexOf("files.compose(text, pendingAttachments)")).toBeLessThan(
+      panelSource.indexOf("requestPromptRef.current.confirmText(text"),
+    );
     expect(panelSource).toContain("|| hydrating");
     expect(panelSource).toContain("event.currentTarget.form?.requestSubmit()");
     expect(panelSource).toContain("aria-label={t.inputLabel}");

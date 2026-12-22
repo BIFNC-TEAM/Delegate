@@ -1,6 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useFileTasks } from "./use-file-tasks";
+import { isCsv } from "./file-task-composer";
+import { FileTaskPanel } from "./file-task-panel";
 import type { ReactNode } from "react";
 
 import { PublicAnswerSources, PublicRunProgress, PublicExecution, type PublicSourceCitation } from "./public-agent-feedback";
@@ -104,6 +107,7 @@ const PUBLIC_CHAT_ATTACHMENT_ACCEPT = [
   "image/jpeg",
   "image/png",
   "image/webp",
+  ".csv",
   "text/csv",
   "text/markdown",
   "text/plain",
@@ -190,6 +194,13 @@ export function RepresentativeChatPanel(props: {
     return () => skillRequest.current?.abort();
   }, [props.representativeSlug]);
   const [pendingAttachments, setPendingAttachments] = useState<File[]>([]);
+  const clearFileDraft = useCallback(() => {
+    setPendingAttachments([]);
+    setInput("");
+  }, []);
+  const files = useFileTasks(props.representativeSlug, Boolean(props.audienceAuthenticated), clearFileDraft, input);
+  const csvPending = pendingAttachments.some(isCsv);
+  const fileQuestions = files.tasks?.filter(task => task.status === "waiting_user").length ?? 0;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [progress, setProgress] = useState<PublicAgentProgress | undefined>();
   const [progressNow, setProgressNow] = useState(Date.now());
@@ -721,14 +732,32 @@ export function RepresentativeChatPanel(props: {
 
   async function submitMessage(value: string) {
     const text = value.trim();
-    if (!text || busy || hydrating) return;
-    if (props.audienceAuthenticated && isRequestConfirmationText(text)) {
-      if (!requestPromptRef.current) {
+    if ((!text && !csvPending) || busy || hydrating || files.busy) return;
+    if (csvPending && !props.audienceAuthenticated) {
+      setError(props.locale === "zh" ? "请先登录再上传 CSV。" : "Sign in before uploading a CSV.");
+      return;
+    }
+    const confirming = props.audienceAuthenticated && isRequestConfirmationText(text);
+    const expectedKey = confirming ? requestPromptRef.current?.confirmationKey() : undefined;
+    if (props.audienceAuthenticated) {
+      const outcome = files.compose(text, pendingAttachments);
+      const fileResult = typeof outcome === "string" ? outcome : await outcome;
+      if (fileResult !== "chat") {
+        if (fileResult === "submitted") {
+          setInput(current => current.trim() === text ? "" : current);
+          setPendingAttachments(current => current === pendingAttachments ? [] : current);
+          setError(null);
+        }
+        return;
+      }
+    }
+    if (confirming) {
+      if (!requestPromptRef.current || expectedKey === undefined) {
         setError(props.locale === "zh" ? "正在读取当前申请草稿，请稍后再确认。" : "Loading the current request draft. Try confirming again in a moment.");
         return;
       }
-      const outcome = await requestPromptRef.current.confirmText(text, pendingAttachments.length > 0);
-      if (outcome === "submitted") { setInput(""); return; }
+      const outcome = await requestPromptRef.current.confirmText(text, pendingAttachments.length > 0, expectedKey);
+      if (outcome === "submitted") { setInput(current => current.trim() === text ? "" : current); return; }
       if (outcome !== "not_applicable") return;
     }
     const submittedAttachments = [...pendingAttachments];
@@ -904,7 +933,7 @@ export function RepresentativeChatPanel(props: {
     if (!selected.length) return;
     const next = [...pendingAttachments, ...selected];
     const totalBytes = next.reduce((total, file) => total + file.size, 0);
-    const invalidType = next.find((file) => !PUBLIC_CHAT_ATTACHMENT_ACCEPT
+    const invalidType = next.find((file) => !isCsv(file) && !PUBLIC_CHAT_ATTACHMENT_ACCEPT
       .split(",")
       .includes(resolvePublicChatAttachmentMimeType(file)));
     if (next.length > PUBLIC_CHAT_ATTACHMENT_MAX_FILES) {
@@ -1426,8 +1455,10 @@ export function RepresentativeChatPanel(props: {
           ) : null}
 
           <div className="representative-chat-input-dock">
+          {props.audienceAuthenticated && files.open && <FileTaskPanel files={files} locale={props.locale} />}
           <RepresentativeRequestPrompt
             apiRef={requestPromptRef}
+            revealIfCovered={files.open ? files.toggle : undefined}
             locale={props.locale}
             key={`${props.representativeSlug}:${Boolean(props.audienceAuthenticated)}`}
             slug={props.representativeSlug}
@@ -1441,6 +1472,16 @@ export function RepresentativeChatPanel(props: {
                 : responder.kind === "waiting"
                   ? t.waitingComposerContext
                   : t.aiComposerContext}</span>
+              {props.audienceAuthenticated && <button
+                className="representative-request-history"
+                type="button"
+                aria-expanded={files.open}
+                aria-controls={files.open ? "file-tasks" : undefined}
+                onClick={files.toggle}
+              >
+                {props.locale === "zh" ? "文件任务" : "File tasks"}
+                {fileQuestions > 0 && (props.locale === "zh" ? ` · ${fileQuestions} 项待答` : ` · ${fileQuestions} waiting`)}
+              </button>}
               <a href={buildLocalizedHref(`/reps/${encodeURIComponent(props.representativeSlug)}/requests`, props.locale)} className="representative-request-history">
                 {props.locale === "zh" ? "申请记录 / 手填申请" : "Requests / application form"}
               </a>
@@ -1654,12 +1695,12 @@ export function RepresentativeChatPanel(props: {
                   <span>{t.attach}</span>
                 </button>
                 <button
-                  aria-label={hydrating ? t.loadingHistory : busy ? t.sending : t.sendMessageAction}
+                  aria-label={hydrating ? t.loadingHistory : busy || files.busy ? t.sending : csvPending ? t.uploadCsv : t.sendMessageAction}
                   className="button-primary representative-chat-send"
-                  disabled={busy || hydrating || !input.trim()}
+                  disabled={busy || hydrating || files.busy || (!input.trim() && !csvPending)}
                   type="submit"
                 >
-                  <span>{hydrating ? t.loadingHistory : busy ? t.sending : t.send}</span>
+                  <span>{hydrating ? t.loadingHistory : busy || files.busy ? t.sending : csvPending ? t.uploadCsv : t.send}</span>
                   <span aria-hidden="true">&#8593;</span>
                 </button>
                 {activeTaskId ? (
@@ -2012,7 +2053,7 @@ const zhCopy = {
   sameConversationSourceDisclosure: "来源说明：根据本次对话记录整理。",
   publicKnowledgeIncomplete: "部分资料暂时未能核验，以下回答基于已核验的资料。",
   artifactsLabel: "任务结果", downloadArtifact: "下载",
-  addAttachments: "添加附件", attach: "附件", selectedAttachments: "待发送附件",
+  uploadCsv: "上传 CSV", addAttachments: "添加附件", attach: "附件", selectedAttachments: "待发送附件",
   removeAttachment: (name: string) => `移除附件 ${name}`,
   tooManyAttachments: "每条消息最多添加 5 个附件。",
   unsupportedAttachment: (name: string) => `附件 ${name} 的格式不受支持。`,
@@ -2098,7 +2139,7 @@ const enCopy = {
   sameConversationSourceDisclosure: "Source note: Based on this conversation's record.",
   publicKnowledgeIncomplete: "Some sources could not be verified. This answer uses the sources that were verified.",
   artifactsLabel: "Task results", downloadArtifact: "Download",
-  addAttachments: "Add attachments", attach: "Attach", selectedAttachments: "Selected attachments",
+  uploadCsv: "Upload CSV", addAttachments: "Add attachments", attach: "Attach", selectedAttachments: "Selected attachments",
   removeAttachment: (name: string) => `Remove attachment ${name}`,
   tooManyAttachments: "You can attach up to 5 files per message.",
   unsupportedAttachment: (name: string) => `The file type for ${name} is not supported.`,

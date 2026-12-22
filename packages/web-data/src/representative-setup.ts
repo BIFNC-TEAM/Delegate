@@ -976,6 +976,7 @@ export async function getRepresentativeRuntimeSetupSnapshot(
 export async function getRepresentativeRuntimeAuthoritySnapshot(
   representativeSlug: string,
   representativeVersionId?: string | null,
+  client: Prisma.TransactionClient = prisma,
 ): Promise<RepresentativeRuntimeAuthoritySnapshot | null> {
   const requestedVersionId = representativeVersionId?.trim() || null;
   if (representativeVersionId !== undefined && !requestedVersionId) {
@@ -992,7 +993,7 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
     };
   }
 
-  const representative = await prisma.representative.findUnique({
+  const representative = await client.representative.findUnique({
     where: { slug: representativeSlug },
     include: {
       activeVersion: {
@@ -1057,7 +1058,7 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
   if (!representative) return null;
 
   const version = requestedVersionId
-    ? await prisma.representativeVersion.findFirst({
+    ? await client.representativeVersion.findFirst({
         where: {
           id: requestedVersionId,
           representativeId: representative.id,

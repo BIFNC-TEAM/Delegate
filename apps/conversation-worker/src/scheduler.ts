@@ -152,6 +152,8 @@ export function startConversationWorkerLoops(
   const processConversation = dependencies.processConversation
     ?? (async config => {
       await webData.flushServiceRequestNotification();
+      // A failed file check must not starve ordinary conversations.
+      await webData.processFileHandoff().catch(() => console.warn("file_handoff_tick_failed"));
       return processNextConversationWork(config);
     });
 

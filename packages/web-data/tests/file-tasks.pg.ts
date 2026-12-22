@@ -1,6 +1,8 @@
 // Explicit PostgreSQL gate. Requires a disposable, migrated and seeded c013 database.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { createAppSession, revokeAppSession } from "../src/app-sessions";
+import { reconcileLogtoIdentityLifecycleState } from "../src/logto-lifecycle";
 import { prisma as db } from "../src/prisma";
 import {
   submitFileTask,
@@ -293,4 +295,83 @@ await db.identityLink.update({ where: { id: link.id }, data: { revokedAt: new Da
 await finishFileStep(currentClaim);
 assert.equal((await db.fileTask.findUniqueOrThrow({ where: { id: stay.id } })).status, "blocked");
 console.log("PASS rollback, reconnect, concurrent publish, new episode isolation, revoked claim");
+
+// A suspended login leaves both the account and the legacy link active.
+const issuer = "https://c013.example.invalid";
+const subject = randomUUID();
+const account = await db.account.create({ data: { audienceIdentity: { connect: { id: user.id } } } });
+const login = await db.authIdentity.create({
+  data: {
+    accountId: account.id,
+    provider: "LOGTO",
+    issuer,
+    subject,
+    verifiedAt: new Date(),
+    lastAuthenticatedAt: new Date(),
+  },
+});
+await db.authIdentity.create({
+  data: {
+    accountId: account.id,
+    provider: "LOGTO",
+    issuer,
+    subject: randomUUID(),
+    verifiedAt: new Date(),
+    lastAuthenticatedAt: new Date(),
+  },
+});
+const verified = await db.identityLink.create({
+  data: {
+    audienceIdentityId: user.id,
+    provider: "LOGTO",
+    issuer,
+    providerSubject: subject,
+    verifiedAt: new Date(),
+    assuranceLevel: "PLATFORM_VERIFIED",
+  },
+});
+const registered = { ...actor, linkId: verified.id };
+const queue = () =>
+  submitFileTask(registered, {
+    ...request,
+    text: "记录数",
+    requestId: randomUUID(),
+    objectKey: randomUUID(),
+  });
+const taskStatus = async (taskId: string) =>
+  (await db.fileTask.findUniqueOrThrow({ where: { id: taskId } })).status;
+const application = "PUBLIC_REPRESENTATIVES";
+const session = await createAppSession({
+  application,
+  accountId: account.id,
+  authIdentityId: login.id,
+  publicAudienceId: id,
+});
+const signedOut = await queue();
+assert.ok(await revokeAppSession({ application, token: session.token }));
+const afterLogout = await claimFileStep();
+assert.ok(afterLogout && afterLogout.taskId === signedOut.id);
+await finishFileStep(afterLogout);
+assert.equal(await taskStatus(signedOut.id), "unavailable");
+
+const processing = await queue();
+const inFlight = await claimFileStep();
+assert.ok(inFlight && inFlight.taskId === processing.id);
+const pending = await queue();
+const suspended = await reconcileLogtoIdentityLifecycleState({
+  issuer,
+  providerSubject: subject,
+  state: "SUSPENDED",
+});
+assert.equal(suspended.effect, "SUSPENDED");
+assert.equal((await db.account.findUniqueOrThrow({ where: { id: account.id } })).status, "ACTIVE");
+assert.equal((await db.identityLink.findUniqueOrThrow({ where: { id: verified.id } })).revokedAt, null);
+await finishFileStep(inFlight);
+const afterSuspension = await claimFileStep();
+assert.deepEqual(
+  [await taskStatus(processing.id), await taskStatus(pending.id), !!afterSuspension],
+  ["blocked", "blocked", false],
+);
+await assert.rejects(queue(), { code: "not_found" });
+console.log("PASS logout allowed, suspended login denied before and after claim and at admission");
 await db.$disconnect();

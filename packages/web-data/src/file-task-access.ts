@@ -59,6 +59,23 @@ export async function lockScope(tx: Tx, actor: FileActor, conversationId: string
     !link
   )
     fail("not_found");
+  if (identity.accountId) {
+    // The task pins accountId and linkId. Resolve only that Logto subject,
+    // including the issuer proof used by legacy links during shadow migration.
+    // A logout revokes AppSession, while suspension revokes login authority.
+    const evidence = link.metadata;
+    const legacyIssuer = evidence && typeof evidence === "object" && !Array.isArray(evidence)
+      ? evidence.issuer : null;
+    const issuer = link.issuer === "delegate" && typeof legacyIssuer === "string"
+      ? legacyIssuer : link.issuer;
+    const [login] = await tx.$queryRaw<{ status: string }[]>`
+      SELECT status::text AS status FROM "AuthIdentity"
+      WHERE "accountId" = ${identity.accountId} AND provider = 'LOGTO'
+        AND issuer = ${issuer} AND subject = ${link.providerSubject}
+      FOR SHARE
+    `;
+    if (login?.status !== "ACTIVE") fail("not_found");
+  }
   const conv = await tx.conversation.findFirst({
     where: {
       id: conversationId,

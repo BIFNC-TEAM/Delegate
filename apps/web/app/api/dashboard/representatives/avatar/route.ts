@@ -42,6 +42,11 @@ export async function POST(request: Request) {
     );
     return reply({ url: stored.url });
   } catch (error) {
+    if (error instanceof AvatarUploadError && error.status === 503)
+      return reply(
+        { error: "头像存储服务尚未配置，请联系管理员后重试。" },
+        503,
+      );
     return (
       dashboardAuthErrorResponse(error) ??
       reply(

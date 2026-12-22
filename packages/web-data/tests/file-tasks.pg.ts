@@ -110,6 +110,17 @@ console.log(
   "PASS partial, old question, human takeover during wait and after claim, explicit recovery, terminal handoff",
 );
 
+const direct = await submitFileTask(actor, {
+  ...request,
+  requestId: randomUUID(),
+  objectKey: randomUUID(),
+  text: "记录数",
+});
+assert.equal(direct.status, "queued");
+await db.fileTask.update({ where: { id: direct.id }, data: { stepDeadline: new Date(0) } });
+const expiredDirect = await answer(direct.id);
+assert.equal(expiredDirect.status, "expired");
+assert.deepEqual(expiredDirect.fields, []);
 const locked = await create();
 let blocked: Promise<unknown> | undefined;
 await db.$transaction(async (tx) => {

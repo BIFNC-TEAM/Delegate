@@ -37,7 +37,10 @@ function match(text: string, tasks: FileTask[]) {
 // depend on the file endpoint being available.
 export function shouldCheckFileInput(text: string, shown: FileTask[] | null, previous: FileTask[] | null = null) {
   shown ??= previous;
-  return isRequestConfirmationText(text) || (shown !== null && match(text, shown).kind !== "chat");
+  if (isRequestConfirmationText(text)) return true;
+  if (shown) return match(text, shown).kind !== "chat";
+  // No binding has loaded yet. Questions cannot be parsed as file answers.
+  return !/[?？]/u.test(text) && !/^(?:你好|您好|嗨|hello|hi|hey)[！!。.]?$/iu.test(text.trim());
 }
 
 // A refresh can invalidate what the visitor saw. Never silently bind their reply

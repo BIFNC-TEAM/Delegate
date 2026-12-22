@@ -66,3 +66,9 @@ it("keeps a previously seen answer away from chat during a failed read", () => {
   expect(shouldCheckFileInput("体重", null, [task])).toBe(true);
   expect(shouldCheckFileInput("今天的天气呢？", null, [task])).toBe(false);
 });
+
+it("keeps greetings and questions usable before the first snapshot, but checks possible answers", () => {
+  expect(shouldCheckFileInput("你好", null)).toBe(false);
+  expect(shouldCheckFileInput("今天的天气怎么样？", null)).toBe(false);
+  expect(shouldCheckFileInput("体重", null)).toBe(true);
+});

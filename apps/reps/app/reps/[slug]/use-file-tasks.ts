@@ -214,7 +214,7 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
       setOpen(true); setNotice("select");
       return "blocked";
     }
-    if ((!snapshot && !previous.current) || shouldCheckFileInput(text, snapshot?.tasks ?? null, previous.current)) {
+    if (shouldCheckFileInput(text, snapshot?.tasks ?? null, previous.current)) {
       return submit({action:"route", text});
     }
     return "chat";

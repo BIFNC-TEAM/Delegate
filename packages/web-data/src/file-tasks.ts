@@ -86,7 +86,9 @@ async function present(tx: Tx, s: Scope, t: FileTask, source: BoundSource) {
     status,
     version: t.questionVersion,
     fields:
-      status === "waiting_user" || (status === "expired" && !q?.answeredAt) ? (q?.fields as FileField[]) : [],
+      q && !q.answeredAt && (status === "waiting_user" || status === "expired")
+        ? (q.fields as FileField[])
+        : [],
     confirmed: t.confirmed as FileAnswers,
     deadline: deadline(t)?.toISOString() ?? null,
     revision: s.rep.publicationSequence,

@@ -50,6 +50,17 @@ beforeEach(() => {
     events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
 });
 describe("V2 worker integration", () => {
+  it("leaves original file download decisions to the visitor UI even without a model-visible URL", async () => {
+    const host = makeHost();
+    Object.assign(host.setup, { id: "onboarding-test" });
+    Object.assign(host.item, { representativeSlug: "1234567", userText: "请给我维修手册原件" });
+    await processV2ConversationTurn(host as any);
+    const { instructions, tools } = mocks.run.mock.calls[0]![0];
+    expect(instructions).toContain("Never invent a URL or infer download availability");
+    expect(instructions).toContain("Do not infer that the document is absent");
+    expect(tools.map((tool: { name: string }) => tool.name)).not.toContain("format_reply_as_file");
+  });
+
   it.each(["allow", "ask", "deny"])("respects current attachment read permission %s without enabling execution", async read => {
     const host = makeHost();
     Object.assign(host.setup, { id: "onboarding-test", compute: { enabled: false, capabilityModes: { read: "allow" } } });

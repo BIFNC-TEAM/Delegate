@@ -93,13 +93,14 @@ describe("AGENTS.md hierarchy", () => {
 });
 
 describe("AGENTS.md base inheritance", () => {
-  it("resolves all 32 local and inherited combinations with one source per basic field", () => {
+  it("resolves all 243 local, fixed and nearest combinations with one source per basic field", () => {
     const shared = { name: "Team", roleSummary: "Returns", tone: "Short", languages: ["fr", "de"], handoffMessage: "Connect" };
     const upper = { ...owner(""), text: generateAgentsMd(shared) };
     const keys = Object.keys(form) as (keyof typeof form)[];
-    for (let mask = 0; mask < 32; mask++) {
-      const inherited = keys.filter((_, i) => mask & (1 << i));
-      const child = withForm(Object.fromEntries(inherited.map(k => [k, mask % 2 ? fixed : nearest])));
+    for (let mask = 0; mask < 3 ** keys.length; mask++) {
+      const choice = (key: typeof keys[number]) => Math.floor(mask / 3 ** keys.indexOf(key)) % 3;
+      const inherited = keys.filter(key => choice(key) !== 0);
+      const child = withForm(Object.fromEntries(inherited.map(k => [k, choice(k) === 1 ? fixed : nearest])));
       const result = mergeAgentsMd([upper, child]);
       expect(result.ok).toBe(true);
       for (const key of keys) {
@@ -113,6 +114,20 @@ describe("AGENTS.md base inheritance", () => {
       }
       expect(result.text).not.toMatch(/继承|\[开\]|\[关\]/u);
     }
+  });
+
+  it("rejects missing, unauthorized and self-referencing sources without a partial prompt", () => {
+    const parent = owner(base("名称: 同名"));
+    const local = withForm({ name: fixed });
+    for (const source of [{ ...parent, selected: false }, { ...parent, authorized: false },
+      owner(base("名称: 同名", "基础配置 [关]")), owner(base("名称: {继承: Owner}")),
+      owner(base("名称: {继承: 最近上级}")), owner(base("语气: 亲切"))]) {
+      expect(mergeAgentsMd([source, local])).toMatchObject({ ok: false, text: "", segments: [] });
+    }
+    const inherited = mergeAgentsMd([parent, local]);
+    const explicit = mergeAgentsMd([parent, withForm({ name: "同名" })]);
+    expect(explicit.text).toEqual(inherited.text);
+    expect(explicit.segments).not.toEqual(inherited.segments);
   });
 
   it("renders only referenced parent keys, with exact per-key priorities, even for broken base suffixes", () => {

@@ -1,3 +1,4 @@
+import { profileResourceKey, taskKnowledgeFilter } from "./workspace/public-knowledge";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
@@ -398,7 +399,7 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
 }
 
 const REPRESENTATIVE_AGGREGATE_RESOURCE_KEYS = {
-  identity: "identity/profile.md",
+  identity: profileResourceKey,
   faq: "faq/index.md",
   materials: "materials/index.md",
   policies: "policies/index.md",
@@ -1946,6 +1947,7 @@ async function loadPublicKnowledgeRecallAuthorization(params: {
     const [manifestItems, ledgerItems] = await Promise.all([
       db.representativeVersionResource.findMany({
         where: {
+          ...taskKnowledgeFilter,
           representativeId: params.representative.id,
           publishedVersionId: params.publishedVersionId,
           ...(params.projectionIds ? { projections: { some: { id: { in: params.projectionIds }, provider: "openviking" } } } : {}),
@@ -1967,6 +1969,7 @@ async function loadPublicKnowledgeRecallAuthorization(params: {
       }),
       db.publicKnowledgeProjectionItem.findMany({
         where: {
+          ...taskKnowledgeFilter,
           representativeId: params.representative.id,
           publishedVersionId: params.publishedVersionId,
           provider: "openviking",

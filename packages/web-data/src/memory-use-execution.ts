@@ -1,3 +1,4 @@
+import { taskKnowledgeFilter } from "./workspace/public-knowledge";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 
@@ -1375,7 +1376,8 @@ async function loadPublicProjectionSources(
 ) {
   if (!ids.length) return [];
   return tx.publicKnowledgeProjectionItem.findMany({
-    where: { id: { in: ids } },
+    // Covers revalidation of already admitted hits and historical citations too.
+    where: { id: { in: ids }, ...taskKnowledgeFilter },
     select: {
       id: true,
       representativeId: true,

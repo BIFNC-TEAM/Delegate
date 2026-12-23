@@ -1,5 +1,7 @@
 import { acceptInboundConversationMessage, claimNextGenerationWorkItem, editConversationMessage } from "../src/conversation-platform";
-import { randomUUID } from "node:crypto";
+import { buildRepresentativeKnowledgeDocuments } from "@delegate/openviking";
+import { readPublishedKnowledgeByProjectionInTransaction, readPublishedKnowledgePassagesInTransaction } from "../src/openviking";
+import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
 import { checkAgentsMd, updateAgentsForm } from "../src/workspace/agents";
@@ -57,6 +59,53 @@ const apply = (t: Target, previewId: string, operationId = randomUUID()) =>
   prisma.$transaction(tx => confirmInstructions(tx, t, { operationId, previewId }));
 
 describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activation in a publication transaction", () => {
+  it("keeps an already indexed profile outside the model while retaining authorized FAQ passages", async () => {
+    const owner = await prisma.owner.create({ data: { displayName: "Test Owner" } });
+    const identity = { displayName: "CARD_NAME", roleSummary: "CARD_ROLE", tone: "CARD_TONE", languages: ["CARD_LANG"] };
+    const rep = await prisma.representative.create({ data: {
+      ownerId: owner.id, slug: randomUUID(), ...identity, handoffPrompt: "CARD_HANDOFF", freeScope: [],
+      paywalledIntents: [], allowedSkills: [], actionGate: {}, lifecycleState: "CONFIGURING",
+      openvikingEnabled: true, openvikingAutoRecall: true,
+    } });
+    const knowledge = { identitySummary: "CARD_BIO", faq: [{ title: "Return window", summary: "Returns within 14 days" }],
+      materials: [], policies: [] };
+    const settings = { groupActivation: "mention", publicMode: true, humanInLoop: true };
+    const conversation = { freeReplyLimit: 3, handoffWindowHours: 24, handoffPrompt: rep.handoffPrompt };
+    const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1,
+      status: "PUBLISHED", snapshot: { identity, knowledge, conversation, ...settings, governance: { allowedSkills: [] } } } });
+    const t = { ownerId: owner.id, representativeId: rep.id, versionId: version.id, slug: rep.slug };
+    await edit(t, "owner", "[开]\n# 基础配置\n```yaml\n名称: TASK_NAME\n职责: UNUSED_OWNER_ROLE\n```");
+    const local = "[开]\n# 基础配置\n```yaml\n名称: {继承: Owner}\n职责: TASK_ROLE\n语气: TASK_TONE\n回复语言: [en]\n转人工用语: TASK_HANDOFF\n```";
+    await edit(t, "representative", local);
+    await prisma.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id, lifecycleState: "PUBLISHED" } });
+    const docs = buildRepresentativeKnowledgeDocuments({ ...identity, ...settings, ...conversation, slug: rep.slug,
+      name: rep.displayName, tagline: rep.roleSummary, representativeVersionId: version.id, knowledgePack: knowledge, skills: [] });
+    const ids: string[] = [];
+    for (const doc of docs.filter(d => ["identity", "faq"].includes(d.category))) {
+      const source = { representativeId: rep.id, publishedVersionId: version.id, sourceKind: "REPRESENTATIVE_VERSION_RESOURCE" as const,
+        resourceKey: doc.category === "faq" ? "faq/index.md" : "identity/profile.md",
+        contentHash: createHash("sha256").update(doc.content).digest("hex") };
+      await prisma.representativeVersionResource.create({ data: { ...source, safeText: doc.content } });
+      ids.push((await prisma.publicKnowledgeProjectionItem.create({ data: { ...source, projectedAt: new Date(), remoteUri: doc.uri } })).id);
+    }
+    const read = () => prisma.$transaction(tx => readPublishedKnowledgeByProjectionInTransaction(tx, rep.id, version.id, ids));
+    expect(await read()).toHaveLength(2);
+    await prisma.$transaction(tx => createPublishedInstructions(tx, t));
+    const active = await currentExecution(prisma, t);
+    expect(active.prompt).toContain("TASK_NAME");
+    expect(active.prompt).not.toMatch(/CARD_|UNUSED_OWNER_ROLE|继承/);
+    expect((await readWorkspaceDraft(t)).representative.text).toBe(local);
+    expect((await prisma.representative.findUniqueOrThrow({ where: { id: rep.id } })).displayName).toBe("CARD_NAME");
+    for (const result of [await read(), await prisma.$transaction(tx =>
+      readPublishedKnowledgePassagesInTransaction(tx, rep.id, version.id, ids, "Returns", { allowShortDocument: true }))]) {
+      expect(result).toEqual([expect.objectContaining({ projectionId: ids[1], text: expect.stringContaining("14 days") })]);
+      expect(JSON.stringify(result)).not.toMatch(/CARD_|TASK_/);
+    }
+    await edit(t, "owner", "[开]\n# 基础配置\n```yaml\n名称: CHANGED\n```");
+    expect((await currentExecution(prisma, t)).prompt).toBe(active.prompt);
+    expect(await prisma.representativeVersionResource.count({ where: { publishedVersionId: version.id } })).toBe(2);
+  });
+
   it("retains an explicit declaration without changing execution, then blocks a broken reference", async () => {
     const t = await setup("[开]");
     const before = await state(t);

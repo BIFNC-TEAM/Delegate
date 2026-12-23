@@ -90,7 +90,10 @@ export function SharedImpact({ url, revisionId, zh, busy, setBusy, installId }: 
         </div>
         {status && <p role="status">{labels[status][zh ? 0 : 1]}</p>}
         {row.status === "blocked" ? <p role="alert">
-          {zh ? "请先核对该代表的继承来源和已确认配置。" : "Check inherited sources and confirmed instructions first."}
+          {row.issue?.code === "reference"
+            ? zh ? `本代表第 ${row.issue.line} 行的继承来源已不可用。请先修改或恢复对应内容。`
+              : `The inherited source on line ${row.issue.line} is unavailable. Edit or restore it first.`
+            : zh ? "请先核对该代表的继承来源和已确认配置。" : "Check inherited sources and confirmed instructions first."}
         </p> : <details>
           <summary>{zh ? "对照指令" : "Compare instructions"}</summary>
           <p>{zh ? "修改前" : "Before"}</p><pre>{row.currentText || "—"}</pre>

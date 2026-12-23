@@ -30,8 +30,9 @@ function conflict(): never { throw new WorkspaceEditorError("WORKSPACE_CONFLICT"
 type Row = { id: string; slug: string; displayName: string; workspaceSequence: number; publicationSequence: number;
   versionId: string; versionNumber: number; confirmation: number; currentId: string; basisId: string;
   links: Prisma.JsonValue; content: Prisma.JsonValue; snapshotBasis: string };
+type Source = { scope: "owner" | "representative"; revisionId: string };
 type Summary = { slug: string; displayName: string; versionNumber: number; text: string; currentText: string;
-  status: "ready" | "blocked" };
+  status: "ready" | "blocked"; sources: Source[]; issue?: { code: string; line: number } };
 
 async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsParseCache, installId?: string) {
   const { ownerId } = target;
@@ -94,7 +95,9 @@ async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsP
         receipts.push({ ...previewKey(ownerId, previewId), requestDigest: patchReviewDigest(scope, row, row, shared, patch),
           result: { request: shared, links: { versionId, format: 1, owner: links.owner, local: links.local } } });
         batch.items.push({ slug, versionId, previewId, operationId: randomUUID() });
-        items.push({ ...summary, status: "ready", currentText: patch.currentText, text: patch.text });
+        const layers = patch.patches.find(p => p.installId === shared.installId)!.layers;
+        items.push({ ...summary, status: "ready", currentText: patch.currentText, text: patch.text,
+          sources: layers.map(({ scope, revisionId }) => ({ scope, revisionId })) });
         continue;
       }
       if (!links.owner || !parent) conflict();
@@ -112,15 +115,22 @@ async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsP
         active,
       });
       if (plan.change === "none") continue;
+      if (plan.change === "blocked") {
+        const problem = plan.merged.diagnostics.find(d => d.severity === "error");
+        items.push({ ...summary, status: "blocked", text: "", currentText: "", sources: [],
+          ...(problem ? { issue: { code: problem.code, line: problem.line } } : {}) });
+        continue;
+      }
       if (plan.change !== "runtime") conflict();
       const previewId = randomUUID();
       receipts.push({ ...previewKey(ownerId, previewId), requestDigest, result: { request, links: basisLinks(versionId, plan.basis) } });
       batch.items.push({ slug, versionId, previewId, operationId: randomUUID() });
-      items.push({ ...summary, status: "ready", currentText: online.merged.text, text: plan.merged.text });
+      items.push({ ...summary, status: "ready", currentText: online.merged.text, text: plan.merged.text,
+        sources: plan.merged.sources.map(({ scope, revisionId }) => ({ scope, revisionId })) });
     } catch {
       // Isolate an invalid reference without exposing source material or
       // suppressing a database failure (all reads occur outside this loop).
-      items.push({ ...summary, status: "blocked", currentText: "", text: "" });
+      items.push({ ...summary, status: "blocked", currentText: "", text: "", sources: [] });
     }
   }
   const batchId = batch.items.length ? randomUUID() : null;

@@ -27,6 +27,13 @@ if [[ "${1:-}" == "--queue" ]]; then
   exit 0
 fi
 export DELEGATE_WORKSPACE_PG_TEST=1 DELEGATE_POSTGRES_E2E=1
+if [[ "${1:-}" == "--scale" ]]; then
+  metrics=$(mktemp)
+  trap 'docker stop "$name" >/dev/null; rm -f -- "$metrics"' EXIT
+  DELEGATE_SCALE_CONTAINER="$name" DELEGATE_SCALE_REPORT="$metrics" pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/workspace-scale.pg.test.ts
+  cat "$metrics"
+  exit 0
+fi
 pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/workspace-hierarchy.pg.test.ts tests/workspace-publication.pg.test.ts tests/workspace-defaults.pg.test.ts tests/workspace-activation.pg.test.ts \
   tests/postgres-agent-behavior.integration.test.ts tests/postgres-owner-policy-preservation.integration.test.ts
 if [[ "${1:-}" == "--publication" ]]; then

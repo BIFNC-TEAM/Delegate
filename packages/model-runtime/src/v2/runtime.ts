@@ -10,7 +10,7 @@ import { ModelTransportTiming } from "../pi/transport-timing";
 import type { PiArtifact, PiCapabilityResult, PiSource } from "../pi/types";
 import { PI_THINKING_ANSWER_RESERVE_TOKENS, v2BudgetSchema } from "./config";
 import { bounded, byteLength, fingerprint, safeError, Semaphore, truncateUtf8 } from "./guards";
-import { V2_REFERENCE_SYSTEM_PROMPT, V2_SYSTEM_PROMPT } from "./prompt";
+import { readPlatformSystemPrompt } from "./platform-system";
 import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type CitationDiagnostics, type CitationParseResult } from "./citations";
 import { REWRITE_FEEDBACK, unsupportedRewriteClaim } from "./rewrite";
 import { observeSkillDenial } from "./skill-denial";
@@ -77,7 +77,7 @@ export class DelegateAgentV2 {
     const skillSensitive = !!input.selectedSkill || input.tools.some(tool => tool.category === "skill")
       || history.some(message => message.role === "toolResult" && isSkillToolName(message.toolName)
         || message.role === "assistant" && message.content.some(item => item.type === "toolCall" && isSkillToolName(item.name)));
-    if (skillSensitive) markLocalTraceSensitive();
+    if (skillSensitive || input.instructions || process.env.DELEGATE_PLATFORM_SYSTEM_DIR !== undefined) markLocalTraceSensitive();
     localTraceEvent("runtime.started", { requestId: input.requestId, budget,
       ...(skillSensitive ? { skillContentRedacted: true } : { userText: input.userText, history: input.history, session: input.session }) });
     new Intl.DateTimeFormat("en", { timeZone: input.timezone }).format(); // Fail closed on invalid timezones.
@@ -120,6 +120,7 @@ export class DelegateAgentV2 {
     let publicKnowledgeIncomplete = false;
     const artifacts = new Map<string, PiArtifact>();
     const calls: V2TraceCall[] = [];
+    const platformSystemRevisions: string[] = [];
     function recordModelSources(visible: PiSource[], bindings: Map<string, string>) {
       for (const source of visible) {
         sources.set(source.id, source);
@@ -154,10 +155,11 @@ export class DelegateAgentV2 {
     let faqLink: { available: boolean; browseOnly: boolean } | undefined;
     let stopped: string | undefined;
     let modelSpan: string | undefined;
+    let modelDispatched = false;
     let modelTiming: ModelTransportTiming | undefined;
     let modelInputCeiling = 0;
     let modelOutputCeiling = 0;
-    let lastModelPrefix: { systemPrompt: string; toolsHash: string } | undefined;
+    let lastModelPrefix: { revision: string; systemPrompt: string; toolsHash: string } | undefined;
     let finalMode = false;
     let shortAnswerMode = false;
     let shortResponse: { text: string; intent?: "consultation" | "application_deferred" } | undefined;
@@ -190,7 +192,7 @@ export class DelegateAgentV2 {
       toolCalls: budget.toolCalls - totals().toolCalls, attempts: budget.attempts - totals().attempts,
       tokens: budget.totalTokens - totals().tokens, finalAnswerOnly: finalMode || citationRecoveryUsed || rewriteRecovery });
     // A shortlist, including an empty one, must not modify how the answer is written.
-    const hostPrompt = (traceUpdates?: ReadonlyMap<V2TraceCall, { sourceIds: string[] }>, short = false, hasMethod = false) => `${referenceProtocol ? V2_REFERENCE_SYSTEM_PROMPT : V2_SYSTEM_PROMPT}\n\nTrusted host context:\n${JSON.stringify({ currentTime: now, timezone: input.timezone,
+    const hostPrompt = (traceUpdates?: ReadonlyMap<V2TraceCall, { sourceIds: string[] }>, short = false, hasMethod = false) => `\n\nTrusted host context:\n${JSON.stringify({ currentTime: now, timezone: input.timezone,
       timezonePurpose: "date_interpretation_only_not_user_location",
       authorizedUserLocation: input.authorizedUserLocation ?? null,
       activeTask: input.session ? { status: "waiting_user" } : null,
@@ -600,11 +602,11 @@ export class DelegateAgentV2 {
       }
       const baseStream = input.model.streamFn;
       agent = new Agent({
-        initialState: { systemPrompt: hostPrompt(), model: input.model.model, tools: selectedTools(), messages: history,
+        initialState: { systemPrompt: "", model: input.model.model, tools: selectedTools(), messages: history,
           thinkingLevel: input.model.model.reasoning && budget.thinkingTokens > 0 ? "low" : "off" },
         thinkingBudgets: { low: budget.thinkingTokens },
         sessionId: fingerprint([input.scope, input.sessionId]), toolExecution: "parallel",
-        prepareNextTurnWithContext: ({ context }) => ({ context: { ...context, tools: citationRecoveryUsed || rewriteRecovery ? [] : selectedTools(), systemPrompt: hostPrompt() } }),
+        prepareNextTurnWithContext: ({ context }) => ({ context: { ...context, tools: citationRecoveryUsed || rewriteRecovery ? [] : selectedTools(), systemPrompt: "" } }),
         streamFn: async (model, context, options) => {
           localTraceEvent("model.preflight", { nextTurn: totals().modelTurns + 1, usage: totals(), remaining: budgetSummary(), citationRecoveryUsed });
           try {
@@ -625,7 +627,7 @@ export class DelegateAgentV2 {
                 if (allowed) selectedDirectory ??= skillResults.get(callId)?.delivery.completedDirectory;
               }
             }
-            const baseRequest = { ...context, messages, systemPrompt: hostPrompt(),
+            const baseRequest = { ...context, messages, systemPrompt: "",
               tools: finalMode || citationRecoveryUsed || rewriteRecovery ? [] : (context.tools ?? []).filter(advertiseTool) };
             type ModelRequest = typeof baseRequest;
             const calculateModelBudget = (request: ModelRequest, short: boolean) => {
@@ -653,6 +655,7 @@ export class DelegateAgentV2 {
               error instanceof V2Error && (error.code === "context_limit" || error.code === "budget_exhausted");
 
             const prepare = (reviewed: Map<string, Set<string>>, eligibleIds: string[]) => {
+              const platform = readPlatformSystemPrompt(referenceProtocol);
               const orderedCalls = baseRequest.messages.flatMap(message => message.role === "assistant"
                 ? message.content.flatMap(item => item.type === "toolCall" ? [item.id] : []) : []);
               const baseToolsHash = fingerprint(baseRequest.tools);
@@ -661,7 +664,7 @@ export class DelegateAgentV2 {
                 const dropped = leadingPairCount - pairCount;
                 const hasMethod = [...reviewedSkills].some(([callId, allowed]) =>
                   allowed && skillResults.get(callId)?.delivery.evidence?.kind === "instructions");
-                let systemPrompt = hostPrompt(prepared.traceUpdates, short, hasMethod);
+                let systemPrompt = platform.content + hostPrompt(prepared.traceUpdates, short, hasMethod);
                 if (hasMethod && !short) {
                   if (selectedDirectory === "empty") {
                     systemPrompt += "\nThis skill has no attached resources. Use its instructions alone.";
@@ -671,7 +674,8 @@ export class DelegateAgentV2 {
                   }
                 }
                 const toolsHash = short ? noToolsHash : baseToolsHash;
-                const prefixChanged = lastModelPrefix && (lastModelPrefix.systemPrompt !== systemPrompt || lastModelPrefix.toolsHash !== toolsHash);
+                const prefixChanged = lastModelPrefix && (lastModelPrefix.revision !== platform.revision
+                  || lastModelPrefix.systemPrompt !== systemPrompt || lastModelPrefix.toolsHash !== toolsHash);
                 const messages = baseRequest.messages.slice(dropped * 2).map(message => {
                   if (message.role === "toolResult") {
                     const allowed = reviewedSkills.get(message.toolCallId);
@@ -688,7 +692,7 @@ export class DelegateAgentV2 {
                   return message;
                 });
                 const request = { ...baseRequest, messages, systemPrompt, tools: short ? [] : baseRequest.tools };
-                return { accepted: true as const, prepared, request, budget: calculateModelBudget(request, short),
+                return { accepted: true as const, platform, prepared, request, budget: calculateModelBudget(request, short),
                   selectedItemIds: prepared.selectedItemIds, historyPairCount: pairCount, short, toolsHash };
               };
 
@@ -781,6 +785,7 @@ export class DelegateAgentV2 {
             if (citationRecoveryUsed) citationDiagnostics.recoveryCount = 1;
             usage.modelTurns++;
             usage.attempts++;
+            modelDispatched = false;
             const timing = new ModelTransportTiming(() => telemetry.offset());
             modelTiming = timing;
             modelSpan = telemetry.start({ module: "model", operation: "generate", provider: input.model.provider, model: input.model.modelId });
@@ -788,8 +793,8 @@ export class DelegateAgentV2 {
             const { reasoning, ...streamOptions } = options ?? {};
             const canThink = !finalMode && !citationRecoveryUsed && !rewriteRecovery && maxTokens > PI_THINKING_ANSWER_RESERVE_TOKENS;
             localTraceEvent("model.input", { turn: totals().modelTurns, provider: input.model.provider, model: input.model.modelId,
-              ...(skillSensitive ? { skillContentRedacted: true } : { context: projected }), options: { maxTokens, maxRetries: 0, temperature: budget.temperature, thinkingEnabled: canThink && !!reasoning }, usage: totals(), remaining: budgetSummary() });
-            lastModelPrefix = { systemPrompt: projected.systemPrompt, toolsHash: dispatch.toolsHash };
+              ...(skillSensitive ? { skillContentRedacted: true } : { context: { ...projected, systemPrompt: undefined } }), options: { maxTokens, maxRetries: 0, temperature: budget.temperature, thinkingEnabled: canThink && !!reasoning }, usage: totals(), remaining: budgetSummary() });
+            lastModelPrefix = { revision: dispatch.platform.revision, systemPrompt: projected.systemPrompt, toolsHash: dispatch.toolsHash };
             let pendingDispatch: Map<string, boolean> | undefined;
             const beforeRequest = () => timing.review(async () => {
               signal.throwIfAborted();
@@ -814,6 +819,19 @@ export class DelegateAgentV2 {
                 stopped = "permission_denied";
                 throw new V2Error("permission_denied");
               }
+              // PI has already serialized this exact projection. Never send stale
+              // bytes if the release changed or became unreadable during review.
+              try {
+                if (readPlatformSystemPrompt(referenceProtocol).revision !== dispatch.platform.revision) {
+                  throw new V2Error("context_unavailable");
+                }
+              } catch {
+                stopped = "context_unavailable";
+                throw new V2Error("context_unavailable");
+              }
+              modelDispatched = true;
+              platformSystemRevisions.push(dispatch.platform.revision);
+              if (modelSpan) telemetry.recordModelDispatch(modelSpan, dispatch.platform.revision);
               if (pendingDispatch) recordSkillDispatch(pendingDispatch);
               pendingDispatch = undefined;
             };
@@ -823,11 +841,12 @@ export class DelegateAgentV2 {
               if (event.type === "start") commitDispatch();
               timing.observe(event);
             }, reviewedSkills.size ? beforeRequest : undefined);
-            if (reviewedSkills.size && !guarded) {
-              await beforeRequest();
+            if (!guarded) {
+              if (reviewedSkills.size) await beforeRequest();
               commitDispatch();
             }
             return await (guarded ?? baseStream)({ ...model, maxTokens: Math.min(model.maxTokens, maxTokens) }, projected, { ...streamOptions,
+              sessionId: fingerprint([input.scope, input.sessionId, dispatch.platform.revision, input.instructions, referenceProtocol]),
               ...(canThink && reasoning ? { reasoning } : {}), signal, maxTokens, maxRetries: 0, temperature: budget.temperature });
           } catch (error) {
             if (error instanceof V2ContextLimitError) contextLimitReason = error.reason;
@@ -1011,7 +1030,9 @@ export class DelegateAgentV2 {
         }
         if (event.type === "message_end" && event.message.role === "assistant") {
           const message = event.message;
-          if (modelSpan) {
+          // A pre-send rejection may also arrive as an SDK error message.
+          // A turn started, but no model usage occurred until actual dispatch.
+          if (modelSpan && modelDispatched) {
             usage.inputTokens += message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
             usage.outputTokens += message.usage.output;
             usage.tokens += message.usage.totalTokens > 0 ? message.usage.totalTokens : modelInputCeiling + modelOutputCeiling;
@@ -1171,7 +1192,7 @@ export class DelegateAgentV2 {
       ...(Object.keys(citedSourceReceipts).length ? { citedSourceReceipts } : {}),
       ...(publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true } : {}),
       ...(faqLink?.available && (status === "completed" || status === "partial") ? { publicFaqLink: faqLink.browseOnly ? "browse_only" : "also_answer" } : {}),
-      modelCalls: usage.modelTurns, toolCalls: usage.toolCalls, totalDurationMs: telemetry.offset(),
+      platformSystemRevisions, modelCalls: usage.modelTurns, toolCalls: usage.toolCalls, totalDurationMs: telemetry.offset(),
       costAvailable: input.model.model.cost.input > 0 && input.model.model.cost.output > 0,
       ...(firstTextMs !== undefined ? { firstTextMs } : {}), usage, taskUsage: totals(), ...(session ? { session } : {}),
       events: telemetry.events, spans: telemetry.spans, calls, ...(stopped ? { error: stopped } : {}),

@@ -77,7 +77,7 @@ function withV2TransportCompatibility(binding: PiModelBinding): PiModelBinding {
       const hasSkillContext = context.messages.some(message => message.role === "toolResult" && isSkillToolName(message.toolName)
         || message.role === "assistant" && message.content.some(item => item.type === "toolCall" && isSkillToolName(item.name)));
       localTraceEvent("provider.request_payload", { api: model.api, model: model.id,
-        ...(hasSkillContext ? { skillContentRedacted: true } : { payload: result }) });
+        ...(hasSkillContext ? { skillContentRedacted: true } : context.systemPrompt ? { systemPromptRedacted: true } : { payload: result }) });
       return result;
     },
   });

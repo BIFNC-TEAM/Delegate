@@ -96,6 +96,11 @@ export class PiTelemetry {
     return spanId;
   }
 
+  recordModelDispatch(spanId: string, platformSystemRevision: string) {
+    const span = this.open.get(spanId);
+    if (span?.module === "model") span.platformSystemRevision = platformSystemRevision;
+  }
+
   end(spanId: string, input: {
     status: PiSpanStatus;
     inputTokens?: number;

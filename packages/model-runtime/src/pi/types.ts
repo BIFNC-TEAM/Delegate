@@ -47,6 +47,7 @@ export type PiSpan = {
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
+  platformSystemRevision?: string;
   cacheHit?: boolean;
   coldStart?: boolean;
   resultRef?: string;

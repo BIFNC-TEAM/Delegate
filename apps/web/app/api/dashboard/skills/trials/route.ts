@@ -63,8 +63,9 @@ export async function POST(request: Request) {
       await confirmSkillTrial({ ownerId, slug: body.rep, id: body.id, proof: body.proof });
       return reply({ confirmed: true });
     }
-    const { fingerprint, rep, platformRevision, builtins = [], prompt = "", instructionSources = [],
-      patch = "", patchSources = [] } = await loadSkillTrialDraft(body.rep, ownerId, prisma, body.releaseId);
+    const choice = { explicit: body.explicit, mode: body.action };
+    const { fingerprint, rep, platformRevision, modelProfile, builtins = [], prompt = "", instructionSources = [],
+      patch = "", patchSources = [] } = await loadSkillTrialDraft(body.rep, ownerId, prisma, body.releaseId, choice);
     const draft = await getRepresentativeSetupSnapshot(body.rep);
     const packs = [...(draft?.skillPacks.filter(p => p.enabled && p.source === "clawhub" && p.releaseId && p.contentDigest) ?? []),
       ...builtins];
@@ -89,7 +90,7 @@ export async function POST(request: Request) {
     if (replay) return reply(replay);
     const digests: { candidate?: string; baseline?: string } = {};
     const checkDraft = async () => {
-      const current = await loadSkillTrialDraft(body.rep, ownerId, prisma, body.releaseId);
+      const current = await loadSkillTrialDraft(body.rep, ownerId, prisma, body.releaseId, choice);
       if (current.platformRevision !== platformRevision) platformChanged = true;
       if (current.fingerprint !== fingerprint || (builtin && !await resolveBuiltinTrialRelease(builtin))) {
         throw new Error("trial_binding_changed");
@@ -108,7 +109,7 @@ export async function POST(request: Request) {
       const addition = baseline ? "" : patch;
       const requested = chosen?.contentDigest && chosen.version
         ? { id: chosen.slug, version: chosen.version, contentDigest: chosen.contentDigest } : undefined;
-      const other = packs.filter(p => p.id !== target.id);
+      const other = body.explicit && body.action !== "compare" ? [] : packs.filter(p => p.id !== target.id);
       const fixedSkills = createClawHubSkillAdapter({
         taskText: body.text, draftBuiltin: resolveBuiltinTrialRelease,
         ...(addition ? { addition: { releaseId: body.releaseId, text: addition } } : {}),
@@ -146,7 +147,8 @@ export async function POST(request: Request) {
       }) : null;
       const sources = content?.textResources.filter(file => delivery.some(d => d.resourceId === clawHubSkillResourceId(file.path))) ?? [];
       const required = content ? requiredForSample(content.contentIndex, body.text) : [];
-      const complete = result.status === "completed" && result.modelCalls > 0 && !!result.text.trim() && !result.skillDeliveryIssue &&
+      const complete = (!modelProfile || modelProfile === result.modelProfile) &&
+        result.status === "completed" && result.modelCalls > 0 && !!result.text.trim() && !result.skillDeliveryIssue &&
         (!chosen || (content && evidence.stage === "loaded" &&
           hasCompleteDelivery(delivery.filter(d => d.kind === "instructions"), Buffer.byteLength(content.instructions + addition)) &&
           required.every(path => {

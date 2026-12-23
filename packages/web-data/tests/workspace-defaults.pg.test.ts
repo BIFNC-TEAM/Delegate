@@ -483,7 +483,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     const release = sheet.releases[0]!;
     const contentDigest = "sha256:" + spreadsheet.instructionsSha256;
     expect(release.trialDigest).toEqual(contentDigest);
-    const { builtins, fingerprint } = await loadSkillTrialDraft(rep.slug, ownerId);
+    const { builtins, fingerprint } = await loadSkillTrialDraft(rep.slug, ownerId, prisma, release.id);
     expect(builtins).toMatchObject([{ releaseId: release.id, contentDigest, source: "builtin" }]);
     const target = builtins[0]!;
     const coords = { ...scope, releaseId: release.id, contentDigest };

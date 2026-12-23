@@ -20,6 +20,8 @@ type SkillDelivery = SkillIdentity & {
 };
 
 type SkillRunEvidence = {
+  modelProfile?: string;
+  platformSystemRevisions?: string[];
   status: string;
   skillDiscovery?: "matched" | "no_match" | "partial";
   requiredDeliveryIncomplete?: boolean;
@@ -79,6 +81,9 @@ export function summarizeRepresentativeSkillDiagnostic(input: {
     : result.skillDiscovery === "matched" || result.skillDiscovery === "partial" ? "candidate_only" : "not_searched";
   return {
     selection: input.selection,
+    ...(result.modelProfile && /^[a-f0-9]{64}$/.test(result.modelProfile) ? { modelProfile: result.modelProfile } : {}),
+    ...(result.platformSystemRevisions?.length && result.platformSystemRevisions.every(id => /^[a-f0-9]{64}$/.test(id))
+      ? { platformSystemRevisions: result.platformSystemRevisions } : {}),
     ...(target ? { target } : {}),
     stage,
     ...(result.skillDiscovery ? { discovery: result.skillDiscovery } : {}),

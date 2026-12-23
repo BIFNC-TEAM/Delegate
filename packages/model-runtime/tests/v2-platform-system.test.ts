@@ -250,3 +250,25 @@ it("checks every transport attempt and retains only the revision that was actual
   expect(result).toMatchObject({ status: "failed", error: "context_unavailable", platformSystemRevisions: [first] });
   expect(result.spans.find(span => span.module === "model")?.platformSystemRevision).toBe(first);
 });
+
+it("identifies the effective trial and worker settings without hashing credentials or unused endpoints", async () => {
+  activate(7, "RULES");
+  vi.stubGlobal("fetch", async () => response());
+  const dispatch = async (changes: NodeJS.ProcessEnv) => {
+    const env = { DELEGATE_V2_MODEL_BASE_URL: "https://fixture.invalid/v1", DELEGATE_V2_MODEL_ID: "trial",
+      DELEGATE_V2_MODEL_API_KEY: "one", ...changes };
+    const bound = createV2ModelBindingFromEnv(env);
+    if (!bound.ok) throw Error("missing binding");
+    const { resolveV2Budget } = await import("../src/v2/config");
+    const result = await new DelegateAgentV2().run(request({ model: bound.binding, budget: resolveV2Budget(env) }));
+    expect(result.status).toBe("completed");
+    return result.modelProfile;
+  };
+  const trial = await dispatch({});
+  expect(trial).toMatch(/^[a-f0-9]{64}$/);
+  expect(await dispatch({ DELEGATE_V2_MODEL_API_KEY: "two", DELEGATE_OPENAI_MODEL: "unused" })).toBe(trial);
+  for (const change of [{ DELEGATE_V2_MODEL_ID: "worker" }, { DELEGATE_V2_CONTEXT_BYTES: "50000" },
+    { DELEGATE_V2_TEMPERATURE: "0.5" }, { DELEGATE_V2_REASONING_PROFILE: "qwen-chat-template" }]) {
+    expect(await dispatch(change)).not.toBe(trial);
+  }
+});

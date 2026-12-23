@@ -5,7 +5,7 @@ import { lockManagedWorkspace } from "./workspace/scope";
 import { inspectDefaultInstalls } from "./workspace/default-eligibility";
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
-import { readPlatformSystemPrompt } from "@delegate/model-runtime/v2";
+import { createV2ModelBindingFromEnv, readPlatformSystemPrompt, resolveV2Budget, v2ModelProfile } from "@delegate/model-runtime/v2";
 import { assertOwnerCanManageSkills } from "./owner-access";
 import { prisma } from "./prisma";
 import { clawHubSkillMatchingRules } from "./clawhub-skill-adapter";
@@ -15,7 +15,8 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 const trialRequired = () => new Error("Skill or draft changed. Run and confirm a new skill trial.");
 type Client = Prisma.TransactionClient;
 
-export async function loadSkillTrialDraft(slug: string, ownerId: string, tx: Client = prisma, releaseId?: string) {
+export async function loadSkillTrialDraft(slug: string, ownerId: string, tx: Client = prisma, releaseId?: string,
+  selection: Pick<Operation, "explicit" | "mode"> = { explicit: true, mode: "try" }) {
   await assertOwnerCanManageSkills(ownerId, id => tx.owner.findUnique({
     where: { id }, select: { organizationId: true, organizationMember: { select: {
       organizationId: true, canApproveCompute: true, canManageBilling: true, canManagePolicies: true,
@@ -32,12 +33,12 @@ export async function loadSkillTrialDraft(slug: string, ownerId: string, tx: Cli
         select: { id: true, defaultDecision: true, rules: { orderBy: { id: "asc" }, select: { capability: true, decision: true } } } },
       mcpBindings: { where: { enabled: true }, orderBy: { id: "asc" }, select: { id: true, updatedAt: true } },
       skillPackLinks: { where: { enabled: true }, orderBy: { id: "asc" }, select: {
-        id: true, updatedAt: true, skillPackId: true, installedVersion: true,
+        id: true, installStatus: true, skillPackId: true, installedVersion: true,
         skillPack: { select: { source: true, slug: true } },
-        workspaceInstall: { select: { id: true, ownerId: true, status: true, skillPackId: true, installedVersion: true,
+        workspaceInstall: { select: { id: true, ownerId: true, status: true, reviewStatus: true, skillPackId: true, installedVersion: true,
           releases: { where: { status: "INSTALLED" }, select: {
             id: true, version: true, contentDigest: true, displayName: true, summary: true,
-            instructionsSha256: true,
+            instructionsSha256: true, registryTrustEligible: true,
             capabilityTags: true, executesCode: true, ownerHandle: true, signatureStatus: true,
           } },
         } },
@@ -60,13 +61,28 @@ export async function loadSkillTrialDraft(slug: string, ownerId: string, tx: Cli
   const patchSources = layers.map(({ scope, revisionId }) => ({ scope, revisionId }));
   // Do not bind a credential to refresh timestamps or to transient UI state.
   // Store only the final hash, never raw provider credentials or request options.
-  const model = Object.entries(process.env).filter(([name]) =>
-    /^DELEGATE_(?:V2_(?:MODEL_(?:ID|BASE_URL)|REASONING_PROFILE|TIMEZONE|CONTEXT_BYTES|TOOL_OUTPUT_BYTES|MODEL_TURNS|TOOL_CALLS|TOTAL_TOKENS|OUTPUT_TOKENS|FINAL_RESERVE_TOKENS|ATTEMPTS|DIRECT_TOOLS|TEMPERATURE|THINKING_TOKENS|ACTIVE_MS|FINAL_RESERVE_MS|TOOL_TIMEOUT_MS|COST_USD|READ_RETRIES|CONCURRENCY)|PI_CONTEXT_WINDOW_TOKENS|MODEL_PROVIDER|MODEL_FALLBACK_PROVIDER|[A-Z0-9]+_(?:BASE_URL|MODEL))$/.test(name)
-  ).sort(([a], [b]) => a.localeCompare(b));
+  const modelProfile = trialModelProfile();
   const platformRevision = readPlatformSystemPrompt(true).revision;
-  const { displayName, roleSummary, tone, languages, handoffPrompt, ...settings } = rep;
-  return { rep, builtins: builtinTrialPacks(ownerId, rep.skillPackLinks), platformRevision, prompt, instructionSources, patch, patchSources,
-    fingerprint: digest([settings, prompt, patch, model, clawHubSkillMatchingRules, platformRevision]) };
+  const { displayName, roleSummary, tone, languages, handoffPrompt, activeVersionId, skillPackLinks, ...settings } = rep;
+  // A disabled-skill comparison and automatic discovery both expose alternatives.
+  // A pinned single-skill run has no other catalog entries on the wire.
+  const catalog = selection.explicit && selection.mode !== "compare" && link ? [link] : skillPackLinks;
+  const baseline = selection.mode === "upgrade" ? activeVersionId : null;
+  return { rep, builtins: builtinTrialPacks(ownerId, skillPackLinks), platformRevision, modelProfile,
+    prompt, instructionSources, patch, patchSources,
+    fingerprint: digest([settings, selection.mode, selection.explicit, catalog, baseline, prompt, patch,
+      modelProfile, clawHubSkillMatchingRules, platformRevision]) };
+}
+
+function trialModelProfile() {
+  try {
+    const binding = createV2ModelBindingFromEnv();
+    const budget = resolveV2Budget();
+    const timezone = process.env.DELEGATE_V2_TIMEZONE ?? "Asia/Shanghai";
+    return binding.ok ? v2ModelProfile(binding.binding, budget, timezone) : digest(["unavailable", budget, timezone]);
+  } catch {
+    throw trialRequired();
+  }
 }
 
 type TrialMode = "try" | "compare" | "upgrade" | "patch";
@@ -155,7 +171,7 @@ export function finishSkillTrial(input: Completion) {
     if (await tx.workspaceReceipt.findUnique({ where: { ownerId_operationId: key } })) throw trialRequired();
     let id: string | null = null;
     if (input.success && input.candidateText.trim() && input.evidence && (op.mode !== "patch" || input.baselineText?.trim())) {
-      const draft = await loadSkillTrialDraft(op.slug, op.ownerId, tx, op.releaseId);
+      const draft = await loadSkillTrialDraft(op.slug, op.ownerId, tx, op.releaseId, op);
       if (draft.rep.id !== op.representativeId || draft.fingerprint !== op.fingerprint) throw trialRequired();
       await checkRelease(tx, draft, op.releaseId, op.contentDigest);
       id = "trial-v2-" + randomUUID();
@@ -172,7 +188,7 @@ export function finishSkillTrial(input: Completion) {
     }) : digest(["incomplete", op.operationId]);
     await tx.workspaceReceipt.create({ data: { ...key, requestDigest: hash, result: {
       status: id ? "completed" : "incomplete", candidateRun: input.candidateRun ?? null,
-      baselineRun: input.baselineRun ?? null, sources: input.sources, instructionSources: input.instructionSources,
+      baselineRun: input.baselineRun ?? null, explicit: op.explicit, sources: input.sources, instructionSources: input.instructionSources,
     } } });
     return id ? { id } : null;
   }, { isolationLevel: "Serializable" });
@@ -192,7 +208,9 @@ export async function confirmSkillTrial(input: { ownerId: string; slug: string; 
     });
     if (done?.requestDigest !== proofDigest(input.id, input.ownerId, trial.representativeId, input.proof)) throw trialRequired();
     if (trial.confirmedAt) return;
-    const draft = await loadSkillTrialDraft(input.slug, input.ownerId, tx, trial.releaseId);
+    const draft = await loadSkillTrialDraft(input.slug, input.ownerId, tx, trial.releaseId, {
+      explicit: (done.result as { explicit?: boolean }).explicit === true, mode: input.proof.mode,
+    });
     if (draft.fingerprint !== trial.configurationFingerprint) throw trialRequired();
     await checkRelease(tx, draft, trial.releaseId, trial.contentDigest);
     const updated = await tx.representativeSkillTrial.updateMany({

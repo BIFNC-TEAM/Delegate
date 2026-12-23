@@ -253,6 +253,24 @@ async function main() {
     assert.equal(tried.status, 200);
     assert.equal(tried.body.candidate?.complete, true);
     assert(tried.body.candidate?.trialId);
+    const recorded = await prisma.representativeSkillDiagnostic.findFirstOrThrow({
+      where: { representativeId: created.id, runId: tried.body.candidate.runId, mode: "trial" },
+    });
+    const evidence = recorded.evidence as { modelProfile: string; platformSystemRevisions: string[]; usage: unknown };
+    const { createV2ModelBindingFromEnv } = await import("../../packages/model-runtime/src/v2/provider");
+    const { resolveV2Budget, v2ModelProfile } = await import("../../packages/model-runtime/src/v2/config");
+    const workerProfile = (id: string) => {
+      const binding = createV2ModelBindingFromEnv({ ...process.env,
+        DELEGATE_V2_MODEL_BASE_URL: "http://127.0.0.1:" + mock.port + "/v1",
+        DELEGATE_V2_MODEL_ID: id, DELEGATE_V2_MODEL_API_KEY: randomUUID() });
+      assert(binding.ok);
+      return v2ModelProfile(binding.binding, resolveV2Budget(), process.env.DELEGATE_V2_TIMEZONE ?? "Asia/Shanghai");
+    };
+    assert.equal(evidence.modelProfile, workerProfile("fixture"));
+    assert.notEqual(evidence.modelProfile, workerProfile("another-model"));
+    assert.equal(evidence.platformSystemRevisions.length, 1);
+    assert.deepEqual(evidence.usage, { inputTokens: 64, outputTokens: 8 });
+    assert.deepEqual(tried.body.candidate.usage, evidence.usage);
     assert.equal(modelRequests.length, 1);
     assert(modelRequests[0]!.includes("Python 标准库 csv"));
     assert(!modelRequests[0]!.includes(sheetRelease.id));

@@ -97,6 +97,8 @@ export type V2RunResult = {
   citationDiagnostics?: CitationDiagnostics;
   /** Host-only, one verified release digest per actual model dispatch, in order. */
   platformSystemRevisions: string[];
+  /** Safe identity of the actual bound model, transport, reasoning and task limits. */
+  modelProfile?: string;
   modelCalls: number; toolCalls: number; totalDurationMs: number; firstTextMs?: number;
   usage: V2Usage; taskUsage: V2Usage; session?: V2Session;
   /** Costs use configured provider prices; false means zero is not a price claim. */

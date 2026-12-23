@@ -8,7 +8,7 @@ import { AgentContextTemporaryError, AgentContextUnavailableError, agentContextU
 import { PiTelemetry } from "../pi/telemetry";
 import { ModelTransportTiming } from "../pi/transport-timing";
 import type { PiArtifact, PiCapabilityResult, PiSource } from "../pi/types";
-import { PI_THINKING_ANSWER_RESERVE_TOKENS, v2BudgetSchema } from "./config";
+import { PI_THINKING_ANSWER_RESERVE_TOKENS, v2BudgetSchema, v2ModelProfile } from "./config";
 import { bounded, byteLength, fingerprint, safeError, Semaphore, truncateUtf8 } from "./guards";
 import { readPlatformSystemPrompt } from "./platform-system";
 import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type CitationDiagnostics, type CitationParseResult } from "./citations";
@@ -1192,6 +1192,7 @@ export class DelegateAgentV2 {
       ...(Object.keys(citedSourceReceipts).length ? { citedSourceReceipts } : {}),
       ...(publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true } : {}),
       ...(faqLink?.available && (status === "completed" || status === "partial") ? { publicFaqLink: faqLink.browseOnly ? "browse_only" : "also_answer" } : {}),
+      modelProfile: v2ModelProfile(input.model, budget, input.timezone),
       platformSystemRevisions, modelCalls: usage.modelTurns, toolCalls: usage.toolCalls, totalDurationMs: telemetry.offset(),
       costAvailable: input.model.model.cost.input > 0 && input.model.model.cost.output > 0,
       ...(firstTextMs !== undefined ? { firstTextMs } : {}), usage, taskUsage: totals(), ...(session ? { session } : {}),

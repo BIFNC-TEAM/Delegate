@@ -1,3 +1,4 @@
+import { matchClawHubSkillPacks } from "../src/clawhub-skill-adapter";
 import { beginSkillTrial, confirmSkillTrial, finishSkillTrial, loadSkillTrialDraft } from "../src/skill-trial";
 import { generateAgentsMd } from "../src/workspace/agents";
 import { newChat } from "./workspace-activation-fixture";
@@ -525,8 +526,81 @@ describe.skipIf(!enabled)("guarded setup writes", () => {
   });
 });
 
+const verdictEndpoint = () => vi.fn(async (input: Request | URL | string, init?: RequestInit) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+  if (url.pathname !== "/api/v1/skills/-/security-verdicts") throw Error("unexpected provider");
+  const { items } = JSON.parse(String(init?.body)) as { items: { slug: string; ownerHandle: string; version: string }[] };
+  return Response.json({ schema: "clawhub.skill.security-verdicts.v1", items: items.map(({ slug, ownerHandle, version }) => ({
+    requestedOwnerHandle: ownerHandle, requestedSlug: slug, requestedVersion: version,
+    publisherHandle: ownerHandle, slug, version, checkedAt: Date.now() - 1000,
+    ok: true, decision: "pass", reasons: [], security: { status: "clean", passed: true },
+  })) });
+});
+
 describe.skipIf(!enabled)("published skill choices", () => {
   afterEach(() => vi.unstubAllGlobals());
+  it("invalidates a changed patch and full review but keeps exactly the other selected result", async () => {
+    const { setup, ownerId, target, rep, full, command, where } = await fixture();
+    await setup();
+    const { install } = await textInstallFixture();
+    const { id: installId } = await install(ownerId);
+    const bind = (enabled: boolean) => setWorkspaceSkillRepresentativeBinding({ ownerId, installId, enabled,
+      representativeSlug: rep.slug, changedBy: ownerId });
+    await bind(true);
+    const sheet = (await getDefaultSkills(ownerId)).items.find(i => i.slug === "spreadsheet-analysis")!;
+    const release = (id: string) => db.workspaceSkillRelease.findFirstOrThrow({ where: { installId: id, status: "INSTALLED" } });
+    const a = await release(installId);
+    const b = await release(sheet.installId);
+    const draft = (id: string, explicit = true) => loadSkillTrialDraft(rep.slug, ownerId, db, id, { explicit, mode: "try" });
+    const network = verdictEndpoint();
+    vi.stubGlobal("fetch", network);
+    const record = async (skill: typeof a) => {
+      const operationId = randomUUID();
+      const info = await draft(skill.id);
+      const proof = { mode: "try" as const, operationId, candidateText: "Recorded output" };
+      const op = { ...target, ...where, releaseId: skill.id, contentDigest: skill.contentDigest ?? "sha256:" + skill.instructionsSha256,
+        fingerprint: info.fingerprint, operationId, mode: proof.mode, explicit: true, text: "Sample" };
+      expect(await beginSkillTrial(op)).toBeNull();
+      const result = await finishSkillTrial({ op, success: true, candidateRun: randomUUID(), evidence: operationId,
+        instructionSources: info.instructionSources, candidateText: proof.candidateText, sources: info.patchSources });
+      return { ...target, proof, id: result!.id };
+    };
+    const changed = await record(a);
+    const chosen = await record(b);
+    const other = await record(b);
+    const plan = await preview(full);
+    await savePatch({ ...target, installId }, { scope: "owner", releaseId: a.id, expectedRevision: null,
+      text: "Keep amounts", operationId: randomUUID() });
+    await expect(confirmSkillTrial(changed)).rejects.toThrow("Run and confirm");
+    await expect(confirmSkillTrial({ ...other, proof: chosen.proof })).rejects.toThrow("Run and confirm");
+    await confirmSkillTrial(chosen);
+    await expect(publish(command(plan.previewId))).rejects.toThrow("WORKSPACE_CONFLICT");
+    const selected = await db.representativeSkillTrial.findMany({ where: { ...where, confirmedAt: { not: null } } });
+    expect(selected.map(s => s.id)).toEqual([chosen.id]);
+    expect(selected[0]?.consumedAt).toBeNull();
+    expect(await db.representativeVersion.count({ where })).toBe(0);
+    const explicit = await draft(b.id);
+    const automatic = await draft(b.id, false);
+    expect(explicit.fingerprint).not.toBe(automatic.fingerprint);
+    const rank = async () => {
+      const setup = await getRepresentativeSetupSnapshot(rep.slug);
+      const candidates = [...setup!.skillPacks.filter(p => p.source === "clawhub" && p.enabled), ...automatic.builtins];
+      return matchClawHubSkillPacks(candidates, "Polish CSV").map(p => p.releaseId);
+    };
+    expect(await rank()).toEqual([a.id, b.id]);
+    await db.representativeSkillPack.updateMany({ where: { ...where, workspaceInstallId: sheet.installId },
+      data: { updatedAt: new Date(Date.now() + 1000) } });
+    expect((await draft(b.id, false)).fingerprint).toBe(automatic.fingerprint);
+    await bind(false);
+    expect(await rank()).toEqual([b.id]);
+    expect((await draft(b.id, false)).fingerprint).not.toBe(automatic.fingerprint);
+    expect((await draft(b.id)).fingerprint).toBe(explicit.fingerprint);
+    await confirmSkillTrial(other);
+    for (const [input] of network.mock.calls) {
+      expect(new URL(input instanceof Request ? input.url : input).pathname).toBe("/api/v1/skills/-/security-verdicts");
+    }
+  });
+
   it("allows reviewed releases and live changes while trial storage is unavailable, preserving unrelated results", async () => {
     const { setup, ownerId, rep, where, full, knowledge, command, target, execution, edit } = await fixture();
     await setup();
@@ -732,16 +806,7 @@ describe.skipIf(!enabled)("published skill choices", () => {
     const { setup, ownerId, target, rep, full, command, counts, execution, where } = await fixture();
     await setup();
     const { install, releaseData, skill } = await textInstallFixture();
-    const registry = vi.fn(async (input: Request | URL | string, init?: RequestInit) => {
-      const url = new URL(input instanceof Request ? input.url : input);
-      if (url.pathname !== "/api/v1/skills/-/security-verdicts") throw Error("unexpected provider");
-      const { items } = JSON.parse(String(init?.body)) as { items: { slug: string; ownerHandle: string; version: string }[] };
-      return Response.json({ schema: "clawhub.skill.security-verdicts.v1", items: items.map(({ slug, ownerHandle, version }) => ({
-        requestedOwnerHandle: ownerHandle, requestedSlug: slug, requestedVersion: version,
-        publisherHandle: ownerHandle, slug, version, checkedAt: Date.now() - 1000,
-        ok: true, decision: "pass", reasons: [], security: { status: "clean", passed: true },
-      })) });
-    });
+    const registry = verdictEndpoint();
     vi.stubGlobal("fetch", registry);
     const { id: installId } = await install(ownerId);
     const old = await db.workspaceSkillRelease.findFirstOrThrow({ where: { installId } });

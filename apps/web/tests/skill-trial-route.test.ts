@@ -59,6 +59,14 @@ describe("trial credentials require actual delivery to the model", () => {
     mocks.finish.mockImplementation(async data => data.success ? mocks.create(data.evidence) : null);
   });
 
+  it("rejects a result sent with another model profile despite complete skill delivery", async () => {
+    mocks.draft.mockResolvedValue({ fingerprint: "draft", platformRevision: "platform-1",
+      modelProfile: "a".repeat(64), rep: { id: "rep" } });
+    mocks.run.mockResolvedValue({ ...ok, modelProfile: "b".repeat(64) });
+    expect((await trial()).candidate.complete).toBe(false);
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
   it("reads a built-in only from its verified release and gives no code tools to the model", async () => {
     const sheet = { ...pack, source: "builtin", id: "sheet", slug: "builtin/spreadsheet-analysis", releaseId: "sheet-v1" };
     mocks.draft.mockResolvedValue({ fingerprint: "draft", platformRevision: "platform-1",
@@ -73,6 +81,7 @@ describe("trial credentials require actual delivery to the model", () => {
     expect(response.status).toBe(200);
     expect((await response.json()).candidate).toMatchObject({ complete: true, trialId: "receipt", required: [] });
     expect(mocks.run.mock.calls[0]![0].selectedSkill.id).toBe(sheet.slug);
+    expect(mocks.fixed.mock.calls[0]![0].skillPacks).toEqual([sheet]);
     expect(mocks.fixed.mock.calls[0]![0].draftBuiltin).toBe(mocks.builtin);
     expect(mocks.load).not.toHaveBeenCalled();
     mocks.builtin.mockResolvedValue(null);

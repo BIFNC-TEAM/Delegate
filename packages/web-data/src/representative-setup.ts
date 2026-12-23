@@ -1633,6 +1633,19 @@ function buildSkillPackAvailabilityKey(
   ].join("\u0000");
 }
 
+// A history switch can narrow the live ceiling. Only a reviewed release
+// may increase it. Compare normalized settings so allowlist order is irrelevant.
+export function canRestoreComputeCeiling(active: unknown, target: unknown) {
+  const candidate = computeSetupSchema.safeParse(target);
+  if (!candidate.success) return false;
+  if (!candidate.data.enabled) return true;
+  const normalize = (c: RepresentativeSetupSnapshot["compute"]) => JSON.stringify({
+    ...computeSetupSchema.parse(c), networkAllowlist: [...new Set(c.networkAllowlist)].sort(),
+  });
+  return normalize(resolvePublishedComputeCeiling(candidate.data, active)) ===
+    normalize(resolvePublishedComputeCeiling(candidate.data, candidate.data));
+}
+
 export function resolvePublishedComputeCeiling(
   current: RepresentativeSetupSnapshot["compute"],
   publishedValue: unknown,

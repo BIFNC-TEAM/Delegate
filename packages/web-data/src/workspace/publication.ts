@@ -55,6 +55,18 @@ export function replacePublicKnowledge(active: Snapshot, draft: Snapshot) {
     knowledgeAssets: next.knowledgeAssets };
 }
 
+// Match the publication trigger without transferring full extracted documents
+// into a preview. An approved metadata row alone cannot supply a knowledge pin.
+export async function hasKnowledgeContent(tx: Tx, ownerId: string, assetIds: string[]) {
+  if (!assetIds.length) return true;
+  const [row] = await tx.$queryRaw<{ count: number }[]>`
+    SELECT count(*)::int AS count FROM "KnowledgeAsset"
+    WHERE "ownerId" = ${ownerId} AND id = ANY(${assetIds}::text[])
+      AND btrim(COALESCE("extractedText", '')) <> '' AND "checksum" ~ '^[0-9a-f]{64}$'
+  `;
+  return row?.count === assetIds.length;
+}
+
 export async function lockPublication(tx: Tx, input: Input) {
   const rep = await lockEditor(tx, { slug: input.representativeSlug, ownerId: input.ownerId });
   if (rep.activeVersionId ? rep.lifecycleState !== "PUBLISHED" : !["CONFIGURING", "READY"].includes(rep.lifecycleState)) conflict();

@@ -4,7 +4,7 @@ import type { FrozenPatch } from "./workspace/patch-content";
 import { InvalidWorkspacePin, readExecution } from "./workspace/history";
 import { publicSkillSelectionPrefix, stripPublicSkillSelectionPrefix } from "./public-skill-selection";
 import { refreshSkillPublication, refreshPinnedSkillPublication, validateSkillPublication, checkPublicationCapacity } from "./skill-publication";
-import { reviewRequest, commitRequest, lockPublication, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication } from "./workspace/publication";
+import { reviewRequest, commitRequest, hasKnowledgeContent, lockPublication, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication } from "./workspace/publication";
 import { createPublishedInstructions } from "./workspace/activation";
 import { WorkspaceEditorError } from "./workspace/editor";
 import { indexClawHubPins } from "./clawhub-runtime-release";
@@ -755,6 +755,9 @@ export type RepresentativeOperationsSnapshot = {
     changeSummary?: string;
     publishedBy?: string;
     publishedAt: string;
+    currentSnapshotId?: string;
+    publishedSnapshotId?: string;
+    syncStatus?: string;
     active: boolean;
   }>;
   metrics: {
@@ -1650,7 +1653,10 @@ export async function getRepresentativeOperationsSnapshot(
       include: {
         activeVersion: { select: { id: true, versionNumber: true } },
         owner: { select: { timezone: true } },
-        versions: { orderBy: { versionNumber: "desc" }, take: 20 },
+        versions: { orderBy: { versionNumber: "desc" }, select: {
+          id: true, versionNumber: true, changeSummary: true, publishedBy: true, publishedAt: true,
+          workspaceVersion: { select: { currentId: true, publishedId: true } },
+        } },
         channelBindings: { orderBy: { kind: "asc" } },
         knowledgeAssetLinks: { where: { enabled: true } },
         skillPackLinks: {
@@ -1716,6 +1722,11 @@ export async function getRepresentativeOperationsSnapshot(
         ...(version.changeSummary ? { changeSummary: version.changeSummary } : {}),
         ...(version.publishedBy ? { publishedBy: version.publishedBy } : {}),
         publishedAt: version.publishedAt.toISOString(),
+        ...(ownerId && version.workspaceVersion ? {
+          currentSnapshotId: version.workspaceVersion.currentId, publishedSnapshotId: version.workspaceVersion.publishedId,
+        } : {}),
+        ...(version.id === representative.activeVersion?.id && representative.openvikingLastSyncStatus
+          ? { syncStatus: representative.openvikingLastSyncStatus } : {}),
         active: version.id === representative.activeVersion?.id,
       })),
       metrics: {
@@ -12174,6 +12185,9 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
       assetId, checksum: asset.checksum, processingVersion: asset.processingVersion,
     })),
   } : buildRepresentativeSnapshot(representative);
+  if (!await hasKnowledgeContent(tx, input.ownerId, representative.knowledgeAssetLinks.map(l => l.assetId))) {
+    throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  }
   const assetGrants = representative.knowledgeAssetLinks.map(({ id, usageMode, asset }) => [id, usageMode, asset.visibility]);
   const plan = await publicationPlan(tx, input, representative, draft, assetGrants);
   return { representative, plan };
@@ -12306,126 +12320,7 @@ export async function publishRepresentativeVersion(request: unknown) {
   return version;
 }
 
-export async function activateRepresentativeVersion(input: {
-  representativeSlug: string;
-  versionId: string;
-  activatedBy: string;
-  ownerId?: string;
-}) {
-  const version = await prisma.$transaction(async (tx) => {
-    const version = await tx.representativeVersion.findFirst({
-      where: {
-        id: input.versionId,
-        representative: { slug: input.representativeSlug },
-      },
-      include: {
-        representative: {
-          select: {
-            id: true,
-            ownerId: true,
-            activeVersionId: true,
-            skillPackLinks: {
-              where: { enabled: true },
-              select: {
-                id: true,
-                skillPackId: true,
-                installedVersion: true,
-                workspaceInstall: {
-                  select: {
-                    status: true,
-                    reviewStatus: true,
-                    installedVersion: true,
-                    releases: {
-                      where: { status: WorkspaceSkillReleaseStatus.INSTALLED },
-                      orderBy: { adoptedAt: "desc" },
-                      take: 1,
-                      select: {
-                        version: true,
-                        status: true,
-                        executesCode: true,
-                        registryTrustEligible: true,
-                        signatureStatus: true,
-                      },
-                    },
-                  },
-                },
-                skillPack: {
-                  select: {
-                    id: true,
-                    source: true,
-                    slug: true,
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    });
-    if (!version) throw new Error("Representative version not found.");
-    const runtimeFilteredSkillIds = [
-      ...new Set(
-        readSnapshotSkillReleasePins(version.snapshot)
-          .filter((pin) =>
-            !version.representative.skillPackLinks.some((link) =>
-              isRuntimeAvailableSkillLink(link, pin),
-            ),
-          )
-          .map((pin) => pin.skillPackId),
-      ),
-    ];
-
-    const syncRequestedAt = new Date();
-    const syncJob = await tx.representativeContextSync.create({
-      data: {
-        representativeId: version.representative.id,
-        requestedVersionId: version.id,
-        trigger: "activate",
-        requestedByOwnerId:
-          input.ownerId === version.representative.ownerId
-            ? version.representative.ownerId
-            : null,
-        status: "queued",
-        itemCount: 0,
-        attemptCount: 0,
-        availableAt: syncRequestedAt,
-        startedAt: syncRequestedAt,
-      },
-    });
-    await tx.representative.update({
-      where: { id: version.representative.id },
-      data: {
-        activeVersionId: version.id,
-        lifecycleState: RepresentativeLifecycleState.PUBLISHED,
-        openvikingLastSyncJobId: syncJob.id,
-        openvikingLastSyncStatus: "queued",
-        openvikingLastSyncError: null,
-      },
-    });
-    await tx.eventAudit.create({
-      data: {
-        ...(input.ownerId === version.representative.ownerId
-          ? { ownerId: version.representative.ownerId }
-          : {}),
-        representativeId: version.representative.id,
-        type: "REPRESENTATIVE_VERSION_ACTIVATED",
-        payload: {
-          kind: "representative_version_activated",
-          versionId: version.id,
-          versionNumber: version.versionNumber,
-          previousVersionId: version.representative.activeVersionId,
-          activatedBy: input.activatedBy,
-          runtimeFilteredSkillIds,
-        },
-      },
-    });
-    return {
-      ...version,
-      runtimeFilteredSkillIds,
-    };
-  });
-  return version;
-}
+export { activateRepresentativeVersion, previewRepresentativeRestore, listRepresentativeRevisions } from "./workspace/restore";
 
 function buildRepresentativeSnapshot(representative: {
   displayName: string;
@@ -12709,84 +12604,6 @@ function resolveSnapshotCapabilityModes(profile: {
     }
   }
   return modes;
-}
-
-type SnapshotSkillReleasePin = {
-  skillPackId: string;
-  source: string;
-  slug: string;
-  version: string;
-};
-
-function isRuntimeAvailableSkillLink(link: {
-  id: string;
-  installedVersion: string | null;
-  workspaceInstall: {
-    status: string;
-    reviewStatus: string;
-    installedVersion: string | null;
-    releases: Array<{
-      version: string;
-      status: string;
-      executesCode: boolean;
-      registryTrustEligible: boolean;
-      signatureStatus: string;
-    }>;
-  } | null;
-  skillPack: {
-    id: string;
-    source: string;
-    slug: string;
-  };
-}, pin: SnapshotSkillReleasePin): boolean {
-  const install = link.workspaceInstall;
-  const release = install?.releases[0];
-  return Boolean(
-    install &&
-    release &&
-    link.skillPack.id === pin.skillPackId &&
-    link.skillPack.source.toLowerCase() === pin.source &&
-    link.skillPack.slug === pin.slug &&
-    link.installedVersion === pin.version &&
-    install.installedVersion === pin.version &&
-    release.version === pin.version &&
-    release.status === WorkspaceSkillReleaseStatus.INSTALLED &&
-    install.status !== WorkspaceSkillInstallStatus.ARCHIVED &&
-    (
-      install.reviewStatus === WorkspaceSkillReviewStatus.APPROVED ||
-      install.status === WorkspaceSkillInstallStatus.UPDATE_AVAILABLE
-    ) &&
-    isWorkspaceSkillReleaseRuntimeTrusted({
-      source: link.skillPack.source,
-      executesCode: release.executesCode,
-      registryTrustEligible: release.registryTrustEligible,
-      signatureStatus: release.signatureStatus,
-    }),
-  );
-}
-
-function readSnapshotSkillReleasePins(
-  value: Prisma.JsonValue,
-): SnapshotSkillReleasePin[] {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
-  const skills = (value as Prisma.JsonObject).skills;
-  if (!Array.isArray(skills)) return [];
-
-  return skills.flatMap((skill) => {
-    if (!skill || typeof skill !== "object" || Array.isArray(skill)) return [];
-    const record = skill as Prisma.JsonObject;
-    const skillPackId =
-      typeof record.id === "string" ? record.id.trim() : "";
-    const source =
-      typeof record.source === "string" ? record.source.trim().toLowerCase() : "";
-    const slug =
-      typeof record.slug === "string" ? record.slug.trim() : "";
-    const version =
-      typeof record.version === "string" ? record.version.trim() : "";
-    return skillPackId && source && slug && version
-      ? [{ skillPackId, source, slug, version }]
-      : [];
-  });
 }
 
 function normalizeChannel(value: string | null): "web" | "matrix" | "telegram" {

@@ -5,6 +5,7 @@ import { useEffect, useState, useTransition } from "react";
 
 import type {
   previewRepresentativeVersion,
+  previewRepresentativeRestore,
   RepresentativeDirectoryItem,
   RepresentativeOperationsSnapshot,
 } from "@delegate/web-data";
@@ -22,6 +23,9 @@ import {
 } from "./representative-section-navigation";
 import { formatVersionDateTime } from "./dashboard-time";
 
+type Revision = { id: string; runs: number; files: number; published: boolean; current: boolean; createdAt: string };
+type RestoreReview = Awaited<ReturnType<typeof previewRepresentativeRestore>> & { operationId: string };
+type History = { slug: string; versionId: string; revisions: Revision[]; review?: RestoreReview };
 type Review = Awaited<ReturnType<typeof previewRepresentativeVersion>> & { operationId: string; slug: string };
 export function DashboardRepresentativeOperations({
   accountLabel,
@@ -42,6 +46,7 @@ export function DashboardRepresentativeOperations({
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const [snapshot, setSnapshot] = useState(initialSnapshot);
+  const [history, setHistory] = useState<History>();
   const [review, setReview] = useState<Review>();
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -56,6 +61,7 @@ export function DashboardRepresentativeOperations({
 
   useEffect(() => {
     setSnapshot(initialSnapshot);
+    setHistory(undefined);
     setReview(undefined);
     setMessage(null);
     setError(null);
@@ -83,6 +89,7 @@ export function DashboardRepresentativeOperations({
   function publishVersion(mode: Review["mode"], confirmation?: Review) {
     if (confirmation && confirmation.slug !== activeSlug) return;
     if (!confirmation) setReview(undefined);
+    setHistory(undefined);
     if (!snapshot) return;
     setMessage(null);
     setError(null);
@@ -145,7 +152,8 @@ export function DashboardRepresentativeOperations({
     });
   }
 
-  function activateVersion(versionId: string) {
+  function activateVersion(versionId: string, snapshotId?: string, confirm?: RestoreReview) {
+    setReview(undefined);
     if (!snapshot) return;
     setMessage(null);
     setError(null);
@@ -161,27 +169,47 @@ export function DashboardRepresentativeOperations({
       return;
     }
 
+    const slug = activeSlug;
+    const base = `/api/dashboard/representatives/${encodeURIComponent(slug)}/versions`;
+    const endpoint = `${base}/${encodeURIComponent(versionId)}/activate`;
+    const send = async (body: object) => {
+      const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body), cache: "no-store" });
+      const data = await response.json();
+      if (!response.ok) {
+        if (response.status < 500) setHistory(current => current && { slug, versionId, revisions: current.revisions });
+        if (data.code === "capability") throw new Error(zh ? "恢复会放宽现有限制。请核对权限后重新发布。" : "Review and republish to increase access.");
+        if (data.code === "asset") throw new Error(zh ? "该版本引用的资料已变更或撤销。请核对资料。" : "A referenced asset changed or was withdrawn.");
+        if (data.code === "skill") throw new Error((zh ? "无法使用该版本的技能 · " : "Unavailable skill · ") + data.item);
+        throw new Error(zh ? "无法恢复。请刷新预览，检查资料、技能授权和当前能力限制。" : data.error);
+      }
+      return data;
+    };
     startTransition(async () => {
       try {
-        const response = await fetch(
-        `/api/dashboard/representatives/${encodeURIComponent(activeSlug)}/versions/${encodeURIComponent(versionId)}/activate`,
-        { method: "POST" },
-        );
-        const payload = (await response.json()) as { error?: string; version?: { versionNumber: number } };
-        if (!response.ok) throw new Error(payload.error || "Failed to activate representative version.");
-        if (!payload.version) throw new Error("Activated version response is incomplete.");
-        const activeVersionNumber = payload.version.versionNumber;
-        setSnapshot((current) => current ? ({
-          ...current,
-          representative: {
-            ...current.representative,
-            activeVersion: activeVersionNumber,
-          },
-          versions: current.versions.map((version) => ({ ...version, active: version.id === versionId })),
-        }) : current);
-        setMessage(zh ? `已重新激活 v${activeVersionNumber}。` : `Reactivated v${activeVersionNumber}.`);
-      } catch (nextError) {
-        setError(nextError instanceof Error ? nextError.message : "Failed to activate representative version.");
+        if (!confirm) {
+          const revisions: Revision[] = history?.slug === slug && history.versionId === versionId && snapshotId
+            ? history.revisions : (await send({ action: "list" })).revisions;
+          setHistory({ slug, versionId, revisions });
+          const { review } = await send({ action: "preview", snapshotId });
+          if (!review?.previewId || review.id !== versionId || (snapshotId && review.snapshotId !== snapshotId))
+            throw new Error(zh ? "请重新预览。" : "Review again.");
+          setHistory({ slug, versionId, revisions, review: { ...review, operationId: crypto.randomUUID() } });
+          return;
+        }
+        if (history?.slug !== slug || history.versionId !== versionId || history.review !== confirm) return;
+        const { version } = await send({ action: "confirm", snapshotId: confirm.snapshotId,
+          previewId: confirm.previewId, operationId: confirm.operationId });
+        if (version?.snapshotId !== confirm.snapshotId) throw new Error(zh ? "请核对恢复结果。" : "Check the result.");
+        setHistory(undefined);
+        setMessage(zh ? `已恢复 v${version.versionNumber} · ${version.snapshotId}，草稿保留。`
+          : `Restored v${version.versionNumber} · ${version.snapshotId}. Drafts preserved.`);
+        // A replay may refer to a version that is no longer live.
+        const response = await fetch(base, { cache: "no-store" });
+        if (!response.ok) throw new Error(zh ? "请刷新查看当前版本。" : "Refresh to check the current version.");
+        setSnapshot(await response.json());
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to restore.");
       }
     });
   }
@@ -370,9 +398,60 @@ export function DashboardRepresentativeOperations({
             <section className="dashboard-v2-panel representative-version-panel">
               <header><div><p>{zh ? "版本历史" : "Version history"}</p><h2>{zh ? "每次发布都可追踪、可回滚" : "Every release is traceable and reversible"}</h2></div></header>
               <div className="representative-version-list">
-                {snapshot.versions.length ? snapshot.versions.map((version) => (
-                  <article className={version.active ? "is-active" : undefined} key={version.id}><span>v{version.versionNumber}</span><div><strong>{version.changeSummary || (zh ? "未填写变更摘要" : "No change summary")}</strong><small>{formatVersionDateTime(version.publishedAt, locale, snapshot.representative.timeZone)} · {version.publishedBy || "Owner"}</small></div>{version.active ? <em>{zh ? "当前版本" : "Active"}</em> : <button disabled={isPending} onClick={() => activateVersion(version.id)} type="button">{zh ? "重新激活" : "Reactivate"}</button>}</article>
-                )) : <p className="representative-empty-copy">{zh ? "尚未发布版本。完成检查后发布第一个版本。" : "No published versions yet. Complete readiness and publish v1."}</p>}
+                {snapshot.versions.length ? snapshot.versions.map(version => {
+                  const selected = history?.slug === activeSlug && history.versionId === version.id ? history : null;
+                  const restore = selected?.review;
+                  const demo = snapshot.representative.id.startsWith("demo-");
+                  return <div key={version.id}>
+                    <article className={version.active ? "is-active" : undefined}>
+                      <span>v{version.versionNumber}</span>
+                      <div>
+                        <strong>{version.changeSummary || (zh ? "未填写变更摘要" : "No change summary")}</strong>
+                        <small>{formatVersionDateTime(version.publishedAt, locale, snapshot.representative.timeZone)} · {version.publishedBy || "Owner"}</small>
+                        {version.active && <small>{zh ? "当前版本" : "Active"} · {zh ? "知识同步" : "Knowledge sync"} · {version.syncStatus ?? "—"}</small>}
+                        {version.currentSnapshotId && <small style={{ overflowWrap: "anywhere" }}>
+                          {version.currentSnapshotId === version.publishedSnapshotId ? zh ? "发布原件" : "Original" : zh ? "后续修订" : "Revision"}
+                          {" · "}{version.currentSnapshotId}
+                        </small>}
+                      </div>
+                      {(!demo || !version.active) && <button disabled={isPending} onClick={() => activateVersion(version.id)} type="button">
+                        {demo ? zh ? "重新激活" : "Reactivate" : zh ? "查看修订" : "Review history"}
+                      </button>}
+                    </article>
+                    {selected && <section className="representative-config-form" aria-label={zh ? "恢复预览" : "Review restore"}>
+                      <div className="workspace-row">
+                        {selected.revisions.map((r, i) => <button key={r.id} disabled={isPending} type="button"
+                          className={restore?.snapshotId === r.id ? "button-primary" : "button-secondary"}
+                          aria-pressed={restore?.snapshotId === r.id} onClick={() => activateVersion(version.id, r.id)}>
+                          {r.published ? zh ? "发布时" : "Original" : zh ? `修订 ${i + 1}` : `Revision ${i + 1}`}
+                          {zh ? ` · ${r.runs} 次生成 · ${r.files} 个文件任务` : ` · ${r.runs} runs · ${r.files} file tasks`}
+                          {r.current && (zh ? " · 本版当前" : " · Current for version")} · {formatVersionDateTime(r.createdAt, locale, snapshot.representative.timeZone)}
+                        </button>)}
+                      </div>
+                      {restore && <>
+                        <p>{zh ? "仅影响本代表。保留未发布草稿和已排队任务。" : "Only this representative changes. Drafts and queued work stay intact."}</p>
+                        <p>{restore.change === "version" ? zh ? "切换正式版本并同步知识" : "Switch release and sync knowledge"
+                          : restore.change === "runtime" ? zh ? "切换本版指令和技能补充" : "Change instructions and skill additions"
+                          : restore.change === "basis" ? zh ? "只还原已确认的来源选择" : "Restore source choices only"
+                          : zh ? "已是当前配置" : "Already current"} · {restore.snapshotId}</p>
+                        {restore.selection && <p>Owner AGENTS.md · {restore.selection.owner ? zh ? "已选择" : "Selected" : zh ? "未选择" : "Off"}
+                          {" · "}{zh ? "本代表" : "Representative"} AGENTS.md · {restore.selection.representative ? zh ? "已选择" : "Selected" : zh ? "未选择" : "Off"}</p>}
+                        {restore.inheritance.map((ref, i) => <p key={i}>{ref.path.join(" → ")} · {zh ? "继承自" : "Inherited from"} {ref.source}</p>)}
+                        <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{restore.text ?? (zh ? "旧版配置" : "Legacy settings")}</pre>
+                        {restore.patches.map(p => <div key={p.slug}>
+                          <strong>{p.slug} · {p.version}</strong>
+                          <p>Owner · {p.useOwner ? zh ? "已选择" : "Selected" : zh ? "未选择" : "Off"}
+                            {" · "}{zh ? "本代表" : "Representative"} · {p.useLocal ? zh ? "已选择" : "Selected" : zh ? "未选择" : "Off"}</p>
+                          {p.layers.map(l => <p key={l.scope} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                            {l.scope === "owner" ? "Owner" : zh ? "本代表" : "Representative"} · {l.text}</p>)}
+                        </div>)}
+                        {restore.change !== "none" && <button className="button-primary" type="button" disabled={isPending}
+                          onClick={() => activateVersion(version.id, restore.snapshotId, restore)}>{zh ? "确认恢复" : "Confirm restore"}</button>}
+                      </>}
+                      <button className="button-secondary" type="button" disabled={isPending} onClick={() => setHistory(undefined)}>{zh ? "关闭" : "Close"}</button>
+                    </section>}
+                  </div>;
+                }) : <p className="representative-empty-copy">{zh ? "尚未发布版本。完成检查后发布第一个版本。" : "No published versions yet. Complete readiness and publish v1."}</p>}
               </div>
             </section>
           </div>

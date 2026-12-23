@@ -73,6 +73,33 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
         }
       }
       console.info("Skill patch browser passed");
+      stage = "preview original and later revision";
+      await page.getByRole("button", { name: "发布与运行", exact: true }).click();
+      await page.getByRole("button", { name: "查看修订", exact: true }).click();
+      const history = page.getByRole("region", { name: "恢复预览" });
+      const original = history.getByRole("button", { name: /^发布时/ });
+      await history.getByText(/KEEP_OWNER_AMOUNTS/).first().waitFor();
+      assert.equal(await original.getAttribute("aria-pressed"), "true");
+      assert.doesNotMatch(await history.innerText(), /LOCAL_ONLY|SHARED_ONLY/);
+      await history.getByRole("button", { name: /^修订 3/ }).click();
+      await history.getByText(/SHARED_ONLY/).waitFor();
+      assert.match(await history.innerText(), /LOCAL_ONLY/);
+      assert.equal(await history.getByRole("button", { name: "确认恢复" }).count(), 0);
+      await original.click();
+      stage = "restore original after response loss";
+      const apply = history.getByRole("button", { name: "确认恢复" });
+      await apply.waitFor();
+      await page.route("**/activate", async route => {
+        const response = await route.fetch();
+        assert.equal(response.status(), 200);
+        await route.abort();
+      }, { times: 1 });
+      await apply.click();
+      await apply.click();
+      await page.getByText(/已恢复 v1/).first().waitFor();
+      await page.getByRole("button", { name: "查看修订", exact: true }).click();
+      await history.getByText(/已是当前配置/).waitFor();
+      console.info("Restore browser passed");
       return;
     }
     const area = page.locator(".workspace-editor");

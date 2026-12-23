@@ -1,4 +1,4 @@
-import { agentsKeys } from "./agents-form";
+import { agentsKeys, agentsLabels } from "./agents-form";
 import { AgentsParseCache, mergeAgentsMd, type AgentsMergeResult } from "./agents";
 import type { WorkspaceSelection } from "./scope";
 
@@ -23,12 +23,11 @@ function merge({ local, owner }: AgentsBasis, cache: AgentsParseCache) {
 
 // Execution segments express what the model sees. Keep the intent that can
 // affect a future parent update separately, ignoring disabled branches.
-export function declarations(local: Local, cache: AgentsParseCache) {
-  const { owner, representative } = local.selection;
-  if (!representative) return [owner, false];
+function activeDeclarations(local: Local, cache: AgentsParseCache) {
+  if (!local.selection.representative) return null;
   const file = cache.read("representative", local.id, local.text);
   if (!file) throw new Error("Inconsistent local revision");
-  if (!file.status) return [owner, true, false];
+  if (!file.status) return null;
   const modules = new Map<string, string | null>();
   for (const m of file.modules) {
     if (!m.active) continue;
@@ -39,7 +38,27 @@ export function declarations(local: Local, cache: AgentsParseCache) {
     const field = file.fields!.fields[key];
     return field && typeof field === "object" && !Array.isArray(field) ? field.继承 : null;
   }) : null;
-  return [owner, true, true, [...modules], fields];
+  return { modules, fields };
+}
+
+export function declarations(local: Local, cache: AgentsParseCache) {
+  const { owner, representative } = local.selection;
+  const active = activeDeclarations(local, cache);
+  if (!active) return representative ? [owner, true, false] : [owner, false];
+  return [owner, true, true, [...active.modules], active.fields];
+}
+
+export function inheritanceSummary(local: Local) {
+  const active = activeDeclarations(local, new AgentsParseCache());
+  const refs: { path: string[]; source: string }[] = [];
+  if (!active) return refs;
+  for (const [path, source] of active.modules) {
+    if (source) refs.push({ path: JSON.parse(path), source });
+  }
+  active.fields?.forEach((source, i) => {
+    if (source) refs.push({ path: ["基础配置", agentsLabels[agentsKeys[i]!]], source });
+  });
+  return refs;
 }
 
 // Callers authorize and load exact revision IDs in their own transaction. Draft

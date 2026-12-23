@@ -47,7 +47,7 @@ async function lock(tx: Tx, target: VersionScope) {
 
 type Context = Awaited<ReturnType<typeof lock>>;
 
-async function readBasis(tx: Tx, ctx: Context, basisId: string) {
+async function readBasis(tx: Tx, ctx: Pick<Context, 'rep' | 'scope'>, basisId: string) {
   const { rep } = ctx;
   const row = await tx.workspaceRevision.findUniqueOrThrow({
     where: { id: basisId, ownerId: rep.ownerId, representativeId: rep.id, stream: null }, select: { content: true },
@@ -56,7 +56,7 @@ async function readBasis(tx: Tx, ctx: Context, basisId: string) {
   return { basis: await readLinks(tx, ctx, links), choices: links.patchChoices };
 }
 
-async function readLinks(tx: Tx, ctx: Context, links: z.infer<typeof revision>): Promise<AgentsBasis> {
+async function readLinks(tx: Tx, ctx: Pick<Context, 'rep' | 'scope'>, links: z.infer<typeof revision>): Promise<AgentsBasis> {
   const { rep, scope } = ctx;
   if (links.versionId !== scope.versionId) invalid();
   const local = await tx.workspaceRevision.findUniqueOrThrow({
@@ -108,6 +108,15 @@ export async function publicationBaseline(tx: Tx, target: VersionScope) {
   checkActiveSegments(await planAgents({ mode: "online" }, basis, ctx.drafts), active);
   const composition = { basis, patches: confirmedPatches(active.patches, choices), segments: active.segments };
   return { composition, currentId: state.currentId, confirmation: state.confirmation, basisId: state.basisId };
+}
+
+// Historical choices belong to the requested snapshot, even when the
+// version pointer later confirmed empty sources without creating a snapshot.
+export async function historicalComposition(tx: Tx, scope: VersionScope, snapshotId: string, rep: Context["rep"]) {
+  const active = await readExecution(tx, { ...scope, snapshotId });
+  const { basis, choices } = await readBasis(tx, { scope, rep }, active.basisId);
+  checkActiveSegments(await planAgents({ mode: "online" }, basis, draftSources(tx, rep)), active);
+  return { ...active, basis, patches: confirmedPatches(active.patches, choices) };
 }
 
 export async function createPublishedInstructions(tx: Tx, target: VersionScope, candidate?: Composition,

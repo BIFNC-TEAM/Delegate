@@ -2392,7 +2392,7 @@ describe("conversation runtime version pin", () => {
     );
     const publishStart = source.indexOf("export async function publishRepresentativeVersion");
     const publishEnd = source.indexOf(
-      "export async function activateRepresentativeVersion",
+      "export { activateRepresentativeVersion,",
       publishStart,
     );
     const publishSource = source.slice(publishStart, publishEnd);

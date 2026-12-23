@@ -160,12 +160,12 @@ describe("OpenViking memory safety", () => {
     );
     const publishStart = source.indexOf("async function prepareRepresentativePublication");
     const activateStart = source.indexOf(
-      "export async function activateRepresentativeVersion",
+      "export { activateRepresentativeVersion,",
       publishStart,
     );
     const snapshotStart = source.indexOf("function buildRepresentativeSnapshot", activateStart);
     const publishSource = source.slice(publishStart, activateStart);
-    const activateSource = source.slice(activateStart, snapshotStart);
+    const activateSource = readFileSync(new URL("../src/workspace/restore.ts", import.meta.url), "utf8");
     const snapshotSource = source.slice(snapshotStart);
 
     expect(publishSource).toContain(
@@ -182,7 +182,7 @@ describe("OpenViking memory safety", () => {
     expect(publishSource).toContain('trigger: "publish"');
     expect(activateSource).toContain("await tx.representativeContextSync.create");
     expect(activateSource).not.toContain("maybeSyncRepresentativeOpenVikingResources");
-    expect(activateSource).toContain("requestedVersionId: version.id");
+    expect(activateSource).toContain("requestedVersionId: versionId");
     expect(activateSource).toContain('trigger: "activate"');
     expect(snapshotSource).toContain(
       "knowledgeAssets: representative.knowledgeAssetLinks.map",

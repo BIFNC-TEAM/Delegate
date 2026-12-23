@@ -1,9 +1,12 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { previewRepresentativeVersion as preview, publishRepresentativeVersion as publish } from "../src/conversation-platform";
+import { activateRepresentativeVersion as restore, listRepresentativeRevisions as revisions,
+  previewRepresentativeRestore as reviewRestore, previewRepresentativeVersion as preview, publishRepresentativeVersion as publish } from "../src/conversation-platform";
 import { prisma as db } from "../src/prisma";
 import { createRepresentative, getPublicRepresentativeRuntime, updateRepresentativeSetup } from "../src/representative-setup";
 import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
+import { changeSharedInstructions } from "../src/workspace/impact";
+import { savePatch } from "../src/workspace/patches";
 import { currentExecution } from "../src/workspace/history";
 import { getDefaultSkills, setPatchChoice } from "../src/workspace/skill-defaults";
 import { setWorkspaceSkillRepresentativeBinding } from "../src/workspace-skills";
@@ -154,11 +157,13 @@ describe.skipIf(!enabled)("reviewed publication", () => {
     const { ownerId, where, full, knowledge, command, setup, counts, edit } = await fixture();
     await setup();
     const pending = await preview(full);
-    await edit("[开]\\n# Unselected\\nPrivate", "owner");
+    await edit("[开]\n# Unselected\nPrivate", "owner");
     await publish(command(pending.previewId));
     const asset = await db.knowledgeAsset.create({ data: { ownerId, kind: "TEXT", status: "READY", title: "Terms",
-      checksum: "a".repeat(64), processingVersion: 1, visibility: "SELECTED_REPRESENTATIVES",
+      checksum: createHash("sha256").update("Terms").digest("hex"), processingVersion: 1, visibility: "SELECTED_REPRESENTATIVES",
       representativeLinks: { create: { ...where, reviewStatus: "APPROVED", enabled: true } } } });
+    await expect(preview(knowledge)).rejects.toThrow("WORKSPACE_CONFLICT");
+    await db.knowledgeAsset.update({ where: { id: asset.id }, data: { extractedText: "Terms" } });
     const first = await preview(knowledge);
     await db.knowledgeAsset.update({ where: { id: asset.id }, data: { visibility: "PUBLIC_MATERIAL" } });
     await expect(publish(command(first.previewId, "knowledge"))).rejects.toThrow("WORKSPACE_CONFLICT");
@@ -166,5 +171,217 @@ describe.skipIf(!enabled)("reviewed publication", () => {
     await db.knowledgeAsset.update({ where: { id: asset.id }, data: { archivedAt: new Date() } });
     await expect(publish(command(second.previewId, "knowledge"))).rejects.toThrow("WORKSPACE_CONFLICT");
     expect(await counts()).toEqual([1, 1, 1, 1, 0]);
+  });
+});
+
+async function releasePair() {
+  const f = await fixture();
+  await f.setup();
+  const one = await publish(f.command((await preview(f.full)).previewId));
+  const first = await f.execution(one.id);
+  const edit = await f.edit("[开]\n# Tone\nRESTORED_WORDING");
+  const live = await changeLiveInstructions(f.target, { action: "preview", mode: "personal", revisionId: edit.revisionId });
+  if (live.action !== "preview") throw Error("Expected preview");
+  await changeLiveInstructions(f.target, { action: "confirm", previewId: live.previewId, versionId: one.id, operationId: randomUUID() });
+  const second = await f.execution(one.id);
+  await db.knowledgePack.update({ where: f.where, data: { faq: faq("20 days") } });
+  const two = await publish(f.command((await preview(f.knowledge)).previewId, "knowledge"));
+  const select = (versionId: string, snapshotId?: string) => ({ ownerId: f.ownerId, representativeSlug: f.rep.slug,
+    versionId, ...(snapshotId ? { snapshotId } : {}) });
+  const prepare = async (versionId: string, snapshotId?: string) => {
+    const input = select(versionId, snapshotId);
+    const review = await reviewRestore(input);
+    return { ...input, previewId: review.previewId, operationId: randomUUID(), activatedBy: f.ownerId };
+  };
+  const state = () => db.representative.findUniqueOrThrow({ where: { id: f.rep.id },
+    select: { workspaceSequence: true, publicationSequence: true, activeVersionId: true } });
+  const jobs = () => db.representativeContextSync.count({ where: { ...f.where, trigger: "activate" } });
+  return { ...f, one, two, first, second, select, prepare, state, jobs };
+}
+
+describe.skipIf(!enabled)("historical restoration", () => {
+  it("requires a preview even for one target, selects the original by default and replays without switching again", async () => {
+    const { one, two, first, second, select, prepare, state, jobs, execution, edit, target, where, ownerId } = await releasePair();
+    await edit("[开]\n# Tone\nPRIVATE_DRAFT");
+    await expect(restore({ ...select(two.id), activatedBy: ownerId })).rejects.toThrow();
+    await expect(reviewRestore(select(two.id, first.snapshotId))).rejects.toThrow();
+    await expect(reviewRestore({ ...select(one.id), ownerId: "wrong" })).rejects.toThrow();
+    const choices = await revisions(select(one.id));
+    expect(choices).toHaveLength(2);
+    expect(choices.find(c => c.published)?.id).toBe(first.snapshotId);
+    expect(choices.find(c => c.current)?.id).toBe(second.snapshotId);
+    const original = await reviewRestore(select(one.id));
+    expect(original.text).not.toContain("RESTORED_WORDING");
+    expect(original.snapshotId).toBe(first.snapshotId);
+    const before = await state();
+    const old = await prepare(one.id);
+    await expect(restore(old)).rejects.toThrow("WORKSPACE_CONFLICT");
+    await expect(restore({ ...old, snapshotId: second.snapshotId })).rejects.toThrow("WORKSPACE_CONFLICT");
+    expect(await state()).toEqual(before);
+    const operation = { ...old, snapshotId: first.snapshotId };
+    const [a, b] = await Promise.all([restore(operation), restore(operation)]);
+    expect(a).toEqual(b);
+    expect(await execution(one.id)).toEqual(first);
+    expect(await jobs()).toBe(1);
+    expect((await state()).publicationSequence).toBe(before.publicationSequence + 1);
+    await restore(await prepare(two.id));
+    const after = await state();
+    expect(await restore(operation)).toEqual(a);
+    expect(await state()).toEqual(after);
+    expect(await jobs()).toBe(2);
+    expect((await readWorkspaceDraft(target)).representative.text).toContain("PRIVATE_DRAFT");
+    const audit = await db.eventAudit.findMany({ where: { ...where, type: "REPRESENTATIVE_VERSION_ACTIVATED" } });
+    expect(audit).toHaveLength(2);
+    expect(JSON.stringify(audit)).not.toMatch(/RESTORED_WORDING|PRIVATE_DRAFT|previewId|operationId/);
+  });
+
+  it("rejects an intervening round trip, and changes same-version instructions without a new sync", async () => {
+    const { one, two, first, second, prepare, state, jobs, execution } = await releasePair();
+    const stale = await prepare(one.id, first.snapshotId);
+    await restore(await prepare(one.id, first.snapshotId));
+    await restore(await prepare(two.id));
+    await expect(restore(stale)).rejects.toThrow("WORKSPACE_CONFLICT");
+    await restore(await prepare(one.id, first.snapshotId));
+    const before = await state();
+    const commands = await Promise.all([prepare(one.id, second.snapshotId), prepare(one.id, second.snapshotId)]);
+    const results = await Promise.allSettled(commands.map(restore));
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    expect(await execution(one.id)).toEqual(second);
+    expect(await state()).toEqual({ ...before, workspaceSequence: before.workspaceSequence + 1 });
+    expect(await jobs()).toBe(3);
+  });
+
+  it("never reconnects a paused channel and leaves a sibling untouched, even with a malformed historical entry", async () => {
+    const { ownerId, rep, one, first, select, prepare, state, where } = await releasePair();
+    const sibling = await createRepresentative({ ownerName: "Store", representativeName: "Sales" }, { ownerId, operationId: randomUUID() });
+    const before = await db.representative.findUniqueOrThrow({ where: { id: sibling.id } });
+    const pin = await db.workspaceSnapshot.findUniqueOrThrow({ where: { id: first.snapshotId } });
+    const broken = await db.workspaceSnapshot.create({ data: { ownerId, ...where, versionId: one.id, basisId: pin.basisId,
+      content: { ...(pin.content as object), segments: [{ scope: "representative", text: "UNKNOWN" }] } } });
+    await expect(reviewRestore(select(one.id, broken.id))).rejects.toThrow();
+    await expect(reviewRestore(select(one.id, "missing"))).rejects.toThrow();
+    const web = { representativeId_kind: { ...where, kind: "WEB" as const } };
+    await db.representativeChannelBinding.update({ where: web, data: { desiredState: "PAUSED" } });
+    await restore(await prepare(one.id, first.snapshotId));
+    expect((await state()).activeVersionId).toBe(one.id);
+    expect((await db.representativeChannelBinding.findUniqueOrThrow({ where: web })).desiredState).toBe("PAUSED");
+    expect(await db.representative.findUniqueOrThrow({ where: { id: sibling.id } })).toEqual(before);
+    expect((await db.representative.findUniqueOrThrow({ where: { id: rep.id } })).lifecycleState).toBe("PUBLISHED");
+  });
+
+  it("checks asset access again between review and restoration", async () => {
+    const { ownerId, full, command, setup, where, rep } = await fixture();
+    await setup();
+    const a = await db.knowledgeAsset.create({ data: { ownerId, kind: "TEXT", status: "READY", title: "Terms", extractedText: "Terms",
+      checksum: createHash("sha256").update("Terms").digest("hex"), processingVersion: 1, visibility: "SELECTED_REPRESENTATIVES",
+      representativeLinks: { create: { ...where, reviewStatus: "APPROVED", enabled: true } } } });
+    const one = await publish(command((await preview(full)).previewId));
+    await db.knowledgePack.update({ where, data: { faq: faq("14 days") } });
+    const two = await publish(command((await preview(full)).previewId));
+    const target = { ownerId, representativeSlug: rep.slug, versionId: one.id };
+    const { previewId } = await reviewRestore(target);
+    await db.knowledgeAsset.update({ where: { id: a.id }, data: { archivedAt: new Date() } });
+    await expect(restore({ ...target, activatedBy: ownerId, previewId, operationId: randomUUID() }))
+      .rejects.toMatchObject({ reason: "asset" });
+    expect((await db.representative.findUniqueOrThrow({ where: { id: rep.id } })).activeVersionId).toBe(two.id);
+  });
+
+  it("rechecks the selected release and rejects suspension or withdrawal before commit", async () => {
+    const { one, first, prepare, state, ownerId, jobs, rep } = await releasePair();
+    const input = await prepare(one.id, first.snapshotId);
+    const before = await state();
+    const release = await db.workspaceSkillRelease.findFirstOrThrow({ where: { install: {
+      ownerId, skillPack: { slug: "spreadsheet-analysis" } } } });
+    await db.workspaceSkillRelease.update({ where: { id: release.id }, data: { registryTrustEligible: false } });
+    await expect(restore(input)).rejects.toMatchObject({ reason: "skill", item: "spreadsheet-analysis" });
+    await db.workspaceSkillRelease.update({ where: { id: release.id }, data: { registryTrustEligible: true } });
+    await db.representative.update({ where: { id: rep.id }, data: { lifecycleState: "PAUSED" } });
+    await expect(restore(input)).rejects.toThrow("WORKSPACE_CONFLICT");
+    expect(await state()).toEqual(before);
+    expect(await jobs()).toBe(0);
+  });
+});
+
+describe.skipIf(!enabled)("confirmed selection history", () => {
+  it("copies confirmed empty choices on knowledge release and restores them without editing drafts", async () => {
+    const { ownerId, full, knowledge, target, command, setup, where, rep, edit, execution } = await fixture();
+    await setup();
+    const skill = (await getDefaultSkills(ownerId)).items.find(s => s.slug === "spreadsheet-analysis")!;
+    const { installId } = skill;
+    const choice = (enabled: boolean, expectedRevision: number) => setPatchChoice(target,
+      { installId, enabled, expectedRevision, operationId: randomUUID() });
+    await choice(false, 0);
+    await edit("[开]", "owner");
+    await edit("[开]");
+    const v1 = await publish(command((await preview(full)).previewId));
+    const snapshot = await execution(v1.id);
+    const { releaseId } = snapshot.patches.find(p => p.installId === installId)!;
+    const original = { ownerId, versionId: v1.id, representativeSlug: rep.slug };
+    const prepare = async (versionId: string) => ({ ...original, versionId, activatedBy: ownerId, operationId: randomUUID(),
+      previewId: (await reviewRestore({ ...original, versionId })).previewId });
+    const sequences = () => db.representative.findUniqueOrThrow({ where: { id: rep.id },
+      select: { publicationSequence: true, workspaceSequence: true } });
+    const initial = await sequences();
+    const select = async (params: object) => {
+      const input = await changeLiveInstructions(target, { action: "preview", ...params });
+      if (input.action !== "preview" || input.change !== "basis") throw Error("Expected empty selection");
+      await changeLiveInstructions(target, { action: "confirm", versionId: v1.id, previewId: input.previewId, operationId: randomUUID() });
+    };
+    const selected = await edit("[开]", "representative", true);
+    await select({ mode: "personal", owner: "latest", revisionId: selected.revisionId });
+    const stale = await prepare(v1.id);
+    await choice(true, 1);
+    const confirmPatch = () => select({ mode: "patch", installId, releaseId, choiceRevision: 2 });
+    await confirmPatch();
+    await expect(restore(stale)).rejects.toThrow("WORKSPACE_CONFLICT");
+    const revert = await prepare(v1.id);
+    const receipt = await restore(revert);
+    expect(receipt.change).toBe("basis");
+    expect(await restore(revert)).toEqual(receipt);
+    expect(await sequences()).toEqual(initial);
+    expect(await execution(v1.id)).toEqual(snapshot);
+    await select({ mode: "personal", owner: "latest", revisionId: selected.revisionId });
+    await confirmPatch();
+    const draft = await edit("[开]\n# Test\nPERSONAL_DRAFT");
+    await db.knowledgePack.update({ where, data: { faq: faq("28 days") } });
+    const v2 = await publish(command((await preview(knowledge)).previewId, "knowledge"));
+    for (const [versionId, selected] of [[v1.id, false], [v2.id, true]] as const) {
+      const history = await reviewRestore({ ...original, versionId });
+      expect(history.selection?.owner).toBe(selected);
+      expect(history.patches.find(p => p.slug === skill.slug)?.useOwner).toBe(selected);
+      expect(history.text).not.toContain("PERSONAL_DRAFT");
+    }
+    const file = await edit("[开]\n# Shared\nNEW_OWNER", "owner");
+    const patch = await savePatch({ ...target, installId }, { scope: "owner", releaseId,
+      expectedRevision: null, text: "NEW_ADDITION", operationId: randomUUID() });
+    for (const versionId of [v1.id, v2.id]) {
+      await restore(await prepare(versionId));
+      for (const source of [{ revisionId: file.revisionId }, { installId, revisionId: patch.revisionId }]) {
+        const actual = await changeSharedInstructions(target, { action: "impact", ...source });
+        expect(actual.items.map(i => i.slug)).toEqual(versionId === v1.id ? [] : [rep.slug]);
+      }
+      expect((await readWorkspaceDraft(target)).representative.revisionId).toBe(draft.revisionId);
+    }
+    expect(await db.workspaceSnapshot.count({ where })).toBe(2);
+  });
+
+  it("retains the confirmed inheritance declaration even if its rendered words are unchanged", async () => {
+    const { ownerId, target, setup, edit, full, command, knowledge, where, rep } = await fixture();
+    await setup();
+    await edit("[开]\n# Returns\nKeep totals", "owner");
+    await edit("[开]\n# Returns {继承: Owner}", "representative", true);
+    const v1 = await publish(command((await preview(full)).previewId));
+    const local = await edit("[开]\n# Returns {继承: 最近上级}", "representative", true);
+    const input = await changeLiveInstructions(target, { action: "preview", mode: "personal", revisionId: local.revisionId });
+    if (input.action !== "preview" || input.change !== "basis") throw Error("Expected equivalent inheritance");
+    await changeLiveInstructions(target, { action: "confirm", versionId: v1.id, previewId: input.previewId, operationId: randomUUID() });
+    await db.knowledgePack.update({ where, data: { faq: faq("28 days") } });
+    const v2 = await publish(command((await preview(knowledge)).previewId, "knowledge"));
+    const forVersion = (versionId: string) => reviewRestore({ representativeSlug: rep.slug, ownerId, versionId });
+    const first = await forVersion(v1.id);
+    const second = await forVersion(v2.id);
+    expect(first.text).toBe(second.text);
+    expect(first.inheritance).toEqual([{ path: ["Returns"], source: "Owner" }]);
+    expect(second.inheritance).toEqual([{ path: ["Returns"], source: "最近上级" }]);
   });
 });

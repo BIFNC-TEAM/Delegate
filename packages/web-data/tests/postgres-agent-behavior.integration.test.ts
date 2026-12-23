@@ -2,7 +2,7 @@ import { completeSyntheticSetup, reviewSyntheticPublication } from "./publicatio
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { type AgentBehavior } from "@delegate/domain";
-import { activateRepresentativeVersion, publishRepresentativeVersion } from "../src/conversation-platform";
+import { activateRepresentativeVersion, previewRepresentativeRestore, publishRepresentativeVersion } from "../src/conversation-platform";
 import { createRepresentative, getRepresentativeRuntimeSetupSnapshot, getRepresentativeSetupSnapshot, updateRepresentativeSetup, type RepresentativeSetupUpdateInput } from "../src/representative-setup";
 import { prisma } from "../src/prisma";
 
@@ -48,7 +48,9 @@ suite("Agent behavior save/publish/pin against isolated PostgreSQL", () => {
     const v3 = await publish(fixture);
     expect((await getRepresentativeRuntimeSetupSnapshot(fixture.slug))?.agentBehavior).toEqual(supportedDefault);
     expect((await getRepresentativeRuntimeSetupSnapshot(fixture.slug, v2.id))?.agentBehavior).toEqual(open);
-    await activateRepresentativeVersion({ representativeSlug: fixture.slug, versionId: v2.id, activatedBy: fixture.ownerId, ownerId: fixture.ownerId });
+    const target = { representativeSlug: fixture.slug, versionId: v2.id, ownerId: fixture.ownerId };
+    const review = await previewRepresentativeRestore(target);
+    await activateRepresentativeVersion({ ...target, previewId: review.previewId, operationId: randomUUID(), activatedBy: fixture.ownerId });
     expect((await getRepresentativeRuntimeSetupSnapshot(fixture.slug))?.agentBehavior).toEqual(open);
     expect((await prisma.representativeVersion.findUniqueOrThrow({ where: { id: v3.id } })).snapshot).toEqual(v3.snapshot);
     const row = await prisma.representative.findUniqueOrThrow({ where: { id: fixture.id } });

@@ -67,6 +67,8 @@ export function WorkspaceFields({ form, preview, locale, onChange }: {
             ? <>{sourceLabel(origin.scope, zh)} · {Array.isArray(effective) ? effective.join(" / ") : effective}</>
             : preview?.ok ? (zh ? "未加载此项" : "Excluded from preview")
               : (zh ? "待修正后预览" : "Resolve issues to preview")}</small>
+          {key === "tone" && effective && <small>{zh ? "基础语气只在没有其他明确语气要求时生效。"
+            : "The basic tone applies when no other explicit tone is set."}</small>}
         </div>
       </div>;
     })}

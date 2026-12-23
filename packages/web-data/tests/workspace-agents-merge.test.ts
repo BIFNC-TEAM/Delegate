@@ -191,6 +191,21 @@ describe("AGENTS.md prompt", () => {
 });
 
 describe("revision and diagnostic boundaries", () => {
+  it("keeps basic tone as fallback, removes a disabled override and never restores a disabled base", () => {
+    const local = withForm({ tone: "DEFAULT_TONE" });
+    const preview = (base: boolean, custom: boolean) => {
+      const text = local.text.replace(/^# 基础配置.*$/m, "# 基础配置 " + (base ? "[开]" : "[关]"))
+        + "\n# 语气 " + (custom ? "[开]" : "[关]") + "\nEXPLICIT_TONE";
+      return renderAgentsPrompt(mergeAgentsMd([{ ...local, text }]).segments);
+    };
+    expect(preview(true, true)).toMatch(/基础语气仅作默认值[\s\S]*DEFAULT_TONE[\s\S]*EXPLICIT_TONE/);
+    expect(preview(true, false)).toContain("DEFAULT_TONE");
+    expect(preview(true, false)).not.toContain("EXPLICIT_TONE");
+    expect(preview(false, true)).not.toContain("DEFAULT_TONE");
+    expect(preview(false, true)).toContain("EXPLICIT_TONE");
+    expect(preview(false, false)).toBe("");
+  });
+
   it("does not let unreferenced parent keys move the local base relative to other instructions", () => {
     const other = owner("# 销售\n示例");
     const added = owner(base("名称: 不引用") + "\n# 销售\n示例");

@@ -29,7 +29,7 @@ export class WorkspaceEditorError extends Error {
   }
 }
 
-async function lockEditor(tx: Tx, { ownerId, slug }: Target) {
+export async function lockEditor(tx: Tx, { ownerId, slug }: Target) {
   const target = await tx.representative.findFirst({ where: { slug, ownerId }, select: { id: true } });
   if (!target) throw new RepresentativeAccessError("Representative not found.", 404);
   await lockManagedWorkspace(tx, ownerId, target.id);
@@ -104,8 +104,13 @@ export function draftSources(tx: Tx, rep: Rep) {
 
 // Trial and editor derive the same initial file. Read a shared body only after
 // the local selection authorizes that source.
-export async function trialAgentsPrompt(tx: Tx, rep: Rep) {
-  const { merged } = await planAgents({ mode: "personal", owner: "latest" }, null, draftSources(tx, rep));
+export async function trialAgentsPrompt(tx: Tx, rep: Rep,
+  expected?: { revisionId: string; ownerRevisionId: string | null }) {
+  const { merged, basis } = await planAgents({ mode: "personal", owner: "latest" }, null, draftSources(tx, rep));
+  const ownerId = basis.owner?.id === "empty" ? null : basis.owner?.id ?? null;
+  if (expected && (basis.local.id !== expected.revisionId || ownerId !== expected.ownerRevisionId)) {
+    throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  }
   if (!merged.ok) throw new WorkspaceEditorError("WORKSPACE_INVALID");
   // A title can contain free text. The immutable revision and original line
   // locate the module without copying any title or body into the receipt.

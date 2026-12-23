@@ -8,6 +8,7 @@ import {
   applySavedScope, restoreDraftContent, editFields, isChanged, previewWorkspace, scopes, workspaceSave, type WorkspaceSnapshot,
 } from "./workspace-editor-state";
 import { SharedImpact } from "./workspace-impact";
+import { InstructionTrial } from "./workspace-trial";
 import { LiveInstructions } from "./workspace-live";
 import "./workspace-editor.css";
 
@@ -363,6 +364,11 @@ export function WorkspaceDraftEditor({ initial, slug, locale, renderActions }: E
       {scope === "owner" && !changed(scope) && !conflict && saved.owner.revisionId && <SharedImpact
         key={JSON.stringify([slug, saved.owner.revisionId])} revisionId={saved.owner.revisionId}
         zh={zh} url={endpoint(slug)} busy={applying} setBusy={setApplying} />}
+      {scope === "representative" && !invalid && !conflict && merged.ok && !changed(scope)
+        && (!saved.selection.owner || !changed("owner")) && saved.representative.revisionId && <InstructionTrial
+          key={JSON.stringify([slug, saved.representative.revisionId, saved.selection.owner && saved.owner.revisionId])}
+          revisionId={saved.representative.revisionId} ownerRevisionId={saved.selection.owner ? saved.owner.revisionId : null}
+          zh={zh} url={endpoint(slug)} setBusy={setApplying} />}
       {scope === "representative" && saved.live && !changed(scope) && !conflict && saved.representative.revisionId && <LiveInstructions
         key={JSON.stringify([slug, saved.representative.revisionId])} revisionId={saved.representative.revisionId}
         locale={locale} url={endpoint(slug)} busy={applying} setBusy={setApplying} />}

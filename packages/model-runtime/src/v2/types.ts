@@ -51,6 +51,8 @@ export type V2RunInput = {
     empty: string;
     unanswered: string;
   };
+  /** Single-turn hosts without a task store can opt out of the built-in follow-up tool. */
+  disableClarification?: boolean;
   /** Leading complete, independently authorized history pairs in the selected
    * history/session input. Active task messages follow those pairs. */
   historyPairCount?: number;

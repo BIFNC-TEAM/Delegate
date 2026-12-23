@@ -96,6 +96,21 @@ export async function verifyWorkspaceEditor(origin, slug, session) {
     await area.getByText(/指令已生效/).waitFor();
     await button("预览生效内容").click();
     await area.getByText(/没有待生效的变化/).waitFor();
+    stage = "trial without any skills";
+    await area.getByText("只试用工作指令（可选）").click();
+    await area.getByLabel("试用问题").fill("退货需要多久？");
+    await button("试用指令").click();
+    await area.getByText("Original answer").waitFor();
+    assert(await area.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    stage = "lost trial response";
+    await page.route("**/workspace/trial", async route => {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      await route.abort();
+    }, { times: 1 });
+    await button("试用指令").click();
+    await button("查询试用状态").click();
+    await area.getByText(/试用已完成。未保存回答原文/).waitFor();
     stage = "shared impact without publishing a local draft";
     await code.fill(savedText + "\n# 草稿\nDO_NOT_APPLY");
     await button(/^Owner 共享 AGENTS/).click();

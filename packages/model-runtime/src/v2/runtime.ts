@@ -508,7 +508,7 @@ export class DelegateAgentV2 {
         return { text: "The application handles the FAQ link or availability notice. Answer only the factual question. Do not mention the link, its location, or FAQ availability." };
       },
     }] : [];
-    const all = [...input.tools, control, ...faqTool];
+    const all = [...input.tools, ...(input.disableClarification ? [] : [control]), ...faqTool];
     if (input.tools.some(t => t.name === "discover_tools")) {
       clearTimeout(timer); this.active.delete(input.sessionId); throw new Error("v2_reserved_tool_name");
     }

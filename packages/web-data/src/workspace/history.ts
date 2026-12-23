@@ -1,7 +1,33 @@
+import { z } from "zod";
+import { renderAgentsPrompt } from "./agents-merge";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { checkWorkspaceChain, resolveWorkspaceChain } from "./scope";
 
-type VersionScope = { ownerId: string; representativeId: string; versionId: string };
+export type VersionScope = { ownerId: string; representativeId: string; versionId: string };
+
+// This reader accepts only the execution formats it can fully deliver.
+// A legacy version must continue through its original published setup.
+const segment = z.strictObject({ scope: z.enum(["owner", "representative"]), text: z.string() });
+const execution = z.strictObject({
+  format: z.literal(1), versionId: z.string().min(1), chain: z.unknown(),
+  segments: z.array(segment), patches: z.tuple([]),
+});
+
+export async function readExecution(tx: Prisma.TransactionClient, input: VersionScope & { snapshotId: string }) {
+  const pin = await readWorkspacePin(tx, input);
+  const doc = execution.parse(pin.content);
+  return { snapshotId: pin.id, basisId: pin.basisId, segments: doc.segments, prompt: renderAgentsPrompt(doc.segments) };
+}
+
+// Only independent messages select a current pointer. Continuing an existing
+// job must pass its own immutable snapshot ID to readExecution.
+export async function currentExecution(tx: Prisma.TransactionClient, input: VersionScope) {
+  const { versionId, ownerId, representativeId } = input;
+  const state = await tx.workspaceVersion.findUniqueOrThrow({
+    where: { versionId, ownerId, representativeId }, select: { currentId: true },
+  });
+  return readExecution(tx, { ...input, snapshotId: state.currentId });
+}
 
 export async function readWorkspacePin(tx: Prisma.TransactionClient, input: VersionScope & { snapshotId: string }) {
   const { ownerId, representativeId, versionId, snapshotId } = input;

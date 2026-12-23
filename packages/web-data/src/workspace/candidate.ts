@@ -1,3 +1,4 @@
+import { agentsKeys } from "./agents-form";
 import { AgentsParseCache, mergeAgentsMd, type AgentsMergeResult } from "./agents";
 import type { WorkspaceSelection } from "./scope";
 
@@ -18,6 +19,27 @@ function merge({ local, owner }: AgentsBasis, cache: AgentsParseCache) {
     ...(owner ? [{ scope: "owner" as const, revisionId: owner.id, selected: true, text: owner.text }] : []),
     { scope: "representative", revisionId: local.id, selected: local.selection.representative, text: local.text },
   ], cache);
+}
+
+// Execution segments express what the model sees. Keep the intent that can
+// affect a future parent update separately, ignoring disabled branches.
+export function declarations(local: Local, cache: AgentsParseCache) {
+  const { owner, representative } = local.selection;
+  if (!representative) return [owner, false];
+  const file = cache.read("representative", local.id, local.text);
+  if (!file) throw new Error("Inconsistent local revision");
+  if (!file.status) return [owner, true, false];
+  const modules = new Map<string, string | null>();
+  for (const m of file.modules) {
+    if (!m.active) continue;
+    const key = JSON.stringify(m.path);
+    if (!modules.has(key)) modules.set(key, m.inherit);
+  }
+  const fields = file.activeBases.length && file.fields ? agentsKeys.map(key => {
+    const field = file.fields!.fields[key];
+    return field && typeof field === "object" && !Array.isArray(field) ? field.继承 : null;
+  }) : null;
+  return [owner, true, true, [...modules], fields];
 }
 
 // Callers authorize and load exact revision IDs in their own transaction. Draft
@@ -47,7 +69,7 @@ export async function planAgents(
   // A hidden shared edit must not silently advance the reference retained for
   // a later removal of the representative's override.
   if (choice.mode === "shared" ||
-    (local.id === confirmed.local.id && owner?.id === confirmed.owner?.id)) {
+    JSON.stringify(declarations(local, cache)) === JSON.stringify(declarations(confirmed.local, cache))) {
     return { change: "none", basis: confirmed, merged: before };
   }
   return { change: "basis", basis, merged };

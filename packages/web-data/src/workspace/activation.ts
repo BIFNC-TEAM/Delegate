@@ -1,0 +1,183 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
+import { z } from "zod";
+import { AgentsParseCache, type AgentsSegment } from "./agents-merge";
+import { declarations, planAgents, type AgentsBasis } from "./candidate";
+import { draftSources, localBody, ownerBody, stream, WorkspaceEditorError } from "./editor";
+import { readExecution, type VersionScope } from "./history";
+import { lockManagedWorkspace } from "./scope";
+
+type Tx = Prisma.TransactionClient;
+const id = z.string().min(1);
+const revision = z.strictObject({ format: z.literal(1), versionId: id, local: id, owner: id.nullable() });
+const choice = z.discriminatedUnion("mode", [
+  z.strictObject({ mode: z.literal("personal"), owner: z.enum(["confirmed", "latest"]).optional() }),
+  z.strictObject({ mode: z.literal("shared") }),
+]);
+const reviewed = z.strictObject({ request: choice, links: revision });
+const confirmation = z.strictObject({ previewId: z.string().uuid(), operationId: z.string().uuid().toLowerCase() });
+const receipt = z.strictObject({
+  versionId: id, representativeId: id, snapshotId: id, basisId: id,
+  change: z.enum(["basis", "runtime"]), previousBasisId: id, previousSnapshotId: id,
+  confirmation: z.number().int(), workspaceSequence: z.number().int(), publicationSequence: z.number().int(),
+});
+const hash = (values: unknown[]) => createHash("sha256").update(JSON.stringify(values)).digest("hex");
+function conflict(): never { throw new WorkspaceEditorError("WORKSPACE_CONFLICT"); }
+function invalid(): never { throw new WorkspaceEditorError("WORKSPACE_INVALID"); }
+
+async function lock(tx: Tx, target: VersionScope) {
+  const { ownerId, representativeId, versionId } = target;
+  const chain = await lockManagedWorkspace(tx, ownerId, representativeId);
+  // Match the editor's lock order. A first write to an empty parent has no row to lock.
+  const name = "workspace:edit:" + ownerId;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${name}, 0))`;
+  const rep = await tx.representative.findUniqueOrThrow({
+    where: { id: representativeId, ownerId },
+    select: { id: true, ownerId: true, lifecycleState: true, activeVersionId: true, displayName: true,
+      roleSummary: true, languages: true, tone: true, handoffPrompt: true, workspaceSequence: true, publicationSequence: true },
+  });
+  if (rep.activeVersionId !== versionId || rep.lifecycleState !== "PUBLISHED") conflict();
+  const scope = { ownerId, representativeId, versionId };
+  return { scope, chain, rep, drafts: draftSources(tx, rep) };
+}
+
+type Context = Awaited<ReturnType<typeof lock>>;
+
+async function readBasis(tx: Tx, ctx: Context, basisId: string): Promise<AgentsBasis> {
+  const { rep } = ctx;
+  const row = await tx.workspaceRevision.findUniqueOrThrow({
+    where: { id: basisId, ownerId: rep.ownerId, representativeId: rep.id, stream: null }, select: { content: true },
+  });
+  return readLinks(tx, ctx, revision.parse(row.content));
+}
+
+async function readLinks(tx: Tx, ctx: Context, links: z.infer<typeof revision>): Promise<AgentsBasis> {
+  const { rep, scope } = ctx;
+  if (links.versionId !== scope.versionId) invalid();
+  const local = await tx.workspaceRevision.findUniqueOrThrow({
+    where: { ...stream(rep, "representative"), id: links.local }, select: { id: true, content: true },
+  });
+  const data = { id: local.id, ...localBody.parse(local.content) };
+  if (data.selection.owner !== !!links.owner) invalid();
+  if (links.owner === null) return { local: data, owner: null };
+  if (links.owner === "empty") return { local: data, owner: { id: "empty", text: "[关]" } };
+  const parent = await tx.workspaceRevision.findUniqueOrThrow({
+    where: { ...stream(rep, "owner"), id: links.owner }, select: { id: true, content: true },
+  });
+  return { local: data, owner: { id: parent.id, ...ownerBody.parse(parent.content) } };
+}
+
+function basisLinks(versionId: string, basis: AgentsBasis) {
+  return { format: 1 as const, versionId, local: basis.local.id, owner: basis.owner?.id ?? null };
+}
+
+async function writeBasis(tx: Tx, ctx: Context, basis: AgentsBasis) {
+  const { ownerId, representativeId, versionId } = ctx.scope;
+  // A generated preview is not a stored revision. Freeze the setup before publishing.
+  if (basis.local.id.startsWith("initial-")) invalid();
+  const row = await tx.workspaceRevision.create({
+    data: { ownerId, representativeId, content: basisLinks(versionId, basis) }, select: { id: true },
+  });
+  return row.id;
+}
+
+async function writeSnapshot(tx: Tx, ctx: Context, basisId: string, segments: AgentsSegment[]) {
+  const row = await tx.workspaceSnapshot.create({
+    data: { ...ctx.scope, basisId, content: { format: 1, chain: ctx.chain,
+      versionId: ctx.scope.versionId, segments, patches: [] } }, select: { id: true },
+  });
+  return row.id;
+}
+
+// Internal persistence steps for a publication transaction. No public writer
+// until the capability, skill, budget and queue compatibility gates are wired.
+export async function createPublishedInstructions(tx: Tx, target: VersionScope) {
+  const ctx = await lock(tx, target);
+  const plan = await planAgents({ mode: "personal", owner: "latest" }, null, ctx.drafts);
+  if (!plan.merged.ok) invalid();
+  const basisId = await writeBasis(tx, ctx, plan.basis);
+  const publishedId = await writeSnapshot(tx, ctx, basisId, plan.merged.segments);
+  await tx.workspaceVersion.create({ data: { ...ctx.scope, basisId, publishedId, currentId: publishedId } });
+  return publishedId;
+}
+
+async function planChange(tx: Tx, ctx: Context, request: z.infer<typeof choice>) {
+  const { rep, scope, drafts } = ctx;
+  const state = await tx.workspaceVersion.findUniqueOrThrow({ where: scope });
+  const confirmed = await readBasis(tx, ctx, state.basisId);
+  const active = await readExecution(tx, { ...scope, snapshotId: state.currentId });
+  const cache = new AgentsParseCache();
+  const online = await planAgents({ mode: "online" }, confirmed, drafts, cache);
+  if (JSON.stringify(online.merged.segments) !== JSON.stringify(active.segments)) invalid();
+  const operation = request.mode === "shared" ? request : {
+    mode: "personal" as const, owner: request.owner ?? (confirmed.owner ? "confirmed" : "latest"),
+  };
+  const plan = await planAgents(operation, confirmed, drafts, cache);
+  const digest = hash(["instructions", scope.ownerId, rep.id, scope.versionId,
+    state.currentId, state.basisId, state.confirmation, rep.workspaceSequence, rep.publicationSequence,
+    operation.mode, operation.mode === "personal" ? operation.owner : null,
+    declarations(plan.basis.local, cache), plan.change, plan.merged.segments]);
+  return { plan, state, digest };
+}
+
+const previewKey = (ownerId: string, previewId: string) =>
+  ({ ownerId, operationId: "instructions:preview:" + previewId });
+
+export async function previewInstructions(tx: Tx, target: VersionScope, input: unknown) {
+  const request = choice.parse(input);
+  const ctx = await lock(tx, target);
+  const { plan, digest } = await planChange(tx, ctx, request);
+  const { change, merged } = plan;
+  const previewId = change === "runtime" || change === "basis" ? randomUUID() : null;
+  if (previewId) {
+    await tx.workspaceReceipt.create({ data: { ...previewKey(target.ownerId, previewId),
+      requestDigest: digest, result: { request, links: basisLinks(target.versionId, plan.basis) } } });
+  }
+  return { change, previewId, text: merged.text, sources: merged.sources, diagnostics: merged.diagnostics };
+}
+
+export async function confirmInstructions(tx: Tx, target: VersionScope, input: unknown) {
+  const { operationId, previewId } = confirmation.parse(input);
+  const ctx = await lock(tx, target);
+  const { rep, scope } = ctx;
+  const { ownerId, representativeId, versionId } = scope;
+  const key = { ownerId, operationId };
+  const requestDigest = hash(["confirm-instructions", ownerId, representativeId, versionId, previewId]);
+  const prior = await tx.workspaceReceipt.findUnique({ where: { ownerId_operationId: key } });
+  if (prior) {
+    if (prior.requestDigest !== requestDigest) conflict();
+    return receipt.parse(prior.result);
+  }
+  const preview = await tx.workspaceReceipt.findUnique({
+    where: { ownerId_operationId: previewKey(ownerId, previewId) },
+  });
+  if (!preview) conflict();
+  const { request, links } = reviewed.parse(preview.result);
+  const { state, plan, digest } = await planChange(tx, ctx, request);
+  if (digest !== preview.requestDigest || plan.change === "none" || plan.change === "blocked") conflict();
+  // A hidden change can leave the effective candidate identical. Always
+  // commit the exact reviewed documents, never the newer unreviewed draft.
+  const basisId = await writeBasis(tx, ctx, await readLinks(tx, ctx, links));
+  const runtime = plan.change === "runtime";
+  const snapshotId = runtime ? await writeSnapshot(tx, ctx, basisId, plan.merged.segments) : state.currentId;
+  const moved = await tx.workspaceVersion.updateMany({
+    where: { ...scope, currentId: state.currentId, confirmation: state.confirmation, basisId: state.basisId },
+    data: { basisId, currentId: snapshotId, confirmation: { increment: 1 } },
+  });
+  if (moved.count !== 1) conflict();
+  if (runtime) {
+    const changed = await tx.representative.updateMany({
+      where: { id: representativeId, ownerId, activeVersionId: versionId, workspaceSequence: rep.workspaceSequence,
+        publicationSequence: rep.publicationSequence },
+      data: { workspaceSequence: { increment: 1 } },
+    });
+    if (changed.count !== 1) conflict();
+  }
+  // The immutable receipt is also the audit link from old to new basis, even
+  // when the runtime snapshot and both publication counters are unchanged.
+  const result = receipt.parse({ versionId, representativeId, basisId, snapshotId, change: plan.change,
+    previousSnapshotId: state.currentId, previousBasisId: state.basisId, confirmation: state.confirmation + 1,
+    workspaceSequence: rep.workspaceSequence + Number(runtime), publicationSequence: rep.publicationSequence });
+  await tx.workspaceReceipt.create({ data: { ...key, requestDigest, result } });
+  return result;
+}

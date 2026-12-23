@@ -11,8 +11,8 @@ import { lockManagedWorkspace, workspaceSelection } from "./scope";
 
 type Target = { ownerId: string; slug: string };
 type Tx = Prisma.TransactionClient;
-const ownerBody = z.strictObject({ text: z.string().refine(value => !value.includes("\0")) });
-const localBody = ownerBody.extend({ selection: workspaceSelection });
+export const ownerBody = z.strictObject({ text: z.string().refine(value => !value.includes("\0")) });
+export const localBody = ownerBody.extend({ selection: workspaceSelection });
 const meta = {
   action: z.literal("save"), operationId: z.string().uuid(), expectedRevision: z.string().min(1).nullable(),
 };
@@ -54,7 +54,7 @@ function initial(rep: Rep) {
   return { text, selection: { owner: false, representative: true }, id: "initial-" + digest([rep.id, text]), sequence: 0 };
 }
 
-function stream(rep: Rep, scope: "owner" | "representative") {
+export function stream(rep: Pick<Rep, "id" | "ownerId">, scope: "owner" | "representative") {
   return scope === "owner"
     ? { ownerId: rep.ownerId, representativeId: null, stream: "agents:owner" }
     : { ownerId: rep.ownerId, representativeId: rep.id, stream: "agents:rep:" + rep.id };
@@ -92,16 +92,20 @@ export async function initializeWorkspaceDraft(tx: Tx, before: Rep, after: Rep) 
   });
 }
 
-// Trial and editor derive the same initial file. Read a shared body only after
-// the local selection authorizes that source.
-export async function trialAgentsPrompt(tx: Tx, rep: Rep) {
-  const { merged } = await planAgents({ mode: "personal", owner: "latest" }, null, {
+export function draftSources(tx: Tx, rep: Rep) {
+  return {
     local: () => localHead(tx, rep),
     owner: async () => {
       const row = await head(tx, rep, "owner");
       return row ? { id: row.id, text: ownerBody.parse(row.content).text } : { id: "empty", text: "[关]" };
     },
-  });
+  };
+}
+
+// Trial and editor derive the same initial file. Read a shared body only after
+// the local selection authorizes that source.
+export async function trialAgentsPrompt(tx: Tx, rep: Rep) {
+  const { merged } = await planAgents({ mode: "personal", owner: "latest" }, null, draftSources(tx, rep));
   if (!merged.ok) throw new WorkspaceEditorError("WORKSPACE_INVALID");
   // A title can contain free text. The immutable revision and original line
   // locate the module without copying any title or body into the receipt.

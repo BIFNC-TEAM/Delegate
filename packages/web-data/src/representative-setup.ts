@@ -1,3 +1,4 @@
+import { initializeWorkspaceDraft } from "./workspace/editor";
 import { createHash } from "node:crypto";
 
 import {
@@ -1377,6 +1378,7 @@ export async function updateRepresentativeSetup(
         throw new Error("Representative disappeared during update.");
       }
 
+      await initializeWorkspaceDraft(tx, representative, refreshed);
       return refreshed;
     });
 

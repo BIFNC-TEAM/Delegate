@@ -1,3 +1,4 @@
+import { createRepresentative, updateRepresentativeSetup } from "../src/representative-setup";
 import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
 import { randomUUID } from "node:crypto";
 import { describe, it, expect } from "vitest";
@@ -104,6 +105,26 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace owners
 });
 
 describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace drafts", () => {
+  it("fixes the initial task fields at first setup, independently of later public profile edits", async () => {
+    const owner = await prisma.owner.create({ data: { displayName: "Owner" } });
+    const created = await createRepresentative({
+      ownerName: owner.displayName, representativeName: "Public", slug: "ws-" + randomUUID(), tagline: "Help",
+    }, { ownerId: owner.id });
+    const target = { ownerId: owner.id, slug: created.slug };
+    await expect(readWorkspaceDraft(target)).rejects.toMatchObject({ code: "WORKSPACE_SETUP_INCOMPLETE" });
+    const first = await updateRepresentativeSetup({ representativeSlug: target.slug, input: {
+      ...created, name: "First", tone: "formal", languages: ["en", "zh-CN"],
+    }, syncOpenViking: false });
+    const saved = await readWorkspaceDraft(target);
+    expect(saved.representative.text).toContain("First");
+    expect(saved.representative.text).toContain("formal");
+    const changed = await updateRepresentativeSetup({ representativeSlug: target.slug, input: {
+      ...first, name: "Public changed", languages: ["ja"],
+    }, syncOpenViking: false });
+    expect(changed.name).toBe("Public changed");
+    expect(await readWorkspaceDraft(target)).toEqual(saved);
+  });
+
   async function editor() {
     const { ownerId, representativeId } = await fixture();
     const { slug } = await prisma.representative.update({

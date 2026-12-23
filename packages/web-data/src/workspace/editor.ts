@@ -70,6 +70,26 @@ async function localHead(tx: Tx, rep: Rep) {
   return row ? { ...localBody.parse(row.content), id: row.id, sequence: row.sequence! } : initial(rep);
 }
 
+// The setup transaction already owns the representative row lock. Capture the agreed
+// initial fields once, before later public-profile edits can be confused with instructions.
+export async function initializeWorkspaceDraft(tx: Tx, before: Rep, after: Rep) {
+  if (await head(tx, after, "representative")) return;
+  const first = before.lifecycleState === "DRAFT" && !before.activeVersionId;
+  let source;
+  try {
+    source = initial(first ? after : before);
+  } catch (error) {
+    if (first || !(error instanceof WorkspaceEditorError)) throw error;
+    // A legacy row may never have had a complete set of fields.
+    source = initial(after);
+  }
+  const { text, selection } = source;
+  await tx.workspaceRevision.create({
+    data: { ...stream(after, "representative"), sequence: 1, content: { text, selection } },
+    select: { id: true },
+  });
+}
+
 export function readWorkspaceDraft(target: Target) {
   return prisma.$transaction(async tx => {
     const rep = await lockEditor(tx, target);

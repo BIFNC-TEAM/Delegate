@@ -13,7 +13,7 @@ import { assertSkillDeliveryFits, SkillDeliveryBudgetError, validateSkillPublica
 import { readPatch, savePatch } from "../src/workspace/patches";
 import { textInstallFixture } from "./workspace-skill-fixture";
 import { randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { prisma } from "../src/prisma";
 import { createRepresentative, updateRepresentativeSetup } from "../src/representative-setup";
 import { setWorkspaceSkillRepresentativeBinding } from "../src/workspace-skills";
@@ -245,7 +245,15 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
       expect(trial.prompt).not.toContain(label);
       if (!useOwner) {
         await savePatch(target, { ...upper, expectedRevision: saved.revisionId, text: "UNSELECTED", operationId: randomUUID() });
-        expect((await loadSkillTrialDraft(rep.slug, ownerId, prisma, release.id)).fingerprint).toBe(trial.fingerprint);
+        const raw = vi.spyOn(prisma, "$queryRaw");
+        try {
+          expect((await loadSkillTrialDraft(rep.slug, ownerId, prisma, release.id)).fingerprint).toBe(trial.fingerprint);
+          const queries = raw.mock.calls.filter(([sql]) => String(sql).includes("SELECT head.*"));
+          expect(queries).toHaveLength(1);
+          expect(queries[0]?.[1]).toEqual(["patch:" + installId.length + ":" + installId + ":rep:" + rep.id]);
+        } finally {
+          raw.mockRestore();
+        }
       }
       const pin = { id: pack.id, slug: skill.slug, source: "clawhub" as const, displayName: skill.displayName, summary: skill.summary,
         ownerHandle: skill.ownerHandle, version: skill.version, capabilityTags: skill.capabilityTags, executesCode: false,

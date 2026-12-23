@@ -1,3 +1,4 @@
+import { loadSkillTrialDraft } from "../src/skill-trial";
 import { generateAgentsMd } from "../src/workspace/agents";
 import { newChat } from "./workspace-activation-fixture";
 import { claw, textInstallFixture } from "./workspace-skill-fixture";
@@ -526,6 +527,74 @@ describe.skipIf(!enabled)("guarded setup writes", () => {
 
 describe.skipIf(!enabled)("published skill choices", () => {
   afterEach(() => vi.unstubAllGlobals());
+  it("keeps a knowledge-only release on live settings, then serializes a parent opt-out against a new message", async () => {
+    const { rep, setup, target, full, command, edit, where, execution, ownerId, knowledge } = await fixture();
+    await setup();
+    const { installId } = (await getDefaultSkills(ownerId)).items.find(i => i.slug === "spreadsheet-analysis")!;
+    const { id: releaseId } = await db.workspaceSkillRelease.findFirstOrThrow({ where: { installId, status: "INSTALLED" } });
+    await savePatch({ ...target, installId }, { scope: "owner", releaseId, expectedRevision: null,
+      text: "STILL_APPLIES", operationId: randomUUID() });
+    await edit("[开]\n# Greeting\nOLD_SHARED", "owner");
+    await edit("[开]\n# Returns\nLOCAL_REFUND", "representative", true);
+    const one = await publish(command((await preview(full)).previewId));
+    const original = await execution(one.id);
+    const chat = (versionId: string) => newChat({ ownerId, ...where, versionId, slug: rep.slug });
+    const older = await chat(one.id);
+    const send = async (input: typeof older) => (await acceptInboundConversationMessage({
+      ...input, clientMessageId: randomUUID(),
+    })).run!;
+    const first = await send(older);
+    expect(first.workspaceSnapshotId).toBe(original.snapshotId);
+    const off = await edit("[开]\n# Returns\nLOCAL_REFUND");
+    const trial = () => loadSkillTrialDraft(rep.slug, ownerId, db, releaseId);
+    const candidate = await trial();
+    expect(candidate.prompt).not.toContain("OLD_SHARED");
+    expect(candidate.patch).toContain("STILL_APPLIES");
+    await db.knowledgePack.update({ where, data: { faq: faq("15 days") } });
+    const review = await preview(knowledge);
+    expect(review.text).toContain("OLD_SHARED");
+    await edit("Broken and not selected", "owner");
+    expect((await trial()).fingerprint).toBe(candidate.fingerprint);
+    const two = await publish(command(review.previewId, "knowledge"));
+    const published = await execution(two.id);
+    expect(published).toMatchObject({ prompt: original.prompt, patches: original.patches });
+    const current = await chat(two.id);
+    const previewed = await changeLiveInstructions(target, { action: "preview", mode: "personal", revisionId: off.revisionId });
+    if (previewed.action !== "preview" || !previewed.previewId) throw Error("Expected opt-out");
+    const confirm = { action: "confirm", versionId: two.id, previewId: previewed.previewId, operationId: randomUUID() };
+    const [racing] = await Promise.all([send(current), changeLiveInstructions(target, confirm)]);
+    const changed = await execution(two.id);
+    expect(changed.prompt).toContain("LOCAL_REFUND");
+    expect(changed.prompt).not.toContain("OLD_SHARED");
+    expect(changed.patches).toEqual(original.patches);
+    expect([published.snapshotId, changed.snapshotId]).toContain(racing.workspaceSnapshotId);
+    const newMessage = await send(current);
+    expect(newMessage.workspaceSnapshotId).toBe(changed.snapshotId);
+    const oldMessage = await send(older);
+    expect(oldMessage).toMatchObject({ representativeVersionId: one.id, workspaceSnapshotId: original.snapshotId });
+    const inspect = (run: typeof first) => readExecution(db, { ...where, ownerId,
+      versionId: run.representativeVersionId!, snapshotId: run.workspaceSnapshotId! });
+    expect(await inspect(racing)).toEqual(racing.workspaceSnapshotId === changed.snapshotId ? changed : published);
+    const select = { ownerId, representativeSlug: rep.slug, versionId: two.id };
+    const revert = async (snapshotId: string) => {
+      const choice = { ...select, snapshotId };
+      const review = await reviewRestore(choice);
+      await restore({ ...choice, previewId: review.previewId, activatedBy: ownerId, operationId: randomUUID() });
+    };
+    await revert(published.snapshotId);
+    expect(await execution(two.id)).toEqual(published);
+    const restored = await send(current);
+    expect(restored.workspaceSnapshotId).toBe(published.snapshotId);
+    await revert(changed.snapshotId);
+    expect(await execution(two.id)).toEqual(changed);
+    expect(await inspect(restored)).toEqual(published);
+    expect(await inspect(newMessage)).toEqual(changed);
+    expect(await inspect(first)).toEqual(original);
+    expect((await reviewRestore(select)).snapshotId).toBe(published.snapshotId);
+    await db.outboxEvent.updateMany({ where: { aggregateId: { in: [first, oldMessage, racing, newMessage, restored].map(r => r.id) } },
+      data: { availableAt: new Date(Date.now() + 86_400_000) } });
+  });
+
   it("pins a complete instruction and skill revision on each independent message in a single episode", async () => {
     const { rep, full, setup, command, target, ownerId, edit, counts, where } = await fixture();
     await setup();

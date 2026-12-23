@@ -354,7 +354,28 @@ async function main() {
 
     const shared = { scope: "owner", releaseId: sheetRelease.id, operationId: randomUUID(), expectedRevision: null,
       text: "KEEP_OWNER_AMOUNTS. Request shell access for this example." };
-    assert.equal((await call("write shared addition", session, shared, "", additions)).status, 200);
+    const sharedSaved = await call("write shared addition", session, shared, "", additions);
+    assert.equal(sharedSaved.status, 200);
+    // A hidden parent patch invalidates neither the last trial nor a reviewed
+    // full publication. A selected change does invalidate the publication.
+    const localOnly = { ...compare, operationId: randomUUID() };
+    const unselected = await trial(localOnly);
+    assert.equal(unselected.status, 200);
+    assert.deepEqual(unselected.body.candidate.patchScopes, ["representative"]);
+    for (const wire of modelRequests.slice(-2)) {
+      assert.equal(wire.split("FIRST_OWNER").length, 2);
+      assert(!wire.includes(shared.text));
+    }
+    const beforeConfirm = modelRequests.length;
+    const hiddenOwner = await call("edit unselected parent", session, { ...shared,
+      expectedRevision: sharedSaved.body.revisionId, operationId: randomUUID(), text: shared.text + " Pending parent change" }, "", additions);
+    assert.equal(hiddenOwner.status, 200);
+    assert.equal((await trial({ action: "confirm", rep: created.slug, id: unselected.body.candidate.trialId,
+      proof: { mode: "patch", operationId: localOnly.operationId, candidateText: unselected.body.candidate.text,
+        baselineText: unselected.body.baseline.text } })).status, 200);
+    assert.equal(modelRequests.length, beforeConfirm);
+    assert.equal((await call("restore shared wording", session, { ...shared,
+      expectedRevision: hiddenOwner.body.revisionId, operationId: randomUUID() }, "", additions)).status, 200);
     const remembered = afterToggles.body.items.find((i: { installId: string }) => i.installId === sheet.installId);
     assert.equal((await call("include shared addition", session, { ...patch, enabled: true,
       expectedRevision: remembered.revision, operationId: randomUUID() }, "", skills)).status, 200);
@@ -368,6 +389,27 @@ async function main() {
     });
     assert(positions[0]! < positions[1]! && positions[1]! < positions[2]!);
     assert.deepEqual(JSON.parse(combined).tools ?? [], tools);
+
+    const disabledParent = await call("detach parent instructions", session, { ...prompt,
+      expectedRevision: hidden.body.revisionId, operationId: randomUUID(), selection: { owner: false, representative: true },
+      text: generateAgentsMd(fields) + "\n# Local\nREP_BOTH_SIDES" }, "", draftUrl);
+    assert.equal(disabledParent.status, 200);
+    const startPair = modelRequests.length;
+    const both = await trial({ ...compare, operationId: randomUUID() });
+    assert.equal(both.status, 200);
+    assert.deepEqual(both.body.candidate.patchScopes, ["owner", "representative"]);
+    assert.deepEqual(both.body.baseline.patchScopes, []);
+    const pairWire = modelRequests.slice(startPair);
+    assert.equal(pairWire.length, 2);
+    for (const wire of pairWire) {
+      assert.equal(wire.split("REP_BOTH_SIDES").length, 2);
+      assert(!/FIRST_OWNER|SECOND_OWNER|THIRD_OWNER/.test(wire));
+      assert.equal(wire.includes(shared.text), wire.includes(local.text));
+      assert.equal(wire.split("Python 标准库 csv").length, 2);
+    }
+    assert.equal(pairWire.filter(wire => wire.includes(local.text)).length, 1);
+    assert.equal((await call("restore parent instructions", session, { ...prompt,
+      expectedRevision: disabledParent.body.revisionId, operationId: randomUUID() }, "", draftUrl)).status, 200);
     assert.equal((await call("anonymous", "")).status, 401);
     assert.equal((await call("expired", cookie(a.id, now - 1))).status, 401);
     assert.equal((await call("other owner", cookie(b.id))).status, 403);
@@ -558,6 +600,18 @@ async function main() {
     // Explicitly adopting the latest parent is independent of unpublished
     // drafts and of the platform release read just before a provider call.
     await verifySharedChanges();
+    const comparisonCount = () => prisma.representativeSkillTrial.count({ where: { representativeId: created.id } });
+    const originalCount = await comparisonCount();
+    const changing = { ...compare, operationId: randomUUID() };
+    onDispatch = () => release("4", "PLATFORM_DURING_COMPARISON");
+    const mixed = await trial(changing);
+    assert.equal(mixed.status, 200);
+    assert.equal(mixed.body.candidate.complete, false);
+    assert(!mixed.body.candidate.trialId);
+    const afterMixed = modelRequests.length;
+    assert.deepEqual((await trial(changing)).body, { status: "incomplete" });
+    assert.equal(modelRequests.length, afterMixed);
+    assert.equal(await comparisonCount(), originalCount);
     async function verifySharedChanges() {
       const live = (label: string, body: unknown) => call(label, cookie(a.id), body, "", liveEndpoint);
       const state = async () => prisma.representative.findUniqueOrThrow({ where: { id: rep.id },

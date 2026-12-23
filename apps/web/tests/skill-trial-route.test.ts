@@ -32,7 +32,7 @@ const identity = { id: "@a/writer", version: "1", contentDigest: "sha256:" + "a"
 const pack = { ...identity, id: "pack", slug: identity.id, source: "clawhub", releaseId: "release", enabled: true };
 const instructions = { ...identity, kind: "instructions", startByte: 0, endByte: 4, totalBytes: 4, complete: true };
 const resource = { ...instructions, kind: "resource", resourceId: "b".repeat(64) };
-const ok = { status: "completed", text: "output", skillDiscovery: "matched", calls: [], modelCalls: 1,
+const ok = { status: "completed", text: "output", skillDiscovery: "matched", calls: [], modelCalls: 1, platformSystemRevisions: ["platform-1"],
   totalDurationMs: 5, usage: { inputTokens: 12, outputTokens: 4 }, deliveredSkillContent: [instructions, resource] };
 
 async function trial(action = "try") {
@@ -48,7 +48,7 @@ describe("trial credentials require actual delivery to the model", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     mocks.authorize.mockResolvedValue({ ownerId: "owner" });
-    mocks.draft.mockResolvedValue({ fingerprint: "draft", rep: { id: "rep", activeVersionId: "v1" } });
+    mocks.draft.mockResolvedValue({ fingerprint: "draft", platformRevision: "platform-1", rep: { id: "rep", activeVersionId: "v1" } });
     mocks.load.mockResolvedValue({ instructions: "root", textResources: [{ path: "guide", size: 4 }],
       contentIndex: { required: ["guide"], scenes: {} } });
     mocks.fixed.mockImplementation(({skillPacks}) => ({skillPacks}));
@@ -83,6 +83,24 @@ describe("trial credentials require actual delivery to the model", () => {
     expect(JSON.stringify(mocks.create.mock.calls)).not.toContain("output");
   });
 
+  it("keeps results visible but issues no credential when the other side used a different platform revision", async () => {
+    mocks.run.mockImplementation(async ({ tools }) => tools.skillPacks.length ? ok :
+      { ...ok, deliveredSkillContent: [], platformSystemRevisions: ["platform-2"] });
+    const { candidate, baseline } = await trial("compare");
+    expect(candidate).toMatchObject({ error: "trial_platform_changed", complete: false, text: "output" });
+    expect(baseline.text).toBe("output");
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.run).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { revisions: ["platform-1", "platform-2"] }, { revisions: [] }, { revisions: undefined },
+  ])("requires all dispatches to match the starting revision ($revisions)", async ({ revisions }) => {
+    mocks.run.mockResolvedValue({ ...ok, platformSystemRevisions: revisions, modelCalls: 2 });
+    expect((await trial()).candidate.trialId).toBeUndefined();
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
   it("retains the candidate when the baseline times out", async () => {
     mocks.run.mockImplementation(async ({tools}) => {
       if (!tools.skillPacks.length) throw new Error("timeout");
@@ -103,7 +121,7 @@ describe("trial credentials require actual delivery to the model", () => {
   });
 
   it("cannot credit a changed draft even after a complete delivery", async () => {
-    mocks.draft.mockResolvedValueOnce({ fingerprint: "previous", rep: { id: "rep" } });
+    mocks.draft.mockResolvedValueOnce({ fingerprint: "previous", platformRevision: "platform-1", rep: { id: "rep" } });
     expect((await trial()).candidate.trialId).toBeUndefined();
     expect(mocks.create).not.toHaveBeenCalled();
   });

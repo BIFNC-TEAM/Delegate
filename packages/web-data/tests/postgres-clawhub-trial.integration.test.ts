@@ -1,11 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 
+import * as runtime from "@delegate/model-runtime/v2";
+import { builtinSpreadsheetAnalysisSkill } from "@delegate/domain";
 import { clawHubContentDigest } from "@delegate/registry";
 import { Prisma, type WorkspaceSkillInstall } from "@prisma/client";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
+import { buildBuiltinWorkspaceSkillReleaseData } from "../src/builtin-skill-releases";
 import { publishRepresentativeVersion } from "../src/conversation-platform";
 import { prisma } from "../src/prisma";
+import { recordClawHubWorkspaceVerdictDenial } from "../src/clawhub-runtime-release";
+import { refreshPinnedSkillPublication, validateSkillPublication } from "../src/skill-publication";
 import { resolveClawHubRuntimeRelease } from "../src/representative-setup";
 import { clawHubSkillMatchingRules } from "../src/clawhub-skill-adapter";
 import { confirmSkillTrial, loadSkillTrialDraft } from "../src/skill-trial";
@@ -37,13 +42,47 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     expect(registry).not.toHaveBeenCalled();
   });
 
-  it("only consumes a matching confirmed credential and permits later publication of the same binding", async () => {
+  it("publishes built-in skills without a trial and rejects missing or changed spreadsheet instructions", async () => {
+    const owner = await createOwner();
+    const rep = await createRepresentative(owner.id);
+    const registry = vi.fn(async () => { throw new Error("unexpected registry or model request"); });
+    vi.stubGlobal("fetch", registry);
+    const skill = builtinSpreadsheetAnalysisSkill;
+    const pack = await prisma.skillPack.upsert({
+      where: { source_slug: { source: "BUILTIN", slug: skill.slug } },
+      update: {},
+      create: { source: "BUILTIN", slug: skill.slug, displayName: skill.displayName, summary: skill.summary,
+        capabilityTags: skill.capabilityTags, executesCode: skill.executesCode },
+    });
+    const install = await prisma.workspaceSkillInstall.create({
+      data: { ownerId: owner.id, skillPackId: pack.id, installedVersion: skill.version },
+    });
+    await prisma.workspaceSkillRelease.create({ data: {
+      ...buildBuiltinWorkspaceSkillReleaseData(skill), version: skill.version,
+      installId: install.id, status: "INSTALLED", displayName: skill.displayName, summary: skill.summary,
+      capabilityTags: skill.capabilityTags, executesCode: skill.executesCode, adoptedAt: new Date(),
+    } });
+    await bind(rep, install);
+    const published = await publish(rep);
+    expect(published).toMatchObject({ versionNumber: 1 });
+    const original = published.snapshot as Prisma.InputJsonObject;
+    const { instructions: _body, instructionsSha256: _digest, ...metadata } = skill;
+    const validate = (item: typeof metadata) => prisma.$transaction(tx => validateSkillPublication(tx, {
+      representativeSlug: rep.slug, ownerId: owner.id, representativeId: rep.id, activeVersionId: published.id,
+      checked: new Map(), snapshot: { ...original, skills: [{ ...item, id: pack.id }] }, pinned: true,
+    }));
+    await expect(validate(metadata)).rejects.toThrow("Skill verification");
+    const changed = { ...skill, instructions: "changed" };
+    await expect(validate(changed)).rejects.toThrow("Skill verification");
+    expect(registry).not.toHaveBeenCalled();
+    expect(await prisma.representativeSkillTrial.count({ where: { representativeId: rep.id } })).toBe(0);
+  });
+
+  it("never consumes a confirmed credential, including on a retried first publication", async () => {
     const fixture = await createFixture();
     const verdict = stubVerdict(fixture);
     const trial = await createSuccessfulTrial(fixture, fixture.rep);
 
-    await expect(publish(fixture.rep)).rejects.toThrow("Run and confirm a new skill trial");
-    await expect(assertUnpublished(fixture.rep)).resolves.toBeUndefined();
     expect(await trialState(trial.id)).toMatchObject({ confirmedAt: null, consumedAt: null });
 
     const wrongOwner = await createOwner();
@@ -72,7 +111,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
       })] },
     });
     expect(JSON.stringify(first.snapshot)).not.toContain(fixture.instructions);
-    expect(await trialState(trial.id)).toMatchObject({ confirmedAt: expect.any(Date), consumedAt: expect.any(Date) });
+    expect(await trialState(trial.id)).toMatchObject({ confirmedAt: expect.any(Date), consumedAt: null });
     expect(await prisma.conversation.count({ where: { representativeId: fixture.rep.id } })).toBe(0);
     await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id }))
       .rejects.toThrow("Run and confirm a new skill trial");
@@ -111,6 +150,23 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     }
   });
 
+  it("invalidates an earlier trial when the platform revision changes, without blocking publication", async () => {
+    const fixture = await createFixture();
+    const verdict = stubVerdict(fixture);
+    const trial = await createSuccessfulTrial(fixture, fixture.rep);
+    const live = runtime.readPlatformSystemPrompt(true);
+    const platform = vi.spyOn(runtime, "readPlatformSystemPrompt").mockReturnValue({ ...live, revision: "f".repeat(64) });
+    try {
+      await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id }))
+        .rejects.toThrow("Run and confirm");
+      await expect(publish(fixture.rep)).resolves.toMatchObject({ versionNumber: 1 });
+      expect(await trialState(trial.id)).toEqual({ confirmedAt: null, consumedAt: null });
+      expect(verdict.request).toHaveBeenCalledTimes(1);
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
   it("does not let another representative in the same workspace reuse an existing trial", async () => {
     const fixture = await createFixture();
     const other = await createRepresentative(fixture.rep.ownerId);
@@ -121,68 +177,41 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id });
     await expect(confirmSkillTrial({ slug: other.slug, ownerId: other.ownerId, id: trial.id }))
       .rejects.toThrow("Run and confirm a new skill trial");
-    await expect(publish(other)).rejects.toThrow("Run and confirm a new skill trial");
+    await expect(publish(other)).resolves.toMatchObject({ representativeId: other.id });
     expect((await trialState(trial.id)).consumedAt).toBeNull();
 
     await publish(fixture.rep);
-    expect((await trialState(trial.id)).consumedAt).toBeInstanceOf(Date);
-    await expect(publish(other)).rejects.toThrow("Run and confirm a new skill trial");
-    await assertUnpublished(other);
+    expect((await trialState(trial.id)).consumedAt).toBeNull();
+    expect(await prisma.representativeSkillTrial.count({ where: { representativeId: other.id } })).toBe(0);
   });
 
-  it("rolls back a credential consumed in the publish transaction when the draft changes concurrently", async () => {
+  it("publishes without a trial service, and never uses a stale trial as approval", async () => {
     const fixture = await createFixture();
-    stubVerdict(fixture);
-    const trial = await createSuccessfulTrial(fixture, fixture.rep);
-    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id });
-
-    let interleaved = false;
+    const verdict = stubVerdict(fixture);
+    const stale = await createSuccessfulTrial(fixture, fixture.rep);
+    await prisma.representative.update({ where: { id: fixture.rep.id }, data: { tone: "Edited draft" } });
+    await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: stale.id }))
+      .rejects.toThrow("Run and confirm a new skill trial");
     const realTransaction = prisma.$transaction.bind(prisma);
     const transaction = vi.spyOn(prisma, "$transaction").mockImplementation((
       operation: unknown,
       options?: Parameters<typeof prisma.$transaction>[1],
-    ) => realTransaction(async (tx) => {
+    ) => realTransaction(async tx => {
       if (typeof operation !== "function") throw new Error("expected an interactive publish transaction");
-      const trials = new Proxy(tx.representativeSkillTrial, {
+      return operation(new Proxy(tx, {
         get(target, key) {
-          if (key === "updateMany") {
-            return async (args: Prisma.RepresentativeSkillTrialUpdateManyArgs) => {
-              const result = await target.updateMany(args);
-              if (!interleaved && args.data.consumedAt && result.count === 1) {
-                interleaved = true;
-                await prisma.representative.update({
-                  where: { id: fixture.rep.id }, data: { tone: "Concurrent draft edit" },
-                });
-              }
-              return result;
-            };
-          }
+          if (key === "representativeSkillTrial") throw new Error("trial service unavailable");
           return Reflect.get(target, key);
         },
-      });
-      return operation(new Proxy(tx, {
-        get(target, key) { return key === "representativeSkillTrial" ? trials : Reflect.get(target, key); },
       }));
     }, options));
-
     try {
-      await expect(publish(fixture.rep)).rejects.toThrow("Run and confirm a new skill trial");
-      expect(transaction.mock.calls.length).toBeGreaterThanOrEqual(2);
+      await expect(publish(fixture.rep)).resolves.toMatchObject({ versionNumber: 1 });
+      expect(verdict.request).toHaveBeenCalledTimes(1);
     } finally {
       transaction.mockRestore();
     }
-    expect(interleaved).toBe(true);
-    expect((await trialState(trial.id)).consumedAt).toBeNull();
-    await assertUnpublished(fixture.rep);
-    await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id }))
-      .rejects.toThrow("Run and confirm a new skill trial");
-    await expect(publish(fixture.rep)).rejects.toThrow("Run and confirm a new skill trial");
-
-    const fresh = await createSuccessfulTrial(fixture, fixture.rep);
-    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: fresh.id });
-    await expect(publish(fixture.rep)).resolves.toMatchObject({ versionNumber: 1 });
-    expect((await trialState(trial.id)).consumedAt).toBeNull();
-    expect((await trialState(fresh.id)).consumedAt).toBeInstanceOf(Date);
+    expect(await trialState(stale.id)).toEqual({ confirmedAt: null, consumedAt: null });
   });
 
   it("rechecks the official deadline after a serializable write conflict", async () => {
@@ -198,7 +227,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
       return Promise.reject(publishConflict());
     });
     try {
-      await expect(publish(fixture.rep)).rejects.toThrow("Run and confirm a new skill trial");
+      await expect(publish(fixture.rep)).rejects.toThrow("Skill verification");
       expect(transaction.mock.calls.length).toBeGreaterThanOrEqual(2);
       expect(verdict.request).toHaveBeenCalledTimes(1);
       expect((await trialState(trial.id)).consumedAt).toBeNull();
@@ -209,7 +238,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     }
   });
 
-  it("rolls back the pin and credential if the official verdict expires before publishing commits", async () => {
+  it("rolls back the pin without consuming a credential if the official verdict expires before publishing commits", async () => {
     const fixture = await createFixture();
     const trial = await createSuccessfulTrial(fixture, fixture.rep);
     await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id });
@@ -240,13 +269,98 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
       }));
     }, options));
     try {
-      await expect(publish(fixture.rep)).rejects.toThrow("Run and confirm a new skill trial");
+      await expect(publish(fixture.rep)).rejects.toThrow("Skill verification");
       await assertUnpublished(fixture.rep);
       expect((await trialState(trial.id)).consumedAt).toBeNull();
     } finally {
       transaction.mockRestore();
       clock.mockRestore();
     }
+  });
+
+  it("retains a revocation committed while an earlier clean publication lookup is in flight", async () => {
+    const fixture = await createFixture();
+    const verdict = stubVerdict(fixture);
+    const fetchClean = verdict.request.getMockImplementation()!;
+    verdict.request.mockImplementationOnce(async (...args) => {
+      await recordClawHubWorkspaceVerdictDenial({
+        ownerId: fixture.rep.ownerId, slug: fixture.slug, ownerHandle: fixture.ownerHandle,
+        version: fixture.release.version, verdictObservedAt: Date.now(),
+      });
+      return fetchClean(...args);
+    });
+    await expect(publish(fixture.rep)).rejects.toThrow("Skill verification");
+    await assertUnpublished(fixture.rep);
+    const release = await prisma.workspaceSkillRelease.findUniqueOrThrow({ where: { id: fixture.release.id } });
+    expect(release.registryTrustEvidence).toMatchObject({ verdictInvalidatedAt: expect.any(Number), verdictUnavailable: false });
+    expect(await resolveClawHubRuntimeRelease({ ownerId: fixture.rep.ownerId, representativeId: fixture.rep.id,
+      releaseId: fixture.release.id, contentDigest: fixture.contentDigest })).toBeNull();
+    expect(verdict.request).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reuse an earlier check after a subsequent denial and fresh reapproval", async () => {
+    const fixture = await createFixture();
+    const verdict = stubVerdict(fixture);
+    const published = await publish(fixture.rep);
+    const snapshot = published.snapshot as Prisma.InputJsonObject;
+    const scope = { representativeId: fixture.rep.id, ownerId: fixture.rep.ownerId, snapshot };
+    const checked = await refreshPinnedSkillPublication(scope);
+    verdict.setClean(false);
+    await expect(refreshPinnedSkillPublication(scope)).rejects.toThrow("Skill verification");
+    verdict.setClean(true);
+    const current = await refreshPinnedSkillPublication(scope);
+    const validate = (proof: typeof checked) => prisma.$transaction(tx => validateSkillPublication(tx, {
+      ...scope, representativeSlug: fixture.rep.slug, activeVersionId: published.id, checked: proof, pinned: true,
+    }));
+    await expect(validate(checked)).rejects.toThrow("Skill verification");
+    await expect(validate(current)).resolves.toBeTypeOf("function");
+    await prisma.representativeSkillPack.updateMany({ where: { representativeId: fixture.rep.id }, data: { enabled: false } });
+    await expect(validate(current)).rejects.toThrow("Skill verification");
+    expect(verdict.request).toHaveBeenCalledTimes(4);
+  });
+
+  it("blocks a pinned publication when a linked MCP binding is no longer authorized", async () => {
+    const fixture = await createFixture();
+    stubVerdict(fixture);
+    const link = await prisma.representativeSkillPack.findFirstOrThrow({ where: { representativeId: fixture.rep.id } });
+    const mcp = await prisma.representativeMcpBinding.create({ data: {
+      representativeId: fixture.rep.id, representativeSkillPackLinkId: link.id, slug: "writing",
+      displayName: "Synthetic tool", serverUrl: "https://mcp.invalid/mcp", allowedToolNames: ["read"],
+      enabled: true, approvalRequired: true,
+    } });
+    const published = await publish(fixture.rep);
+    const snapshot = published.snapshot as Prisma.InputJsonObject;
+    const scope = { representativeId: fixture.rep.id, ownerId: fixture.rep.ownerId, snapshot };
+    const checked = await refreshPinnedSkillPublication(scope);
+    await prisma.representativeMcpBinding.update({ where: { id: mcp.id }, data: { enabled: false } });
+    await expect(prisma.$transaction(tx => validateSkillPublication(tx, {
+      ...scope, representativeSlug: fixture.rep.slug, activeVersionId: published.id, checked, pinned: true,
+    }))).rejects.toThrow("Skill verification");
+  });
+
+  it("blocks publication with a pending release approval and preserves the trial", async () => {
+    const fixture = await createFixture();
+    stubVerdict(fixture);
+    const trial = await createSuccessfulTrial(fixture, fixture.rep);
+    await prisma.approvalRequest.create({ data: {
+      representativeId: fixture.rep.id, workspaceSkillReleaseId: fixture.release.id,
+      status: "PENDING", reason: "skill_version_update_review", requestedActionSummary: "Review", riskSummary: "Synthetic",
+    } });
+    await expect(publish(fixture.rep)).rejects.toThrow("Skill verification");
+    expect((await trialState(trial.id)).consumedAt).toBeNull();
+    await assertUnpublished(fixture.rep);
+  });
+
+  it("rejects lost trust or review without requesting a trial or registry verdict", async () => {
+    const fixture = await createFixture();
+    const verdict = stubVerdict(fixture);
+    await prisma.workspaceSkillInstall.update({ where: { id: fixture.install.id }, data: { reviewStatus: "REJECTED" } });
+    await expect(publish(fixture.rep)).rejects.toThrow("Skill verification");
+    await prisma.workspaceSkillInstall.update({ where: { id: fixture.install.id }, data: { reviewStatus: "APPROVED" } });
+    await prisma.workspaceSkillRelease.update({ where: { id: fixture.release.id }, data: { registryTrustEligible: false } });
+    await expect(publish(fixture.rep)).rejects.toThrow("Skill verification");
+    expect(verdict.request).not.toHaveBeenCalled();
+    await assertUnpublished(fixture.rep);
   });
 
   it("preserves an unused confirmation when the Registry revokes a version before publication and blocks a published version when revoked afterwards", async () => {
@@ -276,7 +390,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     await expect(resolveClawHubRuntimeRelease(pinned)).resolves.toBeNull();
     expect((await prisma.representativeVersion.findUniqueOrThrow({ where: { id: version.id } })).snapshot).toEqual(frozen);
     expect((await prisma.representative.findUniqueOrThrow({ where: { id: fixture.rep.id } })).activeVersionId).toBe(version.id);
-    expect((await trialState(trial.id)).consumedAt).toBeInstanceOf(Date);
+    expect((await trialState(trial.id)).consumedAt).toBeNull();
   });
 });
 

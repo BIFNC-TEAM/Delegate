@@ -67,6 +67,7 @@ function Output({ result, title, zh }: { result: Result; title: string; zh: bool
   return <article>
     <strong>{title} · {result.disabled ? (zh ? "未启用目标" : "Target off") : result.version ? "v" + result.version : unknown}</strong>
     <div>{result.error === "baseline_unavailable" ? (zh ? "旧版不可用" : "Previous version unavailable")
+      : result.error === "trial_platform_changed" ? (zh ? "试用期间平台指令发生变化，本次结果无法确认。" : "Platform instructions changed during the trial. This result cannot be confirmed.")
       : result.error ? (zh ? "试用失败，请重试" : "Trial failed, retry")
       : result.disabled && result.complete ? (zh ? "已完成" : "Completed") : stage(result.stage, zh)}</div>
     <p>{result.text}</p>
@@ -129,7 +130,7 @@ function Trial({ release, rep, zh, published }: { release: Release; rep: string;
         {results.baseline && <Output result={results.baseline} title={zh ? "基准" : "Baseline"} zh={zh} />}
         <Output result={results.candidate} title={zh ? "当前草稿" : "Draft"} zh={zh} />
       </div>
-      {!results.candidate.trialId && <p>{zh ? "未完成目标技能试用。请核对绑定，调整样例或明确指定后重试。" : "Check binding, edit the sample or select the skill explicitly."}</p>}
+      {!results.candidate.trialId && results.candidate.error !== "trial_platform_changed" && <p>{zh ? "未完成目标技能试用。请核对绑定，调整样例或明确指定后重试。" : "Check binding, edit the sample or select the skill explicitly."}</p>}
       {results.candidate.trialId && !confirmed && <button className="dashboard-v2-button-secondary" type="button"
         disabled={busy} onClick={() => submit("confirm")}>{zh ? "确认草稿试用结果" : "Confirm draft result"}</button>}
       {confirmed && <a className="skills-source-link" href={"/dashboard?" + new URLSearchParams({

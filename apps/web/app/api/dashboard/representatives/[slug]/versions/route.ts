@@ -73,8 +73,8 @@ export async function POST(
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
-    if (error instanceof Error && error.message.startsWith("Skill or draft changed.")) {
-      return NextResponse.json({ code: "skill_trial_required", error: error.message }, { status: 409 });
+    if (error instanceof Error && error.message.startsWith("Skill delivery exceeds")) {
+      return NextResponse.json({ code: "skill_delivery_budget_exceeded", error: error.message }, { status: 409 });
     }
     if (error instanceof Error && error.message.startsWith("Skill verification is unavailable.")) {
       return NextResponse.json({ code: "skill_verification_unavailable", error: error.message }, { status: 409 });

@@ -3,6 +3,7 @@ import { resolveV2Budget, type V2Budget } from "./v2/config";
 import { skillDirectoryPage, skillEnvelope, skillTextPage } from "./v2/skill-tools";
 import { byteLength } from "./v2/guards";
 import { V2Error } from "./v2/types";
+import { V2_SYSTEM_PROMPT } from "./v2/prompt";
 
 export { parseDelegateMarkdown } from "./markdown";
 
@@ -77,13 +78,21 @@ const cursor = "0".repeat(36);
 const handle = "r_" + "0".repeat(12);
 const standardContextOverhead = 14_000;
 
+// The original empty-task allowance already included the built-in prompt.
+// Replace just those bytes, retaining the envelope, host and answer reserves.
+const standardHostBytes = standardContextOverhead - byteLength(JSON.stringify(V2_SYSTEM_PROMPT));
+
+export function emptySkillContextBytes(systemPrompt: string, budget: V2Budget) {
+  return standardHostBytes + byteLength(JSON.stringify(systemPrompt)) + Math.max(2000, 4 * budget.finalReserveTokens);
+}
+
 /** Standard empty task, serial reads, no retries. Automatic discovery takes one extra tool/model pair. */
 export function planSkillDelivery(view: PackageView, descriptor: ReturnType<typeof skillDescriptor>,
-  automatic: boolean, budget: V2Budget = resolveV2Budget()) {
+  automatic: boolean, budget: V2Budget = resolveV2Budget(), systemPrompt = V2_SYSTEM_PROMPT) {
   const limit = budget.toolOutputBytes;
   const resources = view.directory.map(item => ({ ...item, id: handle }));
   let toolCalls = 0;
-  let contextBytes = standardContextOverhead + Math.max(2000, 4 * budget.finalReserveTokens);
+  let contextBytes = emptySkillContextBytes(systemPrompt, budget);
   const pages: Array<{ kind: string; end: number }> = [];
   function count(wire: string, kind: string, end: number) {
     const size = byteLength(skillEnvelope(wire));

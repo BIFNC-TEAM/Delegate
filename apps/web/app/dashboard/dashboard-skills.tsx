@@ -278,7 +278,7 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
         await refreshSnapshot(activeSlug);
         if (activeSlugRef.current !== activeSlug) return;
         setMessage(enabled
-          ? (zh ? "已绑定到草稿，试用确认并发布新版本后才影响公开运行时。" : "Bound to the draft. Try it and publish to make it available.")
+          ? (zh ? "已绑定到草稿，发布新版本后才影响公开运行时。你可以先试用。" : "Bound to the draft. Publish a new version to make it available. You can try it first.")
           : (zh ? "已停用，后续读取将被拦截。" : "Disabled. Further reads are blocked."));
       } catch (nextError) {
         setError(nextError instanceof Error ? nextError.message : (zh ? "绑定更新失败。" : "Binding update failed."));
@@ -748,8 +748,8 @@ function SkillReleaseGovernance({ busyKey, locale, onAction, skill }: {
     <section className="skills-detail-section skills-release-section">
       <h3>{zh ? "版本治理" : "Release governance"}</h3>
       <p>{zh
-        ? "采纳或回滚后，请重新试用并发布。仍受信任的已发布版本可继续使用。"
-        : "After adoption or rollback, try the draft and republish. Trusted published versions stay available."}</p>
+        ? "采纳或回滚后，请核对草稿并发布。试用可选。仍受信任的已发布版本可继续使用。"
+        : "After adoption or rollback, review the draft and republish. Trials are optional. Trusted published versions stay available."}</p>
       <div className="skills-release-list">
         {ordered.map((release) => {
           const changedSummary = Boolean(installed && release.status === "candidate" && installed.summary !== release.summary);

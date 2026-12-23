@@ -1,3 +1,4 @@
+import { demoRepresentative } from "@delegate/domain";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -228,6 +229,36 @@ describe("public chat memory disclosure boundary", () => {
       }),
     }));
     expectNoPostDisclosureSideEffects();
+  });
+
+  it.each([false, true])("never rebuilds a workspace from the public profile during a database outage (configured=%s)", async configured => {
+    vi.stubEnv("DATABASE_URL", configured ? "postgresql://delegate.test/delegate" : "");
+    vi.stubEnv("DELEGATE_V2_MODEL_ID", "fixture");
+    vi.stubEnv("DELEGATE_V2_MODEL_BASE_URL", "https://fixture.invalid/v1");
+    vi.stubEnv("DELEGATE_V2_MODEL_API_KEY", "fixture");
+    const setup = { id: demoRepresentative.id, name: "CARD_NAME", tagline: "CARD_ROLE", tone: "CARD_TONE",
+      languages: ["CARD_LANGUAGE"], handoffPrompt: "CARD_HANDOFF", contract: { freeReplyLimit: 5 } };
+    mocks.getPublicRepresentativeRuntime.mockResolvedValueOnce({ status: "available", setup,
+      accessMode: "CREDITS_ONLY", governedContextEnabled: true, governedMemoryDisclosure: currentDisclosure });
+    mocks.buildRepresentativeRuntimeProfile.mockReturnValue(setup);
+    mocks.resolveWebAudienceContact.mockRejectedValueOnce(new Error("P1001"));
+    mocks.runAgent.mockResolvedValue({ status: "completed", text: "Demo" });
+    const logger = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const res = await postPublicChat(publicChatRequest({ policyRevision: currentDisclosure.policyRevision,
+        fingerprint: currentDisclosure.fingerprint }), { params: Promise.resolve({ slug: demoRepresentative.slug }) });
+      if (configured) {
+        expect(res.status).toBeGreaterThanOrEqual(500);
+        expect(mocks.runAgent).not.toHaveBeenCalled();
+      } else {
+        expect(res.status).toBe(200);
+        expect(mocks.runAgent).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(mocks.runAgent.mock.calls[0])).not.toContain("CARD_");
+        expect(mocks.runAgent.mock.calls[0]![0].tools).toEqual([]);
+      }
+    } finally {
+      logger.mockRestore();
+    }
   });
 
   it("asks for a refresh if the skill choice changes after preflight", async () => {

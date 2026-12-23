@@ -15,7 +15,6 @@ import {
   acceptInboundConversationMessage,
   controlPublicAudienceTask,
   AgentWalletReconciliationError,
-  buildRepresentativeRuntimeProfile,
   buildWebAudienceExternalUserId,
   checkPublicClawHubSkillSelection,
   ConversationIngressValidationError,
@@ -318,10 +317,10 @@ async function postChat(
       if (!shouldUseNonPersistentDemoChat(error, slug)) throw error;
     }
 
-    const representative = buildRepresentativeRuntimeProfile(runtime.setup);
+    // The offline demo has no published workspace. A profile is display data.
     const usage = deriveTierUsage({
       freeRepliesUsed: 0,
-      freeReplyLimit: representative.contract.freeReplyLimit,
+      freeReplyLimit: runtime.setup.contract.freeReplyLimit,
     });
     const modelBinding = createV2ModelBindingFromEnv();
     if (!modelBinding.ok) {
@@ -339,7 +338,7 @@ async function postChat(
       requestId, sessionId: principal.audienceId, scope: requestId, userText: body.message, timezone,
       model: modelBinding.binding, tools: [], authorize: async () => undefined,
       context: { traceId: requestId, runId: requestId, sessionId: principal.audienceId, timezone, attachments: [], idempotencyKey: requestId },
-      instructions: `Representative: ${representative.name}. Role: ${representative.tagline}. Tone: ${representative.tone}. This nonpersistent demo has no knowledge or execution tools. Explain unavailable capabilities; do not imply a real lookup or action.`,
+      instructions: "This nonpersistent demo has no knowledge or execution tools. Explain unavailable capabilities and never imply a real lookup or action.",
       budget: { activeMs: 30000, finalReserveMs: 5000, modelTurns: 2 },
     });
     if (piResult.status === "failed" || piResult.status === "cancelled") {
@@ -616,6 +615,7 @@ function walletReconciliationErrorResponse(error: unknown) {
 
 function shouldUseNonPersistentDemoChat(error: unknown, representativeSlug: string): boolean {
   return process.env.NODE_ENV !== "production"
+    && !process.env.DATABASE_URL?.trim()
     && representativeSlug === demoRepresentative.slug
     && isPrismaUnavailableError(error);
 }

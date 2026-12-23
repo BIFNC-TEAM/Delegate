@@ -16,7 +16,7 @@ export async function saveRepresentativeSetupRequests(params: {
   );
   let bindingResponse: Response | null = null;
   let bindingError: unknown = null;
-  if (setupResponse.ok && params.bindingChanged) {
+  if (setupResponse.ok && params.bindingChanged && !setupResponse.headers.has("X-Setup-Replayed-Revision")) {
     try {
       bindingResponse = await fetchImpl(
         `/api/dashboard/representatives/${params.representativeSlug}/knowledge-assets`,

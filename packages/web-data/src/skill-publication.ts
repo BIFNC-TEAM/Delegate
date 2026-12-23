@@ -121,7 +121,10 @@ export async function validateSkillPublication(tx: Prisma.TransactionClient, inp
   const assertStillFresh = () => {
     if (Date.now() >= earliestDeadline) throw verificationFailed();
   };
-  if (!pins.size && !builtin.length) return assertStillFresh;
+  const tools = input.snapshot.mcpBindings;
+  if (!pins.size && !builtin.length && (tools == null || (Array.isArray(tools) && !tools.length))) {
+    return assertStillFresh;
+  }
   if (!input.ownerId) throw verificationFailed();
   await assertOwnerCanManageSkills(input.ownerId, id => tx.owner.findUnique({
     where: { id }, select: { organizationId: true, organizationMember: { select: {

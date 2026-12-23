@@ -229,6 +229,24 @@ describe("trial credentials require actual delivery to the model", () => {
     expect(mocks.run).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])("withholds both outputs when the final access check fails (partial=%s)", async partial => {
+    mocks.draft.mockResolvedValueOnce({ fingerprint: "draft", platformRevision: "platform-1", rep: { id: "rep" } })
+      .mockRejectedValue(new Error("access revoked"));
+    if (partial) mocks.run.mockResolvedValueOnce({ ...ok, status: "failed" });
+    const response = await trial("patch");
+    expect(JSON.stringify(response)).not.toContain("output");
+    expect(response).toEqual({ code: "trial_binding_changed" });
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it("records an incomplete comparison if the platform changed during the final access check", async () => {
+    mocks.draft.mockResolvedValueOnce({ fingerprint: "draft", platformRevision: "platform-1", rep: { id: "rep" } })
+      .mockResolvedValue({ fingerprint: "new", platformRevision: "platform-2", rep: { id: "rep" } });
+    const { candidate } = await trial("patch");
+    expect(candidate).toMatchObject({ error: "trial_platform_changed", complete: false, text: "output" });
+    expect(mocks.finish).toHaveBeenCalledWith(expect.objectContaining({ success: false }));
+  });
+
   it("cannot credit a changed draft even after a complete delivery", async () => {
     mocks.draft.mockResolvedValueOnce({ fingerprint: "previous", platformRevision: "platform-1", rep: { id: "rep" } });
     expect((await trial()).candidate.trialId).toBeUndefined();

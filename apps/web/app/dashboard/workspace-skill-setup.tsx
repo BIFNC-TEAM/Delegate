@@ -49,7 +49,8 @@ export function SkillSetupPanel({ data, zh, busy, onUpdate, editor }: {
   </>;
 }
 
-export function WorkspaceSkillSetupEditor({ slug, locale, initializing }: {
+export function WorkspaceSkillSetupEditor({ slug, locale, initializing, releaseEpoch }: {
+  releaseEpoch?: number;
   slug: string; locale: Locale; initializing: boolean;
 }) {
   const endpoint = "/api/dashboard/representatives/" + encodeURIComponent(slug) + "/workspace/skills";
@@ -76,7 +77,7 @@ export function WorkspaceSkillSetupEditor({ slug, locale, initializing }: {
       }
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [endpoint, initializing, attempt]);
+  }, [endpoint, initializing, attempt, releaseEpoch]);
 
   async function update(item: Entry, field: "enabled" | "useOwner") {
     if (busy || !data?.ready) return;
@@ -103,5 +104,5 @@ export function WorkspaceSkillSetupEditor({ slug, locale, initializing }: {
   </div>;
   return data ? <SkillSetupPanel data={data} zh={zh} busy={busy} onUpdate={update}
     editor={item => <SkillPatchEditor key={item.installId + ":" + item.useOwner} slug={slug} installId={item.installId}
-      zh={zh} onDirty={track} onSaved={() => setAttempt(previous => previous + 1)} />} /> : null;
+      releaseEpoch={releaseEpoch ?? 0} zh={zh} onDirty={track} onSaved={() => setAttempt(previous => previous + 1)} />} /> : null;
 }

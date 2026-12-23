@@ -7,13 +7,14 @@ import { SharedImpact } from "./workspace-impact";
 import "./workspace-editor.css";
 
 type Tab = "preview" | "owner" | "representative";
-type Props = { slug: string; installId: string; zh: boolean; onSaved?: () => void; onDirty?: (installId: string, dirty: boolean) => void };
+type Props = { releaseEpoch?: number; slug: string; installId: string; zh: boolean; onSaved?: () => void; onDirty?: (installId: string, dirty: boolean) => void };
 
-export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty }: Props) {
+export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty, releaseEpoch = 0 }: Props) {
   const workspace = "/api/dashboard/representatives/" + encodeURIComponent(slug) + "/workspace";
   const url = workspace + "/skills/" + encodeURIComponent(installId);
   const [tab, setTab] = useState<Tab>("preview");
   const [draft, setDraft] = useState<PatchDraft>();
+  const [previewEpoch, setPreviewEpoch] = useState(releaseEpoch);
   const [text, setText] = useState("");
   const [choice, setChoice] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
@@ -62,6 +63,7 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty }: Prop
       setDraft({ ...draft, before: next.before, items: [...draft.items, ...next.items] });
       return;
     }
+    setPreviewEpoch(releaseEpoch);
     setTab(scope);
     setDraft(next);
     setChoice(next.useLocal);
@@ -109,7 +111,9 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty }: Prop
       {problem && <p role="alert">{zh ? "未能确认操作。请保留输入，检查权限、技能版本和最新草稿。" : "Could not confirm the operation. Keep your text and check access, version and draft."}</p>}
       {saved && <p role="status">{zh ? "已保存到草稿，线上未变。" : "Draft saved. Live settings are unchanged."}</p>}
       {draft && <small>SKILL.patch.md · v{draft.version}</small>}
-      {draft && (tab === "preview" ? <>
+      {draft && tab === "preview" && previewEpoch !== releaseEpoch &&
+        <p role="status">{zh ? "正式版本已变更，请重新点击组合预览。" : "The release changed. Open Preview again."}</p>}
+      {draft && (tab !== "preview" || previewEpoch === releaseEpoch) && (tab === "preview" ? <>
         <p>{zh ? "按使用顺序显示原技能之后的补充。" : "Selected additions in order after the original skill."}</p>
         {draft.comparison && <>
           <strong>{zh ? "上次采用" : "Previously adopted"} · v{draft.comparison.number} · {draft.comparison.version}</strong>

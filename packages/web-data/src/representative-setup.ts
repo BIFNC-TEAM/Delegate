@@ -1,5 +1,6 @@
 import { RepresentativeAccessError } from "./owner-access";
 import { lockManagedWorkspace, lockWorkspaceManager } from "./workspace/scope";
+import { taskKnowledgeFilter } from "./workspace/public-knowledge";
 import { initializeWorkspaceDraft } from "./workspace/editor";
 import { createHash } from "node:crypto";
 
@@ -890,6 +891,7 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
       activeVersion: {
         include: {
           publishedResources: {
+            where: taskKnowledgeFilter,
             orderBy: { createdAt: "asc" },
             take: 24,
             select: { citationTitle: true, sourceKind: true },
@@ -956,6 +958,7 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
         },
         include: {
           publishedResources: {
+            where: taskKnowledgeFilter,
             orderBy: { createdAt: "asc" },
             take: 24,
             select: { citationTitle: true, sourceKind: true },
@@ -1146,7 +1149,7 @@ export async function updateRepresentativeSetup(
     operationId: string;
   },
   client: Pick<typeof prisma, "representative" | "$transaction"> = prisma,
-): Promise<RepresentativeSetupSnapshot> {
+): Promise<RepresentativeSetupSnapshot & { replayedRevision?: number }> {
   const input = representativeSetupUpdateSchema.parse(params.input);
   const operationId = z.string().uuid().parse(params.operationId).toLowerCase();
   const ownerId = z.string().trim().min(1).parse(params.changedBy);
@@ -1174,8 +1177,11 @@ export async function updateRepresentativeSetup(
       if (receipt) {
         const prior = asJsonRecord(receipt.result);
         if (receipt.requestDigest !== requestDigest || prior?.representativeId !== target.id ||
-          prior.revision !== representative.knowledgePack?.revision) throw new RepresentativeSetupConflictError();
-        return representative;
+          typeof prior.revision !== "number" || !Number.isSafeInteger(prior.revision) ||
+          prior.revision > (representative.knowledgePack?.revision ?? 0)) throw new RepresentativeSetupConflictError();
+        const current = serializeSetupDraft(representative);
+        // The receipt proves the original save. Never replay that write over a later edit.
+        return prior.revision === current.knowledgePackRevision ? current : { ...current, replayedRevision: prior.revision };
       }
       const currentKnowledgePack = await tx.knowledgePack.findUnique({
         where: { representativeId: representative.id },
@@ -1268,10 +1274,10 @@ export async function updateRepresentativeSetup(
       await tx.workspaceReceipt.create({ data: { ...key, requestDigest, result: {
         representativeId: target.id, revision: refreshed.knowledgePack?.revision ?? 0,
       } } });
-      return refreshed;
+      return serializeSetupDraft(refreshed);
     });
 
-    return serializeSetupDraft(updated);
+    return updated;
   } catch (error) {
     if (shouldUseDemoFallback(error, params.representativeSlug)) {
       return updateDemoFallbackRepresentativeSetup(input);

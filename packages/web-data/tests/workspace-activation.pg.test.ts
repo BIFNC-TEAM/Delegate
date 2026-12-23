@@ -1,6 +1,6 @@
 import { listRepresentativeRevisions } from "../src/workspace/restore";
 import { acceptInboundConversationMessage, claimNextGenerationWorkItem, editConversationMessage } from "../src/conversation-platform";
-import { getRepresentativeRuntimeSetupSnapshot, getPublicRepresentativeRuntime } from "../src/representative-setup";
+import { getRepresentativeRuntimeAuthoritySnapshot, getRepresentativeRuntimeSetupSnapshot, getPublicRepresentativeRuntime } from "../src/representative-setup";
 import { buildRepresentativeKnowledgeDocuments } from "@delegate/openviking";
 import { readPublishedKnowledgeByProjectionInTransaction, readPublishedKnowledgePassagesInTransaction } from "../src/openviking";
 import { createHash, randomUUID } from "node:crypto";
@@ -50,12 +50,17 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
       const source = { representativeId: rep.id, publishedVersionId: version.id, sourceKind: "REPRESENTATIVE_VERSION_RESOURCE" as const,
         resourceKey: doc.category === "faq" ? "faq/index.md" : "identity/profile.md",
         contentHash: createHash("sha256").update(doc.content).digest("hex") };
-      await prisma.representativeVersionResource.create({ data: { ...source, safeText: doc.content } });
+      await prisma.representativeVersionResource.create({ data: { ...source, safeText: doc.content,
+        citationTitle: doc.category === "identity" ? "CARD_NAME" : "RETURNS" } });
       ids.push((await prisma.publicKnowledgeProjectionItem.create({ data: { ...source, projectedAt: new Date(), remoteUri: doc.uri } })).id);
     }
     const read = () => prisma.$transaction(tx => readPublishedKnowledgeByProjectionInTransaction(tx, rep.id, version.id, ids));
     expect(await read()).toHaveLength(2);
     await prisma.$transaction(tx => createPublishedInstructions(tx, t));
+    for (const selected of [undefined, version.id]) {
+      const authority = await getRepresentativeRuntimeAuthoritySnapshot(rep.slug, selected);
+      expect(authority?.knowledgeResources.map(row => row.title)).toEqual(["RETURNS"]);
+    }
     const active = await currentExecution(prisma, t);
     expect(active.prompt).toContain("TASK_NAME");
     expect(active.prompt).not.toMatch(/CARD_|UNUSED_OWNER_ROLE|继承/);

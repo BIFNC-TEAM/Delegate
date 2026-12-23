@@ -42,6 +42,19 @@ describe("representative setup save requests", () => {
     expect(result.bindingError).toBeNull();
   });
 
+  it("does not overwrite asset selections when a saved revision has since changed", async () => {
+    const calls: string[] = [];
+    const result = await saveRepresentativeSetupRequests({
+      representativeSlug: "sktone", setup: {}, knowledgeAssetIds: ["old"], bindingChanged: true,
+      fetchImpl: async input => {
+        calls.push(String(input));
+        return new Response("{}", { headers: { "X-Setup-Replayed-Revision": "8" } });
+      },
+    });
+    expect(calls).toEqual(["/api/dashboard/representatives/sktone/setup"]);
+    expect(result.bindingResponse).toBeNull();
+  });
+
   it("does not persist knowledge bindings when the setup CAS conflicts", async () => {
     const calls: string[] = [];
     const fetchImpl = (async (input: RequestInfo | URL) => {

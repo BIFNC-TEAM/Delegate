@@ -161,6 +161,26 @@ describe.skipIf(!enabled)("reviewed publication", () => {
     expect((await publish(input)).versionNumber).toBe(1);
     expect(await counts()).toEqual([1, 1, 1, 1, 0]);
   });
+  it("rejects a revoked standalone tool even when the published skill catalog is empty", async () => {
+    const { ownerId, rep, setup, full, where, knowledge, command, counts } = await fixture();
+    await setup();
+    await db.representativeSkillPack.updateMany({ where, data: { enabled: false } });
+    const tool = await db.representativeMcpBinding.create({ data: { ...where,
+      slug: "lookup", displayName: "Lookup", serverUrl: "https://mcp.example.com/mcp",
+      allowedToolNames: ["lookup"], defaultToolName: "lookup", approvalRequired: true } });
+    const one = await publish(command((await preview(full)).previewId));
+    expect(one.snapshot).toMatchObject({ skills: [], mcpBindings: [{ id: tool.id }] });
+    await db.knowledgePack.update({ where, data: { faq: faq("20 days") } });
+    const review = await preview(knowledge);
+    const restoration = { ownerId, representativeSlug: rep.slug, versionId: one.id };
+    const original = await reviewRestore(restoration);
+    await db.representativeMcpBinding.update({ where: { id: tool.id }, data: { enabled: false } });
+    await expect(publish(command(review.previewId, "knowledge"))).rejects.toThrow("Skill verification");
+    await expect(restore({ ...restoration, previewId: original.previewId, operationId: randomUUID(), activatedBy: ownerId }))
+      .rejects.toThrow("Skill verification");
+    expect(await counts()).toEqual([1, 1, 1, 1, 0]);
+  });
+
   it("reviews public sources as one set and stops the trial and release when the tool or grant is revoked", async () => {
     const { ownerId, rep, target, where, full, knowledge, command, setup, counts } = await fixture();
     await setup();
@@ -570,6 +590,9 @@ describe.skipIf(!enabled)("guarded setup writes", () => {
       where: { ownerId_operationId: { ownerId, operationId: request.operationId } },
     });
     expect(JSON.stringify(receipt)).not.toContain("SETUP_SECRET");
+    const next = await attempt({ ...request, operationId: randomUUID(), input: { ...first, name: "Later" } });
+    expect(await attempt(request)).toEqual({ ...next, replayedRevision: first.knowledgePackRevision });
+    expect((await getRepresentativeSetupSnapshot(rep.slug))?.knowledgePackRevision).toBe(next.knowledgePackRevision);
     expect(await db.representativeContextSync.count({ where })).toBe(0);
     expect(await db.workspaceRevision.count({ where })).toBe(1);
   });

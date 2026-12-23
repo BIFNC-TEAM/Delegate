@@ -13,6 +13,7 @@ import { LiveInstructions } from "./workspace-live";
 import "./workspace-editor.css";
 
 type EditorProps = {
+  releaseEpoch?: number;
   slug: string;
   locale: Locale;
   // Publication controls must obtain their own server preview. This editor
@@ -46,7 +47,7 @@ export function WorkspaceEditor({ onIncomplete, ...props }: EditorProps & { onIn
       else onIncomplete(props.slug);
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [attempt, props.slug, onIncomplete]);
+  }, [attempt, props.slug, props.releaseEpoch, onIncomplete]);
 
   if (initial) return <WorkspaceDraftEditor {...props} initial={initial} />;
   const zh = props.locale === "zh";
@@ -123,7 +124,7 @@ function diagnosticMessage(item: AgentsDiagnostic, zh: boolean) {
   }
 }
 
-export function WorkspaceDraftEditor({ initial, slug, locale, renderActions }: EditorProps & { initial: WorkspaceSnapshot }) {
+export function WorkspaceDraftEditor({ initial, slug, locale, releaseEpoch, renderActions }: EditorProps & { initial: WorkspaceSnapshot }) {
   const zh = locale === "zh";
   const [saved, setSaved] = useState(initial);
   const [draft, setDraft] = useState(initial);
@@ -369,8 +370,8 @@ export function WorkspaceDraftEditor({ initial, slug, locale, renderActions }: E
           key={JSON.stringify([slug, saved.representative.revisionId, saved.selection.owner && saved.owner.revisionId])}
           revisionId={saved.representative.revisionId} ownerRevisionId={saved.selection.owner ? saved.owner.revisionId : null}
           zh={zh} url={endpoint(slug)} setBusy={setApplying} />}
-      {scope === "representative" && saved.live && !changed(scope) && !conflict && saved.representative.revisionId && <LiveInstructions
-        key={JSON.stringify([slug, saved.representative.revisionId])} revisionId={saved.representative.revisionId}
+      {scope === "representative" && initial.live && !changed(scope) && !conflict && saved.representative.revisionId && <LiveInstructions
+        key={JSON.stringify([slug, releaseEpoch, saved.representative.revisionId])} revisionId={saved.representative.revisionId}
         locale={locale} url={endpoint(slug)} busy={applying} setBusy={setApplying} />}
     </fieldset>
     {notice && <div className="representative-config-notification-viewport">

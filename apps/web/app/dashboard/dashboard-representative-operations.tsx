@@ -1,7 +1,7 @@
 "use client";
 
 import { usePathname, useSearchParams } from "next/navigation";
-import { useEffect, useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 
 import type {
   previewRepresentativeVersion,
@@ -57,6 +57,8 @@ export function DashboardRepresentativeOperations({
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const [snapshot, setSnapshot] = useState(initialSnapshot);
+  const [releaseEpoch, setReleaseEpoch] = useState(0);
+  const requestId = useRef(0);
   const [history, setHistory] = useState<History>();
   const [review, setReview] = useState<Review>();
   const [message, setMessage] = useState<string | null>(null);
@@ -71,6 +73,7 @@ export function DashboardRepresentativeOperations({
   const requestedSetupSection = parseSetupSection(searchParams.get("setupSection"));
 
   useEffect(() => {
+    requestId.current++;
     setSnapshot(initialSnapshot);
     setHistory(undefined);
     setReview(undefined);
@@ -95,6 +98,19 @@ export function DashboardRepresentativeOperations({
     });
 
     commitRepresentativeSectionNavigation(window.history, navigation);
+  }
+
+  async function refreshOperations(released: boolean) {
+    const id = ++requestId.current;
+    if (released) setReleaseEpoch(epoch => epoch + 1);
+    try {
+      const response = await fetch(`/api/dashboard/representatives/` + encodeURIComponent(activeSlug) + "/versions", { cache: "no-store" });
+      if (!response.ok) throw new Error();
+      const next: RepresentativeOperationsSnapshot = await response.json();
+      if (id === requestId.current) setSnapshot(next);
+    } catch {
+      if (id === requestId.current) setError(zh ? "操作已保存，请刷新查看发布状态。" : "Saved. Refresh to check publication status.");
+    }
   }
 
   const knowledgeSummary = "Public knowledge update.";
@@ -154,10 +170,7 @@ export function DashboardRepresentativeOperations({
         }
         setReview(undefined);
         setMessage(zh ? `已发布 v${payload.version?.versionNumber}。` : `Published v${payload.version?.versionNumber}.`);
-        const refreshed = await fetch(`/api/dashboard/representatives/${encodeURIComponent(activeSlug)}/versions`);
-        const nextSnapshot = (await refreshed.json()) as RepresentativeOperationsSnapshot & { error?: string };
-        if (!refreshed.ok) throw new Error(nextSnapshot.error || "Failed to refresh representative.");
-        setSnapshot(nextSnapshot);
+        await refreshOperations(true);
       } catch (nextError) {
         setError(nextError instanceof Error ? nextError.message : "Failed to publish representative.");
       }
@@ -217,9 +230,7 @@ export function DashboardRepresentativeOperations({
         setMessage(zh ? `已恢复 v${version.versionNumber} · ${version.snapshotId}，草稿保留。`
           : `Restored v${version.versionNumber} · ${version.snapshotId}. Drafts preserved.`);
         // A replay may refer to a version that is no longer live.
-        const response = await fetch(base, { cache: "no-store" });
-        if (!response.ok) throw new Error(zh ? "请刷新查看当前版本。" : "Refresh to check the current version.");
-        setSnapshot(await response.json());
+        await refreshOperations(true);
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to restore.");
       }
@@ -340,6 +351,12 @@ export function DashboardRepresentativeOperations({
         <>
           <div className="representative-section-panel" hidden={activeSection !== "setup"}>
             <DashboardRepresentativeSetup
+              releaseEpoch={releaseEpoch}
+              onSaved={() => {
+                setReview(undefined);
+                setHistory(undefined);
+                void refreshOperations(false);
+              }}
               initialSection={requestedSetupSection}
               locale={locale}
               representativeSlug={activeSlug}

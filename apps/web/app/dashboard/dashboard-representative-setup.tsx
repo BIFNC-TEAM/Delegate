@@ -298,10 +298,14 @@ const setupSectionsEn: Array<{
 
 export function DashboardRepresentativeSetup({
   initialSection = "basics",
+  releaseEpoch = 0,
+  onSaved,
   representativeSlug,
   locale,
 }: {
   initialSection?: RepresentativeSetupSectionId;
+  releaseEpoch?: number;
+  onSaved?: () => void;
   representativeSlug: string;
   locale: Locale;
 }) {
@@ -367,7 +371,7 @@ export function DashboardRepresentativeSetup({
   }
 
   async function persistRepresentativeSetup(showSuccess = true): Promise<boolean> {
-    if (!draft) {
+    if (!draft || draft.slug !== representativeSlug) {
       return false;
     }
 
@@ -411,6 +415,15 @@ export function DashboardRepresentativeSetup({
       setSnapshot(nextSnapshot);
       setDraft(cloneSnapshot(nextSnapshot));
       if (initializing) setIncompleteSlug(null);
+      onSaved?.();
+      if (response.headers.has("X-Setup-Replayed-Revision")) {
+        setUnsaved(draft);
+        await refreshRepresentativeKnowledgeAssets(representativeSlug, setKnowledgeAssets,
+          setKnowledgeAssetIds, setSavedKnowledgeAssetIds, setKnowledgeAssetsLoading, setError);
+        setMessage(locale === "zh" ? "上次保存已成功。此后有新修改，已载入最新草稿，请核对关联资料。"
+          : "Your earlier save succeeded. A later edit is shown. Check the linked assets.");
+        return false;
+      }
 
       if (bindingError) {
         throw bindingError;
@@ -452,7 +465,7 @@ export function DashboardRepresentativeSetup({
     });
   }
 
-  if (!draft) {
+  if (!draft || draft.slug !== representativeSlug) {
     return (
       <section className="section">
         <div className="section-heading">
@@ -634,11 +647,11 @@ export function DashboardRepresentativeSetup({
       <div className="representative-config-main">
       {!initializing && snapshot?.slug === representativeSlug && (
         <div hidden={activeSection !== "basics"}>
-          <WorkspaceEditor key={representativeSlug} slug={representativeSlug} locale={locale} onIncomplete={setIncompleteSlug} />
+          <WorkspaceEditor releaseEpoch={releaseEpoch} key={representativeSlug} slug={representativeSlug} locale={locale} onIncomplete={setIncompleteSlug} />
         </div>
       )}
       {snapshot?.slug === representativeSlug && <div hidden={activeSection !== "basics"}>
-        <WorkspaceSkillSetupEditor key={representativeSlug} slug={representativeSlug} locale={locale} initializing={initializing} />
+        <WorkspaceSkillSetupEditor releaseEpoch={releaseEpoch} key={representativeSlug} slug={representativeSlug} locale={locale} initializing={initializing} />
       </div>}
       <form className="setup-stack representative-config-form" onSubmit={handleSubmit}>
         {activeSection === "basics" ? (

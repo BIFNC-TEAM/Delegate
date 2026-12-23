@@ -58,12 +58,12 @@ export async function PATCH(
     if (!session?.ownerId) return NextResponse.json({ error: "Sign in to save setup." }, { status: 401 });
     await assertOwnerCanManageSkills(session.ownerId);
     const body = (await request.json()) as Record<string, unknown>;
-    if (!body || typeof body.operationId !== "string" || !Number.isSafeInteger(body.knowledgePackRevision)
+    if (!body || (body.slug !== undefined && body.slug !== slug) || typeof body.operationId !== "string" || !Number.isSafeInteger(body.knowledgePackRevision)
       || typeof body.publicMode !== "boolean" || !body.compute || typeof body.compute !== "object"
       || typeof (body.compute as Record<string, unknown>).enabled !== "boolean") {
       return NextResponse.json({ error: "Reload the saved draft and review your edits before saving.", code: "setup_invalid" }, { status: 400 });
     }
-    const snapshot = await updateRepresentativeSetup({
+    const { replayedRevision, ...snapshot } = await updateRepresentativeSetup({
       operationId: body.operationId,
       representativeSlug: slug,
       syncOpenViking: false,
@@ -195,7 +195,10 @@ export async function PATCH(
       },
     });
 
-    return NextResponse.json(snapshot, { headers: { "Cache-Control": "private, no-store" } });
+    return NextResponse.json(snapshot, { headers: {
+      "Cache-Control": "private, no-store",
+      ...(replayedRevision !== undefined ? { "X-Setup-Replayed-Revision": String(replayedRevision) } : {}),
+    } });
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) {

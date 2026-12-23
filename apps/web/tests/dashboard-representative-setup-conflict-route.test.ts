@@ -36,6 +36,16 @@ vi.mock("../app/api/dashboard/auth", () => ({
 import { PATCH } from "../app/api/dashboard/representatives/[slug]/setup/route";
 
 describe("representative setup optimistic concurrency route", () => {
+  it("rejects a form belonging to another representative before writing", async () => {
+    mocks.requireDashboardRepresentativeAccess.mockResolvedValue({ ownerId: "owner" });
+    const response = await PATCH(new Request("http://localhost/api/dashboard/representatives/lin/setup", {
+      method: "PATCH", body: JSON.stringify({ slug: "other", operationId: crypto.randomUUID(),
+        knowledgePackRevision: 7, publicMode: true, compute: { enabled: false } }),
+    }), { params: Promise.resolve({ slug: "lin" }) });
+    expect(response.status).toBe(400);
+    expect(mocks.updateRepresentativeSetup).not.toHaveBeenCalled();
+  });
+
   it("forwards the client baseline and maps a stale KnowledgePack to 409", async () => {
     mocks.requireDashboardRepresentativeAccess.mockResolvedValue({
       ownerId: "owner-1",

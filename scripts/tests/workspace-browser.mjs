@@ -95,8 +95,7 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       await publish.click();
       await publish.click();
       await page.getByText("已发布 v1。", { exact: true }).first().waitFor();
-      stage = "reload published setup";
-      await Promise.all([mounted(), page.reload({ waitUntil: "domcontentloaded" })]);
+      stage = "return to the live setup without a page reload";
       await page.getByRole("button", { name: "代表配置", exact: true }).click();
       await page.waitForURL(url => url.searchParams.get("repSection") === "setup");
       stage = "open skill settings";
@@ -167,6 +166,7 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       assert.equal((await send(snapshot)).status(), 400);
       const other = { ...snapshot, operationId: crypto.randomUUID(), name: "SERVER_DRAFT", publicMode: false };
       assert.equal((await send({ ...other, knowledgePackRevision: undefined })).status(), 400);
+      assert.equal((await send({ ...other, slug: "another-representative" })).status(), 400);
       const saved = await send(other);
       assert.equal(saved.status(), 200);
       assert.equal((await saved.json()).publicMode, false);
@@ -201,6 +201,10 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       const latest = await (await context.request.get(setup)).json();
       assert.equal(latest.knowledgePackRevision, snapshot.knowledgePackRevision + 2);
       assert.equal(latest.name, "RETRIED_DRAFT");
+      const replay = await send(other);
+      assert.equal(replay.status(), 200);
+      assert.equal(Number(replay.headers()["x-setup-replayed-revision"]), snapshot.knowledgePackRevision + 1);
+      assert.equal((await replay.json()).name, latest.name);
       console.info("Setup conflict and replay browser passed");
       return;
     }

@@ -89,12 +89,15 @@ export async function POST(request: Request) {
     const replay = await beginSkillTrial(op);
     if (replay) return reply(replay);
     const digests: { candidate?: string; baseline?: string } = {};
-    const checkDraft = async () => {
+    const bindingIsCurrent = async () => {
       const current = await loadSkillTrialDraft(body.rep, ownerId, prisma, body.releaseId, choice);
+      if (current.rep.id !== rep.id) throw new Error("trial_binding_changed");
       if (current.platformRevision !== platformRevision) platformChanged = true;
-      if (current.fingerprint !== fingerprint || (builtin && !await resolveBuiltinTrialRelease(builtin))) {
-        throw new Error("trial_binding_changed");
-      }
+      if (builtin && !await resolveBuiltinTrialRelease(builtin)) throw new Error("trial_binding_changed");
+      return current.fingerprint === fingerprint;
+    };
+    const checkDraft = async () => {
+      if (!await bindingIsCurrent()) throw new Error("trial_binding_changed");
     };
     const compare = body.action !== "try";
     const run = async (baseline: boolean) => {
@@ -172,9 +175,11 @@ export async function POST(request: Request) {
     // successful candidate on baseline timeout. A change of policy invalidates
     // the whole comparison, even if the candidate completed before the change.
     const ready = !!digests.candidate && (body.action !== "patch" || !!digests.baseline);
-    if (ready && !platformChanged) {
-      try { await checkDraft(); }
-      catch { return reply({ candidate: { ...candidate, complete: false, error: "trial_binding_changed" }, baseline }); }
+    // Both sides may contain private data, even if only one side completed.
+    // Access failures must propagate to the outer handler without any output.
+    if (await authorize(body.rep) !== ownerId) return reply({ code: "trial_binding_changed" }, 409);
+    if (!await bindingIsCurrent() && !platformChanged) {
+      return reply({ candidate: { complete: false, error: "trial_binding_changed" } }, 409);
     }
     const trial = await finishSkillTrial({
       op, success: ready && !platformChanged,

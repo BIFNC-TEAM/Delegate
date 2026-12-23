@@ -1,9 +1,16 @@
 import { prisma } from "../src/prisma";
 
+export function workspaceFileFixture(target: URL) {
+  return process.env.DELEGATE_WORKSPACE_PG_TEST === "1" &&
+    ["--files", "--legacy-files"].includes(process.env.DELEGATE_FILE_PIN_TEST ?? "") &&
+    target.protocol === "postgresql:" && target.hostname === "127.0.0.1" && target.pathname === "/workspace_test" &&
+    !!target.port && !target.search;
+}
+
 // This is a development fixture only. Never edit a real representative.
 export async function prepareFileRepresentative() {
   const target = new URL(process.env.DATABASE_URL!);
-  if (target.host !== "127.0.0.1:25413" || !["/c013test", "/c013http"].includes(target.pathname))
+  if (!workspaceFileFixture(target) && (target.host !== "127.0.0.1:25413" || !["/c013test", "/c013http"].includes(target.pathname)))
     throw Error("disposable database required");
   const rep = await prisma.representative.findUniqueOrThrow({
     where: { slug: "lin-founder-rep" },
@@ -47,7 +54,8 @@ export async function prepareFileRepresentative() {
       id: "c013-test-version",
       representativeId: rep.id,
       versionNumber: 2,
-      snapshot: { ...(rep.activeVersion!.snapshot as object), compute },
+      snapshot: { ...(rep.activeVersion!.snapshot as object), compute,
+        ...(workspaceFileFixture(target) && process.env.DELEGATE_FILE_PIN_TEST === "--files" ? { skills: [] } : {}) },
     },
   });
   await prisma.representative.update({

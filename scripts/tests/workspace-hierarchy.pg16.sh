@@ -16,6 +16,11 @@ for _ in {1..40}; do
 done
 export DATABASE_URL="postgresql://postgres:${password}@127.0.0.1:${port}/workspace_test"
 pnpm exec prisma migrate deploy | tail -4
+if [[ "${1:-}" == "--files" || "${1:-}" == "--legacy-files" ]]; then
+  pnpm db:seed
+  DELEGATE_WORKSPACE_PG_TEST=1 DELEGATE_FILE_PIN_TEST="$1" pnpm --filter @delegate/web-data exec tsx tests/file-tasks.pg.ts
+  exit 0
+fi
 # Run legacy queue regressions alone so neither suite can claim the other's jobs.
 if [[ "${1:-}" == "--queue" ]]; then
   DELEGATE_SERVICE_REQUEST_E2E=1 pnpm --filter @delegate/web-data exec vitest run tests/postgres-c008-policy-recovery.integration.test.ts

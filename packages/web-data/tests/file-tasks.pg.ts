@@ -1,5 +1,7 @@
 // Explicit PostgreSQL gate. Requires a disposable, migrated and seeded c013 database.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { createAppSession, revokeAppSession } from "../src/app-sessions";
 import { reconcileLogtoIdentityLifecycleState } from "../src/logto-lifecycle";
@@ -12,11 +14,30 @@ import {
   finishFileStep,
 } from "../src/file-tasks";
 const target = new URL(process.env.DATABASE_URL!);
-assert.deepEqual([target.host, target.pathname], ["127.0.0.1:25413", "/c013test"]);
-import { prepareFileRepresentative } from "./file-tasks-fixture";
+import { prepareFileRepresentative, workspaceFileFixture } from "./file-tasks-fixture";
+import { createPublishedInstructions, previewInstructions, confirmInstructions } from "../src/workspace/activation";
+import { initializeWorkspaceDraft, saveWorkspaceDraft, readWorkspaceDraft } from "../src/workspace/editor";
+if (!workspaceFileFixture(target)) assert.deepEqual([target.host, target.pathname], ["127.0.0.1:25413", "/c013test"]);
+const pinned = workspaceFileFixture(target) && process.env.DELEGATE_FILE_PIN_TEST === "--files";
 await prepareFileRepresentative();
 const rep = await db.representative.findUniqueOrThrow({ where: { slug: "lin-founder-rep" } });
 const repId = rep.id;
+const scope = { representativeId: repId, ownerId: rep.ownerId, versionId: rep.activeVersionId! };
+const s1 = pinned ? await db.$transaction(async tx => {
+  await initializeWorkspaceDraft(tx, rep, rep);
+  return createPublishedInstructions(tx, scope);
+}) : null;
+async function changeInstructions(marker: string, versionId = scope.versionId) {
+  const target = { slug: rep.slug, ownerId: rep.ownerId };
+  const { representative } = await readWorkspaceDraft(target);
+  await saveWorkspaceDraft(target, { action: "save", scope: "representative", operationId: randomUUID(),
+    expectedRevision: representative.revisionId, selection: { owner: false, representative: true }, text: "[开]\n# Style\n" + marker });
+  const next = { ...scope, versionId };
+  const preview = await db.$transaction(tx => previewInstructions(tx, next, { mode: "personal" }));
+  assert.equal(preview.change, "runtime");
+  const result = await db.$transaction(tx => confirmInstructions(tx, next, { previewId: preview.previewId, operationId: randomUUID() }));
+  return result.snapshotId;
+}
 const id = randomUUID();
 const user = await db.audienceIdentity.create({ data: { audienceKey: id, status: "REGISTERED" } });
 const link = await db.identityLink.create({
@@ -60,6 +81,14 @@ assert.equal(a.status, "waiting_user");
 assert.equal((await listFileTasks(actor, false))[0]?.id, a.id);
 await assert.rejects(submitFileTask(actor, { ...request, checksum: "b".repeat(64) }), { code: "conflict" });
 const task = await db.fileTask.findUniqueOrThrow({ where: { id: a.id } });
+assert.equal(task.workspaceSnapshotId, s1);
+const s2 = pinned ? await changeInstructions("S2") : null;
+if (pinned) {
+  assert.notEqual(s1, s2);
+  assert.equal((await db.conversationEpisode.findUniqueOrThrow({ where: { id: task.episodeId } })).workspaceSnapshotId, s1);
+  assert.equal((await db.representative.findUniqueOrThrow({ where: { id: repId } })).publicationSequence, task.publicationSequence);
+  assert.equal((await db.representative.findUniqueOrThrow({ where: { id: repId } })).workspaceSequence, rep.workspaceSequence + 1);
+}
 assert.equal(task.waitUntil!.valueOf() - task.firstWaitAt!.valueOf(), 3600000);
 assert.equal((await listFileTasks({ ...actor, thread: "web:other" }, false)).length, 0);
 assert.equal((await listFileTasks({ ...actor, thread: "web:other" }, true))[0]?.id, a.id);
@@ -71,6 +100,14 @@ assert.deepEqual((await answer(a.id)).confirmed, first.confirmed);
 assert.equal(await db.outboxEvent.count({ where: { aggregateId: a.id } }), 1);
 const claim = await claimFileStep();
 assert.ok(claim);
+assert.equal(claim.workspaceSnapshotId, s1);
+const wake = await db.outboxEvent.findUniqueOrThrow({ where: { id: claim.eventId } });
+assert.equal(wake.eventType, pinned ? "file.workspace.handoff" : "file.handoff");
+if (pinned) {
+  assert.deepEqual(wake.payload, { workspaceSnapshotId: s1, publicationSequence: task.publicationSequence, versionId: task.versionId });
+  await assert.rejects(db.outboxEvent.update({ where: { id: wake.id }, data: { eventType: "file.handoff" } }), /immutable file handoff/);
+  await assert.rejects(db.fileTask.update({ where: { id: task.id }, data: { workspaceSnapshotId: s2 } }));
+}
 assert.equal(await claimFileStep(), null);
 await cancel(a.id);
 await finishFileStep(claim);
@@ -99,6 +136,7 @@ assert.equal((await resume(weekly.id)).deadline, partial.deadline);
 assert.equal((await answer(weekly.id, "保留", 2)).status, "queued");
 const old = await claimFileStep();
 assert.ok(old);
+assert.equal(old.workspaceSnapshotId, s2);
 await db.conversation.update({ where: { id: conv.id }, data: { state: "NEEDS_HUMAN" } });
 await db.conversation.update({ where: { id: conv.id }, data: { state: "ACTIVE" } });
 assert.equal((await resume(weekly.id)).status, "queued");
@@ -167,12 +205,22 @@ const version3 = await db.representativeVersion.create({
   data: {
     representativeId: repId,
     versionNumber: 100 + (await db.representativeVersion.count()),
-    snapshot: version2.snapshot as object,
+    snapshot: { ...(version2.snapshot as object), knowledge: { faq: [{ question: "Policy", answer: "Updated" }] } },
   },
 });
 const publish = (activeVersionId: string) =>
   db.representative.update({ where: { id: repId }, data: { activeVersionId } });
+const queuedBeforePublish = await create();
+assert.equal((await answer(queuedBeforePublish.id)).status, "queued");
 await publish(version3.id);
+const s3 = pinned ? await db.$transaction(tx => createPublishedInstructions(tx, { ...scope, versionId: version3.id })) : null;
+await db.$disconnect();
+const queuedClaim = await claimFileStep();
+assert.equal(queuedClaim?.taskId, queuedBeforePublish.id);
+assert.equal(queuedClaim?.workspaceSnapshotId, s2);
+await finishFileStep(queuedClaim!);
+assert.equal((await answer(queuedBeforePublish.id)).status, "unavailable");
+console.log("PASS answer before publication uses the queued pin after reconnect");
 const changed = await changeFileTask(oldSession, {
   action: "answer",
   taskId: version.id,
@@ -193,12 +241,26 @@ await assert.rejects(
   }),
   { code: "not_found" },
 );
-const againAfterExpiry = await changeFileTask(actor, {
+const reopening = {
   action: "restart",
   taskId: atLimit.id,
   requestId: randomUUID(),
   revision: changed.revision,
-});
+} as const;
+const againAfterExpiry = await changeFileTask(actor, reopening);
+if (pinned) {
+  const s4 = await changeInstructions("S4", version3.id);
+  assert.notEqual(s3, s4);
+  const replay = await changeFileTask(actor, reopening);
+  assert.equal(replay.id, againAfterExpiry.id);
+  const saved = await db.fileTask.findUniqueOrThrow({ where: { id: replay.id } });
+  assert.equal(saved.workspaceSnapshotId, s3);
+  assert.equal(saved.versionId, version3.id);
+  assert.equal(saved.episodeId, task.episodeId);
+  assert.equal(saved.sourceId, (await db.fileTask.findUniqueOrThrow({ where: { id: atLimit.id } })).sourceId);
+  assert.equal((await db.conversationEpisode.findUniqueOrThrow({ where: { id: saved.episodeId } })).workspaceSnapshotId, s1);
+  console.log("PASS file restart replay pins original attachment, episode and reviewed snapshot");
+}
 assert.equal(againAfterExpiry.status, "waiting_user");
 assert.notEqual(againAfterExpiry.id, atLimit.id);
 assert.equal((await answer(atLimit.id)).status, "expired");
@@ -237,8 +299,16 @@ const [one, two] = await Promise.all([claimFileStep(), claimFileStep()]);
 assert.equal([one, two].filter(Boolean).length, 1);
 const firstClaim = (one ?? two)!;
 await db.outboxEvent.update({ where: { id: firstClaim.eventId }, data: { availableAt: new Date(0) } });
-const secondClaim = await claimFileStep();
+await db.$disconnect();
+const secondClaim: Awaited<ReturnType<typeof claimFileStep>> = workspaceFileFixture(target)
+  ? JSON.parse(execFileSync(process.execPath, ["--import", "tsx", fileURLToPath(new URL("./file-worker-claim.pg.ts", import.meta.url))],
+    { encoding: "utf8", timeout: 15000 })) : await claimFileStep();
 assert.ok(secondClaim);
+assert.equal(secondClaim.taskId, firstClaim.taskId);
+assert.equal(secondClaim.eventId, firstClaim.eventId);
+assert.equal(secondClaim.attempt, firstClaim.attempt + 1);
+assert.equal(secondClaim.workspaceSnapshotId, s2);
+assert.equal(firstClaim.workspaceSnapshotId, secondClaim.workspaceSnapshotId);
 await finishFileStep(firstClaim);
 await finishFileStep(secondClaim);
 assert.equal((await answer(limited.id)).status, "unavailable");
@@ -274,7 +344,7 @@ assert.equal(await db.outboxEvent.count({ where: { aggregateId: held.id } }), 0)
 await publish(version2.id);
 const stay = await create();
 await db.conversationEpisode.create({
-  data: { sequence: 2, conversationId: conv.id, representativeVersionId: rep.activeVersionId },
+  data: { sequence: 2, conversationId: conv.id, representativeVersionId: rep.activeVersionId, workspaceSnapshotId: s2 },
 });
 assert.equal((await listFileTasks(actor, false)).length, 0);
 assert.ok((await listFileTasks(actor, true)).some((t) => t.id === stay.id));

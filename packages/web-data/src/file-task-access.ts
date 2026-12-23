@@ -1,3 +1,4 @@
+import { InvalidWorkspacePin, readExecution } from "./workspace/history";
 import { generationRequests } from "./workspace/generation";
 import type { FileTask, FileTaskSource, Prisma } from "@prisma/client";
 import { AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE } from "./service-entitlements";
@@ -90,7 +91,7 @@ export async function lockScope(tx: Tx, actor: FileActor, conversationId: string
       episodes: { orderBy: { sequence: "desc" }, take: 1 },
       representative: {
         include: {
-          activeVersion: { select: { status: true, representativeId: true } },
+          activeVersion: { select: { status: true, representativeId: true, workspaceVersion: { select: { versionId: true } } } },
           channelBindings: { where: { kind: "WEB" } },
           runtimePolicyOverlays: { where: { enabled: true } },
         },
@@ -130,7 +131,6 @@ export async function authorizeSource(tx: Tx, s: Scope, task: FileTask) {
     task.identityId !== s.actor.identityId ||
     task.linkId !== s.actor.linkId ||
     task.accountId !== s.accountId ||
-    task.workspaceSnapshotId !== null ||
     task.representativeId !== s.rep.id ||
     task.conversationId !== s.conv.id
   )
@@ -152,6 +152,15 @@ export async function authorizeSource(tx: Tx, s: Scope, task: FileTask) {
     !(await tx.conversationEpisode.findFirst({ where: { id: task.episodeId, conversationId: s.conv.id } }))
   )
     fail("not_found");
+  if (task.workspaceSnapshotId !== null) {
+    try {
+      await readExecution(tx, { ownerId: task.ownerId, representativeId: task.representativeId,
+        versionId: task.versionId, snapshotId: task.workspaceSnapshotId });
+    } catch (error) {
+      if (error instanceof InvalidWorkspacePin) fail("blocked");
+      throw error;
+    }
+  }
   return source;
 }
 

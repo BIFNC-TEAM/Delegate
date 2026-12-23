@@ -1,3 +1,4 @@
+import { pinForGeneration } from "./workspace/generation";
 import { createHash } from "node:crypto";
 import type { FileTask } from "@prisma/client";
 import { z } from "zod";
@@ -156,7 +157,12 @@ async function replay(tx: Tx, s: Scope, requestId: string, hash: string) {
   return present(tx, s, t, await authorizeSource(tx, s, t));
 }
 
-async function openEpisode(tx: Tx, s: Scope) {
+const fileEvent = (t: FileTask) => t.workspaceSnapshotId ? "file.workspace.handoff" : "file.handoff";
+function fileSnapshot(tx: Tx, s: Scope) {
+  return pinForGeneration(tx, { representativeId: s.rep.id, versionId: s.versionId, mapping: s.rep.activeVersion });
+}
+
+async function openEpisode(tx: Tx, s: Scope, workspaceSnapshotId: string | null) {
   if (s.human) fail("blocked");
   if (s.latest && !["RESOLVED", "ARCHIVED", "FAILED"].includes(s.latest.status)) {
     // The episode identifies the conversation stage. File processing pins
@@ -166,7 +172,7 @@ async function openEpisode(tx: Tx, s: Scope) {
   const episode = await tx.conversationEpisode.create({
     data: {
       conversationId: s.conv.id,
-      representativeVersionId: s.versionId,
+      representativeVersionId: s.versionId, workspaceSnapshotId,
       sequence: (s.latest?.sequence ?? 0) + 1,
     },
   });
@@ -184,8 +190,9 @@ async function enqueue(tx: Tx, t: FileTask, now: Date) {
       conversationId: t.conversationId,
       aggregateType: "file_task",
       aggregateId: t.id,
-      eventType: "file.handoff",
-      payload: {},
+      eventType: fileEvent(t),
+      payload: t.workspaceSnapshotId ? { versionId: t.versionId, workspaceSnapshotId: t.workspaceSnapshotId,
+        publicationSequence: t.publicationSequence } : {},
       idempotencyKey: eventKey(t.id),
       availableAt: now,
     },
@@ -265,6 +272,7 @@ async function create(
   hash: string,
   op: FileOperation | null,
   originalText: string,
+  workspaceSnapshotId: string | null,
   parent?: string,
 ) {
   if (s.human || !(await canPrepare(tx, s))) fail("blocked");
@@ -279,6 +287,7 @@ async function create(
       episodeId,
       representativeId: s.rep.id,
       versionId: s.versionId,
+      workspaceSnapshotId,
       publicationSequence: s.rep.publicationSequence,
       requestId,
       fingerprint: hash,
@@ -309,7 +318,8 @@ export function submitFileTask(actor: FileActor, input: Upload, store?: () => Pr
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(13, hashtext(${actor.identityId + ":" + actor.representativeId + ":" + input.requestId}))`;
     const prior = await replay(tx, s, input.requestId, hash);
     if (prior) return prior;
-    const episodeId = await openEpisode(tx, s);
+    const pin = await fileSnapshot(tx, s);
+    const episodeId = await openEpisode(tx, s, pin);
     const { fileName, sizeBytes, checksum, objectKey, columns } = input;
     const source = await tx.fileTaskSource.create({
       data: {
@@ -334,6 +344,7 @@ export function submitFileTask(actor: FileActor, input: Upload, store?: () => Pr
       hash,
       fileOperation(input.text),
       input.text,
+      pin,
     );
     await store?.();
     await actor.revalidate?.();
@@ -394,7 +405,7 @@ export function changeFileTask(actor: FileActor, c: Command) {
             restartedFrom_publicationSequence: { restartedFrom: t.id, publicationSequence: c.revision },
           },
         });
-        if (existing) return show(existing);
+        if (existing) return present(tx, s, existing, await authorizeSource(tx, s, existing));
         const closed =
           current(s, t) &&
           ["expired", "unavailable"].includes(status) &&
@@ -409,7 +420,7 @@ export function changeFileTask(actor: FileActor, c: Command) {
         t.publicationSequence !== s.rep.publicationSequence
       )
         fail("conflict");
-      return create(tx, s, source, t.episodeId, c.requestId, hash, op, input, restarting ? t.id : undefined);
+      return create(tx, s, source, t.episodeId, c.requestId, hash, op, input, await fileSnapshot(tx, s), restarting ? t.id : undefined);
     }
     if (status === "expired" && t.status !== "expired") return show(await expire(tx, t));
     if (["cancelled", "restarted", "unavailable", "blocked", "expired"].includes(status)) return show(t);
@@ -441,7 +452,7 @@ export function changeFileTask(actor: FileActor, c: Command) {
   });
 }
 
-type Claim = { taskId: string; eventId: string; attempt: number };
+type Claim = { taskId: string; eventId: string; attempt: number; workspaceSnapshotId: string | null };
 async function work(tx: Tx, taskId: string, eventId: string, claim?: Claim) {
   const task = await tx.fileTask.findUnique({ where: { id: taskId } });
   if (!task) {
@@ -468,7 +479,7 @@ async function work(tx: Tx, taskId: string, eventId: string, claim?: Claim) {
   }
   const { s, t } = bound;
   const event = await tx.outboxEvent.findFirst({
-    where: { id: eventId, idempotencyKey: eventKey(t.id), aggregateId: t.id, eventType: "file.handoff" },
+    where: { id: eventId, idempotencyKey: eventKey(t.id), aggregateId: t.id, eventType: fileEvent(t) },
   });
   if (!event) return null;
   if (!["queued", "processing"].includes(t.status)) {
@@ -477,7 +488,8 @@ async function work(tx: Tx, taskId: string, eventId: string, claim?: Claim) {
   }
   if (
     claim &&
-    (event.status !== "PROCESSING" || event.attemptCount !== claim.attempt || t.status !== "processing")
+    (event.status !== "PROCESSING" || event.attemptCount !== claim.attempt || t.status !== "processing" ||
+      claim.workspaceSnapshotId !== t.workspaceSnapshotId)
   )
     return null;
   if (!claim && !["PENDING", "PROCESSING"].includes(event.status)) return null;
@@ -504,14 +516,14 @@ async function work(tx: Tx, taskId: string, eventId: string, claim?: Claim) {
     where: { id: event.id },
     data: { status: "PROCESSING", attemptCount: { increment: 1 }, availableAt: new Date(+now + 30000) },
   });
-  return { taskId, eventId, attempt: claimed.attemptCount };
+  return { taskId, eventId, attempt: claimed.attemptCount, workspaceSnapshotId: t.workspaceSnapshotId };
 }
 
 export async function claimFileStep() {
   return transaction(async (tx) => {
     const e = await tx.outboxEvent.findFirst({
       where: {
-        eventType: "file.handoff",
+        eventType: { in: ["file.handoff", "file.workspace.handoff"] },
         aggregateType: "file_task",
         status: { in: ["PENDING", "PROCESSING"] },
         availableAt: { lte: await clock(tx) },

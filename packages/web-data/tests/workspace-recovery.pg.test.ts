@@ -22,6 +22,16 @@ vi.mock("../src/prisma", async importOriginal => {
   return { ...actual, prisma };
 });
 
+// Worker eligibility uses the database clock. Check the exact pending
+// event before making a single claim, without retrying failed dispatches.
+async function awaitScheduledEvent(runId: string) {
+  await expect.poll(async () => prisma.$queryRaw`
+    SELECT status, "attemptCount", "availableAt" <= NOW() AS due
+    FROM "OutboxEvent"
+    WHERE "aggregateId" = ${runId} AND "eventType" = 'generation.workspace.requested'
+  `, { timeout: 1000, interval: 10 }).toEqual([{ status: "PENDING", attemptCount: 0, due: true }]);
+}
+
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1" && process.env.DELEGATE_WORKSPACE_RECOVERY === "1")("recovery of pinned runs", () => {
   afterEach(() => { fault.snapshotId = ""; });
@@ -51,6 +61,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1" && process.env.DEL
     const latest = await change("S3");
     const queue = () => prisma.generationRun.count({ where: { conversationId } });
     const oldEvent = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: queued.id } });
+    await awaitScheduledEvent(queued.id);
     fault.snapshotId = second.snapshotId;
     expect(await claimNextGenerationWorkItem()).toBeNull();
     expect(await prisma.generationRun.findUnique({ where: { id: queued.id } })).toMatchObject({
@@ -67,6 +78,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1" && process.env.DEL
     expect(await queue()).toBe(1);
     const retried = (await retry()).run!;
     expect(retried).toMatchObject({ episodeId, workspaceSnapshotId: second.snapshotId });
+    await awaitScheduledEvent(retried.id);
     expect(await claimNextGenerationWorkItem()).toMatchObject({ runId: retried.id,
       workspaceExecution: { snapshotId: second.snapshotId, prompt: expect.stringContaining("S2") } });
     const independent = await acceptInboundConversationMessage({ ...input, text: "Independent", clientMessageId: randomUUID() });

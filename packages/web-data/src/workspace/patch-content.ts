@@ -111,12 +111,13 @@ export async function lastPublishedLayers(tx: Prisma.TransactionClient,
     ), previous AS (
       SELECT DISTINCT ON (c.id) c.id, c.owner, c.local, v."versionNumber" AS number, patch
       FROM "WorkspaceVersion" w
+      JOIN "Representative" r ON r.id = w."representativeId" AND r."ownerId" = w."ownerId"
       JOIN "RepresentativeVersion" v ON v.id = w."versionId" AND v.status = 'PUBLISHED'
       JOIN "WorkspaceSnapshot" s ON s.id = w."currentId" AND s."versionId" = w."versionId"
       CROSS JOIN LATERAL jsonb_array_elements(s.content->'patches') patch
       JOIN chosen c ON patch->>'installId' = c.id
       WHERE w."ownerId" = ${target.ownerId} AND w."representativeId" = ${target.representativeId}
-      ORDER BY c.id, v."versionNumber" DESC
+      ORDER BY c.id, (v.id = r."activeVersionId") DESC NULLS LAST, v."versionNumber" DESC
     )
     SELECT id, number, patch->>'version' AS version,
       COALESCE((SELECT jsonb_agg(jsonb_build_object('scope', l->>'scope', 'text', l->>'text') ORDER BY n)

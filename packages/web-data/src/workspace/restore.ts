@@ -1,3 +1,4 @@
+import { mergedAgentsText } from "./agents-merge";
 import { createHash, randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
@@ -184,7 +185,7 @@ export async function previewRepresentativeRestore(request: unknown) {
     const previewId = randomUUID();
     await tx.workspaceReceipt.create({ data: { ...previewKey(input, previewId), requestDigest: p.reviewDigest, result: p.revision } });
     return { ...p.revision, previewId, published: p.state.publishedId === p.revision.snapshotId,
-      text: p.composition?.segments.map(s => s.text).join("\n\n") ?? null,
+      text: p.composition ? mergedAgentsText(p.composition.segments) : null,
       selection: p.composition?.basis.local.selection ?? null,
       inheritance: p.composition ? inheritanceSummary(p.composition.basis.local) : [],
       patches: p.composition?.patches.map(p => ({ slug: p.slug, version: p.version, useOwner: p.useOwner,

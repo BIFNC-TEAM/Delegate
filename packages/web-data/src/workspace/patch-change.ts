@@ -41,7 +41,13 @@ export async function patchHead(tx: Tx, scope: Pick<VersionScope, "ownerId" | "r
 function layer(head: Head, pin: FrozenPatch, scope: "owner" | "representative"): FrozenPatch["layers"] {
   if (!head) return [];
   const { text, releaseId, version } = patchBody.parse(head.content);
-  if (releaseId !== pin.releaseId || version !== pin.version) conflict();
+  if (releaseId !== pin.releaseId || version !== pin.version) {
+    // An upgrade can explicitly carry forward a prior revision. Only that
+    // immutable layer, never another edit for the previous release, is valid.
+    const adopted = pin.layers.find(l => l.scope === scope && l.revisionId === head.id && l.text === text);
+    if (!adopted) conflict();
+    return [adopted];
+  }
   if (!text.trim()) return [];
   return [{ scope, revisionId: head.id, text, digest: "sha256:" + createHash("sha256").update(text).digest("hex") }];
 }

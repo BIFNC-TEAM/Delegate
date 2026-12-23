@@ -113,8 +113,11 @@ export function DashboardRepresentativeOperations({
     }
   }
 
+  const fileStates = zh
+    ? { unselected: "未选用", off: "已选用，文件关闭", on: "已启用", empty: "已启用，内容为空" }
+    : { unselected: "Not selected", off: "Selected, file off", on: "On", empty: "On, empty" };
   const knowledgeSummary = "Public knowledge update.";
-  function publishVersion(mode: Review["mode"], confirmation?: Review) {
+  function publishVersion(mode: Review["mode"], confirmation?: Review, latestOwner = false) {
     if (confirmation && confirmation.slug !== activeSlug) return;
     if (!confirmation) setReview(undefined);
     setHistory(undefined);
@@ -148,6 +151,7 @@ export function DashboardRepresentativeOperations({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ mode, changeSummary: mode === "full" ? "Published from dashboard readiness review." : knowledgeSummary,
+            ...(latestOwner || confirmation?.latestOwner ? { owner: "latest" } : {}),
             ...(confirmation ? { action: "confirm", previewId: confirmation.previewId, operationId: confirmation.operationId }
               : { action: "preview" }) }),
         });
@@ -307,8 +311,25 @@ export function DashboardRepresentativeOperations({
           : zh ? "将采用以下指令、技能和已保存的发布配置。试用可选。" : "Publish saved settings with these instructions and skills. Trials are optional."}</p>
         {review.access && <p>{zh ? "发布后" : "After publication"} · Web {review.access.publicMode ? zh ? "公开" : "public" : zh ? "关闭" : "private"}
           {" · "}{zh ? "计算" : "Compute"} {review.access.compute ? zh ? "启用" : "enabled" : zh ? "关闭" : "disabled"}</p>}
-        <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{review.text || (zh ? "未启用工作指令" : "No instructions")}</pre>
+        <p>{zh ? "同一设置优先采用代表的要求，同层中已选技能的补充优先。" :
+          "Representative instructions take priority. Within a level, selected skill additions take priority."}</p>
+        <p>Owner · {fileStates[review.files.owner]}　{zh ? "本代表" : "Representative"} · {fileStates[review.files.representative]}</p>
+        {(review.newerOwner || review.latestOwner) && <p>
+          {review.latestOwner ? zh ? "本次采用最新 Owner 文件。" : "Using the latest Owner file."
+            : zh ? "本次沿用已确认的 Owner 文件。另有新版。" : "Using the confirmed Owner file. A newer draft is available."}
+          <button type="button" className="button-secondary" disabled={isPending}
+            onClick={() => publishVersion("full", undefined, !review.latestOwner)}>
+            {review.latestOwner ? zh ? "改回已确认版" : "Review confirmed file"
+              : zh ? "改用最新文件并重新预览" : "Review with latest file"}
+          </button>
+        </p>}
+        <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{review.text || (zh ? "没有生效的指令正文" : "No active instruction text")}</pre>
         {review.skills.map(skill => <div key={skill.slug}><strong>{skill.slug} · {skill.version}</strong>
+          {skill.selection && <p>{zh ? "技能补充" : "Skill additions"} · {(["owner", "representative"] as const).map(scope => {
+            const name = scope === "owner" ? "Owner" : zh ? "本代表" : "Representative";
+            const state = !skill.selection?.[scope] ? "unselected" : skill.additions.some(a => a.scope === scope) ? "on" : "empty";
+            return name + " " + fileStates[state];
+          }).join(" · ")}</p>}
           {skill.comparison && <>
             <p>{zh ? "上次采用" : "Previously adopted"} · v{skill.comparison.number} · {skill.comparison.version}</p>
             {skill.comparison.layers.map(layer => <p key={layer.scope} style={{ whiteSpace: "pre-wrap" }}>

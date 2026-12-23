@@ -3,14 +3,15 @@ import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { type Composition, publicationBaseline } from "./activation";
 import { declarations, planAgents } from "./candidate";
-import { AgentsParseCache, renderAgentsPrompt } from "./agents-merge";
+import { agentsSwitch } from "./agents-parser";
+import { AgentsParseCache, mergedAgentsText, renderAgentsPrompt } from "./agents-merge";
 import { draftSources, lockEditor, WorkspaceEditorError } from "./editor";
 import { collectPublicationPatches } from "./patch-snapshot";
 import { patchSuffix, lastPublishedLayers } from "./patch-content";
 import { initialization } from "./skill-defaults";
 
 const id = z.string().min(1).max(191);
-const fields = { mode: z.enum(["full", "knowledge"]), changeSummary: z.string().trim().max(1000).default("") };
+const fields = { owner: z.literal("latest").optional(), mode: z.enum(["full", "knowledge"]), changeSummary: z.string().trim().max(1000).default("") };
 export const reviewBody = z.strictObject({ ...fields, action: z.literal("preview") });
 export const commitBody = z.strictObject({ ...fields, action: z.literal("confirm"),
   previewId: z.string().uuid(), operationId: z.string().uuid().toLowerCase() });
@@ -90,6 +91,8 @@ export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Sna
   const prior = active ? object(active.snapshot) : null;
   const current = rep.activeVersionId ? await publicationBaseline(tx, { ...scope, versionId: rep.activeVersionId }) : null;
   const pinned = input.mode === "knowledge";
+  if (pinned && input.owner) conflict();
+  let newerOwner = false;
   const cache = new AgentsParseCache();
   let composition: Composition;
   let snapshot: Snapshot;
@@ -98,7 +101,12 @@ export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Sna
     snapshot = { ...replacePublicKnowledge(prior, draft), knowledgeBaseVersionId: rep.activeVersionId };
     composition = current.composition;
   } else {
-    const plan = await planAgents({ mode: "personal", owner: "latest" }, null, draftSources(tx, rep), cache);
+    const sources = draftSources(tx, rep);
+    const confirmed = current?.composition.basis ?? null;
+    const retain = !!confirmed?.owner && !input.owner;
+    const plan = await planAgents({ mode: "personal", owner: retain ? "confirmed" : "latest" }, confirmed, sources, cache);
+    if (input.owner && !plan.basis.owner) conflict();
+    newerOwner = retain && !!plan.basis.owner && plan.basis.owner.id !== (await sources.owner()).id;
     if (!plan.merged.ok || plan.basis.local.id.startsWith("initial-")) conflict();
     const accessChange = rep.publicMode !== draft.publicMode || rep.computeEnabled !== object(draft.compute).enabled;
     if (current && prior && !accessChange && json(versionedFields(prior)) === json(versionedFields(draft))) {
@@ -111,14 +119,20 @@ export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Sna
   const { basis, segments, patches } = composition;
   const initial = !active && await tx.representativeSkillInitialization.findUnique({ where: scope, select: { content: true } });
   const skipped = initial ? initialization.parse(initial.content).filter(i => i.reason) : [];
-  const digest = hash(["publication", input.mode, input.changeSummary, scope, rep.activeVersionId, rep.workspaceSequence,
+  const digest = hash(["publication", input.mode, input.owner ?? null, input.changeSummary, scope, rep.activeVersionId, rep.workspaceSequence,
     rep.publicationSequence, rep.workspaceAuthoritySequence, rep.computeEnabled, rep.publicMode, current?.basisId, current?.currentId, current?.confirmation, snapshot, assetGrants,
     declarations(basis.local, cache), segments, patches.map(p => [p.digest, p.useOwner, p.useLocal]), skipped]);
   const agentsPrompt = renderAgentsPrompt(segments);
   const skillPatches = new Map(patches.map(p => [p.source === "builtin" ? p.skillPackId : p.releaseId, patchSuffix(p.layers)]));
-  return { snapshot, composition, digest, agentsPrompt, skillPatches, pinned, scope, skipped, prior };
+  return { snapshot, composition, newerOwner, digest, agentsPrompt, skillPatches, pinned, scope, skipped, prior };
 }
 type Plan = Awaited<ReturnType<typeof publicationPlan>>;
+
+function fileState(file: { text: string } | null, selected: boolean): "unselected" | "off" | "on" | "empty" {
+  if (!file || !selected) return "unselected";
+  if (!agentsSwitch(file.text)) return "off";
+  return file.text.slice(3).trim() ? "on" : "empty";
+}
 
 export async function writeReview(tx: Tx, plan: Plan, input: Input) {
   const { composition, snapshot, scope, prior } = plan;
@@ -130,7 +144,9 @@ export async function writeReview(tx: Tx, plan: Plan, input: Input) {
     : null;
   await tx.workspaceReceipt.create({ data: { ...previewKey(scope.ownerId, previewId), requestDigest: plan.digest,
     result: { representativeId: scope.representativeId, local: local.id, owner: owner?.id ?? null } } });
-  return { previewId, mode: input.mode, text: composition.segments.map(s => s.text).join("\n\n"),
+  return { previewId, mode: input.mode, text: mergedAgentsText(composition.segments),
+    newerOwner: plan.newerOwner, latestOwner: input.owner === "latest",
+    files: { owner: fileState(owner, local.selection.owner), representative: fileState(local, local.selection.representative) },
     skills: items(snapshot.skills).map(raw => {
       const skill = object(raw);
       const patch = bySkill.get(String(skill.id));
@@ -138,7 +154,8 @@ export async function writeReview(tx: Tx, plan: Plan, input: Input) {
       const additions = patch?.layers.map(({ scope, text }) => ({ scope, text })) ?? [];
       const comparison = previous && (previous.version !== skill.version || json(previous.layers) !== json(additions))
         ? previous : null;
-      return { slug: String(skill.slug), version: String(skill.version), additions, comparison };
+      return { slug: String(skill.slug), version: String(skill.version), additions, comparison,
+        selection: patch ? { owner: patch.useOwner, representative: !!patch.useLocal } : null };
     }), skipped: plan.skipped.map(({ displayName, reason }) => ({ displayName, reason })),
     access: input.mode === "full" ? { publicMode: snapshot.publicMode === true, compute: object(snapshot.compute).enabled === true } : null,
     before: prior ? publicKnowledge(prior) : null, after: publicKnowledge(snapshot) };

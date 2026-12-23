@@ -97,10 +97,46 @@ describe.skipIf(!enabled)("reviewed publication", () => {
     const version = await publish(command(plan.previewId));
     const online = await execution(version.id);
     expect(online.patches[0]?.useOwner).toBe(false);
+    const restored = await reviewRestore({ ownerId, representativeSlug: rep.slug, versionId: version.id });
+    expect(plan.text).toBe(online.segments.map(s => s.text).join(""));
+    expect(restored.text).toBe(plan.text);
     expect(online.prompt).toContain("Updated");
     expect(online.prompt).not.toContain(rep.name);
     expect(version.snapshot).toMatchObject({ identity: { displayName: rep.name } });
     expect(await counts()).toEqual([1, 1, 1, 1, 0]);
+  });
+  it("only adopts an edited shared file on explicit full release selection", async () => {
+    const { full, knowledge, setup, edit, command, where, execution } = await fixture();
+    await setup();
+    await edit("[开]\n# Return\n7 days\n# Shipping\n3 days", "owner");
+    await edit("[开]\n# Return\nLocal", "representative", true);
+    await publish(command((await preview(full)).previewId));
+    await db.knowledgePack.update({ where, data: { faq: faq("New FAQ") } });
+    await edit("[开]\n# Return\n14 days\n# Shipping\n5 days", "owner");
+    await edit("[开]\n# Greeting\nHello", "representative", true);
+    const retained = await preview(full);
+    expect(retained.text).toMatch(/7 days[\s\S]*3 days/);
+    expect(retained.newerOwner).toBe(true);
+    const latest = await preview({ ...full, owner: "latest" });
+    expect(latest.text).toMatch(/14 days[\s\S]*5 days/);
+    await expect(preview({ ...knowledge, owner: "latest" })).rejects.toThrow();
+    await expect(publish(command(latest.previewId))).rejects.toThrow("WORKSPACE_CONFLICT");
+    await edit("[broken]", "owner");
+    await expect(preview({ ...full, owner: "latest" })).rejects.toThrow();
+    const next = await publish(command(retained.previewId));
+    expect((await execution(next.id)).prompt).toContain("7 days");
+  });
+  it("distinguishes empty selected instructions and additions from unselected ones", async () => {
+    const { full, setup, edit } = await fixture();
+    await setup();
+    await edit("[开]", "owner");
+    await edit("[关]", "representative", true);
+    const review = await preview(full);
+    expect(review.text).toBe("");
+    expect(review.files).toEqual({ owner: "empty", representative: "off" });
+    expect(review.skills.find(s => s.slug === "spreadsheet-analysis")?.selection).toEqual({ owner: true, representative: false });
+    await edit("[开]", "representative", false);
+    expect((await preview(full)).files).toEqual({ owner: "unselected", representative: "empty" });
   });
   it("keeps the active composition and policy when publishing FAQs despite unrelated drafts", async () => {
     const { full, knowledge, command, setup, edit, rep, execution, counts, where, target } = await fixture();
@@ -1003,6 +1039,16 @@ describe.skipIf(!enabled)("published skill choices", () => {
     const pin = async (id: string) => (await execution(id)).patches.find(p => p.installId === installId);
     expect(await pin(first.id)).toMatchObject({ releaseId: old.id, layers: [{ text: "Keep dates" }] });
     expect(await pin(second.id)).toMatchObject({ releaseId: current.id, layers: [{ text: "Keep dates and sums" }] });
+    await savePatch(patch, { scope: "owner", text: "Keep amounts", operationId: randomUUID(),
+      releaseId: current.id, expectedRevision: null });
+    const planPatch = await changeLiveInstructions(target, { action: "preview", mode: "patch", installId,
+      releaseId: current.id, choiceRevision: 1 });
+    if (planPatch.action !== "preview") throw new Error("Expected preview");
+    expect(planPatch.text).toMatch(/Keep amounts.*Keep dates and sums/s);
+    const restoreTarget = { ownerId, representativeSlug: rep.slug, versionId: first.id };
+    const review = await reviewRestore(restoreTarget);
+    await restore({ ...restoreTarget, activatedBy: ownerId, previewId: review.previewId, operationId: randomUUID() });
+    expect((await readPatch(patch, { scope: "preview" })).comparison?.number).toBe(1);
     expect(await db.workspaceSkillRelease.findUnique({ where: { id: current.id } })).toMatchObject({
       instructions: current.instructions, contentDigest: current.contentDigest, provenanceDigest: current.provenanceDigest,
     });

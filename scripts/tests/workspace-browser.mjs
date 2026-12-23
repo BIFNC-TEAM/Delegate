@@ -84,6 +84,8 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       stage = "preview full publication";
       await page.getByRole("button", { name: "预览完整发布", exact: true }).click();
       await page.getByText("确认完整发布", { exact: true }).waitFor();
+      await page.getByText(/Owner · .*本代表 · /).first().waitFor();
+      await page.getByText(/技能补充 · Owner /).first().waitFor();
       await page.getByText(/未加入 · Polish/).waitFor();
       stage = "retry publication after loss";
       await page.route("**/versions", async route => {

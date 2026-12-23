@@ -215,8 +215,13 @@ export function mergeAgentsChain<S extends Layer>(files: readonly FileAt<S>[], c
 
   const errors = diagnostics.filter(d => d.severity === "error");
   const blocked = errors.some(d => d.code === "reference" || d.code === "source" || d.code === "switch");
-  return { ok: !errors.length, diagnostics, text: blocked ? "" : segments.map(s => s.text).join(""),
+  return { ok: !errors.length, diagnostics, text: blocked ? "" : mergedAgentsText(segments),
     segments: blocked ? [] : segments, sources: blocked ? [] : sources, values: blocked ? null : values };
+}
+
+// Each segment already owns its separator, including cross-layer additions.
+export function mergedAgentsText(segments: readonly { text: string }[]) {
+  return segments.map(s => s.text).join("");
 }
 
 export function mergeAgentsMd(files: readonly AgentsFile[], cache = new AgentsParseCache(), mode: AgentsMode = "loose") {

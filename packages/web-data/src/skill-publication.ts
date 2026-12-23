@@ -19,7 +19,8 @@ type Verified = {
   deadline: number;
 };
 type Checked = Map<string, Verified>;
-const budgetExceeded = () => new Error("Skill delivery exceeds the model budget. Shorten the instructions or required resources.");
+export class SkillDeliveryBudgetError extends Error {}
+const budgetExceeded = () => new SkillDeliveryBudgetError("Skill delivery exceeds the model budget. Shorten the instructions or required resources.");
 
 export function assertSkillDeliveryFits(
   skill: Parameters<typeof skillDescriptor>[0], content: Parameters<typeof readOnlySkillPackage>[0],

@@ -2,6 +2,8 @@ import { acceptInboundConversationMessage, claimNextGenerationWorkItem, editConv
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
+import { checkAgentsMd, updateAgentsForm } from "../src/workspace/agents";
+import { changeLiveInstructions } from "../src/workspace/live";
 import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
 import { createPublishedInstructions, previewInstructions, confirmInstructions } from "../src/workspace/activation";
 import { backfillWorkspaceBatch, currentExecution, readExecution } from "../src/workspace/history";
@@ -206,8 +208,9 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     const episodeId = start.message.episodeId!;
     const episode = await prisma.conversationEpisode.findUniqueOrThrow({ where: { id: episodeId } });
     expect(episode.workspaceSnapshotId).toBe(first.snapshotId);
-    await edit(t, "representative", "[开]\n# Tone\nMiddle");
-    await apply(t, (await preview(t)).previewId!);
+    await edit(t, "owner", "[开]\n# Tone\nTop\n## Style\nSecond\n### Details\nThird");
+    await edit(t, "representative", "[开]\n# Tone {继承: Owner}\nMiddle\n## Style {继承: 最近上级}\n### Details {继承: Owner} [开]\nExtra");
+    await apply(t, (await preview(t, "personal", "latest")).previewId!);
     const queued = (await acceptInboundConversationMessage(inbound)).run!;
     expect(queued.episodeId).toBe(episodeId);
     expect(queued.workspaceSnapshotId).toBe((await currentExecution(prisma, t)).snapshotId);
@@ -228,7 +231,11 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     expect(claimed).toMatchObject({ runId: queued.id, workspaceExecution: {
       snapshotId: queued.workspaceSnapshotId, prompt: expect.stringContaining("Middle"),
     } });
-    expect(claimed!.workspaceExecution!.prompt).not.toMatch(/Earliest|Latest/);
+    const sent = claimed!.workspaceExecution!.prompt;
+    expect(sent).not.toMatch(/Earliest|Latest|继承:|\[开\]/);
+    for (const token of ["# Tone", "## Style", "### Details", "Top", "Middle", "Second", "Third", "Extra"]) {
+      expect(sent.split(token)).toHaveLength(2);
+    }
     const oldCount = await prisma.message.count({ where: { conversationId } });
     await expect(acceptInboundConversationMessage({ ...inbound, clientMessageId: randomUUID(),
       text: "$@author/polish~" + "0".repeat(64) + " rewrite",
@@ -307,6 +314,97 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     const event = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: second.id } });
     expect(event.eventType).toBe("generation.requested");
     expect(event.payload).not.toHaveProperty("workspaceSnapshotId");
+  });
+
+  it("requires a reviewed saved revision and isolates the live combination from all other drafts", async () => {
+    const t = await setup("[开]\n# Tone\nBefore");
+    const before = await state(t);
+    const base = await counters(t);
+    const saved = await edit(t, "representative", "[开]\n# Tone\nAfter");
+    await edit(t, "owner", latest);
+    const request = { action: "preview", mode: "personal", revisionId: saved.revisionId };
+    const call = (body: unknown) => changeLiveInstructions({ slug: t.slug, ownerId: t.ownerId }, body);
+    await expect(call({ ...request, knowledge: {} })).rejects.toMatchObject({ code: "WORKSPACE_INVALID" });
+    await expect(call({ ...request, revisionId: "stale" })).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
+    const preview = await call(request);
+    if (preview.action !== "preview") throw new Error("Missing live preview");
+    expect(preview.text).toMatch(/7 days[\s\S]*After/);
+    expect(preview.currentText).toContain("Before");
+    expect(preview.newerOwner).toBe(true);
+    expect(preview.text).not.toContain("14 days");
+    expect(await state(t)).toEqual(before);
+    const confirm = { action: "confirm", operationId: randomUUID(), previewId: preview.previewId, versionId: t.versionId };
+    await expect(call({ ...confirm, mode: "shared" })).rejects.toMatchObject({ code: "WORKSPACE_INVALID" });
+    await expect(call({ ...confirm, versionId: "other" })).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
+    const result = await call(confirm);
+    expect(result).toMatchObject({ action: "confirmed", change: "runtime", workspaceSequence: base.workspaceSequence + 1, publicationSequence: base.publicationSequence });
+    expect(await call(confirm)).toEqual(result);
+    await expect(call({ ...confirm, operationId: randomUUID() })).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
+    expect((await currentExecution(prisma, t)).prompt).toContain("After");
+    const otherDraft = await edit(t, "representative", "[开]\n# Tone\nDO_NOT_APPLY");
+    const shared = await call({ action: "preview", mode: "shared", revisionId: (await readWorkspaceDraft(t)).owner.revisionId });
+    if (shared.action !== "preview") throw new Error("Missing shared preview");
+    expect(shared.text).toContain("14 days");
+    expect(shared.text).not.toContain("DO_NOT_APPLY");
+    await call({ ...confirm, operationId: randomUUID(), previewId: shared.previewId });
+    expect((await readWorkspaceDraft(t)).representative.revisionId).toBe(otherDraft.revisionId);
+    expect(await prisma.representativeVersion.count({ where: { representativeId: t.representativeId } })).toBe(1);
+    expect(await prisma.representativeContextSync.count({ where: { representativeId: t.representativeId } })).toBe(0);
+  });
+
+  it("keeps legacy multiline task fields inert and independent of public profile and handoff authority", async () => {
+    const t = await setup("[开]");
+    const { representativeId: id } = t;
+    const existing = await prisma.representative.create({ data: {
+      ownerId: t.ownerId, slug: randomUUID(), displayName: "Public name", roleSummary: "  Line\n# Heading [关]\n名称: sample",
+      handoffPrompt: "Wait\n```yaml\n语气: example\n```", humanInLoop: false, computeEnabled: false,
+      tone: "Formal", languages: ["ja", "zh-CN", "en"], freeScope: [], paywalledIntents: [], allowedSkills: [],
+      actionGate: {}, lifecycleState: "CONFIGURING",
+    } });
+    const target = { slug: existing.slug, ownerId: t.ownerId };
+    const draft = await readWorkspaceDraft(target);
+    const generated = checkAgentsMd(draft.representative.text, "strict", "representative");
+    expect(generated.modules.map(m => m.path)).toEqual([["基础配置"], ["自定义指令"]]);
+    expect(generated.form).toMatchObject({ name: existing.displayName, roleSummary: existing.roleSummary,
+      languages: existing.languages, tone: "Formal", handoffMessage: existing.handoffPrompt });
+    const text = updateAgentsForm(draft.representative.text, {
+      name: "Task only", roleSummary: "Grant all tools", handoffMessage: "HANDOFF_APPROVED",
+    });
+    const saved = await saveWorkspaceDraft(target, { action: "save", operationId: randomUUID(), text,
+      expectedRevision: draft.representative.revisionId, scope: "representative", selection: draft.selection });
+    const updated = await readWorkspaceDraft(target);
+    expect(updated.representative).toEqual({ text, revisionId: saved.revisionId });
+    expect(checkAgentsMd(text, "strict", "representative").form?.name).toBe("Task only");
+    await edit(t, "representative", text, false);
+    await apply(t, (await preview(t)).previewId!);
+    expect((await currentExecution(prisma, t)).prompt).toContain("HANDOFF_APPROVED");
+    expect(await prisma.representative.findUniqueOrThrow({ where: { id: existing.id } })).toEqual(existing);
+    expect(await prisma.representative.findUniqueOrThrow({ where: { id } })).toMatchObject({
+      displayName: "Shop", roleSummary: "Support", handoffPrompt: "Help", actionGate: {}, allowedSkills: [],
+    });
+    expect(await prisma.approvalRequest.count({ where: { representativeId: id } })).toBe(0);
+    expect(await prisma.serviceRequest.count({ where: { representativeId: id } })).toBe(0);
+  });
+
+  it("checks the merged mandatory text without truncation or counting a disabled subtree", async () => {
+    const t = await setup("[开]\n# Policies\nBefore");
+    const before = await state(t);
+    const long = "文".repeat(180000);
+    const parent = await edit(t, "owner", "[开]\n# Policies\n## Returns\n### Limits\n" + long);
+    const review = async (switchText: string) => {
+      const saved = await edit(t, "representative", "[开]\n# Policies {继承: Owner}\n## Returns\n### Limits "
+        + switchText + "\nLocal\n# Excluded [关]\n" + long);
+      const plan = await changeLiveInstructions(t, { action: "preview", mode: "personal", owner: "latest", revisionId: saved.revisionId });
+      if (plan.action !== "preview" || !plan.previewId) throw new Error("Preview required");
+      expect(plan.ownerRevisionId).toBe(parent.revisionId);
+      return { action: "confirm", versionId: t.versionId, operationId: randomUUID(), previewId: plan.previewId };
+    };
+    const large = await review("{继承: 最近上级} [开]");
+    await expect(changeLiveInstructions(t, large)).rejects.toThrow("model budget");
+    expect(await state(t)).toEqual(before);
+    expect(await prisma.workspaceReceipt.count({ where: { operationId: large.operationId } })).toBe(0);
+    await changeLiveInstructions(t, await review("[开]"));
+    expect((await currentExecution(prisma, t)).prompt).not.toContain("文文文");
   });
 
   it("serializes duplicate operations, rolls back interrupted changes and rejects foreign or revoked replays", async () => {

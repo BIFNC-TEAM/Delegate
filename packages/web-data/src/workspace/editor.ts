@@ -119,7 +119,13 @@ export function readWorkspaceDraft(target: Target) {
     const rep = await lockEditor(tx, target);
     const local = await localHead(tx, rep);
     const owner = await head(tx, rep, "owner");
+    const live = rep.activeVersionId && rep.lifecycleState === "PUBLISHED" && await tx.workspaceSnapshot.findFirst({
+      where: { ownerId: rep.ownerId, representativeId: rep.id, versionId: rep.activeVersionId,
+        currentFor: { some: { versionId: rep.activeVersionId } }, content: { path: ["format"], equals: 1 } },
+      select: { id: true },
+    });
     return {
+      ...(live ? { live: true } : {}),
       representative: { text: local.text, revisionId: local.id },
       owner: { text: owner ? ownerBody.parse(owner.content).text : "[关]", revisionId: owner?.id ?? null },
       selection: local.selection, published: !!rep.activeVersionId,

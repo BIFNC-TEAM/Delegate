@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { AgentsParseCache, type AgentsSegment } from "./agents-merge";
+import { AgentsParseCache, renderAgentsPrompt, type AgentsSegment } from "./agents-merge";
 import { declarations, planAgents, type AgentsBasis } from "./candidate";
 import { draftSources, localBody, ownerBody, stream, WorkspaceEditorError } from "./editor";
 import { readExecution, type VersionScope } from "./history";
@@ -117,26 +117,34 @@ async function planChange(tx: Tx, ctx: Context, request: z.infer<typeof choice>)
     state.currentId, state.basisId, state.confirmation, rep.workspaceSequence, rep.publicationSequence,
     operation.mode, operation.mode === "personal" ? operation.owner : null,
     declarations(plan.basis.local, cache), plan.change, plan.merged.segments]);
-  return { plan, state, digest };
+  return { plan, state, digest, confirmed, online };
 }
 
 const previewKey = (ownerId: string, previewId: string) =>
   ({ ownerId, operationId: "instructions:preview:" + previewId });
 
-export async function previewInstructions(tx: Tx, target: VersionScope, input: unknown) {
+export async function previewInstructions(tx: Tx, target: VersionScope, input: unknown, expectedRevision?: string) {
   const request = choice.parse(input);
   const ctx = await lock(tx, target);
-  const { plan, digest } = await planChange(tx, ctx, request);
+  const { plan, digest, confirmed, online } = await planChange(tx, ctx, request);
+  if (expectedRevision !== undefined) {
+    const source = request.mode === "shared" ? await ctx.drafts.owner() : await ctx.drafts.local();
+    if (source.id !== expectedRevision) conflict();
+  }
+  const newerOwner = request.mode === "personal" && request.owner !== "latest"
+    && !!plan.basis.owner && !!confirmed.owner && confirmed.owner.id !== (await ctx.drafts.owner()).id;
   const { change, merged } = plan;
   const previewId = change === "runtime" || change === "basis" ? randomUUID() : null;
   if (previewId) {
     await tx.workspaceReceipt.create({ data: { ...previewKey(target.ownerId, previewId),
       requestDigest: digest, result: { request, links: basisLinks(target.versionId, plan.basis) } } });
   }
-  return { change, previewId, text: merged.text, sources: merged.sources, diagnostics: merged.diagnostics };
+  return { change, previewId, text: merged.text, sources: merged.sources, diagnostics: merged.diagnostics,
+    currentText: online.merged.text, newerOwner, ownerRevisionId: plan.basis.owner?.id ?? null };
 }
 
-export async function confirmInstructions(tx: Tx, target: VersionScope, input: unknown) {
+export async function confirmInstructions(tx: Tx, target: VersionScope, input: unknown,
+  verify?: (prompt: string) => Promise<() => void>) {
   const { operationId, previewId } = confirmation.parse(input);
   const ctx = await lock(tx, target);
   const { rep, scope } = ctx;
@@ -155,6 +163,7 @@ export async function confirmInstructions(tx: Tx, target: VersionScope, input: u
   const { request, links } = reviewed.parse(preview.result);
   const { state, plan, digest } = await planChange(tx, ctx, request);
   if (digest !== preview.requestDigest || plan.change === "none" || plan.change === "blocked") conflict();
+  const assertFresh = await verify?.(renderAgentsPrompt(plan.merged.segments));
   // A hidden change can leave the effective candidate identical. Always
   // commit the exact reviewed documents, never the newer unreviewed draft.
   const basisId = await writeBasis(tx, ctx, await readLinks(tx, ctx, links));
@@ -179,5 +188,6 @@ export async function confirmInstructions(tx: Tx, target: VersionScope, input: u
     previousSnapshotId: state.currentId, previousBasisId: state.basisId, confirmation: state.confirmation + 1,
     workspaceSequence: rep.workspaceSequence + Number(runtime), publicationSequence: rep.publicationSequence });
   await tx.workspaceReceipt.create({ data: { ...key, requestDigest, result } });
+  assertFresh?.();
   return result;
 }

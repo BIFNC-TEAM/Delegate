@@ -6,6 +6,7 @@ import {
 export type WorkspaceSnapshot = Record<AgentsScope, { text: string; revisionId: string | null }> & {
   selection: Record<AgentsScope, boolean>;
   published: boolean;
+  live?: boolean;
 };
 
 export const scopes = ["representative", "owner"] as const;

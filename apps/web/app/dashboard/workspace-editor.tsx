@@ -7,6 +7,7 @@ import { fieldLabel, sourceLabel, WorkspaceFields, WorkspaceOutline } from "./wo
 import {
   applySavedScope, restoreDraftContent, editFields, isChanged, previewWorkspace, scopes, workspaceSave, type WorkspaceSnapshot,
 } from "./workspace-editor-state";
+import { LiveInstructions } from "./workspace-live";
 import "./workspace-editor.css";
 
 type EditorProps = {
@@ -128,6 +129,7 @@ export function WorkspaceDraftEditor({ initial, slug, locale, renderActions }: E
   const scope = tab === "form" ? "representative" : tab;
   const [strict, setStrict] = useState(false);
   const [invalid, setInvalid] = useState<AgentsForm | null>(null);
+  const [applying, setApplying] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null);
   const [conflicts, setConflicts] = useState<Partial<Record<AgentsScope, WorkspaceSnapshot>>>({});
@@ -229,7 +231,7 @@ export function WorkspaceDraftEditor({ initial, slug, locale, renderActions }: E
       <strong>{zh ? "工作指令 · 基础配置与高级配置" : "Instructions · Basics & advanced"}</strong>
       <span>{dirty ? (zh ? "未保存" : "Unsaved") : "AGENTS.md"}</span>
     </summary>
-    <fieldset disabled={saving} aria-busy={saving}>
+    <fieldset disabled={saving || applying} aria-busy={saving || applying}>
       <p>{zh ? "基础表单和代表文件共用一份草稿。指令不改变公开介绍、授权或审批。平台 SYSTEM.md 始终生效。"
         : "The form and representative file share a draft. Instructions cannot change public profiles, permissions or approvals. Platform SYSTEM.md always applies."}</p>
       <div className="workspace-row" role="group" aria-label={zh ? "编辑范围" : "Editing scope"}>
@@ -357,6 +359,9 @@ export function WorkspaceDraftEditor({ initial, slug, locale, renderActions }: E
         </button>
         {renderActions?.({ scope, draft, disabled: !!invalid || !!conflict || !merged.ok || saving })}
       </div>
+      {saved.live && !changed(scope) && !conflict && saved[scope].revisionId && <LiveInstructions
+        key={JSON.stringify([slug, scope, saved[scope].revisionId])} scope={scope} revisionId={saved[scope].revisionId}
+        locale={locale} url={endpoint(slug)} busy={applying} setBusy={setApplying} />}
     </fieldset>
     {notice && <div className="representative-config-notification-viewport">
       <div className={"representative-config-notification " + (notice.error ? "is-error" : "is-success")} role={notice.error ? "alert" : "status"}>

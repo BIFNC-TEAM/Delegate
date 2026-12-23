@@ -6,6 +6,8 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { DELEGATE_OWNER_AUTH_SESSION_COOKIE, signDelegateAuthSession } from "../../packages/web-data/src/auth-session";
+import { checkAgentsMd, generateAgentsMd, mergeAgentsMd, updateAgentsForm } from "../../packages/web-data/src/workspace/agents";
+import { createPublishedInstructions } from "../../packages/web-data/src/workspace/activation";
 import { prisma } from "../../packages/web-data/src/prisma";
 
 async function main() {
@@ -199,11 +201,30 @@ async function main() {
     const draftUrl = directory + "/" + created.slug + "/workspace";
     const basis = await call("trial setup", session, undefined, "", draftUrl);
     assert.equal(basis.status, 200);
+    const ownerText = "[开]\n# Instructions\nFIRST_OWNER\n## Returns\nSECOND_OWNER\n### Limits\nTHIRD_OWNER";
+    const upper = await call("trial parent", session, { action: "save", scope: "owner", text: ownerText,
+      operationId: randomUUID(), expectedRevision: basis.body.owner.revisionId }, "", draftUrl);
+    assert.equal(upper.status, 200);
+    const suffix = "\n# Instructions {继承: Owner} [开]\nBOTH_SIDES\n## Returns {继承: 最近上级}\nSECOND_REP"
+      + "\n### Limits {继承: Owner}\nTHIRD_REP\n#### Example [关]\nLiteral [开] button\n# Hidden [关]\nNEVER_SEND"
+      + "\n## Nested [开]\nNEVER_SEND_EITHER\n# Notes [关\nLOOSE_INCLUDED";
+    const fields = { name: "TEST_NAME", roleSummary: "TEST_ROLE\n  # Do not parse\n```\n名称: sample\n```",
+      tone: "BEFORE_TONE", languages: ["zh-CN", "en", "ja"], handoffMessage: "TEST_HANDOFF" };
+    const raw = generateAgentsMd(fields) + suffix;
+    const text = updateAgentsForm(raw, { tone: "AFTER_TONE" });
+    assert(text.endsWith(suffix));
+    const parsed = checkAgentsMd(text, "loose", "representative");
+    assert.deepEqual(parsed.form, { ...fields, tone: "AFTER_TONE" });
+    assert.deepEqual(parsed.diagnostics.map(item => item.code), ["suffix"]);
     const prompt = { action: "save", scope: "representative", operationId: randomUUID(),
-      selection: { owner: false, representative: true }, expectedRevision: basis.body.representative.revisionId,
-      text: "[开]\n# Instructions\nBOTH_SIDES\n# Hidden [关]\nNEVER_SEND" };
+      selection: { owner: true, representative: true }, expectedRevision: basis.body.representative.revisionId, text };
     const instructions = await call("trial instructions", session, prompt, "", draftUrl);
     assert.equal(instructions.status, 200);
+    const merged = mergeAgentsMd([
+      { scope: "owner", text: ownerText, revisionId: upper.body.revisionId, selected: true },
+      { scope: "representative", text, revisionId: instructions.body.revisionId, selected: true },
+    ]);
+    assert(merged.ok);
     const trialInput = { operationId: randomUUID(), rep: created.slug, releaseId: sheetRelease.id, action: "try", explicit: true,
       contentDigest: "sha256:" + sheetRelease.instructionsSha256, text: "Analyze the CSV sample" };
     const trial = (input: unknown) => call("skill trial", session, input, "", trials);
@@ -237,9 +258,19 @@ async function main() {
     assert.equal(Number(modelRequests.length), 3);
     assert.equal(modelRequests.slice(1).filter(request => request.includes(local.text)).length, 1);
     for (const request of modelRequests) {
-      assert(request.includes("BOTH_SIDES") && !request.includes("NEVER_SEND"));
+      for (const marker of ["# Instructions", "## Returns", "### Limits", "FIRST_OWNER", "BOTH_SIDES",
+        "SECOND_OWNER", "SECOND_REP", "THIRD_OWNER", "THIRD_REP", "#### Example [关]", "Literal [开] button",
+        "LOOSE_INCLUDED", "TEST_NAME", "TEST_ROLE", "AFTER_TONE", "TEST_HANDOFF"]) {
+        assert.equal(merged.text.split(marker).length, 2, "preview cardinality: " + marker);
+        assert.equal(request.split(marker).length, 2, "dispatch cardinality: " + marker);
+      }
+      assert(!/NEVER_SEND|BEFORE_TONE|继承: Owner|继承: 最近上级|# Instructions \[开\]/u.test(request));
+      assert(request.indexOf("THIRD_OWNER") < request.indexOf("THIRD_REP"));
       assert(request.includes("Python 标准库 csv"));
     }
+    const hidden = await call("closed branch edit", session, { ...prompt, operationId: randomUUID(),
+      expectedRevision: instructions.body.revisionId, text: text.replace("NEVER_SEND", "HIDDEN_NEW_VALUE") }, "", draftUrl);
+    assert.equal(hidden.status, 200);
     for (const [input, output] of [[trialInput, tried.body], [compare, trialResult]] as const) {
       assert.deepEqual((await trial(input)).body, { status: "completed" });
       assert.equal((await trial({ ...input, text: "changed" })).status, 409);
@@ -261,7 +292,7 @@ async function main() {
       assert.equal(receipts.length, 2);
       const completed = receipts.find(row => row.operationId.startsWith("skill-trial:result:"))!;
       assert.deepEqual((completed.result as { instructionSources: unknown }).instructionSources,
-        [{ scope: "representative", revisionId: instructions.body.revisionId, line: 2 }]);
+        merged.sources.map(({ scope, revisionId, line, key }) => ({ scope, revisionId, line, ...(key ? { key } : {}) })));
       assert(![input.text, local.text, "BOTH_SIDES", "Instructions", output.candidate.text, "Original answer", confirm.id].some(t => JSON.stringify(receipts).includes(t)));
     }
     assert.equal(Number(modelRequests.length), 3);
@@ -328,6 +359,49 @@ async function main() {
     assert.equal(page.body.items[0].revisionId, replay.body.revisionId);
     assert.equal(await prisma.workspaceRevision.count({ where: { ownerId: a.id } }), 1);
     assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 0);
+
+    const liveEndpoint = url + "/instructions";
+    const review = { action: "preview", mode: "personal", revisionId: replay.body.revisionId };
+    assert.equal((await call("reject pre-release", cookie(a.id), review, "", liveEndpoint)).status, 409);
+    // Prepare an already mapped release independently of the Dashboard publisher.
+    const version = await prisma.representativeVersion.create({ data: {
+      representativeId: rep.id, versionNumber: 1, snapshot: { skills: [], knowledge: { faq: [] } },
+    } });
+    await prisma.$transaction(async tx => {
+      await tx.representative.update({ where: { id: rep.id }, data: { lifecycleState: "PUBLISHED", activeVersionId: version.id } });
+      await createPublishedInstructions(tx, { ownerId: a.id, representativeId: rep.id, versionId: version.id });
+    });
+    const calls = modelRequests.length;
+    assert.equal((await call("live controls", cookie(a.id))).body.live, true);
+    const editResult = await call("save draft only", cookie(a.id), { ...save, expectedRevision: replay.body.revisionId,
+      text: "[开]\n# Tone\nNew answer", operationId: randomUUID() });
+    assert.equal(editResult.status, 200);
+    const request = { ...review, revisionId: editResult.body.revisionId };
+    assert.equal((await call("stale draft", cookie(a.id), review, "", liveEndpoint)).status, 409);
+    assert.equal((await call("no mixed release", cookie(a.id), { ...request, knowledge: [] }, "", liveEndpoint)).status, 400);
+    assert.equal((await call("private preview", cookie(b.id), request, "", liveEndpoint)).status, 403);
+    const plan = await call("live review", cookie(a.id), request, "", liveEndpoint);
+    assert.equal(plan.status, 200);
+    assert(plan.body.currentText.includes("# Help"));
+    assert(plan.body.text.includes("New answer"));
+    assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 1);
+    const operation = { action: "confirm", previewId: plan.body.previewId, operationId: randomUUID(), versionId: plan.body.versionId };
+    assert.equal((await call("private confirmation", cookie(b.id), operation, "", liveEndpoint)).status, 403);
+    const applied = await call("apply", cookie(a.id), operation, "", liveEndpoint);
+    assert.equal(applied.status, 200);
+    assert.equal(applied.body.change, "runtime");
+    assert.deepEqual((await call("apply replay", cookie(a.id), operation, "", liveEndpoint)).body, applied.body);
+    assert.equal((await call("old preview", cookie(a.id), { ...operation, operationId: randomUUID() }, "", liveEndpoint)).status, 409);
+    assert.equal((await call("same draft", cookie(a.id), request, "", liveEndpoint)).body.change, "none");
+    assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 2);
+    assert.equal(await prisma.representativeVersion.count({ where: { representativeId: rep.id } }), 1);
+    assert.equal(modelRequests.length, calls);
+    if (process.env.DELEGATE_TEST_PLAYWRIGHT_ROOT) {
+      const { verifyWorkspaceEditor } = await import("./workspace-browser.mjs");
+      await verifyWorkspaceEditor(origin, slug, cookie(a.id));
+      assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 3);
+      assert.equal(modelRequests.length, calls);
+    }
   } finally {
     stop();
     model.close();

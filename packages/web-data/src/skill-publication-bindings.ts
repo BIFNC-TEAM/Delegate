@@ -4,7 +4,8 @@ import { resolveRepresentativeRuntimeMcpBindings } from "./representative-setup"
 import { workspaceSkillInstructionsDigest } from "./workspace-skill-content";
 import { inspectBuiltin } from "./workspace/default-eligibility";
 
-export const verificationFailed = () => new Error("Skill verification is unavailable. Recheck the skill before publishing.");
+export class SkillVerificationError extends Error {}
+export const verificationFailed = () => new SkillVerificationError("Skill verification is unavailable. Recheck the skill before publishing.");
 
 type Publication = {
   representativeId: string; ownerId: string; pinned: boolean; snapshot: Prisma.InputJsonObject;

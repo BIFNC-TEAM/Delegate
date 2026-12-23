@@ -322,6 +322,7 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
           representativeId: fixture.representativeId,
           versionNumber: 1,
           snapshot: {
+            identity: { displayName: "Published skill fixture" },
             skills: [{
               id: stored.skillPackId, slug: fixture.reference, displayName: first.displayName,
               summary: first.summary, source: "clawhub", version: first.version,

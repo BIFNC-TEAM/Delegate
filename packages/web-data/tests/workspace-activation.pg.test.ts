@@ -412,6 +412,9 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     const inbound = await newChat(t);
     const first = (await acceptInboundConversationMessage(inbound)).run!;
     expect(first.workspaceSnapshotId).toBeNull();
+    // The old queue record stays addressable. An incomplete public identity
+    // still cannot be reconstructed from a later mutable representative row.
+    expect(await getRepresentativeRuntimeSetupSnapshot(t.slug, version.id)).toBeNull();
     await backfillWorkspaceBatch(prisma, { ownerId: t.ownerId, limit: 10 });
     const second = (await acceptInboundConversationMessage({ ...inbound, clientMessageId: randomUUID() })).run!;
     expect(second).toMatchObject({ episodeId: first.episodeId, workspaceSnapshotId: null, representativeVersionId: version.id });

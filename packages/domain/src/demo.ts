@@ -1,5 +1,5 @@
 import type { Representative } from "./schema";
-import { builtinSpreadsheetAnalysisSkill } from "./builtin-skills";
+import { builtinFounderCoreSkill, builtinSpreadsheetAnalysisSkill } from "./builtin-skills";
 
 export const demoRepresentative: Representative = {
   id: "rep_lin_founder",
@@ -21,19 +21,7 @@ export const demoRepresentative: Representative = {
     "paid_unlock",
   ],
   skillPacks: [
-    {
-      id: "pack_founder_core",
-      slug: "founder-core",
-      displayName: "Founder Core",
-      source: "builtin",
-      summary: "基础 FAQ、合作意向初筛、资料投递和人工转接规则。",
-      version: "1.0.0",
-      sourceUrl: "https://delegate.local/skill-packs/founder-core",
-      capabilityTags: ["faq", "lead-qualification", "handoff"],
-      executesCode: false,
-      enabled: true,
-      installStatus: "installed",
-    },
+    builtinFounderCoreSkill,
     builtinSpreadsheetAnalysisSkill,
     {
       id: "pack_clawhub_qualify",

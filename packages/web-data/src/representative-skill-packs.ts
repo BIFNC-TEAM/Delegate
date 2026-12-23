@@ -91,6 +91,7 @@ export async function getRepresentativeSkillPackSnapshot(
 }
 
 export async function setRepresentativeSkillPackEnabled(params: {
+  ownerId?: string;
   representativeSlug: string;
   linkId: string;
   enabled: boolean;
@@ -105,6 +106,7 @@ export async function setRepresentativeSkillPackEnabled(params: {
         id: params.linkId,
         representative: {
           slug: params.representativeSlug,
+          ...(params.ownerId ? { ownerId: params.ownerId } : {}),
         },
       },
       include: linkedSkillPackInclude,
@@ -118,6 +120,7 @@ export async function setRepresentativeSkillPackEnabled(params: {
       throw new Error("Install this skill into the workspace before enabling it for a representative.");
     }
     await setWorkspaceSkillRepresentativeBinding({
+      ...(params.ownerId ? { ownerId: params.ownerId } : {}),
       installId: link.workspaceInstallId,
       representativeSlug: params.representativeSlug,
       enabled: params.enabled,

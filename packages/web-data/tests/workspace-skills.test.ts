@@ -541,10 +541,14 @@ describe("workspace skill governance", () => {
 
   it("creates workspace installations for default skills on representative creation", () => {
     const source = readFileSync(new URL("../src/representative-setup.ts", import.meta.url), "utf8");
-    const creationLoop = source.match(/for \(const pack of demoRepresentative\.skillPacks\)[\s\S]*?const createdRepresentative/)?.[0] ?? "";
+    const initializer = readFileSync(new URL("../src/workspace/initialize-skills.ts", import.meta.url), "utf8");
 
-    expect(creationLoop).toContain("workspaceSkillInstall.upsert");
-    expect(creationLoop).toContain("workspaceInstallId: workspaceInstall?.id ?? null");
+    expect(source).toContain("await initializeDefaultSkills(tx,");
+    expect(initializer).toContain("for (const pack of platformDefaultSkills)");
+    expect(initializer).toContain("where: { ownerId, defaultForNewRepresentatives: true }");
+    expect(initializer).toContain("workspaceSkillInstall.create");
+    expect(initializer).toContain("workspaceInstallId: id");
+    expect(initializer).not.toContain("demoRepresentative");
   });
 
   it("routes legacy representative skill actions through workspace governance", () => {

@@ -63,7 +63,7 @@ describe("built-in workspace skill releases", () => {
 
   it("uses the shared metadata builder for new representatives and seed reconciliation", () => {
     const representativeSetup = readFileSync(
-      new URL("../src/representative-setup.ts", import.meta.url),
+      new URL("../src/workspace/initialize-skills.ts", import.meta.url),
       "utf8",
     );
     const seed = readFileSync(new URL("../../../prisma/seed.ts", import.meta.url), "utf8");

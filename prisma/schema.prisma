@@ -2314,6 +2314,8 @@ model CustomerAccount {
 }
 
 model Representative {
+  skillInitialization RepresentativeSkillInitialization?
+  skillPatchChoices WorkspaceSkillPatchChoice[]
   workspaceRevisions WorkspaceRevision[]
   workspaceSequence  Int @default(0)
   @@unique([id, ownerId], map: "Representative_workspace_owner_key")
@@ -2741,7 +2743,36 @@ model SkillPack {
   @@unique([source, slug])
 }
 
+model RepresentativeSkillInitialization {
+  representativeId String @id
+  ownerId          String
+  content          Json
+  representative   Representative @relation(fields: [representativeId, ownerId], references: [id, ownerId], onDelete: Cascade)
+
+  @@unique([representativeId, ownerId])
+}
+
+model WorkspaceSkillPatchChoice {
+  representativeId String
+  ownerId          String
+  installId        String
+  useOwner         Boolean @default(true)
+  useLocal         Boolean?
+  revision         Int @default(0)
+  representative   Representative @relation(fields: [representativeId, ownerId], references: [id, ownerId], onDelete: Cascade)
+  install          WorkspaceSkillInstall @relation(fields: [installId, ownerId], references: [id, ownerId], onDelete: Cascade)
+
+  @@id([representativeId, installId])
+  @@index([installId, ownerId])
+}
+
 model WorkspaceSkillInstall {
+  defaultForNewRepresentatives Boolean @default(false)
+  defaultRevision              Int @default(0)
+  patchChoices                 WorkspaceSkillPatchChoice[]
+
+  @@unique([id, ownerId])
+  @@index([ownerId, defaultForNewRepresentatives])
   id                     String                      @id @default(cuid())
   ownerId                String
   skillPackId            String

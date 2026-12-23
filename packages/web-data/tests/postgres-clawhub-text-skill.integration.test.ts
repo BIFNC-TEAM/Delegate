@@ -148,6 +148,9 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
         ownerId: fixture.ownerId, installId: initial.installId,
         representativeSlug: fixture.representativeSlug, enabled: true,
       });
+      expect(await prisma.workspaceSkillPatchChoice.findUnique({
+        where: { representativeId_installId: { representativeId: fixture.representativeId, installId: initial.installId } },
+      })).toMatchObject({ useOwner: true });
       const request = {
         ownerId: fixture.ownerId, representativeId: fixture.representativeId,
         releaseId: stored.id, contentDigest: release.contentDigest,

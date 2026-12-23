@@ -1,5 +1,6 @@
 "use client";
 
+import { SkillDefaults } from "./skill-defaults";
 import { SkillTrials } from "./skill-trials";
 import { SkillPreview, releaseFailure } from "./skill-preview";
 import type { FormEvent } from "react";
@@ -10,7 +11,7 @@ import type { Locale } from "@delegate/web-ui";
 
 type Skill = WorkspaceSkillSnapshot["skills"][number];
 type SkillRelease = Skill["releases"][number];
-type Tab = "installed" | "registry" | "connections" | "policy";
+type Tab = "installed" | "defaults" | "registry" | "connections" | "policy";
 type Confirmation = { slug: string; version: string; contentDigest: string };
 type RegistrySkill = {
   slug: string;
@@ -68,6 +69,18 @@ const emptyMcpBindingForm: McpBindingForm = {
 };
 
 export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; locale: Locale }) {
+  if (activeSlug) return <RepresentativeSkills activeSlug={activeSlug} locale={locale} />;
+  return (
+    <>
+      <header className="dashboard-v2-page-header skills-page-header">
+        <div><p>SKILLS &amp; TOOLS / 05</p><h1>{locale === "zh" ? "技能与工具" : "Skills and tools"}</h1></div>
+      </header>
+      <SkillDefaults locale={locale} />
+    </>
+  );
+}
+
+function RepresentativeSkills({ activeSlug, locale }: { activeSlug: string; locale: Locale }) {
   const zh = locale === "zh";
   const [snapshot, setSnapshot] = useState<WorkspaceSkillSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<Tab>("installed");
@@ -372,20 +385,24 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
 
   if (!snapshot) {
     return (
-      <section className="dashboard-v2-panel skills-loading" aria-live="polite">
-        <p>{zh ? "正在读取工作区技能、连接与策略…" : "Loading workspace skills, connections, and policy…"}</p>
-        {error ? <div className="skills-banner is-error">{error}</div> : null}
-        {error ? (
-          <button className="dashboard-v2-button-secondary" onClick={() => void refreshSnapshot()} type="button">
-            {zh ? "重试" : "Retry"}
-          </button>
-        ) : null}
-      </section>
+      <>
+        <section className="dashboard-v2-panel skills-loading" aria-live="polite">
+          <p>{zh ? "正在读取工作区技能、连接与策略…" : "Loading workspace skills, connections, and policy…"}</p>
+          {error ? <div className="skills-banner is-error">{error}</div> : null}
+          {error ? (
+            <button className="dashboard-v2-button-secondary" onClick={() => void refreshSnapshot()} type="button">
+              {zh ? "重试" : "Retry"}
+            </button>
+          ) : null}
+        </section>
+        {error && <SkillDefaults locale={locale} />}
+      </>
     );
   }
 
   const tabs: Array<{ id: Tab; label: string; count?: number }> = [
     { id: "installed", label: zh ? "已安装技能" : "Installed", count: snapshot.metrics.installed },
+    { id: "defaults", label: zh ? "新代表默认技能" : "New representative defaults" },
     { id: "registry", label: zh ? "技能市场" : "Registry" },
     { id: "connections", label: "MCP / Compute", count: snapshot.connections.length },
     { id: "policy", label: zh ? "权限策略" : "Policy" },
@@ -401,7 +418,7 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
             ? "先安装到工作区，再绑定到代表草稿；技能声明、MCP 连接、Compute 策略与发布版本保持独立治理。"
             : "Install to the workspace, then bind to a representative draft. Skill declarations, MCP connections, compute policy, and published versions remain independently governed."}</span>
         </div>
-        <div className="dashboard-v2-page-actions">
+        {activeTab !== "defaults" && <div className="dashboard-v2-page-actions">
           <button className="dashboard-v2-button-secondary" disabled={isPending} onClick={() => void refreshSnapshot()} type="button">
             {zh ? "刷新状态" : "Refresh"}
           </button>
@@ -411,7 +428,7 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
           <button className="dashboard-v2-button-primary" onClick={() => setActiveTab("registry")} type="button">
             + {zh ? "浏览技能市场" : "Browse registry"}
           </button>
-        </div>
+        </div>}
       </header>
 
       <div className="skills-trust-note">
@@ -421,8 +438,8 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
           : "ClawHub skills import verified instructions and read-only references. They do not execute third-party code or bypass approval, network, or filesystem policy."}</span>
       </div>
 
-      {message ? <div className="skills-banner is-success" role="status">{message}</div> : null}
-      {error ? <div className="skills-banner is-error" role="alert">{error}</div> : null}
+      {activeTab !== "defaults" && message ? <div className="skills-banner is-success" role="status">{message}</div> : null}
+      {activeTab !== "defaults" && error ? <div className="skills-banner is-error" role="alert">{error}</div> : null}
 
       <nav className="dashboard-v2-subnav" aria-label={zh ? "技能与工具视图" : "Skills and tools views"}>
         {tabs.map((tab) => (
@@ -432,14 +449,16 @@ export function DashboardSkills({ activeSlug, locale }: { activeSlug: string; lo
         ))}
       </nav>
 
-      <section className="dashboard-v2-metric-grid skills-metrics">
+      {activeTab !== "defaults" && <section className="dashboard-v2-metric-grid skills-metrics">
         <SkillMetric detail={zh ? "工作区可治理技能" : "Workspace-governed skills"} label={zh ? "已安装" : "Installed"} value={snapshot.metrics.installed} tone="teal" />
         <SkillMetric detail={zh ? "跨全部对外代理" : "Across all representatives"} label={zh ? "已启用绑定" : "Enabled bindings"} value={snapshot.metrics.enabledBindings} />
         <SkillMetric detail={zh ? "能力策略为 Ask" : "Capabilities in Ask mode"} label={zh ? "审批保护" : "Approval protected"} value={snapshot.metrics.approvalProtected} tone="warning" />
         <SkillMetric detail={zh ? "需审核后才能启用" : "Review before enabling"} label={zh ? "更新可用" : "Updates"} value={snapshot.metrics.updates} tone="indigo" />
-      </section>
+      </section>}
 
-      {activeTab === "installed" ? (
+      {activeTab === "defaults" ? (
+        <SkillDefaults locale={locale} />
+      ) : activeTab === "installed" ? (
         <InstalledSkills
           busyKey={busyKey}
           locale={locale}

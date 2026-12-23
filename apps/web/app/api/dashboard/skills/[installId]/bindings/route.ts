@@ -32,6 +32,9 @@ export async function PATCH(
 
   try {
     const session = await requireDashboardRepresentativeAccess(representativeSlug);
+    if (!session?.ownerId && process.env.DATABASE_URL?.trim()) {
+      return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+    }
     if (session?.ownerId) await assertOwnerCanManageSkills(session.ownerId);
     const binding = await setWorkspaceSkillRepresentativeBinding({
       ...(session?.ownerId ? { ownerId: session.ownerId } : {}),

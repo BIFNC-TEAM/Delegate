@@ -16,6 +16,9 @@ export async function PATCH(
   const { slug, linkId } = await params;
   try {
     const session = await requireDashboardRepresentativeAccess(slug);
+    if (!session?.ownerId && process.env.DATABASE_URL?.trim()) {
+      return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+    }
     if (session?.ownerId) await assertOwnerCanManageSkills(session.ownerId);
     const body = (await request.json().catch(() => null)) as {
       enabled?: unknown;
@@ -25,6 +28,7 @@ export async function PATCH(
     }
 
     const skillPack = await setRepresentativeSkillPackEnabled({
+      ...(session?.ownerId ? { ownerId: session.ownerId } : {}),
       representativeSlug: slug,
       linkId,
       enabled: body.enabled,

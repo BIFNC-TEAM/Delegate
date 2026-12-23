@@ -62,9 +62,9 @@ async function main() {
     assert.equal(server.exitCode, null, "Dashboard did not start");
     const directory = origin + "/api/dashboard/representatives";
     const url = directory + "/" + slug + "/workspace";
-    async function call(label: string, session: string, input?: unknown, query = "") {
+    async function call(label: string, session: string, input?: unknown, query = "", endpoint = url) {
       const start = Date.now();
-      const response = await fetch(url + query, { method: input ? "POST" : "GET",
+      const response = await fetch(endpoint + query, { method: input ? "POST" : "GET",
         headers: { "Content-Type": "application/json", ...(session ? { Cookie: session } : {}) },
         ...(input ? { body: JSON.stringify(input) } : {}), signal: AbortSignal.timeout(90000) });
       console.info(label, response.status, Date.now() - start, "ms");
@@ -77,11 +77,11 @@ async function main() {
     const counts = () => Promise.all([prisma.owner.count(), prisma.representative.count(),
       prisma.representativeSkillPack.count(), prisma.wallet.count(), prisma.knowledgePack.count()]);
     const initial = await counts();
-    const create = async (label: string, session: string) => {
+    const create = async (label: string, session: string, operationId = randomUUID()) => {
       const start = Date.now();
       const response = await fetch(directory, { method: "POST", redirect: "manual",
         headers: { "Content-Type": "application/json", ...(session ? { Cookie: session } : {}) },
-        body: JSON.stringify({ ownerId: a.id, ownerName: a.displayName, representativeName: "New support" }),
+        body: JSON.stringify({ operationId, ownerId: a.id, ownerName: a.displayName, representativeName: "New support" }),
         signal: AbortSignal.timeout(90000) });
       console.info(mode, label, response.status, Date.now() - start, "ms");
       return response;
@@ -95,15 +95,68 @@ async function main() {
     const session = login.headers.getSetCookie().find(value =>
       value.startsWith(DELEGATE_OWNER_AUTH_SESSION_COOKIE + "="))?.split(";")[0];
     assert(session, "Development login did not sign an Owner session");
-    const response = await create("development login", session);
+    const defaults = origin + "/api/dashboard/skills/defaults";
+    const selected = (label: string, token: string, body?: unknown) => call(label, token, body, "", defaults);
+    assert.equal((await selected("anonymous defaults", "")).status, 401);
+    const initialDefaults = await selected("no representatives", session);
+    assert.equal(initialDefaults.status, 200);
+    assert.deepEqual(initialDefaults.body.items.map((i: { slug: string }) => i.slug), ["founder-core", "spreadsheet-analysis"]);
+    const pack = await prisma.skillPack.create({ data: {
+      source: "CLAWHUB", slug: randomUUID(), displayName: "Polish", capabilityTags: [], summary: "Test",
+    } });
+    const custom = await prisma.workspaceSkillInstall.create({ data: { ownerId: b.id, skillPackId: pack.id } });
+    const change = { operationId: randomUUID(), expectedRevision: 0, installId: custom.id, enabled: true };
+    assert.equal((await selected("foreign", cookie(a.id), change)).status, 404);
+    assert.equal((await selected("unexpected fields", session, { ...change, ownerId: a.id })).status, 400);
+    const optIn = await selected("opt in", session, change);
+    assert.deepEqual(optIn.body, { enabled: true, revision: 1 });
+    assert.deepEqual((await selected("opt in retry", session, change)).body, optIn.body);
+    assert.equal((await selected("stale default", session, { ...change, operationId: randomUUID() })).status, 409);
+    const creationKey = randomUUID();
+    const response = await create("development login", session, creationKey);
     assert.equal(response.status, 201);
     const created = await response.json();
+    const replayed = await create("retry", session, creationKey);
+    assert.equal((await replayed.json()).id, created.id);
     const stored = await prisma.representative.findUniqueOrThrow({ where: { id: created.id },
       include: { skillPackLinks: { include: { workspaceInstall: true } } } });
     assert.equal(stored.ownerId, b.id);
     assert.equal(created.ownerName, b.displayName);
     const enabled = stored.skillPackLinks.filter(link => link.enabled);
     assert(enabled.length > 0 && enabled.every(link => link.workspaceInstall?.ownerId === b.id));
+    assert.equal(enabled.length, 2);
+    const skills = directory + "/" + created.slug + "/workspace/skills";
+    const read = await call("draft skills", session, undefined, "", skills);
+    assert.equal(read.status, 200);
+    assert.equal(read.body.ready, false);
+    assert.equal(read.body.skipped[0].installId, custom.id);
+    assert.equal((await call("other owner skill setup", cookie(a.id), undefined, "", skills)).status, 403);
+    const sheet = read.body.items.find((i: { slug: string }) => i.slug === "spreadsheet-analysis");
+    assert.equal(sheet.useOwner, true);
+    const link = enabled.find(item => item.workspaceInstallId === sheet.installId)!;
+    const bind = async (legacy: boolean, token: string, enabled: boolean) => {
+      const url = legacy ? directory + "/" + created.slug + "/skill-packs/" + link.id
+        : origin + "/api/dashboard/skills/" + sheet.installId + "/bindings";
+      const reply = await fetch(url, {
+        method: "PATCH", headers: { "Content-Type": "application/json", ...(token ? { Cookie: token } : {}) },
+        body: JSON.stringify({ representativeSlug: created.slug, enabled }), signal: AbortSignal.timeout(90000),
+      });
+      console.info(mode, legacy ? "link" : "install", enabled, reply.status);
+      return reply.status;
+    };
+    const patch = { ...change, operationId: randomUUID(), installId: sheet.installId, enabled: false };
+    assert.equal((await call("before setup", session, patch, "", skills)).status, 409);
+    await prisma.representative.update({ where: { id: created.id }, data: { lifecycleState: "CONFIGURING" } });
+    assert.deepEqual((await call("patch off", session, patch, "", skills)).body, { enabled: false, revision: 1 });
+    assert.equal((await call("stale patch", session, { ...patch, operationId: randomUUID() }, "", skills)).status, 409);
+    for (const legacy of [false, true]) {
+      assert.equal(await bind(legacy, "", false), 401);
+      assert.equal(await bind(legacy, cookie(a.id), false), 403);
+      assert.equal(await bind(legacy, session, false), 200);
+      assert.equal(await bind(legacy, session, true), 200);
+    }
+    const afterToggles = await call("remember patch", session, undefined, "", skills);
+    assert.equal(afterToggles.body.items.find((i: { installId: string }) => i.installId === sheet.installId).useOwner, false);
     console.info(mode, "created", created.id, "enabled", enabled.length);
     if (mode === "optional") {
       const org = await prisma.organization.create({ data: { displayName: "Test", slug: randomUUID() } });
@@ -124,6 +177,11 @@ async function main() {
       assert.equal(after[1], before[1]! + 1);
       await prisma.organizationMember.update({ where, data: { canManagePolicies: false } });
       assert.equal((await create("revoked", session)).status, 403);
+      assert.equal((await create("revoked replay", session, creationKey)).status, 403);
+      assert.equal((await selected("revoked defaults", session, change)).status, 403);
+      assert.equal(await bind(false, session, false), 403);
+      assert.equal(await bind(true, session, false), 403);
+      assert.equal((await call("revoked patch", session, patch, "", skills)).status, 403);
       assert.deepEqual(await counts(), after);
       return;
     }

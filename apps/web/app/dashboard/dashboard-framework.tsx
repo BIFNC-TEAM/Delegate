@@ -343,6 +343,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
             {!hasActiveRepresentative
               && props.activeView !== "representatives"
               && props.activeView !== "knowledge"
+              && props.activeView !== "skills"
               && props.activeView !== "settings" ? (
               <DashboardRepresentativeOnboarding
                 activeView={props.activeView}

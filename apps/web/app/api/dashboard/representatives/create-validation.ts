@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 export type RepresentativeCreateInputFromRequest = {
   ownerName: string;
   representativeName: string;
@@ -13,6 +15,7 @@ export type RepresentativeCreateFieldErrors = Partial<{
 export type RepresentativeCreateValidationResult =
   | {
       ok: true;
+      operationId: string;
       input: RepresentativeCreateInputFromRequest;
     }
   | {
@@ -47,11 +50,17 @@ export function normalizeRepresentativeCreateBody(
     };
   }
 
+  const operationId = z.string().uuid().safeParse(body.operationId);
+  if (!operationId.success) {
+    return { ok: false, error: "创建请求编号无效，请刷新页面后重新提交。", fieldErrors };
+  }
+
   const slug = getTrimmedString(body.slug);
   const tagline = getTrimmedString(body.tagline);
 
   return {
     ok: true,
+    operationId: operationId.data.toLowerCase(),
     input: {
       ownerName,
       representativeName,

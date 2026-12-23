@@ -4,7 +4,7 @@ import Link from "next/link";
 import { buildCreatorLoginPathForReturnTo } from "../../auth-guard";
 import { useRouter } from "next/navigation";
 import type { FormEvent } from "react";
-import { useState, useTransition } from "react";
+import { useRef, useState } from "react";
 import type { RepresentativeDirectoryItem } from "@delegate/web-data";
 import { buildLocalizedHref, pickCopy, type Locale } from "@delegate/web-ui";
 
@@ -12,6 +12,22 @@ type CreateRepresentativeFieldErrors = Partial<{
   ownerName: string;
   representativeName: string;
 }>;
+
+type CreationFields = { ownerName: string; representativeName: string; slug: string; tagline: string };
+type CreationRequest = CreationFields & { operationId: string };
+
+export function prepareRepresentativeCreation(fields: CreationFields, previous?: CreationRequest): CreationRequest {
+  const input = {
+    ownerName: fields.ownerName.trim(),
+    representativeName: fields.representativeName.trim(),
+    slug: fields.slug.trim(),
+    tagline: fields.tagline.trim(),
+  };
+  // The Owner label is display-only. Session identity scopes the operation on the server.
+  const sameRequest = previous && previous.representativeName === input.representativeName
+    && previous.slug === input.slug && previous.tagline === input.tagline;
+  return { ...input, operationId: sameRequest ? previous.operationId : crypto.randomUUID() };
+}
 
 export function DashboardRepresentativeDirectory({
   activeSlug,
@@ -37,7 +53,8 @@ export function DashboardRepresentativeDirectory({
   const [fieldErrors, setFieldErrors] = useState<CreateRepresentativeFieldErrors>({});
   const [needsLogin, setNeedsLogin] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
-  const [isPending, startTransition] = useTransition();
+  const [isPending, setIsPending] = useState(false);
+  const retry = useRef<CreationRequest | undefined>(undefined);
   const trimmedOwnerName = ownerName.trim();
   const trimmedRepresentativeName = representativeName.trim();
   const isCreateDisabled = isPending || !trimmedOwnerName || !trimmedRepresentativeName;
@@ -50,8 +67,9 @@ export function DashboardRepresentativeDirectory({
     });
   }
 
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (isPending) return;
     setNeedsLogin(false);
     setError(null);
     setFieldErrors({});
@@ -71,79 +89,86 @@ export function DashboardRepresentativeDirectory({
       return;
     }
 
-    startTransition(() => {
-      void (async () => {
-        const response = await fetch("/api/dashboard/representatives", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            ownerName,
-            representativeName,
-            slug,
-            tagline,
-          }),
-        });
-
-        if (response.status === 401) {
-          setNeedsLogin(true);
-          return;
-        }
-        if (response.status === 403) {
-          setError(locale === "zh"
-            ? "创建代表需要组织的策略管理权限。已保留你的输入，获得权限后可再次提交。"
-            : "Creating a representative requires permission to manage organization policies. Your entries are saved on this page. Try again once you have access.");
-          return;
-        }
-        if (!response.ok) {
-          const payload = (await response.json().catch(() => null)) as {
-            error?: string;
-            fieldErrors?: CreateRepresentativeFieldErrors;
-          } | null;
-          setFieldErrors(payload?.fieldErrors ?? {});
-          throw new Error(payload?.error ?? t.createError);
-        }
-
-        const created = (await response.json()) as {
-          id: string;
-          slug: string;
-          ownerName: string;
-          name: string;
-          tagline: string;
-        };
-
-        const nextList = [
-          {
-            id: created.id,
-            slug: created.slug,
-            ownerName: created.ownerName,
-            name: created.name,
-            tagline: created.tagline,
-            updatedAt: new Date().toISOString(),
-            lifecycleState: "draft",
-            activeVersion: null,
-          },
-          ...representatives.filter((item) => item.slug !== created.slug),
-        ];
-
-        setRepresentatives(nextList);
-        setRepresentativeName("");
-        setSlug("");
-        setTagline("");
-        setMessage(t.createdMessage(created.name));
-        router.push(
-          `/dashboard?rep=${encodeURIComponent(created.slug)}&view=representatives&repSection=setup&lang=${locale}`,
-        );
-        router.refresh();
-      })().catch((nextError: unknown) => {
-        setError(
-          nextError instanceof Error
-            ? nextError.message
-            : t.createError,
-        );
+    setIsPending(true);
+    try {
+      retry.current = prepareRepresentativeCreation({ ownerName, representativeName, slug, tagline }, retry.current);
+      const response = await fetch("/api/dashboard/representatives", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(retry.current),
       });
-    });
+
+      if (response.status === 401) {
+        setNeedsLogin(true);
+        return;
+      }
+      if (response.status === 403) {
+        setError(locale === "zh"
+          ? "创建代表需要组织的策略管理权限。已保留你的输入，获得权限后可再次提交。"
+          : "Creating a representative requires permission to manage organization policies. Your entries are saved on this page. Try again once you have access.");
+        return;
+      }
+      if (response.status === 409) {
+        retry.current = undefined;
+        setError(locale === "zh"
+          ? "此请求编号已用于其他操作。请先核对代表目录，再决定是否重新创建。"
+          : "This request ID is already in use. Check the directory before creating another representative.");
+        return;
+      }
+      if (response.status >= 500) {
+        setError(t.retryMessage);
+        return;
+      }
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => null)) as {
+          error?: string;
+          fieldErrors?: CreateRepresentativeFieldErrors;
+        } | null;
+        setFieldErrors(payload?.fieldErrors ?? {});
+        setError(payload?.error ?? t.createError);
+        return;
+      }
+
+      const created = (await response.json()) as {
+        id: string;
+        slug: string;
+        ownerName: string;
+        name: string;
+        tagline: string;
+      };
+      if (!created?.id || !created.slug) {
+        setError(t.retryMessage);
+        return;
+      }
+      retry.current = undefined;
+      const nextList = [
+        {
+          id: created.id,
+          slug: created.slug,
+          ownerName: created.ownerName,
+          name: created.name,
+          tagline: created.tagline,
+          updatedAt: new Date().toISOString(),
+          lifecycleState: "draft",
+          activeVersion: null,
+        },
+        ...representatives.filter((item) => item.slug !== created.slug),
+      ];
+
+      setRepresentatives(nextList);
+      setRepresentativeName("");
+      setSlug("");
+      setTagline("");
+      setMessage(t.createdMessage(created.name));
+      router.push(
+        `/dashboard?rep=${encodeURIComponent(created.slug)}&view=representatives&repSection=setup&lang=${locale}`,
+      );
+      router.refresh();
+    } catch {
+      setError(t.retryMessage);
+    } finally {
+      setIsPending(false);
+    }
   }
 
   return (
@@ -186,6 +211,7 @@ export function DashboardRepresentativeDirectory({
               <label className="field-stack">
                 <span>{t.representativeName}</span>
                 <input
+                  disabled={isPending}
                   aria-describedby={fieldErrors.representativeName ? "representative-name-error" : undefined}
                   aria-invalid={Boolean(fieldErrors.representativeName)}
                   className="text-input"
@@ -206,6 +232,7 @@ export function DashboardRepresentativeDirectory({
               <label className="field-stack">
                 <span>Slug</span>
                 <input
+                  disabled={isPending}
                   className="text-input"
                   onChange={(event) => setSlug(event.target.value)}
                   placeholder="lin-founder-rep"
@@ -217,6 +244,7 @@ export function DashboardRepresentativeDirectory({
               <label className="field-stack field-span-full">
                 <span>{t.tagline}</span>
                 <textarea
+                  disabled={isPending}
                   className="text-input textarea-input"
                   onChange={(event) => setTagline(event.target.value)}
                   placeholder={t.taglinePlaceholder}
@@ -305,6 +333,7 @@ const copy: Record<
   Locale,
   {
     createError: string;
+    retryMessage: string;
     createdMessage: (name: string) => string;
     requiredFields: string;
     workspaceEyebrow: string;
@@ -339,6 +368,7 @@ const copy: Record<
 > = {
   zh: {
     createError: "创建代表失败。",
+    retryMessage: "暂时无法确认创建结果。已保留输入，请保持内容不变，再次提交以确认结果。",
     createdMessage: (name) => `已创建代表 ${name}。`,
     requiredFields: "填写代表名称后即可继续",
     workspaceEyebrow: "工作区目录",
@@ -372,6 +402,7 @@ const copy: Record<
   },
   en: {
     createError: "Failed to create representative.",
+    retryMessage: "We couldn’t confirm creation. Submit the same details again to check without creating a duplicate.",
     createdMessage: (name) => `Representative ${name} created.`,
     requiredFields: "Add a representative name to continue.",
     workspaceEyebrow: "Workspace directory",

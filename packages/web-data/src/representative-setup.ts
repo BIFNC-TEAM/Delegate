@@ -56,7 +56,10 @@ import { prisma } from "./prisma";
 import { resolveChannelAvailability } from "./channel-availability";
 import { acquireRepresentativeKnowledgePackLock } from "./knowledge-pack-lock";
 import { isWorkspaceSkillReleaseRuntimeTrusted } from "./workspace-skills";
-import { buildBuiltinWorkspaceSkillReleaseData } from "./builtin-skill-releases";
+import { platformDefaultSkills } from "@delegate/domain";
+import { beginRepresentativeCreation } from "./workspace/creation-receipt";
+export { RepresentativeCreationConflictError } from "./workspace/creation-receipt";
+import { initializeDefaultSkills } from "./workspace/initialize-skills";
 import { verifyWorkspaceClawHubTextContent } from "./workspace-skill-content";
 import { inspectClawHubRuntimeRelease } from "./clawhub-runtime-release";
 
@@ -602,7 +605,7 @@ export async function listRepresentativeDirectoryItems(ownerId?: string | null):
 
 export async function createRepresentative(
   input: RepresentativeCreateInput,
-  options: { ownerId: string },
+  options: { ownerId: string; operationId?: string },
 ): Promise<RepresentativeSetupSnapshot> {
   const ownerId = options?.ownerId?.trim();
   if (!ownerId) throw new RepresentativeAccessError("Authentication required.", 401);
@@ -617,6 +620,14 @@ export async function createRepresentative(
     const created = await prisma.$transaction(async (tx) => {
       const now = new Date();
       const owner = await lockWorkspaceManager(tx, ownerId);
+      const receipt = options.operationId === undefined ? null
+        : await beginRepresentativeCreation(tx, ownerId, options.operationId, parsed);
+      if (receipt?.previousId) {
+        return tx.representative.findFirstOrThrow({
+          where: { id: receipt.previousId, ownerId },
+          include: representativeSetupInclude,
+        });
+      }
 
       const slug = await reserveRepresentativeSlug(
         tx,
@@ -731,123 +742,8 @@ export async function createRepresentative(
         },
       });
 
-      for (const pack of demoRepresentative.skillPacks) {
-        const skillPack = await tx.skillPack.upsert({
-          where: {
-            source_slug: {
-              source: mapSkillPackSourceToDb(pack.source),
-              slug: pack.slug,
-            },
-          },
-          create: {
-            id: pack.id,
-            source: mapSkillPackSourceToDb(pack.source),
-            slug: pack.slug,
-            displayName: pack.displayName,
-            summary: pack.summary,
-            version: pack.version ?? null,
-            sourceUrl: pack.sourceUrl ?? null,
-            ownerHandle: pack.ownerHandle ?? null,
-            verificationTier: pack.verificationTier ?? null,
-            capabilityTags: pack.capabilityTags,
-            executesCode: pack.executesCode,
-          },
-          update: {
-            displayName: pack.displayName,
-            summary: pack.summary,
-            version: pack.version ?? null,
-            sourceUrl: pack.sourceUrl ?? null,
-            ownerHandle: pack.ownerHandle ?? null,
-            verificationTier: pack.verificationTier ?? null,
-            capabilityTags: pack.capabilityTags,
-            executesCode: pack.executesCode,
-          },
-        });
-
-        const workspaceInstall = pack.installStatus === "available"
-          ? null
-          : await tx.workspaceSkillInstall.upsert({
-              where: {
-                ownerId_skillPackId: {
-                  ownerId: owner.id,
-                  skillPackId: skillPack.id,
-                },
-              },
-              create: {
-                ownerId: owner.id,
-                skillPackId: skillPack.id,
-                status: pack.installStatus === "update_available" ? "UPDATE_AVAILABLE" : "INSTALLED",
-                reviewStatus: "APPROVED",
-                installedVersion: pack.version ?? null,
-                installedBy: owner.id,
-                installedAt: now,
-              },
-              update: {},
-            });
-
-        if (workspaceInstall) {
-          const installedWorkspaceRelease = await tx.workspaceSkillRelease.findFirst({
-            where: {
-              installId: workspaceInstall.id,
-              status: WorkspaceSkillReleaseStatus.INSTALLED,
-            },
-            select: { id: true },
-          });
-          if (!installedWorkspaceRelease) {
-            await tx.workspaceSkillRelease.upsert({
-              where: {
-                installId_version: {
-                  installId: workspaceInstall.id,
-                  version: pack.version ?? "unversioned",
-                },
-              },
-              create: {
-                installId: workspaceInstall.id,
-                version: pack.version ?? "unversioned",
-                status: WorkspaceSkillReleaseStatus.INSTALLED,
-                displayName: pack.displayName,
-                summary: pack.summary,
-                sourceUrl: pack.sourceUrl ?? null,
-                ownerHandle: pack.ownerHandle ?? null,
-                verificationTier: pack.verificationTier ?? null,
-                capabilityTags: pack.capabilityTags,
-                executesCode: pack.executesCode,
-                ...(pack.source === "builtin"
-                  ? buildBuiltinWorkspaceSkillReleaseData({
-                      version: pack.version ?? "unversioned",
-                      executesCode: pack.executesCode,
-                      ...(pack.instructions ? { instructions: pack.instructions } : {}),
-                      ...(pack.instructionsSha256
-                        ? { instructionsSha256: pack.instructionsSha256 }
-                        : {}),
-                      ...(pack.resources ? { resources: pack.resources } : {}),
-                    })
-                  : {
-                      instructions: pack.instructions ?? null,
-                      instructionsSha256: pack.instructionsSha256 ?? null,
-                      resources: pack.resources ?? [],
-                    }),
-                reviewedBy: owner.id,
-                reviewedAt: now,
-                adoptedAt: now,
-              },
-              update: {},
-            });
-          }
-        }
-
-        await tx.representativeSkillPack.create({
-          data: {
-            representativeId: representative.id,
-            skillPackId: skillPack.id,
-            workspaceInstallId: workspaceInstall?.id ?? null,
-            enabled: pack.enabled,
-            installStatus: pack.installStatus,
-            installedVersion: workspaceInstall?.installedVersion ?? pack.version ?? null,
-            installedAt: workspaceInstall?.installedAt ?? null,
-          },
-        });
-      }
+      await initializeDefaultSkills(tx, { ownerId, representativeId: representative.id });
+      await receipt?.complete(representative.id);
 
       const createdRepresentative = await tx.representative.findUnique({
         where: { id: representative.id },
@@ -2496,8 +2392,7 @@ function buildRepresentativeTemplate(params: {
     humanInLoop: true,
     handoffAccessMode: "FREE",
     skills: [...demoRepresentative.skills],
-    skillPacks: demoRepresentative.skillPacks
-      .filter((pack) => pack.enabled && !pack.executesCode)
+    skillPacks: platformDefaultSkills
       .map((pack) => ({ ...pack, capabilityTags: [...pack.capabilityTags] })),
     knowledgePack: {
       identitySummary: `${safeOwnerName} 的公开业务代表，适合先处理 FAQ、合作意向、报价请求和预约入口。你可以继续在 dashboard 里补充更具体的公开材料。`,
@@ -2996,18 +2891,6 @@ function mapGroupActivationFromDb(value: GroupActivation): DomainGroupActivation
     case GroupActivation.REPLY_OR_MENTION:
     default:
       return "reply_or_mention";
-  }
-}
-
-function mapSkillPackSourceToDb(value: "builtin" | "owner_upload" | "clawhub"): SkillPackSource {
-  switch (value) {
-    case "clawhub":
-      return SkillPackSource.CLAWHUB;
-    case "owner_upload":
-      return SkillPackSource.OWNER_UPLOAD;
-    case "builtin":
-    default:
-      return SkillPackSource.BUILTIN;
   }
 }
 

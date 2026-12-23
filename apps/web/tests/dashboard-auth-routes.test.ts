@@ -85,13 +85,16 @@ describe("dashboard representative API auth coverage", () => {
     }
   });
 
-  it("requires representative access on workspace skill reads and mutations", () => {
+  it("requires representative access except on the Owner’s independent default list", () => {
     const routeFiles = collectRouteFiles(fileURLToPath(workspaceSkillsRoutesRoot));
 
-    expect(routeFiles).toHaveLength(7);
+    const defaults = fileURLToPath(new URL("defaults/route.ts", new URL("./skills/", dashboardApiAuth)));
+    expect(routeFiles).toContain(defaults);
+    expect(routeFiles).toHaveLength(8);
     for (const routeFile of routeFiles) {
       const source = readFileSync(routeFile, "utf8");
-      expect(source, routeFile).toContain("requireDashboardRepresentativeAccess");
+      expect(source, routeFile).toContain(routeFile === defaults
+        ? "requireDashboardApiOwnerSession()" : "requireDashboardRepresentativeAccess");
     }
   });
 

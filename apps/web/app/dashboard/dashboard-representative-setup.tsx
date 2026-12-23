@@ -15,6 +15,7 @@ import { DashboardRepresentativeMemorySettings } from "./dashboard-representativ
 import { saveRepresentativeSetupRequests } from "./representative-setup-save";
 import { ComputePolicyStatus } from "./compute-policy-status";
 import { WorkspaceEditor } from "./workspace-editor";
+import { WorkspaceSkillSetupEditor } from "./workspace-skill-setup";
 import { AgentBehaviorFields } from "./agent-behavior-fields";
 import type { AgentBehavior } from "@delegate/domain";
 
@@ -615,6 +616,9 @@ export function DashboardRepresentativeSetup({
           <WorkspaceEditor key={representativeSlug} slug={representativeSlug} locale={locale} onIncomplete={setIncompleteSlug} />
         </div>
       )}
+      {snapshot?.slug === representativeSlug && <div hidden={activeSection !== "basics"}>
+        <WorkspaceSkillSetupEditor key={representativeSlug} slug={representativeSlug} locale={locale} initializing={initializing} />
+      </div>}
       <form className="setup-stack representative-config-form" onSubmit={handleSubmit}>
         {activeSection === "basics" ? (
           <DashboardSurfaceGrid columns={1}>

@@ -1,12 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GET, POST } from "../app/api/dashboard/representatives/[slug]/workspace/route";
 
-const mock = vi.hoisted(() => ({ auth: vi.fn(), read: vi.fn(), save: vi.fn() }));
+const mock = vi.hoisted(() => ({ auth: vi.fn(), read: vi.fn(), history: vi.fn(), save: vi.fn() }));
 vi.mock("../app/api/dashboard/auth", () => ({
   requireDashboardRepresentativeAccess: mock.auth, dashboardAuthErrorResponse: () => null,
 }));
 vi.mock("@delegate/web-data/workspace-editor", () => ({
-  readWorkspaceDraft: mock.read, saveWorkspaceDraft: mock.save,
+  readWorkspaceDraft: mock.read, readDraftHistory: mock.history, saveWorkspaceDraft: mock.save,
   WorkspaceEditorError: class extends Error { constructor(readonly code: string) { super(code); } },
 }));
 import { WorkspaceEditorError } from "@delegate/web-data/workspace-editor";
@@ -39,6 +39,17 @@ describe("workspace dashboard boundary", () => {
     expect(mock.save).toHaveBeenCalledWith({ ownerId: "session", slug: "test" }, { text: "draft" });
     expect(await write.json()).toEqual({ revisionId: "r" });
     for (const response of [read, write]) expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+  });
+
+  it("loads an explicit scope for history and rejects duplicate parameters", async () => {
+    mock.history.mockResolvedValue({ items: [] });
+    const page = await GET(new Request(url + "?history=owner&before=5"), args);
+    expect(page.status).toBe(200);
+    expect(mock.history).toHaveBeenCalledWith({ ownerId: "session", slug: "test" }, { history: "owner", before: "5" });
+    const invalid = await GET(new Request(url + "?history=owner&history=representative"), args);
+    expect(invalid.status).toBe(400);
+    expect(mock.history).toHaveBeenCalledTimes(1);
+    expect(mock.read).not.toHaveBeenCalled();
   });
 
   it("maps stale saves without reflecting input or server errors", async () => {

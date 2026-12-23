@@ -68,3 +68,12 @@ export function workspaceSave(draft: WorkspaceSnapshot, scope: AgentsScope, prev
     ...(scope === "representative" ? { selection: { ...draft.selection } } : {}),
   };
 }
+
+// History supplies content, never the revision against which the next save is conditional.
+export function restoreDraftContent(current: WorkspaceSnapshot, scope: AgentsScope,
+  entry: { text: string; selection?: WorkspaceSnapshot["selection"] }) {
+  return {
+    ...current, [scope]: { ...current[scope], text: entry.text },
+    selection: scope === "representative" && entry.selection ? entry.selection : current.selection,
+  };
+}

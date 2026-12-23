@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { checkAgentsMd, generateAgentsMd } from "@delegate/web-data/workspace-agents";
 import {
-  applySavedScope, editFields, previewWorkspace, workspaceSave, type WorkspaceSnapshot,
+  applySavedScope, restoreDraftContent, editFields, previewWorkspace, workspaceSave, type WorkspaceSnapshot,
 } from "../app/dashboard/workspace-editor-state";
 import { WorkspaceDraftEditor } from "../app/dashboard/workspace-editor";
 
@@ -113,10 +113,24 @@ describe("workspace draft editor", () => {
     expect(result.merged.text).toContain("请核对金额");
   });
 
+  it("restores only the selected file into the editor against its current revision", () => {
+    const draft = snapshot();
+    const choice = { owner: false, representative: true };
+    const local = restoreDraftContent(draft, "representative", { text: "[关]", selection: choice });
+    expect(local.representative).toEqual({ text: "[关]", revisionId: "rep-1" });
+    expect(local.owner).toBe(draft.owner);
+    expect(local.selection).toEqual(choice);
+    const owner = restoreDraftContent(draft, "owner", { text: "[开]", selection: choice });
+    expect(owner.selection).toBe(draft.selection);
+    expect(owner.representative).toBe(draft.representative);
+    expect(owner.owner.revisionId).toBeNull();
+  });
+
   it("renders actual field origins, and makes an invalid mapping read-only until repaired", () => {
     const initial = snapshot();
     const render = () => renderToStaticMarkup(<WorkspaceDraftEditor initial={initial} slug="support" locale="zh" />);
     const form = render();
+    expect(form).toContain("草稿历史");
     expect(form).toContain("耐心");
     expect(form).toContain("最近上级");
     expect(form).not.toMatch(/组织工作区|分组工作区|保存并生效/);

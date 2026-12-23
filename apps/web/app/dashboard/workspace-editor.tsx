@@ -5,7 +5,7 @@ import { agentsSwitch, type AgentsForm, type AgentsScope, type AgentsDiagnostic 
 import type { Locale } from "@delegate/web-ui";
 import { fieldLabel, sourceLabel, WorkspaceFields, WorkspaceOutline } from "./workspace-editor-fields";
 import {
-  applySavedScope, editFields, isChanged, previewWorkspace, scopes, workspaceSave, type WorkspaceSnapshot,
+  applySavedScope, restoreDraftContent, editFields, isChanged, previewWorkspace, scopes, workspaceSave, type WorkspaceSnapshot,
 } from "./workspace-editor-state";
 import "./workspace-editor.css";
 
@@ -328,6 +328,14 @@ export function WorkspaceDraftEditor({ initial, slug, locale, renderActions }: E
         </details>
       </>}
 
+      <DraftHistory key={JSON.stringify([slug, scope, saved[scope].revisionId])} slug={slug} zh={zh}
+        scope={scope} currentId={saved[scope].revisionId} blocked={!!invalid || !!conflict || changed(scope)}
+        restore={entry => {
+          setDraft(restoreDraftContent(draft, scope, entry));
+          setNotice(null);
+          switchTab(scope);
+        }} />
+
       {conflict && <div role="alert">
         <strong>{zh ? "草稿已在别处更新，保留了你的输入。请核对最新内容。" : "Draft changed elsewhere. Your input is preserved. Review the latest draft."}</strong>
         {comparison(conflict)}
@@ -358,5 +366,59 @@ export function WorkspaceDraftEditor({ initial, slug, locale, renderActions }: E
           onClick={() => setNotice(null)}>×</button>
       </div>
     </div>}
+  </details>;
+}
+
+type HistoryItem = {
+  revisionId: string; sequence: number; createdAt: string; text: string;
+  selection?: WorkspaceSnapshot["selection"];
+};
+
+function DraftHistory({ slug, zh, scope, currentId, blocked, restore }: {
+  slug: string; zh: boolean; scope: AgentsScope; currentId: string | null; blocked: boolean;
+  restore: (entry: HistoryItem) => void;
+}) {
+  const [page, setPage] = useState<{ items: HistoryItem[]; before: number | null }>();
+  const [state, setState] = useState<"idle" | "loading" | "failed">("idle");
+
+  async function load() {
+    if (state === "loading") return;
+    setState("loading");
+    const params = new URLSearchParams({ history: scope });
+    if (page?.before) params.set("before", String(page.before));
+    try {
+      const response = await fetch(endpoint(slug) + "?" + params, { cache: "no-store" });
+      if (!response.ok) throw new Error();
+      const next = await response.json();
+      if (!Array.isArray(next?.items)) throw new Error();
+      setPage({ items: [...(page?.items ?? []), ...next.items], before: next.before });
+      setState("idle");
+    } catch {
+      setState("failed");
+    }
+  }
+
+  return <details className="workspace-preview" onToggle={event => {
+    if (event.currentTarget.open && !page) void load();
+  }}>
+    <summary>{sourceLabel(scope, zh)} · {zh ? "草稿历史" : "Draft history"}</summary>
+    {state === "loading" && <p role="status">{zh ? "加载中…" : "Loading…"}</p>}
+    {state === "failed" && <p role="alert">{zh ? "无法读取历史，请重试。" : "History unavailable. Please retry."}</p>}
+    {page?.items.length === 0 && <p>{zh ? "还没有保存记录。" : "No saved revisions."}</p>}
+    {!!page?.items.length && <p>{blocked
+      ? (zh ? "请先处理当前修改，再载入历史内容。" : "Resolve current edits before loading a revision.")
+      : (zh ? "载入仅修改编辑区。保存后会新增草稿，线上不变。" : "Loading changes the editor only. Saving creates a draft and leaves live settings unchanged.")}</p>}
+    {page?.items.map(entry => <details key={entry.revisionId}>
+      <summary>#{entry.sequence} · {new Date(entry.createdAt).toLocaleString(zh ? "zh-CN" : "en")}
+        {entry.revisionId === currentId && (zh ? " · 当前草稿" : " · Current draft")}</summary>
+      {entry.selection && <p>{zh ? "选用来源" : "Selected sources"} · {scopes.filter(key => entry.selection![key])
+        .map(key => sourceLabel(key, zh)).join(" / ") || (zh ? "无" : "None")}</p>}
+      <pre>{entry.text}</pre>
+      {entry.revisionId !== currentId && <button type="button" className="button-secondary" disabled={blocked}
+        onClick={() => restore(entry)}>{zh ? "载入编辑区" : "Load into editor"}</button>}
+    </details>)}
+    {(state === "failed" || !!page?.before) && <button type="button" className="workspace-link"
+      disabled={state === "loading"} onClick={load}>{state === "failed" ? (zh ? "重试" : "Retry")
+        : (zh ? "更早的记录" : "Older revisions")}</button>}
   </details>;
 }

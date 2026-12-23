@@ -136,3 +136,27 @@ export async function saveWorkspaceDraft(target: Target, payload: unknown) {
     return result;
   });
 }
+
+const historyQuery = z.strictObject({
+  history: z.enum(["owner", "representative"]),
+  before: z.string().regex(/^[1-9]\d{0,9}$/u).transform(Number).pipe(z.number().max(2147483647)).optional(),
+});
+
+export async function readDraftHistory(target: Target, query: unknown) {
+  const parsed = historyQuery.safeParse(query);
+  if (!parsed.success) throw new WorkspaceEditorError("WORKSPACE_INVALID");
+  const { history, before } = parsed.data;
+  return prisma.$transaction(async tx => {
+    const rep = await lockEditor(tx, target);
+    const rows = await tx.workspaceRevision.findMany({
+      where: { ...stream(rep, history), ...(before ? { sequence: { lt: before } } : {}) },
+      orderBy: { sequence: "desc" }, take: 11,
+      select: { id: true, sequence: true, createdAt: true, content: true },
+    });
+    const items = rows.slice(0, 10).map(row => ({
+      revisionId: row.id, sequence: row.sequence!, createdAt: row.createdAt.toISOString(),
+      ...(history === "owner" ? ownerBody : localBody).parse(row.content),
+    }));
+    return { items, before: rows.length > 10 ? items.at(-1)!.sequence : null };
+  });
+}

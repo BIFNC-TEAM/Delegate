@@ -1,5 +1,5 @@
 import { createRepresentative, updateRepresentativeSetup } from "../src/representative-setup";
-import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
+import { readWorkspaceDraft, readDraftHistory, saveWorkspaceDraft } from "../src/workspace/editor";
 import { randomUUID } from "node:crypto";
 import { describe, it, expect } from "vitest";
 import { backfillWorkspaceBatch, readWorkspacePin } from "../src/workspace/history";
@@ -169,6 +169,24 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace drafts
     expect(await saveWorkspaceDraft(i ? b : a, ops[i])).toEqual({ revisionId: first.revisionId });
     await expect(saveWorkspaceDraft(i ? b : a, { ...ops[i], text: "forged" })).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
     expect(await prisma.workspaceRevision.count({ where: { ownerId: a.ownerId } })).toBe(2);
+  });
+
+  it("keeps draft history scoped, newest first, and stable during pagination", async () => {
+    const a = await editor();
+    const b = await editor();
+    const older = await saveWorkspaceDraft(a, save("[关]"));
+    const recent = await saveWorkspaceDraft(a, save("[开]", older.revisionId));
+    const page = await readDraftHistory(a, { history: "owner" });
+    expect(page.items.map(row => row.revisionId)).toEqual([recent.revisionId, older.revisionId]);
+    await saveWorkspaceDraft(a, save("[开]\\nchanged", recent.revisionId));
+    const tail = await readDraftHistory(a, { history: "owner", before: "2" });
+    expect(tail.items).toMatchObject([{ ...older, text: "[关]" }]);
+    expect((await readDraftHistory(a, { history: "representative" })).items).toEqual([]);
+    await expect(readDraftHistory({ ...a, ownerId: b.ownerId }, { history: "owner" }))
+      .rejects.toMatchObject({ statusCode: 404 });
+    for (const query of [{ history: "platform" }, { history: "owner", before: "-2" }, { history: "owner", id: b.ownerId }]) {
+      await expect(readDraftHistory(a, query)).rejects.toMatchObject({ code: "WORKSPACE_INVALID" });
+    }
   });
 
   it("preserves invalid handwritten drafts, rejects stale generated bases and never writes live state", async () => {

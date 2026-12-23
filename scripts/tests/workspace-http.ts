@@ -54,9 +54,9 @@ async function main() {
     for (let i = 0; i < 300 && !ready && server.exitCode === null; i++) await delay(100);
     assert.equal(server.exitCode, null, "Dashboard did not start");
     const url = "http://127.0.0.1:" + port + "/api/dashboard/representatives/" + slug + "/workspace";
-    async function call(label: string, session: string, input?: unknown) {
+    async function call(label: string, session: string, input?: unknown, query = "") {
       const start = Date.now();
-      const response = await fetch(url, { method: input ? "POST" : "GET",
+      const response = await fetch(url + query, { method: input ? "POST" : "GET",
         headers: { "Content-Type": "application/json", ...(session ? { Cookie: session } : {}) },
         ...(input ? { body: JSON.stringify(input) } : {}), signal: AbortSignal.timeout(90000) });
       console.info(label, response.status, Date.now() - start, "ms");
@@ -81,6 +81,12 @@ async function main() {
     assert.equal((await call("other owner replay", cookie(b.id), operations[winner])).status, 403);
     const result = await call("current", cookie(a.id));
     assert.equal(result.body.representative.text, operations[winner]!.text);
+    const query = "?history=representative";
+    assert.equal((await call("other owner history", cookie(b.id), undefined, query)).status, 403);
+    const page = await call("draft history", cookie(a.id), undefined, query);
+    assert.equal(page.status, 200);
+    assert.equal(page.body.items.length, 1);
+    assert.equal(page.body.items[0].revisionId, replay.body.revisionId);
     assert.equal(await prisma.workspaceRevision.count({ where: { ownerId: a.id } }), 1);
     assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 0);
   } finally {

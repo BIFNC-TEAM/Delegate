@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { describe, it, expect } from "vitest";
 import { backfillWorkspaceBatch, readWorkspacePin } from "../src/workspace/history";
 import { prisma } from "../src/prisma";
-import { lockManagedWorkspace } from "../src/workspace/scope";
+import { lockManagedWorkspace, lockWorkspaceManager } from "../src/workspace/scope";
 
 async function fixture() {
   const owner = await prisma.owner.create({ data: { displayName: "Fixture" } });
@@ -125,6 +125,58 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace drafts
     const enabled = stored.skillPackLinks.filter(link => link.enabled);
     expect(enabled.length).toBeGreaterThan(0);
     expect(enabled.every(link => link.workspaceInstall?.ownerId === second.id)).toBe(true);
+  });
+
+  it("holds the membership and Owner scope stable through the provisioning transaction", async () => {
+    const org = await prisma.organization.create({ data: { displayName: "Test", slug: randomUUID() } });
+    const owner = await prisma.owner.create({ data: { displayName: "Member", organizationId: org.id } });
+    const member = await prisma.organizationMember.create({
+      data: { ownerId: owner.id, organizationId: org.id, displayName: "Member", canManagePolicies: true },
+    });
+    const busy = { code: "P2010", meta: { code: "55P03" } };
+    await prisma.$transaction(async tx => {
+      await lockWorkspaceManager(tx, owner.id);
+      // Use a different connection. NOWAIT tests the lock deterministically, without timers.
+      await expect(prisma.$queryRaw`SELECT id FROM "Owner" WHERE id = ${owner.id} FOR UPDATE NOWAIT`)
+        .rejects.toMatchObject(busy);
+      await expect(prisma.$queryRaw`SELECT id FROM "OrganizationMember" WHERE id = ${member.id} FOR UPDATE NOWAIT`)
+        .rejects.toMatchObject(busy);
+    });
+    await prisma.organizationMember.update({ where: { id: member.id }, data: { canManagePolicies: false } });
+    await expect(prisma.$transaction(tx => lockWorkspaceManager(tx, owner.id))).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it("checks the current organization on each creation before provisioning any defaults", async () => {
+    const org = () => prisma.organization.create({ data: { displayName: "Test", slug: randomUUID() } });
+    const [mine, other] = await Promise.all([org(), org()]);
+    const owner = await prisma.owner.create({ data: { displayName: "Member", organizationId: mine.id } });
+    const create = () => createRepresentative({
+      ownerName: owner.displayName, representativeName: "Member support", slug: randomUUID(),
+    }, { ownerId: owner.id });
+    const counts = () => Promise.all([prisma.representative.count(), prisma.agentWallet.count(), prisma.wallet.count(),
+      prisma.knowledgePack.count(), prisma.capabilityPolicyProfile.count(), prisma.workspaceSkillInstall.count(),
+      prisma.workspaceSkillRelease.count(), prisma.representativeSkillPack.count()]);
+    async function denied() {
+      const before = await counts();
+      await expect(create()).rejects.toMatchObject({ statusCode: 403 });
+      expect(await counts()).toEqual(before);
+    }
+    await denied();
+    const member = await prisma.organizationMember.create({
+      data: { displayName: "Member", organizationId: other.id, ownerId: owner.id, canManagePolicies: true },
+    });
+    await denied();
+    const where = { id: member.id };
+    await prisma.organizationMember.update({ where, data: { organizationId: mine.id, canManagePolicies: false } });
+    await denied();
+    await prisma.organizationMember.update({ where, data: {
+      canManagePolicies: true, canManageBilling: false, canApproveCompute: false,
+    } });
+    const created = await create();
+    expect(created.name).toBe("Member support");
+    await prisma.organizationMember.update({ where, data: { canManagePolicies: false } });
+    await denied();
+    expect(await prisma.representative.count({ where: { ownerId: owner.id } })).toBe(1);
   });
 
   it("fixes the initial task fields at first setup, independently of later public profile edits", async () => {

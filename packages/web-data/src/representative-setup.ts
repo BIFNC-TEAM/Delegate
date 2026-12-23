@@ -1,4 +1,5 @@
 import { RepresentativeAccessError } from "./owner-access";
+import { lockWorkspaceManager } from "./workspace/scope";
 import { initializeWorkspaceDraft } from "./workspace/editor";
 import { createHash } from "node:crypto";
 
@@ -615,10 +616,7 @@ export async function createRepresentative(
     const openVikingEnv = resolveOpenVikingEnv();
     const created = await prisma.$transaction(async (tx) => {
       const now = new Date();
-      const owner = await tx.owner.findUnique({
-        where: { id: ownerId }, select: { id: true, displayName: true },
-      });
-      if (!owner) throw new RepresentativeAccessError("Authentication required.", 401);
+      const owner = await lockWorkspaceManager(tx, ownerId);
 
       const slug = await reserveRepresentativeSlug(
         tx,

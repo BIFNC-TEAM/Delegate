@@ -37,11 +37,18 @@ export async function lockManagedWorkspace(tx: Prisma.TransactionClient, ownerId
     WHERE id = ${representativeId} AND "ownerId" = ${ownerId} FOR UPDATE
   `;
   if (!rep) throw new RepresentativeAccessError("Representative not found.", 404);
+  await lockWorkspaceManager(tx, ownerId);
+  return resolveWorkspaceChain(rep);
+}
+
+// Creation has no representative row to lock yet. Protect both the Owner's
+// organization and the matching grant until all dependent writes commit.
+export async function lockWorkspaceManager(tx: Prisma.TransactionClient, ownerId: string) {
+  const [owner] = await tx.$queryRaw<{ id: string; displayName: string; organizationId: string | null }[]>`
+    SELECT id, "displayName", "organizationId" FROM "Owner" WHERE id = ${ownerId} FOR SHARE
+  `;
+  if (!owner) throw new RepresentativeAccessError("Authentication required.", 401);
   await assertOwnerCanManageSkills(ownerId, async id => {
-    const [owner] = await tx.$queryRaw<{ organizationId: string | null }[]>`
-      SELECT "organizationId" FROM "Owner" WHERE id = ${id} FOR SHARE
-    `;
-    if (!owner) return null;
     const [member] = owner.organizationId === null ? [] : await tx.$queryRaw<{
       organizationId: string; canApproveCompute: boolean; canManageBilling: boolean; canManagePolicies: boolean;
     }[]>`
@@ -50,5 +57,5 @@ export async function lockManagedWorkspace(tx: Prisma.TransactionClient, ownerId
     `;
     return { ...owner, organizationMember: member ?? null };
   });
-  return resolveWorkspaceChain(rep);
+  return owner;
 }

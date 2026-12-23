@@ -105,7 +105,28 @@ async function main() {
     const enabled = stored.skillPackLinks.filter(link => link.enabled);
     assert(enabled.length > 0 && enabled.every(link => link.workspaceInstall?.ownerId === b.id));
     console.info(mode, "created", created.id, "enabled", enabled.length);
-    if (mode === "optional") return;
+    if (mode === "optional") {
+      const org = await prisma.organization.create({ data: { displayName: "Test", slug: randomUUID() } });
+      await prisma.owner.update({ where: { id: b.id }, data: { organizationId: org.id } });
+      const member = await prisma.organizationMember.create({
+        data: { displayName: "Test", ownerId: b.id, organizationId: org.id, canManagePolicies: false },
+      });
+      const before = await counts();
+      assert.equal((await create("no policy permission", session)).status, 403);
+      assert.deepEqual(await counts(), before);
+      const where = { id: member.id };
+      await prisma.organizationMember.update({ where, data: { canManagePolicies: true } });
+      const allowed = await create("granted", session);
+      assert.equal(allowed.status, 201);
+      const created = await allowed.json();
+      console.info({ organizationId: org.id, memberId: member.id, allowedRepresentativeId: created.id });
+      const after = await counts();
+      assert.equal(after[1], before[1]! + 1);
+      await prisma.organizationMember.update({ where, data: { canManagePolicies: false } });
+      assert.equal((await create("revoked", session)).status, 403);
+      assert.deepEqual(await counts(), after);
+      return;
+    }
 
     assert.equal((await call("anonymous", "")).status, 401);
     assert.equal((await call("expired", cookie(a.id, now - 1))).status, 401);

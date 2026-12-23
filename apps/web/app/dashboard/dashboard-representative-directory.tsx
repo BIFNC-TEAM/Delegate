@@ -90,6 +90,12 @@ export function DashboardRepresentativeDirectory({
           setNeedsLogin(true);
           return;
         }
+        if (response.status === 403) {
+          setError(locale === "zh"
+            ? "创建代表需要组织的策略管理权限。已保留你的输入，获得权限后可再次提交。"
+            : "Creating a representative requires permission to manage organization policies. Your entries are saved on this page. Try again once you have access.");
+          return;
+        }
         if (!response.ok) {
           const payload = (await response.json().catch(() => null)) as {
             error?: string;
@@ -143,7 +149,7 @@ export function DashboardRepresentativeDirectory({
   return (
     <section className="representative-directory-workspace">
       {message ? <div className="status-banner status-success">{message}</div> : null}
-      {error ? <div className="status-banner status-error">{error}</div> : null}
+      {error ? <div className="status-banner status-error" role="alert">{error}</div> : null}
       {needsLogin && <div className="status-banner status-error" role="alert">
         {locale === "zh"
           ? "请先登录，再回到这个页面提交。已保留你的输入。"

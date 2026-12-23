@@ -1,15 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Locale } from "@delegate/web-ui";
 import type { WorkspaceSkillSetup } from "@delegate/web-data/workspace-skill-defaults";
+import { SkillPatchEditor } from "./skill-patch-editor";
 import "./workspace-editor.css";
 
 type Entry = WorkspaceSkillSetup["items"][number];
 type Update = (item: Entry, field: "enabled" | "useOwner") => void;
 
-export function SkillSetupPanel({ data, zh, busy, onUpdate }: {
-  data: WorkspaceSkillSetup; zh: boolean; busy: boolean; onUpdate: Update;
+export function SkillSetupPanel({ data, zh, busy, onUpdate, editor }: {
+  data: WorkspaceSkillSetup; zh: boolean; busy: boolean; onUpdate: Update; editor?: (item: Entry) => React.ReactNode;
 }) {
   const reasons = zh ? { unavailable: "安装或版本不可用", invalid: "内容校验失败", untrusted: "信任校验未通过" }
     : { unavailable: "Version unavailable", invalid: "Invalid content", untrusted: "Trust check failed" };
@@ -40,6 +41,7 @@ export function SkillSetupPanel({ data, zh, busy, onUpdate }: {
                     onChange={() => onUpdate(item, "useOwner")} />
                   {zh ? "采用 Owner 补充" : "Use Owner additions"}
                 </label></div>}
+            {item.hasBody && item.enabled && editor?.(item)}
           </div>;
         })}
       </fieldset>
@@ -56,6 +58,11 @@ export function WorkspaceSkillSetupEditor({ slug, locale, initializing }: {
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(true);
   const [attempt, setAttempt] = useState(0);
+  const pending = useRef(new Set<string>());
+  const track = useCallback((id: string, active: boolean) => {
+    if (active) pending.current.add(id);
+    else pending.current.delete(id);
+  }, []);
   useEffect(() => {
     const controller = new AbortController();
     setBusy(true);
@@ -73,6 +80,10 @@ export function WorkspaceSkillSetupEditor({ slug, locale, initializing }: {
 
   async function update(item: Entry, field: "enabled" | "useOwner") {
     if (busy || !data?.ready) return;
+    if (pending.current.size) {
+      window.alert(zh ? "请先保存或放弃正在编辑的补充。" : "Save or discard your additions first.");
+      return;
+    }
     setBusy(true);
     const binding = field === "enabled";
     try {
@@ -90,5 +101,7 @@ export function WorkspaceSkillSetupEditor({ slug, locale, initializing }: {
     {zh ? "无法确认技能设置，请重新加载后核对。" : "Could not confirm changes. Reload and check your settings."}
     <button type="button" className="button-secondary" onClick={() => setAttempt(attempt + 1)}>{zh ? "重新加载" : "Reload"}</button>
   </div>;
-  return data ? <SkillSetupPanel data={data} zh={zh} busy={busy} onUpdate={update} /> : null;
+  return data ? <SkillSetupPanel data={data} zh={zh} busy={busy} onUpdate={update}
+    editor={item => <SkillPatchEditor key={item.installId + ":" + item.useOwner} slug={slug} installId={item.installId}
+      zh={zh} onDirty={track} onSaved={() => setAttempt(previous => previous + 1)} />} /> : null;
 }

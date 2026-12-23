@@ -2767,6 +2767,7 @@ model WorkspaceSkillPatchChoice {
 }
 
 model WorkspaceSkillInstall {
+  patchRevisions               WorkspaceRevision[]
   defaultForNewRepresentatives Boolean @default(false)
   defaultRevision              Int @default(0)
   patchChoices                 WorkspaceSkillPatchChoice[]
@@ -5537,6 +5538,10 @@ model WorkspaceReceipt {
 }
 
 model WorkspaceRevision {
+  patchInstallId   String?
+  patchInstall     WorkspaceSkillInstall? @relation(fields: [patchInstallId, ownerId], references: [id, ownerId], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([patchInstallId, ownerId])
   stream           String?
   sequence         Int?
   @@unique([ownerId, stream, sequence])

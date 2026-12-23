@@ -5,12 +5,12 @@ import {
 import { dashboardAuthErrorResponse } from "../auth";
 import { withPrivateNoStore } from "../../private-response";
 
-const response = (data: unknown, status = 200) => withPrivateNoStore(NextResponse.json(data, { status }));
+export const response = (data: unknown, status = 200) => withPrivateNoStore(NextResponse.json(data, { status }));
 
-export async function skillSelection(
+export function skillSelection(
   request: Request, authorize: () => Promise<{ ownerId?: string | null } | null>, slug?: string,
 ) {
-  try {
+  return privateSkillResponse(async () => {
     const session = await authorize();
     if (!session?.ownerId) return response({ code: "WORKSPACE_UNAUTHORIZED" }, 401);
     const { ownerId } = session;
@@ -20,6 +20,12 @@ export async function skillSelection(
     }
     const input: unknown = await request.json().catch(() => null);
     return response(slug === undefined ? await setDefaultSkill(ownerId, input) : await setPatchChoice({ ownerId, slug }, input));
+  });
+}
+
+export async function privateSkillResponse(operation: () => Promise<Response>) {
+  try {
+    return await operation();
   } catch (error) {
     const denied = dashboardAuthErrorResponse(error);
     if (denied) return denied;

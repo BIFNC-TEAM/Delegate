@@ -155,6 +155,21 @@ async function main() {
       assert.equal(await bind(legacy, session, false), 200);
       assert.equal(await bind(legacy, session, true), 200);
     }
+    const additions = skills + "/" + sheet.installId;
+    const readPatch = (scope: string, token = session) => call("patch " + scope, token, undefined, "?scope=" + scope, additions);
+    assert.equal((await readPatch("owner", "")).status, 401);
+    assert.equal((await readPatch("owner", cookie(a.id))).status, 403);
+    assert.equal((await readPatch("group")).status, 400);
+    assert.equal((await readPatch("owner&scope=representative")).status, 400);
+    const patchBase = (await readPatch("representative")).body;
+    const local = { releaseId: patchBase.releaseId, expectedChoice: patchBase.choiceRevision,
+      operationId: randomUUID(), expectedRevision: null, scope: "representative", text: "Preserve dates" };
+    const wrote = await call("write addition", session, local, "", additions);
+    assert.equal(wrote.status, 200);
+    assert.deepEqual((await call("repeat addition", session, local, "", additions)).body, wrote.body);
+    assert.equal((await call("stale addition", session, { ...local, operationId: randomUUID() }, "", additions)).status, 409);
+    assert.deepEqual((await readPatch("preview")).body.segments, [{ scope: "representative", text: local.text }]);
+    assert.deepEqual((await readPatch("owner")).body.items, []);
     const afterToggles = await call("remember patch", session, undefined, "", skills);
     assert.equal(afterToggles.body.items.find((i: { installId: string }) => i.installId === sheet.installId).useOwner, false);
     console.info(mode, "created", created.id, "enabled", enabled.length);
@@ -181,6 +196,7 @@ async function main() {
       assert.equal((await selected("revoked defaults", session, change)).status, 403);
       assert.equal(await bind(false, session, false), 403);
       assert.equal(await bind(true, session, false), 403);
+      assert.equal((await call("revoked addition", session, local, "", additions)).status, 403);
       assert.equal((await call("revoked patch", session, patch, "", skills)).status, 403);
       assert.deepEqual(await counts(), after);
       return;

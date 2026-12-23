@@ -48,7 +48,7 @@ export async function getDefaultSkills(ownerId: string) {
   });
 }
 
-async function managedRepresentative(tx: Tx, { ownerId, slug }: Target) {
+export async function managedRepresentative(tx: Tx, { ownerId, slug }: Target) {
   const row = await tx.representative.findFirst({ where: { ownerId, slug }, select: { id: true } });
   if (!row) throw new SkillSetupError(404);
   await lockManagedWorkspace(tx, ownerId, row.id);

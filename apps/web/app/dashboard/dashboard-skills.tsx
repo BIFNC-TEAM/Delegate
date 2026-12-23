@@ -1,6 +1,7 @@
 "use client";
 
 import { SkillDefaults } from "./skill-defaults";
+import { SkillPatchEditor } from "./skill-patch-editor";
 import { SkillTrials } from "./skill-trials";
 import { SkillPreview, releaseFailure } from "./skill-preview";
 import type { FormEvent } from "react";
@@ -608,6 +609,15 @@ function InstalledSkills({
               <div><dt>{zh ? "审核状态" : "Review"}</dt><dd>{reviewLabel(selectedSkill.reviewStatus, locale)}</dd></div>
               <div><dt>{zh ? "代码执行" : "Code execution"}</dt><dd>{selectedSkill.executesCode ? (zh ? "已阻止" : "Blocked") : (zh ? "不执行" : "Not executed")}</dd></div>
             </dl>
+            {selectedSkill.source === "builtin" && selectedSkill.slug === "founder-core"
+              ? <p>{zh ? "无独立正文，不能添加补充。" : "No separate instructions to extend."}</p>
+              : selectedSkill.status !== "archived" && selectedSkill.bindings.some(binding =>
+                  binding.enabled && binding.representativeSlug === snapshot.activeRepresentative.slug) &&
+                <section className="skills-detail-section">
+                  <h3>{zh ? "技能补充" : "Skill additions"}</h3>
+                  <SkillPatchEditor key={snapshot.activeRepresentative.slug + ":" + selectedSkill.installId}
+                    slug={snapshot.activeRepresentative.slug} installId={selectedSkill.installId} zh={zh} />
+                </section>}
             {selectedSkill.source === "clawhub" && <SkillTrials
               key={snapshot.activeRepresentative.slug + ":" + selectedSkill.installId}
               skill={selectedSkill} snapshot={snapshot} busy={!!busyKey} zh={zh}

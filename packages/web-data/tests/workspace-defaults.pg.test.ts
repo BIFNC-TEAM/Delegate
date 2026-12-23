@@ -1,3 +1,4 @@
+import { readPatch, savePatch } from "../src/workspace/patches";
 import { claw } from "./workspace-skill-fixture";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
@@ -57,7 +58,12 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     expect((await readSkillSetup(target)).items.find(i => i.installId === sheet.installId)?.enabled).toBe(false);
     await setBinding(true);
     expect((await readSkillSetup(target)).items.find(i => i.installId === sheet.installId)?.useOwner).toBe(false);
+    // An Owner default can later also appear in the platform list. Never bind it twice.
+    await prisma.workspaceSkillInstall.update({
+      where: { id: sheet.installId }, data: { defaultForNewRepresentatives: true },
+    });
     const next = await create(owner.id);
+    expect(await prisma.representativeSkillPack.count({ where: { representativeId: next.id } })).toBe(2);
     expect(await prisma.workspaceSkillPatchChoice.findFirst({ where: { representativeId: next.id } })).toMatchObject({ useOwner: true });
   });
 
@@ -84,6 +90,16 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     expect(await get()).toMatchObject([{ installId: mine.id, enabled: false, revision: 0 }]);
     await expect(setDefaultSkill(id, toggle(theirs.id, true))).rejects.toMatchObject({ status: 404 });
     const before = await create(id);
+    // Synthetic published state. A future-default edit may not repoint or rebind it.
+    const representativeId = before.id;
+    const versionRow = await prisma.representativeVersion.create({
+      data: { representativeId, versionNumber: 1, snapshot: { marker: "published", agentBehavior: { ...before.agentBehavior } } },
+    });
+    const basis = await prisma.workspaceRevision.create({ data: { ownerId: id, representativeId, content: {} } });
+    const scope = { ownerId: id, representativeId, versionId: versionRow.id, basisId: basis.id };
+    const pin = await prisma.workspaceSnapshot.create({ data: { ...scope, content: { marker: "pinned" } } });
+    const pointers = await prisma.workspaceVersion.create({ data: { ...scope, publishedId: pin.id, currentId: pin.id } });
+    await prisma.representative.update({ where: { id: representativeId }, data: { activeVersionId: versionRow.id } });
     const select = toggle(mine.id, true);
     await expect(setDefaultSkill(id, select)).resolves.toEqual({ enabled: true, revision: 1 });
     await expect(setDefaultSkill(id, select)).resolves.toEqual({ enabled: true, revision: 1 });
@@ -94,6 +110,10 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
       where: { representativeId, skillPackId: pack.id },
     });
     expect(await links(before.id)).toHaveLength(0);
+    expect(await prisma.workspaceVersion.findUnique({ where: { versionId: versionRow.id } })).toEqual(pointers);
+    expect(await prisma.workspaceSnapshot.findMany({ where: { representativeId } })).toEqual([pin]);
+    expect(await prisma.representative.findUnique({ where: { id: representativeId } }))
+      .toMatchObject({ activeVersionId: versionRow.id, computeEnabled: false });
     expect(await links(after.id)).toMatchObject([{ enabled: true, workspaceInstallId: mine.id }]);
     const afterSetup = await readSkillSetup({ ownerId: id, slug: after.slug });
     expect(afterSetup.items.find(i => i.installId === mine.id)).toMatchObject({ useOwner: true, origin: "owner" });
@@ -124,6 +144,61 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     await prisma.workspaceSkillInstall.update({ where: { id: mine.id }, data: { status: "ARCHIVED" } });
     await setDefaultSkill(id, toggle(mine.id, false, 3));
     await expect(setDefaultSkill(id, toggle(mine.id, true, 4))).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("keeps patch history per installation and includes only chosen sources in the preview", async () => {
+    const { id: ownerId } = await fixture();
+    const first = await create(ownerId);
+    const second = await create(ownerId);
+    const installs = (await getDefaultSkills(ownerId)).items;
+    const installId = installs.find(item => item.slug === "spreadsheet-analysis")!.installId;
+    const firstTarget = { ownerId, slug: first.slug, installId };
+    const secondTarget = { ...firstTarget, slug: second.slug };
+    const original = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId } });
+    const preview = { scope: "preview" };
+    await expect(readPatch(firstTarget, preview)).rejects.toMatchObject({ status: 409 });
+    for (const rep of [first, second]) {
+      await updateRepresentativeSetup({ representativeSlug: rep.slug, input: rep, syncOpenViking: false });
+    }
+    const base = { operationId: randomUUID(), scope: "owner", text: "Keep dates", expectedRevision: null,
+      releaseId: original.id };
+    const core = { ...firstTarget, installId: installs.find(item => item.slug === "founder-core")!.installId };
+    await expect(savePatch(core, base)).rejects.toMatchObject({ status: 400 });
+    await expect(readPatch({ ...firstTarget, ownerId: (await fixture()).id }, preview)).rejects.toMatchObject({ status: 404 });
+    await expect(savePatch(firstTarget, { ...base, scope: "group" })).rejects.toMatchObject({ status: 400 });
+    await expect(savePatch(firstTarget, { ...base, releaseId: "old" })).rejects.toMatchObject({ status: 409 });
+    await setPatchChoice(secondTarget, toggle(installId, false));
+    expect((await readPatch(firstTarget, preview)).segments).toEqual([]);
+    const saved = await savePatch(firstTarget, base);
+    expect(await savePatch(firstTarget, base)).toEqual(saved);
+    await expect(savePatch(firstTarget, { ...base, text: "Modified" })).rejects.toMatchObject({ status: 409 });
+    await expect(savePatch(secondTarget, { ...base, operationId: randomUUID() })).rejects.toMatchObject({ status: 409 });
+    expect((await readPatch(firstTarget, preview)).segments).toEqual([{ scope: "owner", text: base.text }]);
+    expect((await readPatch(secondTarget, preview)).segments).toEqual([]);
+    const local = { ...base, operationId: randomUUID(), scope: "representative", expectedChoice: 0, text: "Keep prices" };
+    const localResult = await savePatch(firstTarget, local);
+    expect((await readPatch(firstTarget, preview)).segments).toEqual([
+      { scope: "owner", text: base.text }, { scope: "representative", text: local.text },
+    ]);
+    const clear = { ...local, expectedRevision: localResult.revisionId, expectedChoice: 1,
+      operationId: randomUUID(), text: "", useLocal: false };
+    const cleared = await savePatch(firstTarget, clear);
+    const history = await readPatch(firstTarget, { scope: local.scope });
+    expect(history.items.map(i => i.text)).toEqual(["", local.text]);
+    const restore = { ...local, operationId: randomUUID(), expectedChoice: 2,
+      expectedRevision: cleared.revisionId, text: history.items[1]!.text };
+    await savePatch(firstTarget, restore);
+    expect((await readPatch(firstTarget, preview)).segments).toEqual([{ scope: "owner", text: base.text }]);
+    await savePatch(secondTarget, { ...local, operationId: randomUUID(), expectedChoice: 1, useLocal: false });
+    expect((await readPatch(secondTarget, preview)).segments).toEqual([]);
+    expect(await prisma.workspaceSkillRelease.findUnique({ where: { id: original.id } })).toEqual(original);
+    expect(await prisma.workspaceSnapshot.count({ where: { ownerId } })).toBe(0);
+    const foreign = (await fixture()).id;
+    await expect(prisma.workspaceRevision.create({ data: { ownerId: foreign, patchInstallId: installId,
+      stream: "patch:" + installId.length + ":" + installId + ":owner", sequence: 1, content: {} } }))
+      .rejects.toMatchObject({ code: "P2003" });
+    await expect(prisma.workspaceRevision.create({ data: { ownerId, patchInstallId: installId, stream: "agents:owner",
+      sequence: 999, content: {} } })).rejects.toThrow();
   });
 
   it("never repairs a withdrawn or corrupt default on a new creation, keeps the first receipt", async () => {

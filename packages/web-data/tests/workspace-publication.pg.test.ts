@@ -1,4 +1,4 @@
-import { loadSkillTrialDraft } from "../src/skill-trial";
+import { beginSkillTrial, confirmSkillTrial, finishSkillTrial, loadSkillTrialDraft } from "../src/skill-trial";
 import { generateAgentsMd } from "../src/workspace/agents";
 import { newChat } from "./workspace-activation-fixture";
 import { claw, textInstallFixture } from "./workspace-skill-fixture";
@@ -527,6 +527,74 @@ describe.skipIf(!enabled)("guarded setup writes", () => {
 
 describe.skipIf(!enabled)("published skill choices", () => {
   afterEach(() => vi.unstubAllGlobals());
+  it("allows reviewed releases and live changes while trial storage is unavailable, preserving unrelated results", async () => {
+    const { setup, ownerId, rep, where, full, knowledge, command, target, execution, edit } = await fixture();
+    await setup();
+    const { installId } = (await getDefaultSkills(ownerId)).items.find(i => i.slug === "spreadsheet-analysis")!;
+    const release = await db.workspaceSkillRelease.findFirstOrThrow({ where: { installId, status: "INSTALLED" } });
+    const releaseId = release.id;
+    const draft = await loadSkillTrialDraft(rep.slug, ownerId, db, releaseId);
+    const simulate = async (success: boolean) => {
+      const operationId = randomUUID();
+      const proof = { mode: "try" as const, operationId, candidateText: success ? "Synthetic answer" : "" };
+      const op = { ...target, ...where, releaseId, contentDigest: "sha256:" + release.instructionsSha256,
+        fingerprint: draft.fingerprint, operationId, mode: proof.mode, explicit: true, text: "Synthetic task" };
+      expect(await beginSkillTrial(op)).toBeNull();
+      const result = await finishSkillTrial({ op, success, instructionSources: draft.instructionSources,
+        evidence: "fixture", candidateText: proof.candidateText, sources: [], candidateRun: randomUUID() });
+      return { result, proof };
+    };
+    expect((await simulate(false)).result).toBeNull();
+    const stale = await simulate(true);
+    const id = stale.result!.id;
+    await edit("[开]\n# Refunds\nSHARED_BEFORE", "owner");
+    await edit("[开]\n# Local\nREP_ONLY", "representative", true);
+    await expect(confirmSkillTrial({ ...target, id, proof: stale.proof })).rejects.toThrow("Run and confirm");
+    const readTrial = () => db.representativeSkillTrial.findUniqueOrThrow({ where: { id } });
+    const retained = await readTrial();
+    const unavailable = vi.fn(() => { throw Error("Unexpected model call"); });
+    vi.stubGlobal("fetch", unavailable);
+    const calls = db.$transaction.bind(db);
+    const storage = vi.spyOn(db, "$transaction").mockImplementation((operation: unknown,
+      options?: Parameters<typeof db.$transaction>[1]) => calls(async tx => {
+      if (typeof operation !== "function") throw Error("Expected an interactive transaction");
+      return operation(new Proxy(tx, { get(client, key) {
+        if (key === "representativeSkillTrial") throw Error("Trial store unavailable");
+        return Reflect.get(client, key);
+      } }));
+    }, options));
+    try {
+      const reviewed = await preview(full);
+      await savePatch({ ...target, installId }, { scope: "owner", releaseId, operationId: randomUUID(),
+        text: "PREVIEW_ADDITION", expectedRevision: null });
+      await expect(publish(command(reviewed.previewId))).rejects.toThrow("WORKSPACE_CONFLICT");
+      const first = await publish(command((await preview(full)).previewId));
+      const activate = async (params: object) => {
+        const plan = await changeLiveInstructions(target, { action: "preview", ...params });
+        if (plan.action !== "preview" || !plan.previewId) throw Error("Expected preview");
+        await changeLiveInstructions(target, { action: "confirm", versionId: first.id,
+          operationId: randomUUID(), previewId: plan.previewId });
+      };
+      const shared = await edit("[开]\n# Refunds\nSHARED_AFTER", "owner");
+      await activate({ mode: "shared", revisionId: shared.revisionId });
+      const latest = await readPatch({ ...target, installId }, { scope: "owner" });
+      await savePatch({ ...target, installId }, { scope: "owner", releaseId, operationId: randomUUID(),
+        text: "LIVE_ADDITION", expectedRevision: latest.items[0]!.revisionId });
+      await activate({ mode: "patch", installId, releaseId, choiceRevision: 0 });
+      await db.knowledgePack.update({ where, data: { faq: faq("21 days") } });
+      const second = await publish(command((await preview(knowledge)).previewId, "knowledge"));
+      const live = await execution(second.id);
+      expect(live.prompt).toContain("SHARED_AFTER");
+      expect(live.patches[0]?.layers).toMatchObject([{ text: "LIVE_ADDITION" }]);
+      expect(second.versionNumber).toBe(2);
+      expect(unavailable).not.toHaveBeenCalled();
+    } finally {
+      storage.mockRestore();
+    }
+    expect(await readTrial()).toEqual(retained);
+    expect(await db.representativeSkillTrial.count({ where })).toBe(1);
+  });
+
   it("keeps a knowledge-only release on live settings, then serializes a parent opt-out against a new message", async () => {
     const { rep, setup, target, full, command, edit, where, execution, ownerId, knowledge } = await fixture();
     await setup();

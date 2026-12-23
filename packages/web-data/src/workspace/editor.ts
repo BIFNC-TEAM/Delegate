@@ -1,0 +1,118 @@
+import { createHash } from "node:crypto";
+import type { Prisma } from "@prisma/client";
+import { z } from "zod";
+import { RepresentativeAccessError } from "../owner-access";
+import { prisma } from "../prisma";
+import { agentsFormSchema } from "./agents-form";
+import { generateAgentsMd } from "./agents";
+import { lockManagedWorkspace, workspaceSelection } from "./scope";
+
+type Target = { ownerId: string; slug: string };
+type Tx = Prisma.TransactionClient;
+const ownerBody = z.strictObject({ text: z.string().refine(value => !value.includes("\0")) });
+const localBody = ownerBody.extend({ selection: workspaceSelection });
+const meta = {
+  action: z.literal("save"), operationId: z.string().uuid(), expectedRevision: z.string().min(1).nullable(),
+};
+const saveRequest = z.discriminatedUnion("scope", [
+  ownerBody.extend({ ...meta, scope: z.literal("owner") }),
+  localBody.extend({ ...meta, scope: z.literal("representative") }),
+]);
+const receipt = z.strictObject({ revisionId: z.string().min(1) });
+const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+export class WorkspaceEditorError extends Error {
+  constructor(readonly code: "WORKSPACE_SETUP_INCOMPLETE" | "WORKSPACE_INVALID" | "WORKSPACE_CONFLICT") {
+    super(code);
+  }
+}
+
+async function lockEditor(tx: Tx, { ownerId, slug }: Target) {
+  const target = await tx.representative.findFirst({ where: { slug, ownerId }, select: { id: true } });
+  if (!target) throw new RepresentativeAccessError("Representative not found.", 404);
+  await lockManagedWorkspace(tx, ownerId, target.id);
+  const rep = await tx.representative.findUniqueOrThrow({
+    where: { id: target.id, ownerId, slug },
+    select: { id: true, ownerId: true, lifecycleState: true, activeVersionId: true, displayName: true,
+      roleSummary: true, languages: true, tone: true, handoffPrompt: true },
+  });
+  if (rep.lifecycleState === "DRAFT" && !rep.activeVersionId) throw new WorkspaceEditorError("WORKSPACE_SETUP_INCOMPLETE");
+  return rep;
+}
+
+type Rep = Awaited<ReturnType<typeof lockEditor>>;
+function initial(rep: Rep) {
+  const fields = agentsFormSchema.safeParse({
+    name: rep.displayName, roleSummary: rep.roleSummary, languages: rep.languages, tone: rep.tone,
+    handoffMessage: rep.handoffPrompt,
+  });
+  if (!fields.success || !Array.isArray(fields.data.languages)) throw new WorkspaceEditorError("WORKSPACE_SETUP_INCOMPLETE");
+  const text = generateAgentsMd(fields.data);
+  // Reading the editor never creates history. Bind a first save to the exact generated form.
+  return { text, selection: { owner: false, representative: true }, id: "initial-" + digest([rep.id, text]), sequence: 0 };
+}
+
+function stream(rep: Rep, scope: "owner" | "representative") {
+  return scope === "owner"
+    ? { ownerId: rep.ownerId, representativeId: null, stream: "agents:owner" }
+    : { ownerId: rep.ownerId, representativeId: rep.id, stream: "agents:rep:" + rep.id };
+}
+
+async function head(tx: Tx, rep: Rep, scope: "owner" | "representative") {
+  return tx.workspaceRevision.findFirst({
+    where: stream(rep, scope), orderBy: { sequence: "desc" },
+    select: { id: true, sequence: true, content: true },
+  });
+}
+
+async function localHead(tx: Tx, rep: Rep) {
+  const row = await head(tx, rep, "representative");
+  return row ? { ...localBody.parse(row.content), id: row.id, sequence: row.sequence! } : initial(rep);
+}
+
+export function readWorkspaceDraft(target: Target) {
+  return prisma.$transaction(async tx => {
+    const rep = await lockEditor(tx, target);
+    const local = await localHead(tx, rep);
+    const owner = await head(tx, rep, "owner");
+    return {
+      representative: { text: local.text, revisionId: local.id },
+      owner: { text: owner ? ownerBody.parse(owner.content).text : "[关]", revisionId: owner?.id ?? null },
+      selection: local.selection, published: !!rep.activeVersionId,
+    };
+  });
+}
+
+export async function saveWorkspaceDraft(target: Target, payload: unknown) {
+  const parsed = saveRequest.safeParse(payload);
+  if (!parsed.success) throw new WorkspaceEditorError("WORKSPACE_INVALID");
+  const input = parsed.data;
+  return prisma.$transaction(async tx => {
+    const rep = await lockEditor(tx, target);
+    const { ownerId } = rep;
+    // One short lock covers first writes to the shared file and operation keys across all siblings.
+    const lock = "workspace:edit:" + ownerId;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lock}, 0))`;
+    const key = { ownerId, operationId: input.operationId };
+    const requestDigest = digest([rep.id, input]);
+    const previous = await tx.workspaceReceipt.findUnique({ where: { ownerId_operationId: key } });
+    if (previous) {
+      if (previous.requestDigest !== requestDigest) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+      return receipt.parse(previous.result);
+    }
+    const local = await localHead(tx, rep);
+    const current = input.scope === "owner" ? await head(tx, rep, "owner") : local;
+    if ((current?.id ?? null) !== input.expectedRevision) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+    const content = input.scope === "owner" ? { text: input.text } : { text: input.text, selection: input.selection };
+    const unchanged = input.scope === "owner"
+      ? current && "content" in current && ownerBody.parse(current.content).text === input.text
+      : local.sequence > 0 && local.text === input.text && local.selection.owner === input.selection.owner
+        && local.selection.representative === input.selection.representative;
+    const revision = unchanged && current ? current : await tx.workspaceRevision.create({
+      data: { ...stream(rep, input.scope), content, sequence: (current?.sequence ?? 0) + 1 }, select: { id: true },
+    });
+    const result = { revisionId: revision.id };
+    await tx.workspaceReceipt.create({ data: { ...key, requestDigest, result } });
+    return result;
+  });
+}

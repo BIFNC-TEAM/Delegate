@@ -1263,6 +1263,7 @@ enum ReliableEventStatus {
 }
 
 model Owner {
+  workspaceReceipts WorkspaceReceipt[]
   workspaceRevisions WorkspaceRevision[]
   id                           String                     @id @default(cuid())
   accountId                    String?                    @unique
@@ -5493,7 +5494,21 @@ model FileTaskQuestion {
 }
 
 /// A null representative key denotes the owner's shared source. No writeable parent tree.
+model WorkspaceReceipt {
+  ownerId          String
+  operationId      String
+  requestDigest    String
+  result           Json
+  createdAt        DateTime @default(now())
+  owner            Owner @relation(fields: [ownerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([ownerId, operationId])
+}
+
 model WorkspaceRevision {
+  stream           String?
+  sequence         Int?
+  @@unique([ownerId, stream, sequence])
   id               String @id @default(cuid())
   ownerId          String
   representativeId String?

@@ -1,3 +1,4 @@
+import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
 import { randomUUID } from "node:crypto";
 import { describe, it, expect } from "vitest";
 import { backfillWorkspaceBatch, readWorkspacePin } from "../src/workspace/history";
@@ -99,5 +100,71 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace owners
     await expect(readWorkspacePin(prisma, { ...a, snapshotId: "" })).rejects.toThrow();
     await expect(prisma.representativeVersion.update({ where: { id: a.versionId }, data: { snapshot: {} } }))
       .rejects.toThrow(/immutable/);
+  });
+});
+
+describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace drafts", () => {
+  async function editor() {
+    const { ownerId, representativeId } = await fixture();
+    const { slug } = await prisma.representative.update({
+      where: { id: representativeId }, data: { lifecycleState: "CONFIGURING" },
+    });
+    return { ownerId, slug };
+  }
+  const save = (text: string, expectedRevision: string | null = null) => ({
+    action: "save", scope: "owner", text, expectedRevision, operationId: randomUUID(),
+  });
+
+  it("requires setup and current authority even for replay, rejects forged scope and missing keys", async () => {
+    const a = await editor();
+    const b = await editor();
+    const op = save("[开]\nHello");
+    await saveWorkspaceDraft(a, op);
+    await expect(saveWorkspaceDraft({ ...a, ownerId: b.ownerId }, op)).rejects.toMatchObject({ statusCode: 404 });
+    for (const bad of [{ ...op, selection: {} }, { ...op, scope: "group" }, { ...op, ownerId: a.ownerId },
+      { ...op, operationId: undefined }, { ...op, expectedRevision: undefined }, { ...op, scope: "representative" }]) {
+      await expect(saveWorkspaceDraft(a, bad)).rejects.toMatchObject({ code: "WORKSPACE_INVALID" });
+    }
+    await prisma.representative.update({ where: { slug: a.slug }, data: { lifecycleState: "DRAFT" } });
+    await expect(readWorkspaceDraft(a)).rejects.toMatchObject({ code: "WORKSPACE_SETUP_INCOMPLETE" });
+    await expect(saveWorkspaceDraft(a, op)).rejects.toMatchObject({ code: "WORKSPACE_SETUP_INCOMPLETE" });
+  });
+
+  it("serializes first Owner writes across representatives, replays only matching receipts after later changes", async () => {
+    const a = await editor();
+    const b = await editor();
+    await prisma.representative.update({ where: { slug: b.slug }, data: { ownerId: a.ownerId } });
+    b.ownerId = a.ownerId;
+    const ops = [save("[开]\nA"), save("[开]\nB")];
+    const results = await Promise.allSettled([saveWorkspaceDraft(a, ops[0]), saveWorkspaceDraft(b, ops[1])]);
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.find(r => r.status === "rejected")).toMatchObject({ reason: { code: "WORKSPACE_CONFLICT" } });
+    const i = results[0]!.status === "fulfilled" ? 0 : 1;
+    const first = (await readWorkspaceDraft(a)).owner;
+    expect(first).toEqual((await readWorkspaceDraft(b)).owner);
+    expect(first.text).toBe(ops[i]!.text);
+    const next = await saveWorkspaceDraft(a, save("[开]\nC", first.revisionId));
+    expect(await saveWorkspaceDraft(a, save("[开]\nC", next.revisionId))).toEqual(next);
+    expect(await saveWorkspaceDraft(i ? b : a, ops[i])).toEqual({ revisionId: first.revisionId });
+    await expect(saveWorkspaceDraft(i ? b : a, { ...ops[i], text: "forged" })).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
+    expect(await prisma.workspaceRevision.count({ where: { ownerId: a.ownerId } })).toBe(2);
+  });
+
+  it("preserves invalid handwritten drafts, rejects stale generated bases and never writes live state", async () => {
+    const a = await editor();
+    const initial = await readWorkspaceDraft(a);
+    expect(initial.owner).toEqual({ text: "[关]", revisionId: null });
+    expect(initial.selection).toEqual({ owner: false, representative: true });
+    expect(initial.representative.text).toContain("# 自定义指令 [关]");
+    const op = { ...save("missing switch", initial.representative.revisionId), scope: "representative", selection: initial.selection };
+    await prisma.representative.update({ where: { slug: a.slug }, data: { tone: "new" } });
+    await expect(saveWorkspaceDraft(a, op)).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
+    const edited = { ...op, expectedRevision: (await readWorkspaceDraft(a)).representative.revisionId };
+    const [one, two] = await Promise.all([saveWorkspaceDraft(a, edited), saveWorkspaceDraft(a, edited)]);
+    expect(one).toEqual(two);
+    expect((await readWorkspaceDraft(a)).representative).toEqual({ text: edited.text, ...one });
+    expect(await prisma.representative.findUnique({ where: { slug: a.slug } })).toMatchObject({
+      tone: "new", activeVersionId: null, workspaceSequence: 0, publicationSequence: 0,
+    });
   });
 });

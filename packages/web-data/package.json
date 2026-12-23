@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./workspace-editor": "./src/workspace/editor.ts",
     "./workspace-agents": "./src/workspace/agents.ts",
     "./file-task-fields": "./src/file-task-fields.ts",
     "./notion": "./src/notion/service.ts",

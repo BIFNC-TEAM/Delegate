@@ -143,6 +143,13 @@ const computeSetupSchema = z.object({
   capabilityModes: capabilityModesSchema,
 });
 
+const accessSchema = z.object({ publicMode: z.boolean(), compute: computeSetupSchema });
+type AccessSettings = z.infer<typeof accessSchema>;
+
+export function readAccessDraft(value: unknown) {
+  return value == null ? null : accessSchema.parse(value);
+}
+
 const editableKnowledgeDocumentSchema = z.object({
   id: z.string().trim().min(1).optional(),
   title: z.string().trim().min(1),
@@ -784,7 +791,7 @@ export async function getRepresentativeSetupSnapshot(
       return null;
     }
 
-    return serializeRepresentativeSetup(representative);
+    return serializeSetupDraft(representative);
   } catch (error) {
     if (shouldUseDemoFallback(error, representativeSlug)) {
       return cloneRepresentativeSetupSnapshot(getOrCreateDemoFallbackSetupSnapshot());
@@ -969,26 +976,7 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
   if (!version) return null;
 
   const snapshot = asJsonRecord(version.snapshot);
-  const currentCompute: RepresentativeSetupSnapshot["compute"] = {
-    enabled: representative.computeEnabled,
-    defaultPolicyMode: mapPolicyDecisionFromDb(
-      representative.computeDefaultPolicyMode,
-    ),
-    baseImage: representative.computeBaseImage,
-    maxSessionMinutes: representative.computeMaxSessionMinutes,
-    autoApproveTokenLimit: representative.computeAutoApproveTokenLimit,
-    artifactRetentionDays: representative.computeArtifactRetentionDays,
-    networkMode: mapComputeNetworkModeFromDb(representative.computeNetworkMode),
-    networkAllowlist: sanitizeNetworkAllowlist(
-      representative.computeNetworkAllowlist,
-    ),
-    filesystemMode: mapComputeFilesystemModeFromDb(
-      representative.computeFilesystemMode,
-    ),
-    capabilityModes: resolveCapabilityModesFromProfile(
-      representative.capabilityProfiles[0],
-    ),
-  };
+  const currentCompute = liveCompute(representative);
   return {
     representativeVersionId: version.id,
     compute: resolvePublishedComputeCeiling(currentCompute, snapshot?.compute),
@@ -1177,13 +1165,9 @@ export async function updateRepresentativeSetup(
     if (!representative) {
       throw new Error(`Representative "${params.representativeSlug}" not found.`);
     }
-    const existingSetup = serializeRepresentativeSetup(representative);
-    const computePolicyAuditPayload = buildComputePolicyAuditPayload({
-      currentCompute: existingSetup.compute,
-      nextCompute: input.compute,
-      changedBy: params.changedBy?.trim() || representative.ownerId,
-    });
-
+    const accessDraft = { publicMode: input.publicMode, compute: {
+      ...input.compute, networkAllowlist: sanitizeNetworkAllowlist(input.compute.networkAllowlist),
+    } };
     const updated = await client.$transaction(async (tx) => {
       await acquireRepresentativeKnowledgePackLock(tx, representative.id, {
         required: true,
@@ -1203,7 +1187,7 @@ export async function updateRepresentativeSetup(
           roleSummary: input.tagline,
           tone: input.tone,
           ...(input.agentBehavior !== undefined ? { agentBehavior: input.agentBehavior } : {}),
-          publicMode: input.publicMode,
+          workspaceAccessDraft: accessDraft,
           groupActivation: mapGroupActivationToDb(input.groupActivation),
           languages: input.languages,
           // humanInLoop and freeReplyLimit are live commerce settings. The
@@ -1212,31 +1196,9 @@ export async function updateRepresentativeSetup(
           // commerce controls.
           handoffWindowHours: input.contract.handoffWindowHours,
           handoffPrompt: input.handoffPrompt,
-          computeEnabled: input.compute.enabled,
-          computeDefaultPolicyMode: mapPolicyDecisionToDb(input.compute.defaultPolicyMode),
-          computeBaseImage: input.compute.baseImage,
-          computeMaxSessionMinutes: input.compute.maxSessionMinutes,
-          computeAutoApproveTokenLimit: input.compute.autoApproveTokenLimit,
-          computeArtifactRetentionDays: input.compute.artifactRetentionDays,
-          computeNetworkMode: mapComputeNetworkModeToDb(input.compute.networkMode),
-          computeNetworkAllowlist: sanitizeNetworkAllowlist(input.compute.networkAllowlist),
-          computeFilesystemMode: mapComputeFilesystemModeToDb(input.compute.filesystemMode),
         },
         select: { humanInLoop: true },
       });
-
-      await upsertDefaultCapabilityPolicyProfile(tx, representative.id, input.compute);
-      await upsertManagedCapabilityPolicyProfile(tx, representative.id);
-      await upsertOwnerManagedCapabilityProfiles(tx, representative.ownerId);
-      if (computePolicyAuditPayload) {
-        await tx.eventAudit.create({
-          data: {
-            representativeId: representative.id,
-            type: EventType.COMPUTE_POLICY_CHANGED,
-            payload: computePolicyAuditPayload,
-          },
-        });
-      }
 
       await tx.knowledgePack.upsert({
         where: { representativeId: representative.id },
@@ -1301,13 +1263,54 @@ export async function updateRepresentativeSetup(
       return refreshed;
     });
 
-    return serializeRepresentativeSetup(updated);
+    return serializeSetupDraft(updated);
   } catch (error) {
     if (shouldUseDemoFallback(error, params.representativeSlug)) {
       return updateDemoFallbackRepresentativeSetup(input);
     }
 
     throw error;
+  }
+}
+
+// The representative row and the default policy are the live projection read
+// by existing workers. Only a full release or a narrower restore updates them.
+// Preserve a legacy draft when switching versions for the first time.
+export async function applyReleasedAccess(tx: Prisma.TransactionClient, representativeId: string,
+  ownerId: string, snapshot: unknown, restoring = false) {
+  const next = accessSchema.parse(snapshot);
+  const rep = await tx.representative.findUniqueOrThrow({ where: { id: representativeId, ownerId },
+    include: { capabilityProfiles: representativeSetupInclude.capabilityProfiles } });
+  const current: AccessSettings = { publicMode: rep.publicMode, compute: liveCompute(rep) };
+  if (restoring && ((next.publicMode && !current.publicMode) || !canRestoreComputeCeiling(current.compute, next.compute))) {
+    throw new RepresentativeSetupConflictError();
+  }
+  const computePolicyAuditPayload = buildComputePolicyAuditPayload({
+    currentCompute: current.compute, nextCompute: next.compute, changedBy: ownerId,
+  });
+  await tx.representative.update({
+    where: { id: representativeId, ownerId },
+    data: {
+      ...(restoring && !rep.workspaceAccessDraft ? { workspaceAccessDraft: current } : {}),
+      publicMode: next.publicMode,
+      workspaceAuthoritySequence: { increment: 1 },
+      computeEnabled: next.compute.enabled,
+      computeDefaultPolicyMode: mapPolicyDecisionToDb(next.compute.defaultPolicyMode),
+      computeBaseImage: next.compute.baseImage,
+      computeMaxSessionMinutes: next.compute.maxSessionMinutes,
+      computeAutoApproveTokenLimit: next.compute.autoApproveTokenLimit,
+      computeArtifactRetentionDays: next.compute.artifactRetentionDays,
+      computeNetworkMode: mapComputeNetworkModeToDb(next.compute.networkMode),
+      computeNetworkAllowlist: sanitizeNetworkAllowlist(next.compute.networkAllowlist),
+      computeFilesystemMode: mapComputeFilesystemModeToDb(next.compute.filesystemMode),
+    },
+  });
+  if (computePolicyAuditPayload || !rep.capabilityProfiles.length) {
+    await upsertDefaultCapabilityPolicyProfile(tx, representativeId, next.compute);
+  }
+  if (computePolicyAuditPayload) {
+    await tx.eventAudit.create({ data: { ownerId, representativeId, type: EventType.COMPUTE_POLICY_CHANGED,
+      payload: computePolicyAuditPayload } });
   }
 }
 
@@ -1390,6 +1393,36 @@ function haveSameStringSet(left: string[], right: string[]): boolean {
     .sort();
   return normalizedLeft.length === normalizedRight.length &&
     normalizedLeft.every((value, index) => value === normalizedRight[index]);
+}
+
+function liveCompute(representative: Pick<RepresentativeSetupRecord, "computeEnabled" | "computeDefaultPolicyMode"
+  | "computeBaseImage" | "computeMaxSessionMinutes" | "computeAutoApproveTokenLimit" | "computeArtifactRetentionDays"
+  | "computeNetworkMode" | "computeNetworkAllowlist" | "computeFilesystemMode" | "capabilityProfiles"
+>): RepresentativeSetupSnapshot["compute"] {
+  return {
+    enabled: representative.computeEnabled,
+    defaultPolicyMode: mapPolicyDecisionFromDb(
+      representative.computeDefaultPolicyMode,
+    ),
+    baseImage: representative.computeBaseImage,
+    maxSessionMinutes: representative.computeMaxSessionMinutes,
+    autoApproveTokenLimit: representative.computeAutoApproveTokenLimit,
+    artifactRetentionDays: representative.computeArtifactRetentionDays,
+    networkMode: mapComputeNetworkModeFromDb(representative.computeNetworkMode),
+    networkAllowlist: sanitizeNetworkAllowlist(
+      representative.computeNetworkAllowlist,
+    ),
+    filesystemMode: mapComputeFilesystemModeFromDb(
+      representative.computeFilesystemMode,
+    ),
+    capabilityModes: resolveCapabilityModesFromProfile(
+      representative.capabilityProfiles[0],
+    ),
+  };
+}
+
+function serializeSetupDraft(rep: RepresentativeSetupRecord): RepresentativeSetupSnapshot {
+  return { ...serializeRepresentativeSetup(rep), ...readAccessDraft(rep.workspaceAccessDraft) };
 }
 
 function serializeRepresentativeSetup(
@@ -1477,18 +1510,7 @@ function serializeRepresentativeSetup(
     handoffPrompt: normalizeRepresentativeHandoffPrompt(
       representative.handoffPrompt || demoRepresentative.handoffPrompt,
     ),
-    compute: {
-      enabled: representative.computeEnabled,
-      defaultPolicyMode: mapPolicyDecisionFromDb(representative.computeDefaultPolicyMode),
-      baseImage: representative.computeBaseImage,
-      maxSessionMinutes: representative.computeMaxSessionMinutes,
-      autoApproveTokenLimit: representative.computeAutoApproveTokenLimit,
-      artifactRetentionDays: representative.computeArtifactRetentionDays,
-      networkMode: mapComputeNetworkModeFromDb(representative.computeNetworkMode),
-      networkAllowlist: sanitizeNetworkAllowlist(representative.computeNetworkAllowlist),
-      filesystemMode: mapComputeFilesystemModeFromDb(representative.computeFilesystemMode),
-      capabilityModes: resolveCapabilityModesFromProfile(representative.capabilityProfiles[0]),
-    },
+    compute: liveCompute(representative),
   };
 }
 

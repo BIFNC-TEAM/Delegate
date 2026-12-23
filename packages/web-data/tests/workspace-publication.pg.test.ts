@@ -1,3 +1,6 @@
+import { getRepresentativeComputePolicyView, disableRepresentativeCompute } from "../src/compute-policy-view";
+import { acceptInboundConversationMessage } from "../src/conversation-platform";
+import { getRepresentativeRuntimeAuthoritySnapshot, getRepresentativeRuntimeSetupSnapshot, getRepresentativeSetupSnapshot } from "../src/representative-setup";
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { activateRepresentativeVersion as restore, listRepresentativeRevisions as revisions,
@@ -383,5 +386,107 @@ describe.skipIf(!enabled)("confirmed selection history", () => {
     expect(first.text).toBe(second.text);
     expect(first.inheritance).toEqual([{ path: ["Returns"], source: "Owner" }]);
     expect(second.inheritance).toEqual([{ path: ["Returns"], source: "最近上级" }]);
+  });
+});
+
+describe.skipIf(!enabled)("released access and live restrictions", () => {
+  it("leaves Web admission and the queue on the published value in both directions", async () => {
+    const { setup, rep, full, knowledge, command, where } = await fixture();
+    const save = async (publicMode: boolean) => {
+      const prior = await getRepresentativeSetupSnapshot(rep.slug);
+      await updateRepresentativeSetup({ representativeSlug: rep.slug, input: { ...prior!, publicMode } });
+      expect((await getRepresentativeSetupSnapshot(rep.slug))?.publicMode).toBe(publicMode);
+    };
+    const send = async () => {
+      const contact = await db.contact.create({ data: { ...where, sourceChannel: "web" } });
+      const { id: conversationId } = await db.conversation.create({ data: { ...where, contactId: contact.id,
+        channel: "PRIVATE_CHAT", state: "AI_QUEUED",
+        channelBindings: { create: { kind: "WEB", externalConversationId: randomUUID() } },
+      } });
+      return acceptInboundConversationMessage({ representativeSlug: rep.slug, conversationId,
+        clientMessageId: randomUUID(), text: "Check admission", channel: "web" });
+    };
+    const access = async () => (await getPublicRepresentativeRuntime(rep.slug)).status;
+    await setup();
+    await publish(command((await preview(full)).previewId));
+    await save(false);
+    expect(await access()).toBe("available");
+    const queued = (await send()).run!;
+    expect(queued.id).toBeTruthy();
+    // This fixture tests admission. Keep its outbox job away from the separate
+    // worker-claim suite, which shares this temporary database.
+    await db.outboxEvent.updateMany({ where: { aggregateId: queued.id }, data: {
+      availableAt: new Date(Date.now() + 86_400_000),
+    } });
+    await db.knowledgePack.update({ where, data: { faq: faq("14 days") } });
+    await publish(command((await preview(knowledge)).previewId, "knowledge"));
+    expect(await access()).toBe("available");
+    await publish(command((await preview(full)).previewId));
+    expect(await access()).toBe("private");
+    await save(true);
+    expect(await access()).toBe("private");
+    await expect(send()).rejects.toMatchObject({ code: "public_web_disabled" });
+    await publish(command((await preview(full)).previewId));
+    expect(await access()).toBe("available");
+    await db.representativeChannelBinding.updateMany({ where: { ...where, kind: "WEB" }, data: { desiredState: "PAUSED" } });
+    await save(true);
+    expect(await access()).not.toBe("available");
+    await expect(send()).rejects.toMatchObject({ code: "channel_paused" });
+    await db.representativeChannelBinding.deleteMany({ where: { ...where, kind: "WEB" } });
+    expect(await access()).not.toBe("available");
+    await expect(send()).rejects.toMatchObject({ code: "channel_not_connected" });
+  });
+
+  it("preserves old execution ceilings and invalidates previews on immediate stop without consuming a new approval", async () => {
+    const { setup, rep, full, command, ownerId, where } = await fixture();
+    await setup();
+    async function edit(enabled: boolean) {
+      const before = await getRepresentativeSetupSnapshot(rep.slug);
+      const saved = await updateRepresentativeSetup({ representativeSlug: rep.slug,
+        input: { ...before!, compute: { ...before!.compute, enabled, maxSessionMinutes: enabled ? 20 : 10 } } });
+      expect(saved.compute.enabled).toBe(enabled);
+    }
+    const release = async () => publish(command((await preview(full)).previewId));
+    const check = async (id: string, enabled: boolean) => {
+      const actual = await getRepresentativeRuntimeAuthoritySnapshot(rep.slug, id);
+      expect(actual?.compute.enabled).toBe(enabled);
+      expect((await getRepresentativeRuntimeSetupSnapshot(rep.slug, id))?.compute.enabled).toBe(enabled);
+    };
+    const profile = () => db.capabilityPolicyProfile.findMany({ where, include: { rules: { orderBy: { id: "asc" } } } });
+    const initial = await profile();
+    await edit(true);
+    expect(await profile()).toEqual(initial);
+    const first = await release();
+    await check(first.id, true);
+    const running = await profile();
+    await edit(false);
+    expect(await profile()).toEqual(running);
+    await check(first.id, true);
+    const second = await release();
+    await check(first.id, false);
+    await edit(true);
+    await check(first.id, false);
+    await check(second.id, false);
+    await expect(reviewRestore({ ownerId, representativeSlug: rep.slug, versionId: first.id })).rejects.toMatchObject({ reason: "capability" });
+    const third = await release();
+    await check(third.id, true);
+    await check(second.id, false);
+    await db.knowledgePack.update({ where, data: { faq: faq("24 days") } });
+    const old = command((await preview(full)).previewId);
+    const view = await getRepresentativeComputePolicyView(rep.slug);
+    const stop = { action: "disable", versionId: third.id, operationId: randomUUID(), authoritySequence: view?.authoritySequence };
+    await expect(disableRepresentativeCompute(ownerId, rep.slug, { ...stop, action: "enable" })).rejects.toThrow();
+    await expect(disableRepresentativeCompute("unauthorized", rep.slug, stop)).rejects.toThrow();
+    const receipt = await disableRepresentativeCompute(ownerId, rep.slug, stop);
+    await check(first.id, false);
+    await check(third.id, false);
+    expect((await getRepresentativeSetupSnapshot(rep.slug))?.compute.enabled).toBe(true);
+    await expect(publish(old)).rejects.toThrow("WORKSPACE_CONFLICT");
+    const fourth = await release();
+    expect(await disableRepresentativeCompute(ownerId, rep.slug, stop)).toEqual(receipt);
+    await expect(disableRepresentativeCompute(ownerId, rep.slug, { ...stop, operationId: randomUUID() })).rejects.toThrow();
+    await check(fourth.id, true);
+    expect(await db.eventAudit.count({ where: { ...where, type: "COMPUTE_POLICY_CHANGED",
+      payload: { path: ["kind"], equals: "compute_disabled" } } })).toBe(1);
   });
 });

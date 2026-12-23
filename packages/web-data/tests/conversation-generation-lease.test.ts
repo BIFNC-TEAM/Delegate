@@ -154,6 +154,7 @@ const validRun = {
       lifecycleState: "PUBLISHED",
       activeVersionId: "version-1",
       publicMode: true,
+      channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
       runtimePolicyOverlays: [],
     },
     channelBindings: [],

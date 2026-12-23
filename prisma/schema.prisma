@@ -2318,6 +2318,8 @@ model Representative {
   skillPatchChoices WorkspaceSkillPatchChoice[]
   workspaceRevisions WorkspaceRevision[]
   workspaceSequence  Int @default(0)
+  workspaceAccessDraft Json?
+  workspaceAuthoritySequence Int @default(0)
   @@unique([id, ownerId], map: "Representative_workspace_owner_key")
   publicationSequence Int @default(0)
   id                                    String                                 @id @default(cuid())

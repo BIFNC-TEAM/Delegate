@@ -5,7 +5,7 @@ import { z } from "zod";
 import { indexClawHubPins } from "../clawhub-runtime-release";
 import { prisma } from "../prisma";
 import { runWithPrismaWriteConflictRetry } from "../prisma-write-conflict-retry";
-import { canRestoreComputeCeiling } from "../representative-setup";
+import { applyReleasedAccess, canRestoreComputeCeiling } from "../representative-setup";
 import { checkPublicationCapacity, refreshPinnedSkillPublication, validateSkillPublication } from "../skill-publication";
 import { hasKnowledgeContent } from "./publication";
 import { inheritanceSummary } from "./candidate";
@@ -135,6 +135,7 @@ async function plan(tx: Tx, scope: VersionScope, input: Request) {
   const { representativeId, ownerId, versionId } = scope;
   const rep = await tx.representative.findUniqueOrThrow({ where: { id: representativeId, ownerId },
     select: { id: true, ownerId: true, lifecycleState: true, activeVersionId: true, displayName: true,
+      workspaceAuthoritySequence: true, computeEnabled: true, publicMode: true,
       roleSummary: true, languages: true, tone: true, handoffPrompt: true, workspaceSequence: true, publicationSequence: true,
       activeVersion: { select: { snapshot: true, workspaceVersion: { select: { confirmation: true, currentId: true, basisId: true } } } } },
   });
@@ -146,7 +147,8 @@ async function plan(tx: Tx, scope: VersionScope, input: Request) {
   const snapshot = record(state.version.snapshot);
   const current = record(rep.activeVersion.snapshot);
   const switching = versionId !== rep.activeVersionId;
-  if (switching && ((!current.publicMode && snapshot.publicMode) ||
+  if (switching && (((!current.publicMode || !rep.publicMode) && snapshot.publicMode) ||
+      (!rep.computeEnabled && record(snapshot.compute as Prisma.JsonValue).enabled) ||
       !canRestoreComputeCeiling(current.compute, snapshot.compute))) throw new RestoreUnavailable("capability");
   const snapshotId = input.snapshotId ?? state.publishedId;
   const pin = await readWorkspacePin(tx, { ...scope, snapshotId });
@@ -161,7 +163,7 @@ async function plan(tx: Tx, scope: VersionScope, input: Request) {
     state.basisId !== pin.basisId ? "basis" : "none";
   const revision = result.parse({ id: versionId, representativeId, snapshotId, versionNumber: state.version.versionNumber, change });
   const reviewDigest = digest(["restore:preview", scope, snapshotId, pin.basisId, rep.activeVersionId, rep.publicationSequence,
-    rep.workspaceSequence, rep.activeVersion.workspaceVersion, state.currentId, state.confirmation, state.basisId, grants]);
+    rep.workspaceSequence, rep.workspaceAuthoritySequence, rep.computeEnabled, rep.publicMode, rep.activeVersion.workspaceVersion, state.currentId, state.confirmation, state.basisId, grants]);
   const validation = { ownerId, representativeId, snapshot, pinned: true, agentsPrompt: composition?.prompt ?? "",
     skillPatches: new Map(patches.map(p => [p.source === "builtin" ? p.skillPackId : p.releaseId, patchSuffix(p.layers)])) };
   return { state, rep, revision, reviewDigest, basisId: pin.basisId, validation, composition };
@@ -232,6 +234,7 @@ export async function activateRepresentativeVersion(request: unknown) {
       });
       if (moved.count !== 1) conflict();
       if (revision.change === "version") {
+        await applyReleasedAccess(tx, rep.id, ownerId, p.validation.snapshot, true);
         const syncJob = await tx.representativeContextSync.create({ data: {
           representativeId: rep.id, requestedVersionId: versionId, trigger: "activate", requestedByOwnerId: ownerId,
           status: "queued", itemCount: 0, attemptCount: 0, availableAt: new Date(), startedAt: new Date(),

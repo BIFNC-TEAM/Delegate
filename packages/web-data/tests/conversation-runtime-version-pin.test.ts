@@ -166,6 +166,7 @@ describe("conversation runtime version pin", () => {
         activeVersionId: "representative-version-2",
         lifecycleState: "PUBLISHED",
         publicMode: true,
+        channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
         runtimePolicyOverlays: [],
       },
       episodes: [{
@@ -221,6 +222,7 @@ describe("conversation runtime version pin", () => {
         activeVersionId: "representative-version-2",
         lifecycleState: "PUBLISHED",
         publicMode: true,
+        channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
         runtimePolicyOverlays: [],
       },
       episodes: [{
@@ -828,6 +830,7 @@ describe("conversation runtime version pin", () => {
           lifecycleState: "PUBLISHED",
           activeVersionId: "representative-version-1",
           publicMode: true,
+          channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
           runtimePolicyOverlays: [],
         },
         channelBindings: [{

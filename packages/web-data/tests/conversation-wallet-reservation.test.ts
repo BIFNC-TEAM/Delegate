@@ -148,6 +148,7 @@ const availableRepresentative = {
   activeVersionId: "version-1",
   lifecycleState: "PUBLISHED",
   publicMode: true,
+  channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
   runtimePolicyOverlays: [],
 };
 

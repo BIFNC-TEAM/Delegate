@@ -1,3 +1,4 @@
+import { applyReleasedAccess, readAccessDraft } from "./representative-setup";
 import { verificationFailed } from "./skill-publication-bindings";
 import { generationEvent, generationRequests, matchesEnqueueRecord, pinForGeneration, versionMapping } from "./workspace/generation";
 import type { FrozenPatch } from "./workspace/patch-content";
@@ -1685,7 +1686,7 @@ export async function getRepresentativeOperationsSnapshot(
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
       tone: representative.tone,
-      publicMode: representative.publicMode,
+      publicMode: readAccessDraft(representative.workspaceAccessDraft)?.publicMode ?? representative.publicMode,
       humanInLoop: representative.humanInLoop,
       handoffPrompt: normalizeRepresentativeHandoffPrompt(representative.handoffPrompt),
       knowledgeCount: representative.knowledgeAssetLinks.length,
@@ -1702,7 +1703,7 @@ export async function getRepresentativeOperationsSnapshot(
         displayName: representative.displayName,
         roleSummary: representative.roleSummary,
         lifecycleState: representative.lifecycleState.toLowerCase() as RepresentativeOperationsSnapshot["representative"]["lifecycleState"],
-        publicMode: representative.publicMode,
+        publicMode: readAccessDraft(representative.workspaceAccessDraft)?.publicMode ?? representative.publicMode,
         ...(representative.activeVersion
           ? { activeVersion: representative.activeVersion.versionNumber }
           : {}),
@@ -1766,6 +1767,16 @@ export async function queueClarificationRetryInTransaction(
   }, tx, { message, retry });
 }
 
+// Web conversations created before the binding foreign key was populated
+// must still obey this representative's live Web channel, even on retry.
+const webAdmissionSelect = { where: { kind: RepresentativeChannelKind.WEB },
+  select: { id: true, status: true, desiredState: true, healthStatus: true } } as const;
+function webAdmission(row: { id: string; status: string; desiredState: string; healthStatus: string } | undefined,
+  boundId: string | null | undefined) {
+  if (!row || (boundId && row.id !== boundId)) return null;
+  return { legacyStatus: row.status, desiredState: row.desiredState, healthStatus: row.healthStatus };
+}
+
 export async function acceptInboundConversationMessage(
   input: AcceptInboundMessageInput,
   existingTransaction?: Prisma.TransactionClient,
@@ -1796,6 +1807,7 @@ async function acceptConversationInput(
             activeVersionId: true,
             lifecycleState: true,
             publicMode: true,
+            channelBindings: webAdmissionSelect,
             runtimePolicyOverlays: {
               where: { enabled: true },
               select: {
@@ -1845,21 +1857,13 @@ async function acceptConversationInput(
       lifecycleState: conversation.representative.lifecycleState,
       activeVersionId: conversation.representative.activeVersionId,
       publicMode: conversation.representative.publicMode,
-      binding: binding
-        ? binding.representativeBinding
-          ? {
-              legacyStatus: binding.representativeBinding.status,
-              desiredState: binding.representativeBinding.desiredState,
-              healthStatus: binding.representativeBinding.healthStatus,
-            }
-          : normalizedChannel === "web"
-            ? {
-                legacyStatus: "CONNECTED",
-                desiredState: "ACTIVE",
-                healthStatus: "UNKNOWN",
-              }
-            : null
-        : null,
+      binding: normalizedChannel === "web"
+        ? binding && webAdmission(conversation.representative.channelBindings?.[0], binding.representativeBindingId) || null
+        : binding?.representativeBinding ? {
+            legacyStatus: binding.representativeBinding.status,
+            desiredState: binding.representativeBinding.desiredState,
+            healthStatus: binding.representativeBinding.healthStatus,
+          } : null,
       ...(normalizedChannel === "telegram" && binding
         ? {
             telegramEndpoint: {
@@ -4501,6 +4505,7 @@ export async function claimNextGenerationWorkItem(
                 lifecycleState: true,
                 activeVersionId: true,
                 publicMode: true,
+                channelBindings: webAdmissionSelect,
                 runtimePolicyOverlays: {
                   where: { enabled: true },
                   select: {
@@ -4909,21 +4914,13 @@ export async function claimNextGenerationWorkItem(
       lifecycleState: run.conversation.representative.lifecycleState,
       activeVersionId: run.conversation.representative.activeVersionId,
       publicMode: run.conversation.representative.publicMode,
-      binding: activeBinding
-        ? activeBinding.representativeBinding
-          ? {
-              legacyStatus: activeBinding.representativeBinding.status,
-              desiredState: activeBinding.representativeBinding.desiredState,
-              healthStatus: activeBinding.representativeBinding.healthStatus,
-            }
-          : channel === "web"
-            ? {
-                legacyStatus: "CONNECTED",
-                desiredState: "ACTIVE",
-                healthStatus: "UNKNOWN",
-              }
-            : null
-        : null,
+      binding: channel === "web"
+        ? activeBinding && webAdmission(run.conversation.representative.channelBindings?.[0], activeBinding.representativeBindingId) || null
+        : activeBinding?.representativeBinding ? {
+            legacyStatus: activeBinding.representativeBinding.status,
+            desiredState: activeBinding.representativeBinding.desiredState,
+            healthStatus: activeBinding.representativeBinding.healthStatus,
+          } : null,
       ...(channel === "telegram" && activeBinding
         ? {
             telegramEndpoint: {
@@ -12155,12 +12152,13 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
     !["SELECTED_REPRESENTATIVES", "PUBLIC_MATERIAL"].includes(asset.visibility))) {
     throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
   }
+  const access = input.mode === "full" ? readAccessDraft(representative.workspaceAccessDraft) : null;
   if (input.mode === "full") {
     const readiness = buildRepresentativeReadiness({
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
       tone: representative.tone,
-      publicMode: representative.publicMode,
+      publicMode: access?.publicMode ?? representative.publicMode,
       humanInLoop: representative.humanInLoop,
       handoffPrompt: normalizeRepresentativeHandoffPrompt(representative.handoffPrompt),
       knowledgeCount: representative.knowledgeAssetLinks.length,
@@ -12184,7 +12182,7 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
     knowledgeAssets: representative.knowledgeAssetLinks.map(({ assetId, asset }) => ({
       assetId, checksum: asset.checksum, processingVersion: asset.processingVersion,
     })),
-  } : buildRepresentativeSnapshot(representative);
+  } : { ...buildRepresentativeSnapshot(representative), ...access };
   if (!await hasKnowledgeContent(tx, input.ownerId, representative.knowledgeAssetLinks.map(l => l.assetId))) {
     throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
   }
@@ -12276,7 +12274,8 @@ export async function publishRepresentativeVersion(request: unknown) {
     const workspaceSnapshotId = await createPublishedInstructions(tx, { ...plan.scope, versionId: version.id },
       plan.composition, reviewed);
     await recordPublication(tx, input, representative.id, version.id, workspaceSnapshotId);
-    if (input.mode === "full" && representative.publicMode && !representative.channelBindings.some(b => b.kind === "WEB")) {
+    if (input.mode === "full") await applyReleasedAccess(tx, representative.id, input.ownerId, snapshot);
+    if (input.mode === "full" && snapshot.publicMode === true && !representative.channelBindings.some(b => b.kind === "WEB")) {
       await tx.representativeChannelBinding.upsert({
         where: {
           representativeId_kind: {

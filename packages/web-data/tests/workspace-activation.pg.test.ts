@@ -47,6 +47,11 @@ async function setup(text: string, owner = true, upper = shared, existing?: stri
   return t;
 }
 async function newChat(t: Target) {
+  await prisma.representativeChannelBinding.upsert({
+    where: { representativeId_kind: { representativeId: t.representativeId, kind: "WEB" } },
+    create: { representativeId: t.representativeId, kind: "WEB", status: "CONNECTED", healthStatus: "HEALTHY" },
+    update: {},
+  });
   const contact = await prisma.contact.create({ data: { representativeId: t.representativeId, sourceChannel: "web" } });
   const { id: conversationId } = await prisma.conversation.create({ data: {
     representativeId: t.representativeId, contactId: contact.id, channel: "PRIVATE_CHAT", state: "AI_QUEUED",
@@ -321,9 +326,9 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
       knowledgePack: { create: { identitySummary: "DRAFT_SUMMARY", faq: [{ title: "DRAFT_FAQ", summary: "Do not send" }],
         materials: [], policies: [] } },
     } });
-    const channel = await prisma.representativeChannelBinding.create({ data: {
-      representativeId: t.representativeId, kind: "WEB", status: "CONNECTED", healthStatus: "HEALTHY",
-    } });
+    const channel = await prisma.representativeChannelBinding.findUniqueOrThrow({
+      where: { representativeId_kind: { representativeId: t.representativeId, kind: "WEB" } },
+    });
     const publicView = () => getPublicRepresentativeRuntime(t.slug, { includePublishedFaq: true });
     expect(await publicView()).toMatchObject({ status: "available", setup: { name: "Shop" }, publishedFaq: [] });
     await prisma.representativeChannelBinding.update({ where: { id: channel.id }, data: { desiredState: "PAUSED" } });

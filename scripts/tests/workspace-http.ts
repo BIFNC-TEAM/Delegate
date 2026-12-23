@@ -466,7 +466,7 @@ async function main() {
       const faq = [{ id: "public", title: "Support", kind: "faq", summary: "Published terms" }];
       await prisma.knowledgePack.upsert({ where: { representativeId: stored.id },
         create: { representativeId: stored.id, identitySummary: "Example", faq, materials: [], policies: [] }, update: { faq } });
-      await prisma.representative.update({ where: { id: stored.id }, data: { publicMode: true, humanInLoop: false } });
+      await prisma.representative.update({ where: { id: stored.id }, data: { publicMode: true, humanInLoop: false, computeEnabled: true } });
       assert.equal((await call("other owner preview", cookie(a.id), full, "", versions)).status, 403);
       for (const old of [{}, { changeSummary: "Legacy" }, { ...full, changeSummary: 123 },
         { ...full, changeSummary: "x".repeat(1001) }, { ...full, skills: [] }, { action: "confirm", mode: "full" }])
@@ -497,6 +497,18 @@ async function main() {
       assert.equal((await call("expired first preview", session, confirm, "", versions)).status, 409);
       assert.equal(await prisma.representativeVersion.count({ where: { representativeId: stored.id } }), 1);
       assert.equal(await prisma.representativeContextSync.count({ where: { requestedVersionId: published.id } }), 1);
+      const policy = directory + "/" + stored.slug + "/compute/policy-view";
+      const active = await call("check live compute", session, undefined, "", policy);
+      assert.equal(active.body.runtimeCeiling.enabled, true);
+      const stopCompute = { action: "disable", versionId: published.id, operationId: randomUUID(),
+        authoritySequence: active.body.authoritySequence };
+      assert.equal((await call("other owner stop", cookie(a.id), stopCompute, "", policy)).status, 403);
+      assert.equal((await call("no direct enable", session, { ...stopCompute, action: "enable" }, "", policy)).status, 409);
+      const receipt = await call("stop compute", session, stopCompute, "", policy);
+      assert.equal(receipt.status, 200);
+      assert.equal(receipt.body.enabled, false);
+      assert.deepEqual((await call("replay stop", session, stopCompute, "", policy)).body, receipt.body);
+      assert.equal((await call("verify restriction", session, undefined, "", policy)).body.runtimeCeiling.enabled, false);
       await verifyWorkspaceEditor(origin, slug, cookie(a.id));
       assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 4);
       assert.equal(modelRequests.length, calls + 2);

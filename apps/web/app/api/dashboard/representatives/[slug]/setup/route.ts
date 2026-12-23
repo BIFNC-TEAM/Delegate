@@ -1,10 +1,9 @@
-import { after, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { agentBehaviorSchema } from "@delegate/domain";
 
 import {
   assertOwnerCanManageSkills,
   getRepresentativeSetupSnapshot,
-  maybeSyncRepresentativeOpenVikingResources,
   RepresentativeSetupConflictError,
   updateRepresentativeSetup,
 } from "@delegate/web-data";
@@ -187,14 +186,6 @@ export async function PATCH(
                 capabilityModes: normalizeCapabilityModes(null),
               },
       },
-    });
-
-    after(async () => {
-      await maybeSyncRepresentativeOpenVikingResources({
-        representativeSlug: snapshot.slug,
-        trigger: "setup_update",
-        ...(session?.ownerId ? { ownerId: session.ownerId } : {}),
-      });
     });
 
     return NextResponse.json(snapshot);

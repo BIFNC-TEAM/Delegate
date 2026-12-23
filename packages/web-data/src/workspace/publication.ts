@@ -75,7 +75,7 @@ export async function lockPublication(tx: Tx, input: Input) {
   return rep;
 }
 
-type Rep = Awaited<ReturnType<typeof lockEditor>> & { workspaceSequence: number; publicationSequence: number };
+type Rep = Awaited<ReturnType<typeof lockEditor>> & { workspaceSequence: number; publicationSequence: number; workspaceAuthoritySequence: number; computeEnabled: boolean; publicMode: boolean };
 // Delivery channel status is live, and the knowledge source version is
 // provenance. Neither alone is a reason to publish a new representative.
 function versionedFields({ channels: _channels, knowledgeBaseVersionId: _base, ...fields }: Snapshot) {
@@ -100,7 +100,8 @@ export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Sna
   } else {
     const plan = await planAgents({ mode: "personal", owner: "latest" }, null, draftSources(tx, rep), cache);
     if (!plan.merged.ok || plan.basis.local.id.startsWith("initial-")) conflict();
-    if (current && prior && json(versionedFields(prior)) === json(versionedFields(draft))) {
+    const accessChange = rep.publicMode !== draft.publicMode || rep.computeEnabled !== object(draft.compute).enabled;
+    if (current && prior && !accessChange && json(versionedFields(prior)) === json(versionedFields(draft))) {
       throw new WorkspaceEditorError("WORKSPACE_NO_RELEASE_CHANGE");
     }
     snapshot = draft;
@@ -111,7 +112,7 @@ export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Sna
   const initial = !active && await tx.representativeSkillInitialization.findUnique({ where: scope, select: { content: true } });
   const skipped = initial ? initialization.parse(initial.content).filter(i => i.reason) : [];
   const digest = hash(["publication", input.mode, input.changeSummary, scope, rep.activeVersionId, rep.workspaceSequence,
-    rep.publicationSequence, current?.basisId, current?.currentId, current?.confirmation, snapshot, assetGrants,
+    rep.publicationSequence, rep.workspaceAuthoritySequence, rep.computeEnabled, rep.publicMode, current?.basisId, current?.currentId, current?.confirmation, snapshot, assetGrants,
     declarations(basis.local, cache), segments, patches.map(p => [p.digest, p.useOwner, p.useLocal]), skipped]);
   const agentsPrompt = renderAgentsPrompt(segments);
   const skillPatches = new Map(patches.map(p => [p.source === "builtin" ? p.skillPackId : p.releaseId, patchSuffix(p.layers)]));
@@ -132,6 +133,7 @@ export async function writeReview(tx: Tx, plan: Plan, input: Input) {
       return { slug: String(skill.slug), version: String(skill.version),
         additions: patch?.layers.map(({ scope, text }) => ({ scope, text })) ?? [] };
     }), skipped: plan.skipped.map(({ displayName, reason }) => ({ displayName, reason })),
+    access: input.mode === "full" ? { publicMode: snapshot.publicMode === true, compute: object(snapshot.compute).enabled === true } : null,
     before: prior ? publicKnowledge(prior) : null, after: publicKnowledge(snapshot) };
 }
 

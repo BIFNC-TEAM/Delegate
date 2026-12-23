@@ -15,7 +15,34 @@ for _ in {1..40}; do
   sleep 1
 done
 export DATABASE_URL="postgresql://postgres:${password}@127.0.0.1:${port}/workspace_test"
+if [[ "${1:-}" == "--rollout" ]]; then
+  stage=$(mktemp -d)
+  trap 'docker stop "$name" >/dev/null; rm -rf -- "$stage"' EXIT
+  mkdir "$stage/migrations"
+  cp prisma/schema.prisma "$stage/"
+  cp prisma/migrations/migration_lock.toml "$stage/migrations/"
+  for change in prisma/migrations/[0-9]*; do
+    [[ "${change##*/}" < "20261223110000_workspace_snapshots" ]] || break
+    cp -R "$change" "$stage/migrations/"
+  done
+  pnpm exec prisma migrate deploy --schema "$stage/schema.prisma" | tail -4
+  run_rollout_sql() { docker exec -i "$name" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d workspace_test "$@"; }
+  run_rollout_sql <scripts/tests/workspace-before-rollout.sql
+  docker exec "$name" psql -X -U workspace_old_service -d workspace_test -Atc 'SELECT current_user'
+  run_rollout_sql -c 'ALTER ROLE workspace_old_service NOLOGIN; REVOKE ALL ON ALL TABLES IN SCHEMA public FROM workspace_old_service; REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM workspace_old_service;'
+  test "$(run_rollout_sql -Atc "SELECT count(*) FROM pg_stat_activity WHERE usename='workspace_old_service'")" = 0
+  if docker exec "$name" psql -X -U workspace_old_service -d workspace_test -Atc 'SELECT current_user' 2>/dev/null; then
+    echo "Old service unexpectedly reconnected" >&2
+    exit 1
+  fi
+fi
 pnpm exec prisma migrate deploy | tail -4
+if [[ "${1:-}" == "--rollout" ]]; then
+  for step in backfill resume read; do
+    DELEGATE_WORKSPACE_PG_TEST=1 pnpm --filter @delegate/web-data exec tsx tests/workspace-rollout.pg.ts "$step"
+  done
+  exit 0
+fi
 if [[ "${1:-}" == "--files" || "${1:-}" == "--legacy-files" ]]; then
   pnpm db:seed
   DELEGATE_WORKSPACE_PG_TEST=1 DELEGATE_FILE_PIN_TEST="$1" pnpm --filter @delegate/web-data exec tsx tests/file-tasks.pg.ts

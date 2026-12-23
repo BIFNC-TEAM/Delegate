@@ -229,7 +229,7 @@ export function DashboardRepresentativeOperations({
       <div className="representative-section-panel" hidden={activeSection !== "directory"}>
         <DashboardRepresentativeDirectory
           activeSlug={activeSlug}
-          initialOwnerName={representatives[0]?.ownerName || accountLabel}
+          initialOwnerName={accountLabel}
           initialRepresentatives={representatives}
           locale={locale}
           representativeBaseUrl={representativeBaseUrl}

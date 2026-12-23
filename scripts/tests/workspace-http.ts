@@ -19,12 +19,19 @@ async function main() {
   const port = String(address.port);
   probe.close();
   await once(probe, "close");
+  const mode = process.argv[2] ?? "required";
+  assert(mode === "optional" || mode === "required");
+  const subject = randomUUID();
+  const issuer = "https://workspace.invalid";
+  const origin = "http://127.0.0.1:" + port;
   const secret = randomBytes(32).toString("hex");
   const server = spawn(process.execPath, ["node_modules/next/dist/bin/next", "dev", "--turbopack",
     "--hostname", "127.0.0.1", "--port", port], {
     cwd: "apps/web", detached: true, stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, DELEGATE_ACCOUNT_SESSION_MODE: "legacy", DELEGATE_AUTH_SESSION_SECRET: secret,
-      DELEGATE_DASHBOARD_AUTH_MODE: "required", NEXT_TELEMETRY_DISABLED: "1" },
+      DELEGATE_DASHBOARD_AUTH_MODE: mode, NEXT_TELEMETRY_DISABLED: "1",
+      NEXT_PUBLIC_DASHBOARD_URL: origin, LOGTO_ENDPOINT: "", DELEGATE_AUTH_DEV_LOGIN: "true",
+      DELEGATE_AUTH_DEV_ISSUER: issuer, DELEGATE_AUTH_DEV_OWNER_SUBJECT: subject },
   });
   let ready = false;
   server.stdout.on("data", chunk => { if (String(chunk).includes("Ready")) ready = true; });
@@ -53,7 +60,8 @@ async function main() {
     }
     for (let i = 0; i < 300 && !ready && server.exitCode === null; i++) await delay(100);
     assert.equal(server.exitCode, null, "Dashboard did not start");
-    const url = "http://127.0.0.1:" + port + "/api/dashboard/representatives/" + slug + "/workspace";
+    const directory = origin + "/api/dashboard/representatives";
+    const url = directory + "/" + slug + "/workspace";
     async function call(label: string, session: string, input?: unknown, query = "") {
       const start = Date.now();
       const response = await fetch(url + query, { method: input ? "POST" : "GET",
@@ -63,6 +71,42 @@ async function main() {
       if (response.ok) assert.match(response.headers.get("Cache-Control") ?? "", /no-store/);
       return { status: response.status, body: await response.json() };
     }
+    await prisma.ownerIdentityLink.create({ data: {
+      ownerId: b.id, provider: "LOGTO", issuer, providerSubject: subject,
+    } });
+    const counts = () => Promise.all([prisma.owner.count(), prisma.representative.count(),
+      prisma.representativeSkillPack.count(), prisma.wallet.count(), prisma.knowledgePack.count()]);
+    const initial = await counts();
+    const create = async (label: string, session: string) => {
+      const start = Date.now();
+      const response = await fetch(directory, { method: "POST", redirect: "manual",
+        headers: { "Content-Type": "application/json", ...(session ? { Cookie: session } : {}) },
+        body: JSON.stringify({ ownerId: a.id, ownerName: a.displayName, representativeName: "New support" }),
+        signal: AbortSignal.timeout(90000) });
+      console.info(mode, label, response.status, Date.now() - start, "ms");
+      return response;
+    };
+    assert.equal((await create("no session", "")).status, 401);
+    assert.equal((await create("expired", cookie(a.id, now - 1))).status, 401);
+    assert.equal((await create("missing Owner", cookie(randomUUID()))).status, 401);
+    assert.deepEqual(await counts(), initial);
+
+    const login = await fetch(origin + "/auth/login?actor=owner", { redirect: "manual" });
+    const session = login.headers.getSetCookie().find(value =>
+      value.startsWith(DELEGATE_OWNER_AUTH_SESSION_COOKIE + "="))?.split(";")[0];
+    assert(session, "Development login did not sign an Owner session");
+    const response = await create("development login", session);
+    assert.equal(response.status, 201);
+    const created = await response.json();
+    const stored = await prisma.representative.findUniqueOrThrow({ where: { id: created.id },
+      include: { skillPackLinks: { include: { workspaceInstall: true } } } });
+    assert.equal(stored.ownerId, b.id);
+    assert.equal(created.ownerName, b.displayName);
+    const enabled = stored.skillPackLinks.filter(link => link.enabled);
+    assert(enabled.length > 0 && enabled.every(link => link.workspaceInstall?.ownerId === b.id));
+    console.info(mode, "created", created.id, "enabled", enabled.length);
+    if (mode === "optional") return;
+
     assert.equal((await call("anonymous", "")).status, 401);
     assert.equal((await call("expired", cookie(a.id, now - 1))).status, 401);
     assert.equal((await call("other owner", cookie(b.id))).status, 403);

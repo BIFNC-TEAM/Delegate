@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { buildCreatorLoginPathForReturnTo } from "../../auth-guard";
 import { useRouter } from "next/navigation";
 import type { FormEvent } from "react";
 import { useState, useTransition } from "react";
@@ -28,12 +29,13 @@ export function DashboardRepresentativeDirectory({
   const router = useRouter();
   const t = pickCopy(locale, copy);
   const [representatives, setRepresentatives] = useState(initialRepresentatives);
-  const [ownerName] = useState(initialOwnerName);
+  const ownerName = initialOwnerName;
   const [representativeName, setRepresentativeName] = useState("");
   const [slug, setSlug] = useState("");
   const [tagline, setTagline] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<CreateRepresentativeFieldErrors>({});
+  const [needsLogin, setNeedsLogin] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
   const trimmedOwnerName = ownerName.trim();
@@ -50,6 +52,7 @@ export function DashboardRepresentativeDirectory({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    setNeedsLogin(false);
     setError(null);
     setFieldErrors({});
     setMessage(null);
@@ -83,6 +86,10 @@ export function DashboardRepresentativeDirectory({
           }),
         });
 
+        if (response.status === 401) {
+          setNeedsLogin(true);
+          return;
+        }
         if (!response.ok) {
           const payload = (await response.json().catch(() => null)) as {
             error?: string;
@@ -137,6 +144,15 @@ export function DashboardRepresentativeDirectory({
     <section className="representative-directory-workspace">
       {message ? <div className="status-banner status-success">{message}</div> : null}
       {error ? <div className="status-banner status-error">{error}</div> : null}
+      {needsLogin && <div className="status-banner status-error" role="alert">
+        {locale === "zh"
+          ? "请先登录，再回到这个页面提交。已保留你的输入。"
+          : "Sign in, then return here to submit. Your entries are still here."}{" "}
+        <a href={buildCreatorLoginPathForReturnTo("/dashboard?view=representatives&lang=" + locale)}
+          target="_blank" rel="noopener noreferrer">
+          {locale === "zh" ? "在新窗口登录" : "Open sign-in in a new window"}
+        </a>
+      </div>}
 
       <div className="representative-directory-layout">
         <article className="representative-create-panel">
@@ -152,7 +168,7 @@ export function DashboardRepresentativeDirectory({
           <form className="representative-create-form" onSubmit={handleSubmit}>
             <div className="representative-owner-context">
               <span>{t.ownerName}</span>
-              <strong>{ownerName}</strong>
+              <strong>{needsLogin ? (locale === "zh" ? "以登录账号为准" : "Signed-in account") : ownerName}</strong>
               <small>
                 {locale === "zh"
                   ? "新代表自动归属当前 Owner；Owner 资料在工作区设置中统一维护。"

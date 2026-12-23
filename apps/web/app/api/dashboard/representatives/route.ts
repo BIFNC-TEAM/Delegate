@@ -10,6 +10,7 @@ import {
   dashboardAuthErrorResponse,
   requireDashboardApiOwnerSession,
 } from "../auth";
+import { withPrivateNoStore } from "../../private-response";
 import { normalizeRepresentativeCreateBody } from "./create-validation";
 
 export async function GET() {
@@ -36,6 +37,10 @@ export async function GET() {
 export async function POST(request: Request) {
   try {
     const session = await requireDashboardApiOwnerSession();
+    const ownerId = session?.ownerId?.trim();
+    if (!ownerId) {
+      return withPrivateNoStore(NextResponse.json({ error: "Authentication required." }, { status: 401 }));
+    }
     const body = (await request.json()) as Record<string, unknown>;
     const normalized = normalizeRepresentativeCreateBody(body);
     if (!normalized.ok) {
@@ -48,12 +53,8 @@ export async function POST(request: Request) {
       );
     }
 
-    const created = await createRepresentative(
-      normalized.input,
-      session?.ownerId ? { ownerId: session.ownerId } : {},
-    );
-
-    return NextResponse.json(created, { status: 201 });
+    const created = await createRepresentative(normalized.input, { ownerId });
+    return withPrivateNoStore(NextResponse.json(created, { status: 201 }));
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) {

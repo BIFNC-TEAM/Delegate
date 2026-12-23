@@ -1,3 +1,4 @@
+import { RepresentativeAccessError } from "./owner-access";
 import { initializeWorkspaceDraft } from "./workspace/editor";
 import { createHash } from "node:crypto";
 
@@ -600,8 +601,10 @@ export async function listRepresentativeDirectoryItems(ownerId?: string | null):
 
 export async function createRepresentative(
   input: RepresentativeCreateInput,
-  options: { ownerId?: string | null } = {},
+  options: { ownerId: string },
 ): Promise<RepresentativeSetupSnapshot> {
+  const ownerId = options?.ownerId?.trim();
+  if (!ownerId) throw new RepresentativeAccessError("Authentication required.", 401);
   const parsed = representativeCreateSchema.parse(input);
 
   if (!process.env.DATABASE_URL?.trim()) {
@@ -612,21 +615,17 @@ export async function createRepresentative(
     const openVikingEnv = resolveOpenVikingEnv();
     const created = await prisma.$transaction(async (tx) => {
       const now = new Date();
-      const requestedOwnerId = options.ownerId?.trim();
-      const owner = requestedOwnerId
-        ? await tx.owner.findUnique({ where: { id: requestedOwnerId } })
-        : (await tx.owner.findFirst({ orderBy: [{ createdAt: "asc" }, { id: "asc" }] })) ??
-          (await tx.owner.create({ data: { displayName: parsed.ownerName } }));
-      if (!owner) {
-        throw new Error("The authenticated owner no longer exists.");
-      }
+      const owner = await tx.owner.findUnique({
+        where: { id: ownerId }, select: { id: true, displayName: true },
+      });
+      if (!owner) throw new RepresentativeAccessError("Authentication required.", 401);
 
       const slug = await reserveRepresentativeSlug(
         tx,
         parsed.slug?.trim() || slugify(parsed.representativeName),
       );
       const template = buildRepresentativeTemplate({
-        ownerName: parsed.ownerName,
+        ownerName: owner.displayName,
         representativeName: parsed.representativeName,
         ...(parsed.tagline ? { tagline: parsed.tagline } : {}),
       });

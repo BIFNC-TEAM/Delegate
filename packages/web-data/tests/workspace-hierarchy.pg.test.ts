@@ -105,6 +105,28 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace owners
 });
 
 describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace drafts", () => {
+  it("refuses missing and stale identities without creating owners, representatives or default links", async () => {
+    const first = await prisma.owner.create({ data: { displayName: "First owner" } });
+    const second = await prisma.owner.create({ data: { displayName: "Second owner" } });
+    const input = { ownerName: first.displayName, representativeName: "Authenticated support", slug: randomUUID() };
+    const counts = () => Promise.all([prisma.owner.count(), prisma.representative.count(),
+      prisma.representativeSkillPack.count(), prisma.knowledgePack.count(), prisma.wallet.count()]);
+    const before = await counts();
+    for (const options of [undefined, {}, { ownerId: "   " }, { ownerId: randomUUID() }]) {
+      await expect(Reflect.apply(createRepresentative, null, [input, options])).rejects.toMatchObject({ statusCode: 401 });
+    }
+    expect(await counts()).toEqual(before);
+    const result = await createRepresentative(input, { ownerId: second.id });
+    expect(result.ownerName).toBe(second.displayName);
+    expect(result.handoffPrompt).not.toContain(first.displayName);
+    const stored = await prisma.representative.findUniqueOrThrow({ where: { id: result.id },
+      include: { skillPackLinks: { include: { workspaceInstall: true } } } });
+    expect(stored.ownerId).toBe(second.id);
+    const enabled = stored.skillPackLinks.filter(link => link.enabled);
+    expect(enabled.length).toBeGreaterThan(0);
+    expect(enabled.every(link => link.workspaceInstall?.ownerId === second.id)).toBe(true);
+  });
+
   it("fixes the initial task fields at first setup, independently of later public profile edits", async () => {
     const owner = await prisma.owner.create({ data: { displayName: "Owner" } });
     const created = await createRepresentative({

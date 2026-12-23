@@ -363,7 +363,9 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
               />
             ) : props.activeView === "representatives" ? (
               <DashboardRepresentativeOperations
-                accountLabel={props.accountLabel}
+                accountLabel={props.loginHref
+                  ? (props.locale === "zh" ? "以登录账号为准" : "Signed-in account")
+                  : props.accountLabel}
                 activeSlug={props.activeSlug}
                 initialSnapshot={props.representativeOperations}
                 locale={props.locale}

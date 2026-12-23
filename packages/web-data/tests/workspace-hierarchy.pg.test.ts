@@ -1,0 +1,75 @@
+import { randomUUID } from "node:crypto";
+import { describe, it, expect } from "vitest";
+import { prisma } from "../src/prisma";
+import { lockManagedWorkspace } from "../src/workspace/scope";
+
+async function fixture() {
+  const owner = await prisma.owner.create({ data: { displayName: "Fixture" } });
+  const rep = await prisma.representative.create({ data: {
+    ownerId: owner.id, slug: randomUUID(), displayName: "Support", roleSummary: "Help",
+    tone: "friendly", languages: ["en"], handoffPrompt: "Help", freeScope: [],
+    paywalledIntents: [], allowedSkills: [], actionGate: {},
+  } });
+  const version = await prisma.representativeVersion.create({ data: {
+    representativeId: rep.id, versionNumber: 1, snapshot: { tone: rep.tone },
+  } });
+  return { ownerId: owner.id, representativeId: rep.id, versionId: version.id };
+}
+
+describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace ownership and immutable pins", () => {
+  it("rejects foreign identities, mismatched versions and rewrites", async () => {
+    const a = await fixture();
+    const b = await fixture();
+    await expect(prisma.$transaction(tx => lockManagedWorkspace(tx, a.ownerId, b.representativeId)))
+      .rejects.toMatchObject({ statusCode: 404 });
+    expect(await prisma.$transaction(tx => lockManagedWorkspace(tx, a.ownerId, a.representativeId)))
+      .toEqual({ platform: "platform", owner: a.ownerId, representative: a.representativeId });
+    const revision = { ownerId: a.ownerId, representativeId: a.representativeId, content: { test: true } };
+    await expect(prisma.workspaceRevision.create({ data: { ...revision, ownerId: b.ownerId } }))
+      .rejects.toMatchObject({ code: "P2003" });
+    const basis = await prisma.workspaceRevision.create({ data: revision });
+    const snapshot = { ...a, basisId: basis.id, content: { text: "A" } };
+    for (const foreign of [{ versionId: b.versionId }, { ...b }]) {
+      await expect(prisma.workspaceSnapshot.create({ data: { ...snapshot, ...foreign } }))
+        .rejects.toMatchObject({ code: "P2003" });
+    }
+    const pin = await prisma.workspaceSnapshot.create({ data: snapshot });
+    await expect(prisma.workspaceRevision.update({ where: { id: basis.id }, data: { content: {} } }))
+      .rejects.toThrow(/immutable/);
+    await expect(prisma.workspaceSnapshot.update({ where: { id: pin.id }, data: { content: {} } }))
+      .rejects.toThrow(/immutable/);
+    const pointers = { publishedId: pin.id, currentId: pin.id, basisId: basis.id };
+    await expect(prisma.workspaceVersion.create({ data: { ...b, ...pointers } }))
+      .rejects.toMatchObject({ code: "P2003" });
+    await prisma.workspaceVersion.create({ data: { ...a, ...pointers } });
+    const newer = await prisma.workspaceSnapshot.create({ data: { ...snapshot, content: { text: "B" } } });
+    await prisma.workspaceVersion.update({ where: { versionId: a.versionId }, data: { currentId: newer.id } });
+    await expect(prisma.workspaceVersion.update({ where: { versionId: a.versionId }, data: { publishedId: newer.id } }))
+      .rejects.toThrow(/immutable/);
+  });
+
+  it("pins an independent new message without changing its episode", async () => {
+    const rep = await fixture();
+    const other = await fixture();
+    const { representativeId, ownerId, versionId } = rep;
+    const basis = await prisma.workspaceRevision.create({ data: { representativeId, ownerId, content: {} } });
+    const create = () => prisma.workspaceSnapshot.create({ data: { ...rep, basisId: basis.id, content: {} } });
+    const [s1, s2] = await Promise.all([create(), create()]);
+    const contact = await prisma.contact.create({ data: { representativeId, sourceChannel: "web" } });
+    const conv = await prisma.conversation.create({ data: { representativeId, contactId: contact.id, channel: "PRIVATE_CHAT" } });
+    const conversationId = conv.id;
+    const data = { conversationId, representativeVersionId: versionId, sequence: 1, workspaceSnapshotId: s1.id };
+    await expect(prisma.conversationEpisode.create({ data: { ...data, representativeVersionId: null } })).rejects.toThrow();
+    await expect(prisma.conversationEpisode.create({ data: { ...data, representativeVersionId: other.versionId } })).rejects.toThrow();
+    const episode = await prisma.conversationEpisode.create({ data });
+    const msg = await prisma.message.create({ data: { conversationId, episodeId: episode.id, senderType: "AUDIENCE", text: "A" } });
+    const run = await prisma.generationRun.create({ data: {
+      conversationId, episodeId: episode.id, inputMessageId: msg.id, representativeVersionId: versionId,
+      workspaceSnapshotId: s2.id, idempotencyKey: randomUUID(),
+    } });
+    expect(run.workspaceSnapshotId).toBe(s2.id);
+    expect(episode.workspaceSnapshotId).toBe(s1.id);
+    await expect(prisma.generationRun.update({ where: { id: run.id }, data: { workspaceSnapshotId: s1.id } }))
+      .rejects.toThrow(/immutable/);
+  });
+});

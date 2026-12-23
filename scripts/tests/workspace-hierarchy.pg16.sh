@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# The database is disposable. Never use a developer's DATABASE_URL.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+name="delegate-workspace-test-$$"
+password="$(openssl rand -hex 20)"
+docker run --rm -d --name "$name" --publish 127.0.0.1::5432 \
+  --tmpfs /var/lib/postgresql/data --env POSTGRES_PASSWORD="$password" \
+  --env POSTGRES_DB=workspace_test postgres:16-alpine >/dev/null
+trap 'docker stop "$name" >/dev/null' EXIT
+port=$(docker port "$name" 5432/tcp | sed 's/^127\.0\.0\.1://')
+[[ "$port" =~ ^[0-9]+$ ]]
+for _ in {1..40}; do
+  if docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d workspace_test >/dev/null; then break; fi
+  sleep 1
+done
+export DATABASE_URL="postgresql://postgres:${password}@127.0.0.1:${port}/workspace_test"
+pnpm exec prisma migrate deploy | tail -4
+export DELEGATE_WORKSPACE_PG_TEST=1
+pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/workspace-hierarchy.pg.test.ts

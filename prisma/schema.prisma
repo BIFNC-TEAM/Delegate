@@ -1263,6 +1263,7 @@ enum ReliableEventStatus {
 }
 
 model Owner {
+  workspaceRevisions WorkspaceRevision[]
   id                           String                     @id @default(cuid())
   accountId                    String?                    @unique
   organizationId               String?
@@ -2312,6 +2313,9 @@ model CustomerAccount {
 }
 
 model Representative {
+  workspaceRevisions WorkspaceRevision[]
+  workspaceSequence  Int @default(0)
+  @@unique([id, ownerId], map: "Representative_workspace_owner_key")
   publicationSequence Int @default(0)
   id                                    String                                 @id @default(cuid())
   ownerId                               String
@@ -2444,6 +2448,8 @@ model Representative {
 }
 
 model RepresentativeVersion {
+  workspaceSnapshots WorkspaceSnapshot[]
+  workspaceVersion   WorkspaceVersion?
   id                             String                          @id @default(cuid())
   representativeId               String
   versionNumber                  Int
@@ -3068,6 +3074,9 @@ model ConversationTurn {
 }
 
 model ConversationEpisode {
+  workspaceSnapshotId String?
+  workspaceSnapshot WorkspaceSnapshot? @relation(fields: [workspaceSnapshotId, representativeVersionId], references: [id, versionId], onDelete: Restrict, onUpdate: Restrict)
+  @@index([workspaceSnapshotId])
   id                      String                     @id @default(cuid())
   conversationId          String
   representativeVersionId String?
@@ -3356,6 +3365,9 @@ model MessageCitation {
 }
 
 model GenerationRun {
+  workspaceSnapshotId String?
+  workspaceSnapshot WorkspaceSnapshot? @relation(fields: [workspaceSnapshotId, representativeVersionId], references: [id, versionId], onDelete: Restrict, onUpdate: Restrict)
+  @@index([workspaceSnapshotId])
   id                      String                          @id @default(cuid())
   conversationId          String
   episodeId               String?
@@ -5427,6 +5439,8 @@ model FileTaskSource {
 }
 
 model FileTask {
+  workspaceSnapshot WorkspaceSnapshot? @relation(fields: [workspaceSnapshotId, versionId, representativeId], references: [id, versionId, representativeId], onDelete: Restrict, onUpdate: Restrict)
+  @@index([workspaceSnapshotId])
   id                  String @id @default(cuid())
   identityId          String
   accountId           String?
@@ -5476,4 +5490,59 @@ model FileTaskQuestion {
   createdAt  DateTime @default(now())
 
   @@id([taskId, version])
+}
+
+/// A null representative key denotes the owner's shared source. No writeable parent tree.
+model WorkspaceRevision {
+  id               String @id @default(cuid())
+  ownerId          String
+  representativeId String?
+  content          Json
+  createdAt        DateTime @default(now())
+  owner            Owner @relation(fields: [ownerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  representative   Representative? @relation(fields: [representativeId, ownerId], references: [id, ownerId], onDelete: Restrict, onUpdate: Restrict)
+  snapshots        WorkspaceSnapshot[]
+  confirmations    WorkspaceVersion[]
+
+  @@unique([id, representativeId, ownerId], map: "workspace_revision_scope")
+  @@index([ownerId, representativeId, createdAt])
+}
+
+model WorkspaceSnapshot {
+  id               String @id @default(cuid())
+  ownerId          String
+  representativeId String
+  versionId        String
+  basisId          String
+  content          Json
+  createdAt        DateTime @default(now())
+  basis            WorkspaceRevision @relation(fields: [basisId, representativeId, ownerId], references: [id, representativeId, ownerId], onDelete: Restrict, onUpdate: Restrict)
+  version          RepresentativeVersion @relation(fields: [versionId, representativeId], references: [id, representativeId], onDelete: Restrict, onUpdate: Restrict)
+  publishedFor     WorkspaceVersion[] @relation("WorkspacePublished")
+  currentFor       WorkspaceVersion[] @relation("WorkspaceCurrent")
+  episodes         ConversationEpisode[]
+  runs             GenerationRun[]
+  files            FileTask[]
+
+  @@unique([id, versionId])
+  @@unique([id, versionId, representativeId], map: "workspace_snapshot_version_rep")
+  @@index([versionId, createdAt])
+}
+
+/// A version keeps its own last effective snapshot, even after a different version becomes active.
+model WorkspaceVersion {
+  versionId        String @id
+  ownerId          String
+  representativeId String
+  publishedId      String
+  currentId        String
+  basisId          String
+  confirmation     Int @default(0)
+  version          RepresentativeVersion @relation(fields: [versionId, representativeId], references: [id, representativeId], onDelete: Restrict, onUpdate: Restrict)
+  basis            WorkspaceRevision @relation(fields: [basisId, representativeId, ownerId], references: [id, representativeId, ownerId], onDelete: Restrict, onUpdate: Restrict)
+  published        WorkspaceSnapshot @relation("WorkspacePublished", fields: [publishedId, versionId, representativeId], references: [id, versionId, representativeId], onDelete: Restrict, onUpdate: Restrict)
+  current          WorkspaceSnapshot @relation("WorkspaceCurrent", fields: [currentId, versionId, representativeId], references: [id, versionId, representativeId], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([versionId, representativeId])
+  @@index([ownerId, representativeId])
 }

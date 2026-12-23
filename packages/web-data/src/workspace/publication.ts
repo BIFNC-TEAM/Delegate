@@ -6,7 +6,7 @@ import { declarations, planAgents } from "./candidate";
 import { AgentsParseCache, renderAgentsPrompt } from "./agents-merge";
 import { draftSources, lockEditor, WorkspaceEditorError } from "./editor";
 import { collectPublicationPatches } from "./patch-snapshot";
-import { patchSuffix } from "./patch-content";
+import { patchSuffix, lastPublishedLayers } from "./patch-content";
 import { initialization } from "./skill-defaults";
 
 const id = z.string().min(1).max(191);
@@ -124,14 +124,21 @@ export async function writeReview(tx: Tx, plan: Plan, input: Input) {
   const { composition, snapshot, scope, prior } = plan;
   const previewId = randomUUID();
   const { local, owner } = composition.basis;
+  const bySkill = new Map(composition.patches.map(p => [p.skillPackId, p]));
+  const adopted = input.mode === "full" && prior
+    ? await lastPublishedLayers(tx, scope, new Map(composition.patches.map(p => [p.installId, p])))
+    : null;
   await tx.workspaceReceipt.create({ data: { ...previewKey(scope.ownerId, previewId), requestDigest: plan.digest,
     result: { representativeId: scope.representativeId, local: local.id, owner: owner?.id ?? null } } });
   return { previewId, mode: input.mode, text: composition.segments.map(s => s.text).join("\n\n"),
     skills: items(snapshot.skills).map(raw => {
       const skill = object(raw);
-      const patch = composition.patches.find(p => p.skillPackId === skill.id);
-      return { slug: String(skill.slug), version: String(skill.version),
-        additions: patch?.layers.map(({ scope, text }) => ({ scope, text })) ?? [] };
+      const patch = bySkill.get(String(skill.id));
+      const previous = patch && adopted?.get(patch.installId);
+      const additions = patch?.layers.map(({ scope, text }) => ({ scope, text })) ?? [];
+      const comparison = previous && (previous.version !== skill.version || json(previous.layers) !== json(additions))
+        ? previous : null;
+      return { slug: String(skill.slug), version: String(skill.version), additions, comparison };
     }), skipped: plan.skipped.map(({ displayName, reason }) => ({ displayName, reason })),
     access: input.mode === "full" ? { publicMode: snapshot.publicMode === true, compute: object(snapshot.compute).enabled === true } : null,
     before: prior ? publicKnowledge(prior) : null, after: publicKnowledge(snapshot) };

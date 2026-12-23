@@ -4,14 +4,14 @@ import { recordRepresentativeSkillDiagnostic } from "../src/representative-skill
 import { createPublishedInstructions, previewInstructions, confirmInstructions } from "../src/workspace/activation";
 import { currentExecution } from "../src/workspace/history";
 import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
-import { builtinSpreadsheetAnalysisSkill as spreadsheet } from "@delegate/domain";
+import { platformDefaultSkills, type SkillPack, builtinSpreadsheetAnalysisSkill as spreadsheet } from "@delegate/domain";
 import { getWorkspaceSkillSnapshot } from "../src/workspace-skills";
 import { loadSkillTrialDraft, confirmSkillTrial, beginSkillTrial, finishSkillTrial } from "../src/skill-trial";
 import { resolveBuiltinTrialRelease } from "../src/workspace/builtin-trial";
 import { clawHubSkillResourceId, createClawHubSkillAdapter } from "../src/clawhub-skill-adapter";
 import { assertSkillDeliveryFits, SkillDeliveryBudgetError, validateSkillPublication } from "../src/skill-publication";
 import { readPatch, savePatch } from "../src/workspace/patches";
-import { claw } from "./workspace-skill-fixture";
+import { textInstallFixture } from "./workspace-skill-fixture";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
@@ -24,24 +24,6 @@ const create = (ownerId: string, operationId = randomUUID(), name = "Support") =
   createRepresentative({ ownerName: "Store", representativeName: name }, { ownerId, operationId });
 const toggle = (installId: string, enabled: boolean, expectedRevision = 0) =>
   ({ installId, enabled, expectedRevision, operationId: randomUUID() });
-
-async function textInstallFixture() {
-  const skill = claw();
-  const { slug, displayName, summary, ownerHandle, capabilityTags, version, executesCode, instructions, instructionsSha256,
-    contentDigest, textResources, contentIndex, provenanceDigest, registryTrustSource, registryTrustEligible,
-    registryVerified, registryTrustEvidence, adoptedAt } = skill;
-  const pack = await prisma.skillPack.upsert({ where: { source_slug: { source: "CLAWHUB", slug } }, update: {}, create: {
-    slug, displayName, summary, ownerHandle, capabilityTags, version, executesCode, source: "CLAWHUB",
-  } });
-  const install = (ownerId: string) => prisma.workspaceSkillInstall.create({
-    data: { ownerId, skillPackId: pack.id, installedVersion: version, releases: { create: {
-      displayName, summary, ownerHandle, capabilityTags, version, executesCode, instructions, instructionsSha256,
-      contentDigest, textResources, contentIndex, provenanceDigest, registryTrustSource, registryTrustEligible,
-      registryVerified, registryTrustEvidence, adoptedAt, status: "INSTALLED",
-    } } },
-  });
-  return { pack, install, skill };
-}
 
 describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representative skill defaults", () => {
   it("does not require an active representative or mutate installs just to read defaults", async () => {
@@ -103,6 +85,24 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     const next = await create(owner.id);
     expect(await prisma.representativeSkillPack.count({ where: { representativeId: next.id } })).toBe(2);
     expect(await prisma.workspaceSkillPatchChoice.findFirst({ where: { representativeId: next.id } })).toMatchObject({ useOwner: true });
+  });
+
+  it("applies a platform catalog addition only to future creations, even on replay", async () => {
+    const { id } = await fixture();
+    const key = randomUUID();
+    // Simulate deployment of a new platform list between creations.
+    const catalog = platformDefaultSkills as SkillPack[];
+    const index = catalog.findIndex(s => s.slug === spreadsheet.slug);
+    expect(index).toBeGreaterThanOrEqual(0);
+    const removed = catalog.splice(index, 1);
+    const original = await create(id, key).finally(() => { catalog.splice(index, 0, ...removed); });
+    expect(original.skillPacks.map(s => s.slug)).toEqual(["founder-core"]);
+    const next = await create(id);
+    expect(next.skillPacks.map(s => s.slug).sort()).toEqual(["founder-core", "spreadsheet-analysis"]);
+    expect((await create(id, key)).skillPacks.map(s => s.slug)).toEqual(["founder-core"]);
+    const pins = await prisma.representativeSkillPack.findMany({ where: { representativeId: original.id } });
+    expect(pins).toHaveLength(1);
+    expect(await prisma.workspaceSkillPatchChoice.count({ where: { representativeId: original.id } })).toBe(0);
   });
 
   it("isolates the exact Owner install, applies it only to future reps, and preserves per-rep choices", async () => {

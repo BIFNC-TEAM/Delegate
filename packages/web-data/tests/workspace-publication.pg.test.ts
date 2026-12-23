@@ -1,17 +1,18 @@
+import { claw, textInstallFixture } from "./workspace-skill-fixture";
 import { getRepresentativeComputePolicyView, disableRepresentativeCompute } from "../src/compute-policy-view";
 import { acceptInboundConversationMessage } from "../src/conversation-platform";
 import { getRepresentativeRuntimeAuthoritySnapshot, getRepresentativeRuntimeSetupSnapshot, getRepresentativeSetupSnapshot } from "../src/representative-setup";
 import { createHash, randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi, afterEach } from "vitest";
 import { activateRepresentativeVersion as restore, listRepresentativeRevisions as revisions,
   previewRepresentativeRestore as reviewRestore, previewRepresentativeVersion as preview, publishRepresentativeVersion as publish } from "../src/conversation-platform";
 import { prisma as db } from "../src/prisma";
 import { createRepresentative, getPublicRepresentativeRuntime, updateRepresentativeSetup } from "../src/representative-setup";
 import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
 import { changeSharedInstructions } from "../src/workspace/impact";
-import { savePatch } from "../src/workspace/patches";
+import { readPatch, savePatch } from "../src/workspace/patches";
 import { currentExecution } from "../src/workspace/history";
-import { getDefaultSkills, setPatchChoice } from "../src/workspace/skill-defaults";
+import { getDefaultSkills, readSkillSetup, setPatchChoice } from "../src/workspace/skill-defaults";
 import { setWorkspaceSkillRepresentativeBinding } from "../src/workspace-skills";
 import { changeLiveInstructions } from "../src/workspace/live";
 
@@ -516,4 +517,153 @@ describe.skipIf(!enabled)("guarded setup writes", () => {
     expect(await db.representativeContextSync.count({ where })).toBe(0);
     expect(await db.workspaceRevision.count({ where })).toBe(1);
   });
+});
+
+describe.skipIf(!enabled)("published skill choices", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("compares patch sources across releases and binds each review to its exact representative", async () => {
+    const { setup, ownerId, target, rep, full, command, counts, execution, where } = await fixture();
+    await setup();
+    const { install, releaseData, skill } = await textInstallFixture();
+    const registry = vi.fn(async (input: Request | URL | string, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname !== "/api/v1/skills/-/security-verdicts") throw Error("unexpected provider");
+      const { items } = JSON.parse(String(init?.body)) as { items: { slug: string; ownerHandle: string; version: string }[] };
+      return Response.json({ schema: "clawhub.skill.security-verdicts.v1", items: items.map(({ slug, ownerHandle, version }) => ({
+        requestedOwnerHandle: ownerHandle, requestedSlug: slug, requestedVersion: version,
+        publisherHandle: ownerHandle, slug, version, checkedAt: Date.now() - 1000,
+        ok: true, decision: "pass", reasons: [], security: { status: "clean", passed: true },
+      })) });
+    });
+    vi.stubGlobal("fetch", registry);
+    const { id: installId } = await install(ownerId);
+    const old = await db.workspaceSkillRelease.findFirstOrThrow({ where: { installId } });
+    const sibling = await createRepresentative({ ownerName: "Store", representativeName: "Sales" },
+      { ownerId, operationId: randomUUID() });
+    await updateRepresentativeSetup({ representativeSlug: sibling.slug,
+      input: { ...sibling, publicMode: true, knowledgePack: { ...sibling.knowledgePack, faq: faq("7 days") } },
+      changedBy: ownerId, operationId: randomUUID() });
+    for (const representativeSlug of [rep.slug, sibling.slug]) {
+      await setWorkspaceSkillRepresentativeBinding({ ownerId, representativeSlug, installId, enabled: true, changedBy: ownerId });
+    }
+    const patch = { ...target, installId };
+    const save = (slug: string, text: string, releaseId: string, expectedRevision: string | null, expectedChoice: number) =>
+      savePatch({ ...patch, slug }, { scope: "representative", releaseId, expectedRevision, expectedChoice, text, operationId: randomUUID() });
+    const initial = await save(rep.slug, "Keep dates", old.id, null, 0);
+    const plan = await preview(full);
+    await expect(publish({ ...command(plan.previewId), representativeSlug: sibling.slug })).rejects.toThrow("WORKSPACE_CONFLICT");
+    await save(sibling.slug, "Only sales", old.id, null, 0);
+    const first = await publish(command(plan.previewId));
+    const edit = await save(rep.slug, "Keep dates and names", old.id, initial.revisionId, 1);
+    await expect(preview(full)).rejects.toThrow("WORKSPACE_NO_RELEASE_CHANGE");
+    const draft = (await getRepresentativeSetupSnapshot(rep.slug))!;
+    await updateRepresentativeSetup({ representativeSlug: rep.slug, changedBy: ownerId, operationId: randomUUID(),
+      input: { ...draft, knowledgePack: { ...draft.knowledgePack, faq: faq("10 days") } } });
+    const stale = await preview(full);
+    const last = await save(rep.slug, "Keep dates and sums", old.id, edit.revisionId, 1);
+    await expect(publish(command(stale.previewId))).rejects.toThrow("WORKSPACE_CONFLICT");
+    expect(await counts()).toEqual([1, 1, 1, 1, 0]);
+    const approved = await preview(full);
+    const next = claw("1.1.0");
+    // Reproduce the installed state after a trusted upstream upgrade.
+    const [, current] = await db.$transaction([
+      db.workspaceSkillRelease.update({ where: { id: old.id }, data: { status: "SUPERSEDED" } }),
+      db.workspaceSkillRelease.create({ data: { installId, ...releaseData(next) } }),
+      db.workspaceSkillInstall.update({ where: { id: installId }, data: { installedVersion: next.version } }),
+      db.representativeSkillPack.updateMany({ where: { workspaceInstallId: installId }, data: { installedVersion: next.version } }),
+    ]);
+    await expect(publish(command(approved.previewId))).rejects.toThrow("WORKSPACE_CONFLICT");
+    await expect(save(rep.slug, "Old editor", old.id, last.revisionId, 1)).rejects.toMatchObject({ status: 409 });
+    const comparison = { version: skill.version, number: 1, layers: [{ scope: "representative", text: "Keep dates" }] };
+    expect(await readPatch(patch, { scope: "preview" })).toMatchObject({ comparison, canApply: false, version: next.version });
+    const upgraded = await preview(full);
+    expect(upgraded.skills.find(s => s.slug === skill.slug)).toMatchObject({ version: next.version, comparison,
+      additions: [{ scope: "representative", text: "Keep dates and sums" }] });
+    const second = await publish(command(upgraded.previewId));
+    const pin = async (id: string) => (await execution(id)).patches.find(p => p.installId === installId);
+    expect(await pin(first.id)).toMatchObject({ releaseId: old.id, layers: [{ text: "Keep dates" }] });
+    expect(await pin(second.id)).toMatchObject({ releaseId: current.id, layers: [{ text: "Keep dates and sums" }] });
+    expect(await db.workspaceSkillRelease.findUnique({ where: { id: current.id } })).toMatchObject({
+      instructions: current.instructions, contentDigest: current.contentDigest, provenanceDigest: current.provenanceDigest,
+    });
+    expect(registry).toHaveBeenCalled();
+    for (const [input] of registry.mock.calls) {
+      expect(new URL(input instanceof Request ? input.url : input).pathname).toBe("/api/v1/skills/-/security-verdicts");
+    }
+    expect(await db.representativeSkillTrial.count({ where })).toBe(0);
+  });
+
+  it("keeps a per-representative opt-out over toggles and checks a resumed skill against its last adopted patch", async () => {
+    const { setup, ownerId, target, rep, where, full, command, counts, execution } = await fixture();
+    await setup();
+    const defaults = await getDefaultSkills(ownerId);
+    const sheet = defaults.items.find(item => item.slug === "spreadsheet-analysis")!;
+    const { installId } = sheet;
+    const other = await createRepresentative({ ownerName: "Store", representativeName: "Sales" }, { ownerId, operationId: randomUUID() });
+    const sibling = { ownerId, slug: other.slug, installId };
+    await updateRepresentativeSetup({ representativeSlug: other.slug, input: other, changedBy: ownerId, operationId: randomUUID() });
+    const release = await db.workspaceSkillRelease.findFirstOrThrow({ where: { installId, status: "INSTALLED" } });
+    const patch = { ...target, installId };
+    const bind = (enabled: boolean) => setWorkspaceSkillRepresentativeBinding({ ownerId, installId, enabled,
+      representativeSlug: rep.slug, changedBy: ownerId });
+    const ownerPatch = (text: string, expectedRevision: string | null) => savePatch(sibling,
+      { text, scope: "owner", releaseId: release.id, expectedRevision, operationId: randomUUID() });
+    const choice = (enabled: boolean, expectedRevision: number) => setPatchChoice(target,
+      { installId, expectedRevision, enabled, operationId: randomUUID() });
+    const former = await ownerPatch("Keep amounts", null);
+    await choice(false, 0);
+    const local = await savePatch(patch, { text: "No greeting", scope: "representative", releaseId: release.id,
+      expectedChoice: 1, expectedRevision: null, operationId: randomUUID() });
+    const publishFull = async () => publish(command((await preview(full)).previewId));
+    const first = await publishFull();
+    const original = await execution(first.id);
+    expect(original.patches[0]).toMatchObject({ useOwner: false, useLocal: true, layers: [{ text: "No greeting" }] });
+    const counters = () => db.representative.findUniqueOrThrow({ where: { id: rep.id },
+      select: { workspaceSequence: true, publicationSequence: true } });
+    const before = await counters();
+    await bind(false);
+    await bind(true);
+    await bind(true);
+    await expect(preview(full)).rejects.toThrow("WORKSPACE_NO_RELEASE_CHANGE");
+    expect(await counters()).toEqual(before);
+    expect(await counts()).toEqual([1, 1, 1, 1, 0]);
+    await bind(false);
+    const disabled = await publishFull();
+    expect((await execution(disabled.id)).patches).toEqual([]);
+    await bind(true);
+    await bind(true);
+    const selected = await preview(full);
+    expect(selected.skills.find(s => s.slug === sheet.slug)?.additions).toEqual([{ scope: "representative", text: "No greeting" }]);
+    const unselected = await ownerPatch("Keep amounts and currency", former.revisionId);
+    const resumed = await publish(command(selected.previewId));
+    expect((await execution(resumed.id)).patches).toEqual(original.patches);
+    expect((await readSkillSetup(sibling)).items.find(i => i.installId === installId)?.useOwner).toBe(true);
+    await choice(true, 2);
+    const live = await changeLiveInstructions(target, { action: "preview", mode: "patch",
+      releaseId: release.id, installId, choiceRevision: 3 });
+    if (live.action !== "preview") throw Error("Expected preview");
+    await changeLiveInstructions(target, { action: "confirm", versionId: resumed.id,
+      previewId: live.previewId, operationId: randomUUID() });
+    await bind(false);
+    const paused = await publishFull();
+    const changed = await ownerPatch("Keep amounts and dates", unselected.revisionId);
+    await bind(true);
+    const current = await readPatch(patch, { scope: "preview" });
+    expect(current.comparison?.layers[0]?.text).toBe("Keep amounts and currency");
+    expect(current.segments[0]?.text).toBe("Keep amounts and dates");
+    const plan = await preview(full);
+    const item = plan.skills.find(s => s.slug === sheet.slug)!;
+    expect(item.comparison?.layers).toEqual(current.comparison?.layers);
+    expect(item.additions).toEqual(current.segments);
+    await ownerPatch("Keep amounts, dates and units", changed.revisionId);
+    await expect(publish(command(plan.previewId))).rejects.toThrow("WORKSPACE_CONFLICT");
+    expect((await db.representative.findUniqueOrThrow({ where: { id: rep.id } })).activeVersionId).toBe(paused.id);
+    const final = await publishFull();
+    expect((await execution(final.id)).patches[0]?.layers[0]?.text).toBe("Keep amounts, dates and units");
+    expect((await execution(first.id)).patches).toEqual(original.patches);
+    expect((await readPatch(patch, { scope: "representative" })).items[0]?.revisionId).toBe(local.revisionId);
+    expect(await db.workspaceSkillRelease.findUnique({ where: { id: release.id } })).toEqual(release);
+    expect(await getDefaultSkills(ownerId)).toEqual(defaults);
+    expect(await db.representativeSkillTrial.count({ where })).toBe(0);
+  }, 30_000);
 });

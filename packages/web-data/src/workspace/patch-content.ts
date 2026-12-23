@@ -94,3 +94,36 @@ export async function selectedPatchLayers(tx: Prisma.TransactionClient, target: 
   const heads = await selectedPatchHeads(tx, { ownerId: target.ownerId, representativeId }, new Map([[target.installId, choice]]));
   return heads.get(target.installId) ?? [];
 }
+
+// Read the latest adopted combination for each selected installation in one
+// query. A disabled release has no patch entry, so look past those versions.
+// Only requested layers leave PostgreSQL. Never read the sibling's draft.
+type PreviousLayer = { scope: Layer["scope"]; text: string };
+export async function lastPublishedLayers(tx: Prisma.TransactionClient,
+  target: { ownerId: string; representativeId: string }, selections: ReadonlyMap<string, Choice>) {
+  const choices = [...selections].filter(([, c]) => c.useOwner || c.useLocal)
+    .map(([id, c]) => ({ id, owner: c.useOwner, local: !!c.useLocal }));
+  const rows = new Map<string, { version: string; number: number; layers: PreviousLayer[] }>();
+  if (!choices.length) return rows;
+  const items = await tx.$queryRaw<{ id: string; version: string; number: number; layers: unknown }[]>`
+    WITH chosen AS (
+      SELECT * FROM jsonb_to_recordset(${JSON.stringify(choices)}::jsonb) AS c(id text, owner boolean, local boolean)
+    ), previous AS (
+      SELECT DISTINCT ON (c.id) c.id, c.owner, c.local, v."versionNumber" AS number, patch
+      FROM "WorkspaceVersion" w
+      JOIN "RepresentativeVersion" v ON v.id = w."versionId" AND v.status = 'PUBLISHED'
+      JOIN "WorkspaceSnapshot" s ON s.id = w."currentId" AND s."versionId" = w."versionId"
+      CROSS JOIN LATERAL jsonb_array_elements(s.content->'patches') patch
+      JOIN chosen c ON patch->>'installId' = c.id
+      WHERE w."ownerId" = ${target.ownerId} AND w."representativeId" = ${target.representativeId}
+      ORDER BY c.id, v."versionNumber" DESC
+    )
+    SELECT id, number, patch->>'version' AS version,
+      COALESCE((SELECT jsonb_agg(jsonb_build_object('scope', l->>'scope', 'text', l->>'text') ORDER BY n)
+        FROM jsonb_array_elements(patch->'layers') WITH ORDINALITY AS layers(l, n)
+        WHERE (owner AND l->>'scope' = 'owner') OR (local AND l->>'scope' = 'representative')), '[]'::jsonb) AS layers
+    FROM previous`;
+  for (const item of items) rows.set(item.id, { number: item.number, version: item.version,
+    layers: z.array(z.object({ scope, text: patchText })).max(2).parse(item.layers) });
+  return rows;
+}

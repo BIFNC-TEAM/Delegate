@@ -286,6 +286,13 @@ export function DashboardRepresentativeOperations({
           {" · "}{zh ? "计算" : "Compute"} {review.access.compute ? zh ? "启用" : "enabled" : zh ? "关闭" : "disabled"}</p>}
         <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{review.text || (zh ? "未启用工作指令" : "No instructions")}</pre>
         {review.skills.map(skill => <div key={skill.slug}><strong>{skill.slug} · {skill.version}</strong>
+          {skill.comparison && <>
+            <p>{zh ? "上次采用" : "Previously adopted"} · v{skill.comparison.number} · {skill.comparison.version}</p>
+            {skill.comparison.layers.map(layer => <p key={layer.scope} style={{ whiteSpace: "pre-wrap" }}>
+              {layer.scope === "owner" ? "Owner" : zh ? "本代表" : "Representative"} · {layer.text}</p>)}
+            <p>{zh ? "本次发布" : "This release"} · {skill.version}</p>
+            {!skill.additions.length && <p>{zh ? "无补充正文" : "No additions"}</p>}
+          </>}
           {skill.additions.map(layer => <p key={layer.scope} style={{ whiteSpace: "pre-wrap" }}>
             {layer.scope === "owner" ? "Owner" : zh ? "本代表" : "Representative"} · {layer.text}</p>)}</div>)}
         {review.skipped.map((item, i) => <p key={i}>{zh ? "未加入" : "Skipped"} · {item.displayName} · {item.reason}</p>)}

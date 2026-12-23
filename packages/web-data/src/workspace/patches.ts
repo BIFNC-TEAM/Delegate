@@ -1,4 +1,4 @@
-import { patchText as text, patchBody as body, patchSource as source, selectedPatchLayers } from "./patch-content";
+import { patchText as text, patchBody as body, patchSource as source, selectedPatchLayers, lastPublishedLayers } from "./patch-content";
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
@@ -75,7 +75,12 @@ export async function readPatch(target: Target, input: unknown) {
         current: { content: { path: ["patches"], array_contains: [{ installId: target.installId, releaseId: release.id }] } } },
       select: { currentId: true },
     });
-    return { releaseId: release.id, version: release.version, items, segments, before, canApply: !!active,
+    const previous = request.scope === "preview" && choice
+      ? (await lastPublishedLayers(tx, { ownerId: target.ownerId, representativeId }, new Map([[target.installId, choice]]))).get(target.installId)
+      : null;
+    const comparison = previous && (previous.version !== release.version || JSON.stringify(previous.layers) !== JSON.stringify(segments))
+      ? previous : null;
+    return { releaseId: release.id, version: release.version, items, segments, before, comparison, canApply: !!active,
       useLocal: choice?.useLocal ?? null, choiceRevision: choice?.revision ?? 0 };
   });
 }

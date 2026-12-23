@@ -111,6 +111,12 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty }: Prop
       {draft && <small>SKILL.patch.md · v{draft.version}</small>}
       {draft && (tab === "preview" ? <>
         <p>{zh ? "按使用顺序显示原技能之后的补充。" : "Selected additions in order after the original skill."}</p>
+        {draft.comparison && <>
+          <strong>{zh ? "上次采用" : "Previously adopted"} · v{draft.comparison.number} · {draft.comparison.version}</strong>
+          {draft.comparison.layers.map(segment => <p key={segment.scope} style={{ whiteSpace: "pre-wrap" }}>
+            {labels[segment.scope]} · {segment.text}</p>)}
+          <strong>{zh ? "当前草稿" : "Current draft"} · {draft.version}</strong>
+        </>}
         {!draft.segments.length && <p>{zh ? "没有启用的补充正文。" : "No active additions."}</p>}
         {draft.segments.map(segment => <div key={segment.scope}><strong>{labels[segment.scope]}</strong>
           <p style={{ whiteSpace: "pre-wrap" }}>{segment.text}</p></div>)}

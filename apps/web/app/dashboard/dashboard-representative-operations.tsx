@@ -38,6 +38,14 @@ const revisionSources = {
 type RestoreReview = Awaited<ReturnType<typeof previewRepresentativeRestore>> & { operationId: string };
 type History = { slug: string; versionId: string; revisions: Revision[]; review?: RestoreReview };
 type Review = Awaited<ReturnType<typeof previewRepresentativeVersion>> & { operationId: string; slug: string };
+
+function capacityMessage(zh: boolean, source?: string) {
+  const prefix = source ? source + " · " : "";
+  return prefix + (zh
+    ? "指令、技能正文和必读资料合计超出模型容量。请精简指令或选择其他配置后重新预览。"
+    : "Instructions, skill content and required resources exceed model capacity. Shorten instructions or choose another configuration and preview again.");
+}
+
 export function DashboardRepresentativeOperations({
   accountLabel,
   activeSlug,
@@ -155,7 +163,7 @@ export function DashboardRepresentativeOperations({
             ...(confirmation ? { action: "confirm", previewId: confirmation.previewId, operationId: confirmation.operationId }
               : { action: "preview" }) }),
         });
-        const payload = (await response.json()) as { error?: string; code?: string; version?: { versionNumber: number }; review?: Review };
+        const payload = (await response.json()) as { error?: string; code?: string; source?: string; version?: { versionNumber: number }; review?: Review };
         if (!response.ok && response.status < 500) setReview(undefined);
         if (payload.code === "WORKSPACE_NO_RELEASE_CHANGE") throw new Error(zh
           ? "没有需要发布的新版本。仅修改指令或技能补充时，请在高级配置中选择“保存并生效”。"
@@ -164,7 +172,7 @@ export function DashboardRepresentativeOperations({
           ? "请核对公开知识是否有变化、资料是否已审核，以及在线版本是否已更新。"
           : "配置或在线版本已变化，请核对已保存的草稿后重新预览。");
         if (zh && payload.code === "WORKSPACE_SETUP_INCOMPLETE") throw new Error("请先完成并保存基础配置。");
-        if (zh && payload.code === "skill_delivery_budget_exceeded") throw new Error("当前指令、技能正文或必读资料超出模型可用空间，请精简内容后再发布。");
+        if (payload.code === "skill_delivery_budget_exceeded") throw new Error(capacityMessage(zh, payload.source));
         if (zh && payload.code === "skill_verification_unavailable") throw new Error("暂时无法确认技能版本的信任状态，请检查技能来源后再发布。");
         if (!response.ok) throw new Error(payload.error || "Failed to publish representative.");
         if (!confirmation) {
@@ -207,6 +215,7 @@ export function DashboardRepresentativeOperations({
       const data = await response.json();
       if (!response.ok) {
         if (response.status < 500) setHistory(current => current && { slug, versionId, revisions: current.revisions });
+        if (data.code === "skill_delivery_budget_exceeded") throw new Error(capacityMessage(zh, data.source));
         if (data.code === "capability") throw new Error(zh ? "恢复会放宽现有限制。请核对权限后重新发布。" : "Review and republish to increase access.");
         if (data.code === "asset") throw new Error(zh ? "该版本引用的资料已变更或撤销。请核对资料。" : "A referenced asset changed or was withdrawn.");
         if (data.code === "skill") throw new Error((zh ? "无法使用该版本的技能 · " : "Unavailable skill · ") + data.item);

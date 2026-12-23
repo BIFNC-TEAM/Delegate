@@ -1,6 +1,7 @@
 import { commitBody, reviewBody } from "@delegate/web-data/workspace-publication";
 import { WorkspaceEditorError } from "@delegate/web-data/workspace-editor";
 import { NextResponse } from "next/server";
+import { deliveryBudgetResponse } from "./delivery-budget";
 
 import {
   assertOwnerCanManageSkills,
@@ -66,9 +67,8 @@ export async function POST(
     if (error instanceof WorkspaceEditorError) {
       return NextResponse.json({ code: error.code, error: "Review the saved setup, selected changes and current release again." }, { status: 409 });
     }
-    if (error instanceof Error && error.message.startsWith("Skill delivery exceeds")) {
-      return NextResponse.json({ code: "skill_delivery_budget_exceeded", error: error.message }, { status: 409 });
-    }
+    const budget = deliveryBudgetResponse(error);
+    if (budget) return budget;
     if (error instanceof Error && error.message.startsWith("Skill verification is unavailable.")) {
       return NextResponse.json({ code: "skill_verification_unavailable", error: error.message }, { status: 409 });
     }

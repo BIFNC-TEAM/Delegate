@@ -156,6 +156,14 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       stage = "review first publication";
       await page.getByRole("button", { name: "发布与运行", exact: true }).click();
       await page.waitForURL(url => url.searchParams.get("repSection") === "operations");
+      stage = "blocked publication names the affected skill";
+      const blockCapacity = (url, source) => page.route(url, route => route.fulfill({
+        status: 409, json: { code: "skill_delivery_budget_exceeded", source },
+      }), { times: 1 });
+      await blockCapacity("**/versions", "@example/refund");
+      await page.getByRole("button", { name: "预览完整发布", exact: true }).click();
+      await page.getByText(/@example\/refund · .*超出模型容量/).waitFor();
+      assert.equal(await page.getByRole("button", { name: "确认发布", exact: true }).count(), 0);
       stage = "preview full publication";
       await page.getByRole("button", { name: "预览完整发布", exact: true }).click();
       await page.getByText("确认完整发布", { exact: true }).waitFor();
@@ -255,6 +263,14 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       await history.getByText(/SHARED_ONLY/).waitFor();
       assert.match(await history.innerText(), /LOCAL_ONLY/);
       assert.equal(await history.getByRole("button", { name: "确认恢复" }).count(), 0);
+      await original.click();
+      stage = "blocked restore clears earlier confirmation";
+      const confirmRestore = history.getByRole("button", { name: "确认恢复" });
+      await confirmRestore.waitFor();
+      await blockCapacity("**/activate", "AGENTS.md");
+      await confirmRestore.click();
+      await page.getByText(/AGENTS\.md · .*超出模型容量/).waitFor();
+      assert.equal(await confirmRestore.count(), 0);
       await original.click();
       stage = "restore original after response loss";
       const apply = history.getByRole("button", { name: "确认恢复" });

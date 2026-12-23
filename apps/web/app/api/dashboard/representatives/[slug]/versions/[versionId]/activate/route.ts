@@ -1,6 +1,7 @@
 import { RestoreUnavailable, restoreBody } from "@delegate/web-data/workspace-restore";
 import { WorkspaceEditorError } from "@delegate/web-data/workspace-editor";
 import { NextResponse } from "next/server";
+import { deliveryBudgetResponse } from "../../delivery-budget";
 
 import {
   activateRepresentativeVersion,
@@ -41,6 +42,8 @@ export async function POST(
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
+    const budget = deliveryBudgetResponse(error);
+    if (budget) return budget;
     if (error instanceof RestoreUnavailable) {
       return NextResponse.json({ code: error.reason, item: error.item, error: "Release no longer authorized." },
         { status: 409, headers: { "Cache-Control": "private, no-store" } });

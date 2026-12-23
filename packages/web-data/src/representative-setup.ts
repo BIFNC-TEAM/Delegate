@@ -1,5 +1,5 @@
 import { RepresentativeAccessError } from "./owner-access";
-import { lockWorkspaceManager } from "./workspace/scope";
+import { lockManagedWorkspace, lockWorkspaceManager } from "./workspace/scope";
 import { initializeWorkspaceDraft } from "./workspace/editor";
 import { createHash } from "node:crypto";
 
@@ -1146,32 +1146,41 @@ export async function updateRepresentativeSetup(
     representativeSlug: string;
     input: RepresentativeSetupUpdateInput;
     syncOpenViking?: boolean;
-    changedBy?: string;
+    changedBy: string;
+    operationId: string;
   },
   client: Pick<typeof prisma, "representative" | "$transaction"> = prisma,
 ): Promise<RepresentativeSetupSnapshot> {
   const input = representativeSetupUpdateSchema.parse(params.input);
+  const operationId = z.string().uuid().parse(params.operationId).toLowerCase();
+  const ownerId = z.string().trim().min(1).parse(params.changedBy);
 
   if (shouldUseStaticFallbackMode(params.representativeSlug)) {
     return updateDemoFallbackRepresentativeSetup(input);
   }
 
   try {
-    const representative = await client.representative.findUnique({
-      where: { slug: params.representativeSlug },
-      include: representativeSetupInclude,
-    });
-
-    if (!representative) {
-      throw new Error(`Representative "${params.representativeSlug}" not found.`);
-    }
     const accessDraft = { publicMode: input.publicMode, compute: {
       ...input.compute, networkAllowlist: sanitizeNetworkAllowlist(input.compute.networkAllowlist),
     } };
     const updated = await client.$transaction(async (tx) => {
-      await acquireRepresentativeKnowledgePackLock(tx, representative.id, {
-        required: true,
+      const scope = { slug: params.representativeSlug, ownerId };
+      const target = await tx.representative.findUnique({ where: scope, select: { id: true } });
+      if (!target) throw new RepresentativeAccessError("Representative not found.", 404);
+      await acquireRepresentativeKnowledgePackLock(tx, target.id, { required: true });
+      await lockManagedWorkspace(tx, ownerId, target.id);
+      const representative = await tx.representative.findUniqueOrThrow({
+        where: { ...scope, id: target.id }, include: representativeSetupInclude,
       });
+      const key = { ownerId, operationId };
+      const requestDigest = createHash("sha256").update(JSON.stringify(["setup.save", target.id, input])).digest("hex");
+      const receipt = await tx.workspaceReceipt.findUnique({ where: { ownerId_operationId: key } });
+      if (receipt) {
+        const prior = asJsonRecord(receipt.result);
+        if (receipt.requestDigest !== requestDigest || prior?.representativeId !== target.id ||
+          prior.revision !== representative.knowledgePack?.revision) throw new RepresentativeSetupConflictError();
+        return representative;
+      }
       const currentKnowledgePack = await tx.knowledgePack.findUnique({
         where: { representativeId: representative.id },
         select: { revision: true },
@@ -1260,6 +1269,9 @@ export async function updateRepresentativeSetup(
       }
 
       await initializeWorkspaceDraft(tx, representative, refreshed);
+      await tx.workspaceReceipt.create({ data: { ...key, requestDigest, result: {
+        representativeId: target.id, revision: refreshed.knowledgePack?.revision ?? 0,
+      } } });
       return refreshed;
     });
 

@@ -187,13 +187,13 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace drafts
     }, { ownerId: owner.id });
     const target = { ownerId: owner.id, slug: created.slug };
     await expect(readWorkspaceDraft(target)).rejects.toMatchObject({ code: "WORKSPACE_SETUP_INCOMPLETE" });
-    const first = await updateRepresentativeSetup({ representativeSlug: target.slug, input: {
+    const first = await updateRepresentativeSetup({ changedBy: target.ownerId, operationId: randomUUID(), representativeSlug: target.slug, input: {
       ...created, name: "First", tone: "formal", languages: ["en", "zh-CN"],
     }, syncOpenViking: false });
     const saved = await readWorkspaceDraft(target);
     expect(saved.representative.text).toContain("First");
     expect(saved.representative.text).toContain("formal");
-    const changed = await updateRepresentativeSetup({ representativeSlug: target.slug, input: {
+    const changed = await updateRepresentativeSetup({ changedBy: target.ownerId, operationId: randomUUID(), representativeSlug: target.slug, input: {
       ...first, name: "Public changed", languages: ["ja"],
     }, syncOpenViking: false });
     expect(changed.name).toBe("Public changed");

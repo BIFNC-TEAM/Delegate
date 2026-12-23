@@ -1,7 +1,7 @@
 "use client";
 
 import type { FormEvent } from "react";
-import { useEffect, useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 
 import {
   DashboardSurface,
@@ -314,6 +314,9 @@ export function DashboardRepresentativeSetup({
   const materialKindOptions = getMaterialKindOptions(locale);
   const [snapshot, setSnapshot] = useState<RepresentativeSetupSnapshot | null>(null);
   const [draft, setDraft] = useState<RepresentativeSetupSnapshot | null>(null);
+  const [conflict, setConflict] = useState<RepresentativeSetupSnapshot | null>(null);
+  const [unsaved, setUnsaved] = useState<RepresentativeSetupSnapshot | null>(null);
+  const pendingSetup = useRef<{ key: string; id: string } | null>(null);
   const [incompleteSlug, setIncompleteSlug] = useState<string | null>(null);
   const initializing = incompleteSlug === representativeSlug;
   const [message, setMessage] = useState<string | null>(null);
@@ -371,11 +374,13 @@ export function DashboardRepresentativeSetup({
     setMessage(null);
     setError(null);
     try {
+      const key = JSON.stringify([representativeSlug, draft]);
+      if (pendingSetup.current?.key !== key) pendingSetup.current = { key, id: crypto.randomUUID() };
       const bindingChanged = !sameStringSet(knowledgeAssetIds, savedKnowledgeAssetIds);
       const { setupResponse: response, bindingResponse, bindingError } =
         await saveRepresentativeSetupRequests({
           representativeSlug,
-          setup: draft,
+          setup: { ...draft, operationId: pendingSetup.current.id },
           knowledgeAssetIds,
           bindingChanged,
         });
@@ -386,11 +391,7 @@ export function DashboardRepresentativeSetup({
           response.status === 409
           && failure.code === "KNOWLEDGE_PACK_CONFLICT"
         ) {
-          const refreshed = await refreshSetupAfterConflict(
-            representativeSlug,
-            setSnapshot,
-            setDraft,
-          );
+          const refreshed = await refreshSetupAfterConflict(representativeSlug, setConflict);
           if (!refreshed) {
             throw new Error(t.setupConflictReloadError);
           }
@@ -404,6 +405,9 @@ export function DashboardRepresentativeSetup({
       // revision before reporting a later binding failure, otherwise the
       // next save would retry with a stale revision and always conflict.
       const nextSnapshot = (await response.json()) as RepresentativeSetupSnapshot;
+      pendingSetup.current = null;
+      setConflict(null);
+      setUnsaved(null);
       setSnapshot(nextSnapshot);
       setDraft(cloneSnapshot(nextSnapshot));
       if (initializing) setIncompleteSlug(null);
@@ -443,8 +447,8 @@ export function DashboardRepresentativeSetup({
       return;
     }
 
-    startTransition(() => {
-      void persistRepresentativeSetup();
+    startTransition(async () => {
+      await persistRepresentativeSetup();
     });
   }
 
@@ -533,6 +537,23 @@ export function DashboardRepresentativeSetup({
 
   return (
     <section className="representative-config-workspace" id="setup">
+      {conflict?.slug === representativeSlug && <section className="representative-config-form">
+        <p>{t.setupConflictMessage}</p>
+        <details><summary>{locale === "zh" ? "对照服务器上的草稿" : "Compare the saved draft"}</summary>
+          <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{setupComparison(conflict)}</pre>
+        </details>
+        <button className="button-secondary" type="button" disabled={isPending} onClick={() => {
+          setUnsaved(draft);
+          setSnapshot(conflict);
+          setDraft(cloneSnapshot(conflict));
+          setConflict(null);
+          setError(null);
+        }}>{locale === "zh" ? "载入最新草稿，保留当前输入供对照" : "Load latest and keep my input for comparison"}</button>
+      </section>}
+      {unsaved?.slug === representativeSlug && <details>
+        <summary>{locale === "zh" ? "查看此前未保存的输入" : "Show my unsaved input"}</summary>
+        <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{setupComparison(unsaved)}</pre>
+      </details>}
       {notification ? (
         <div
           aria-live={notification.kind === "error" ? "assertive" : "polite"}
@@ -1297,10 +1318,10 @@ export function DashboardRepresentativeSetup({
 
 const setupCopy = {
   zh: {
-    savedMessage: "代表配置已保存为草稿；发布新版本后才会进入公开回答。",
+    savedMessage: "代表配置已保存为草稿。发布新版本后才会进入公开回答。",
     saveError: "保存代表配置失败。",
     setupConflictMessage:
-      "代表配置草稿已被其他操作更新。已加载最新版本，请确认后重新应用并保存你的修改。",
+      "草稿已在别处更新。你的输入已保留，请对照最新草稿后重新编辑。",
     setupConflictReloadError:
       "代表配置草稿已发生冲突，但无法加载最新版本。请刷新页面后重试。",
     successNotificationTitle: "保存成功",
@@ -1383,7 +1404,7 @@ const setupCopy = {
     savedMessage: "Representative setup saved as a draft. Changes affect public replies only after a new version is published.",
     saveError: "Failed to save representative setup.",
     setupConflictMessage:
-      "Another action changed the representative configuration draft. The latest version is loaded; review it, reapply your edits, and save again.",
+      "The draft changed elsewhere. Your input is preserved. Compare the saved draft before reapplying edits.",
     setupConflictReloadError:
       "The representative configuration draft changed, but the latest version could not be loaded. Refresh the page and try again.",
     successNotificationTitle: "Saved successfully",
@@ -1969,22 +1990,23 @@ async function refreshSetup(
   setError(null);
 }
 
+function setupComparison(value: RepresentativeSetupSnapshot) {
+  const { name, tagline, tone, languages, agentBehavior, groupActivation, publicMode, handoffPrompt, contract, knowledgePack, compute } = value;
+  return JSON.stringify({ name, tagline, tone, languages, agentBehavior, groupActivation, publicMode, handoffPrompt, contract, knowledgePack, compute }, null, 2);
+}
+
 async function refreshSetupAfterConflict(
   representativeSlug: string,
-  setSnapshot: (value: RepresentativeSetupSnapshot) => void,
-  setDraft: (value: RepresentativeSetupSnapshot) => void,
+  setConflict: (value: RepresentativeSetupSnapshot) => void,
 ): Promise<boolean> {
   const response = await fetch(
     `/api/dashboard/representatives/${representativeSlug}/setup`,
     { cache: "no-store" },
   );
-  if (!response.ok) {
-    return false;
-  }
-
-  const nextSnapshot = (await response.json()) as RepresentativeSetupSnapshot;
-  setSnapshot(nextSnapshot);
-  setDraft(cloneSnapshot(nextSnapshot));
+  if (!response.ok) return false;
+  const latest = (await response.json()) as RepresentativeSetupSnapshot;
+  if (latest.slug !== representativeSlug) return false;
+  setConflict(latest);
   return true;
 }
 

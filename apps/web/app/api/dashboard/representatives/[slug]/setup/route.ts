@@ -30,7 +30,7 @@ export async function GET(
       return NextResponse.json({ error: "Representative not found." }, { status: 404 });
     }
 
-    return NextResponse.json(snapshot);
+    return NextResponse.json(snapshot, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) {
@@ -55,12 +55,19 @@ export async function PATCH(
 
   try {
     const session = await requireDashboardRepresentativeAccess(slug);
-    if (session?.ownerId) await assertOwnerCanManageSkills(session.ownerId);
+    if (!session?.ownerId) return NextResponse.json({ error: "Sign in to save setup." }, { status: 401 });
+    await assertOwnerCanManageSkills(session.ownerId);
     const body = (await request.json()) as Record<string, unknown>;
+    if (!body || typeof body.operationId !== "string" || !Number.isSafeInteger(body.knowledgePackRevision)
+      || typeof body.publicMode !== "boolean" || !body.compute || typeof body.compute !== "object"
+      || typeof (body.compute as Record<string, unknown>).enabled !== "boolean") {
+      return NextResponse.json({ error: "Reload the saved draft and review your edits before saving.", code: "setup_invalid" }, { status: 400 });
+    }
     const snapshot = await updateRepresentativeSetup({
+      operationId: body.operationId,
       representativeSlug: slug,
       syncOpenViking: false,
-      changedBy: session?.ownerId ?? "local-owner",
+      changedBy: session.ownerId,
       input: {
         knowledgePackRevision:
           typeof body.knowledgePackRevision === "number"
@@ -188,7 +195,7 @@ export async function PATCH(
       },
     });
 
-    return NextResponse.json(snapshot);
+    return NextResponse.json(snapshot, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) {

@@ -50,6 +50,7 @@ describe("representative setup optimistic concurrency route", () => {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          operationId: crypto.randomUUID(), publicMode: true, compute: { enabled: false },
           knowledgePackRevision: 7,
         }),
       }),

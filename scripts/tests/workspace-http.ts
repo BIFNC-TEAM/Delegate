@@ -477,6 +477,9 @@ async function main() {
       assert.equal(pre.body.review.skipped.length, 1);
       assert.equal(await prisma.representativeVersion.count({ where: { representativeId: stored.id } }), 0);
       await verifyWorkspaceEditor(origin, stored.slug, session, true);
+      const afterSetup = await prisma.representative.findUniqueOrThrow({ where: { id: stored.id } });
+      assert.equal(afterSetup.publicMode, true);
+      assert.equal((afterSetup.workspaceAccessDraft as { publicMode: boolean }).publicMode, false);
       const published = await prisma.representativeVersion.findFirstOrThrow({ where: { representativeId: stored.id } });
       assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: b.id, versionId: published.id } }), 3);
       const restore = versions + "/" + published.id + "/activate";

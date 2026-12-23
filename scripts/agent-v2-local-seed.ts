@@ -26,7 +26,7 @@ async function main() {
   await prisma.representativeSkillPack.updateMany({ where: { representativeId: representative.id }, data: { enabled: false } });
   const setup = await getRepresentativeSetupSnapshot(slug);
   if (!setup) throw new Error("Acceptance representative unavailable.");
-  await updateRepresentativeSetup({ representativeSlug: slug, changedBy: ownerId, syncOpenViking: false, input: {
+  await updateRepresentativeSetup({ operationId: crypto.randomUUID(), representativeSlug: slug, changedBy: ownerId, syncOpenViking: false, input: {
     ...setup, ownerName: "星河科技（合成验收数据）", publicMode: true,
     agentBehavior: { version: 1, answerScope: "open_public", knowledgePolicy: "owner_facts", commitmentPolicy: "information_only" },
     knowledgePack: {

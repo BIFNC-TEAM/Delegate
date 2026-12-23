@@ -74,7 +74,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
       .toMatchObject([{ installId: sheet.installId, useOwner: true }]);
     const target = { ownerId: owner.id, slug: one.slug };
     await expect(setPatchChoice(target, toggle(sheet.installId, false))).rejects.toMatchObject({ status: 409 });
-    await updateRepresentativeSetup({ representativeSlug: one.slug, input: one, syncOpenViking: false });
+    await updateRepresentativeSetup({ changedBy: owner.id, operationId: randomUUID(), representativeSlug: one.slug, input: one, syncOpenViking: false });
     await expect(setPatchChoice(target, toggle(core.installId, true))).rejects.toMatchObject({ status: 400 });
     for (const enabled of [false, true]) {
       await setWorkspaceSkillRepresentativeBinding({ ownerId: owner.id, representativeSlug: one.slug,
@@ -183,7 +183,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     const preview = { scope: "preview" };
     await expect(readPatch(firstTarget, preview)).rejects.toMatchObject({ status: 409 });
     for (const rep of [first, second]) {
-      await updateRepresentativeSetup({ representativeSlug: rep.slug, input: rep, syncOpenViking: false });
+      await updateRepresentativeSetup({ changedBy: ownerId, operationId: randomUUID(), representativeSlug: rep.slug, input: rep, syncOpenViking: false });
     }
     const base = { operationId: randomUUID(), scope: "owner", text: "Keep dates", expectedRevision: null,
       releaseId: original.id };
@@ -233,7 +233,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
       const { id: installId } = await install(ownerId);
       await setDefaultSkill(ownerId, toggle(installId, true));
       const rep = await create(ownerId);
-      await updateRepresentativeSetup({ representativeSlug: rep.slug, input: rep, syncOpenViking: false });
+      await updateRepresentativeSetup({ changedBy: ownerId, operationId: randomUUID(), representativeSlug: rep.slug, input: rep, syncOpenViking: false });
       const target = { ownerId, slug: rep.slug, installId };
       const release = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId } });
       const upper = { scope: "owner", expectedRevision: null, text: label + "_UPPER", releaseId: release.id, operationId: randomUUID() };
@@ -289,7 +289,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     const { id: ownerId } = await fixture();
     async function publish(index: number) {
       const rep = await create(ownerId, randomUUID(), "Service " + index);
-      await updateRepresentativeSetup({ representativeSlug: rep.slug, input: rep, syncOpenViking: false });
+      await updateRepresentativeSetup({ changedBy: ownerId, operationId: randomUUID(), representativeSlug: rep.slug, input: rep, syncOpenViking: false });
       const { installId } = (await getDefaultSkills(ownerId)).items.find(i => i.slug === spreadsheet.slug)!;
       const target = { ownerId, slug: rep.slug, installId };
       const release = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId } });
@@ -388,7 +388,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
   it("pins only selected additions and keeps both layers out of discovery and independent instruction changes", async () => {
     const { id: ownerId } = await fixture();
     const rep = await create(ownerId);
-    await updateRepresentativeSetup({ representativeSlug: rep.slug, input: rep, syncOpenViking: false });
+    await updateRepresentativeSetup({ changedBy: ownerId, operationId: randomUUID(), representativeSlug: rep.slug, input: rep, syncOpenViking: false });
     const install = (await getDefaultSkills(ownerId)).items.find(i => i.slug === spreadsheet.slug)!;
     const target = { ownerId, slug: rep.slug, installId: install.installId };
     const release = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId: target.installId } });

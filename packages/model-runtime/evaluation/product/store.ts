@@ -22,7 +22,7 @@ export async function openProductStore(env: NodeJS.ProcessEnv = process.env) {
     await prisma.representativeSkillPack.updateMany({ where: { representativeId: rep.id }, data: { enabled: false } });
     const setup = await data.getRepresentativeSetupSnapshot(slug);
     if (!setup) throw Error("fixture_setup_missing");
-    await data.updateRepresentativeSetup({ representativeSlug: slug, changedBy: ownerId, syncOpenViking: false, input: {
+    await data.updateRepresentativeSetup({ operationId: crypto.randomUUID(), representativeSlug: slug, changedBy: ownerId, syncOpenViking: false, input: {
       ...setup, publicMode: true, handoffPrompt: "当前未接入真人接待。", agentBehavior: { version: 1, answerScope: "open_public", knowledgePolicy: "owner_facts", commitmentPolicy: "information_only" },
       knowledgePack: { identitySummary: `${marker}：星河科技是合成测试企业。`, faq: [], materials: [], policies: [
         { id: "product10-leave", title: "星河科技年假制度（合成）", kind: "policy", summary: "版本2026.1，2026-01-01生效；正式员工每年年假12天，试用期不适用。" },

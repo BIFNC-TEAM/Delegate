@@ -28,7 +28,7 @@ async function fixture() {
   const full = { ownerId, representativeSlug: rep.slug, mode: "full" };
   const knowledge = { ...full, mode: "knowledge" };
   const command = (previewId: string, mode = "full") => ({ ...full, mode, previewId, publishedBy: ownerId, operationId: randomUUID() });
-  const setup = () => updateRepresentativeSetup({ representativeSlug: rep.slug, syncOpenViking: false, input: {
+  const setup = () => updateRepresentativeSetup({ changedBy: ownerId, operationId: randomUUID(), representativeSlug: rep.slug, syncOpenViking: false, input: {
     ...rep, publicMode: true, humanInLoop: false, knowledgePack: { ...rep.knowledgePack, faq: faq("7 days") },
   } });
   const edit = async (text: string, scope = "representative", owner = false) => {
@@ -391,10 +391,10 @@ describe.skipIf(!enabled)("confirmed selection history", () => {
 
 describe.skipIf(!enabled)("released access and live restrictions", () => {
   it("leaves Web admission and the queue on the published value in both directions", async () => {
-    const { setup, rep, full, knowledge, command, where } = await fixture();
+    const { setup, rep, ownerId, full, knowledge, command, where } = await fixture();
     const save = async (publicMode: boolean) => {
       const prior = await getRepresentativeSetupSnapshot(rep.slug);
-      await updateRepresentativeSetup({ representativeSlug: rep.slug, input: { ...prior!, publicMode } });
+      await updateRepresentativeSetup({ changedBy: ownerId, operationId: randomUUID(), representativeSlug: rep.slug, input: { ...prior!, publicMode } });
       expect((await getRepresentativeSetupSnapshot(rep.slug))?.publicMode).toBe(publicMode);
     };
     const send = async () => {
@@ -442,7 +442,7 @@ describe.skipIf(!enabled)("released access and live restrictions", () => {
     await setup();
     async function edit(enabled: boolean) {
       const before = await getRepresentativeSetupSnapshot(rep.slug);
-      const saved = await updateRepresentativeSetup({ representativeSlug: rep.slug,
+      const saved = await updateRepresentativeSetup({ changedBy: ownerId, operationId: randomUUID(), representativeSlug: rep.slug,
         input: { ...before!, compute: { ...before!.compute, enabled, maxSessionMinutes: enabled ? 20 : 10 } } });
       expect(saved.compute.enabled).toBe(enabled);
     }
@@ -488,5 +488,32 @@ describe.skipIf(!enabled)("released access and live restrictions", () => {
     await check(fourth.id, true);
     expect(await db.eventAudit.count({ where: { ...where, type: "COMPUTE_POLICY_CHANGED",
       payload: { path: ["kind"], equals: "compute_disabled" } } })).toBe(1);
+  });
+});
+
+describe.skipIf(!enabled)("guarded setup writes", () => {
+  it("rejects missing or reused keys, rechecks ownership and commits a single setup revision", async () => {
+    const { rep, target, ownerId, where } = await fixture();
+    const input = { ...rep, publicMode: true, name: "SETUP_SECRET", knowledgePack: { ...rep.knowledgePack, faq: faq("7 days") } };
+    const request = { input, representativeSlug: rep.slug, changedBy: ownerId, operationId: randomUUID() };
+    const attempt = (payload: unknown) => updateRepresentativeSetup(payload as typeof request);
+    for (const bad of [{ ...request, operationId: undefined }, { ...request, changedBy: undefined },
+      { ...request, input: { ...input, knowledgePackRevision: undefined } }, { ...request, operationId: "bad" }]) {
+      await expect(attempt(bad)).rejects.toThrow();
+    }
+    await expect(readWorkspaceDraft(target)).rejects.toThrow("WORKSPACE_SETUP_INCOMPLETE");
+    const [first, second] = await Promise.all([attempt(request), attempt(request)]);
+    expect(first.knowledgePackRevision).toBe(input.knowledgePackRevision + 1);
+    expect(second).toEqual(first);
+    await expect(attempt({ ...request, input: { ...input, name: "Another" } })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(attempt({ ...request, changedBy: "different-owner" })).rejects.toThrow();
+    await expect(attempt({ ...request, operationId: randomUUID() })).rejects.toMatchObject({ statusCode: 409 });
+    expect((await getRepresentativeSetupSnapshot(rep.slug))?.name).toBe("SETUP_SECRET");
+    const receipt = await db.workspaceReceipt.findUniqueOrThrow({
+      where: { ownerId_operationId: { ownerId, operationId: request.operationId } },
+    });
+    expect(JSON.stringify(receipt)).not.toContain("SETUP_SECRET");
+    expect(await db.representativeContextSync.count({ where })).toBe(0);
+    expect(await db.workspaceRevision.count({ where })).toBe(1);
   });
 });

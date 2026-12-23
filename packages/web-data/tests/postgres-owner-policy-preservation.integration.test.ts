@@ -66,7 +66,8 @@ function overlays(ownerId: string) {
 async function save(slug: string) {
   const setup = await getRepresentativeSetupSnapshot(slug);
   if (!setup) throw new Error("fixture_setup_missing");
-  return updateRepresentativeSetup({ representativeSlug: slug, input: { ...setup, tone: "Synthetic edited tone" }, syncOpenViking: false });
+  const { ownerId } = await prisma.representative.findUniqueOrThrow({ where: { slug }, select: { ownerId: true } });
+  return updateRepresentativeSetup({ changedBy: ownerId, operationId: randomUUID(), representativeSlug: slug, input: { ...setup, tone: "Synthetic edited tone" }, syncOpenViking: false });
 }
 async function fixture(ownerId?: string) {
   const id = ownerId ?? (await prisma.owner.create({ data: { displayName: "Synthetic policy owner" } })).id;

@@ -23,9 +23,9 @@ suite("Agent behavior save/publish/pin against isolated PostgreSQL", () => {
     const created = await createRepresentative({ ownerName: owner.displayName, representativeName: "Default knowledge fixture", slug: `knowledge-default-${randomUUID()}`, tagline: "地理教学" }, { ownerId: owner.id });
     expect(created.agentBehavior).toEqual(supportedDefault);
     expect((await prisma.representative.findUniqueOrThrow({ where: { id: created.id } })).agentBehavior).toEqual(created.agentBehavior);
-    const saved = await updateRepresentativeSetup({ representativeSlug: created.slug, input: { ...created, agentBehavior: open }, syncOpenViking: false });
+    const saved = await updateRepresentativeSetup({ changedBy: owner.id, operationId: randomUUID(), representativeSlug: created.slug, input: { ...created, agentBehavior: open }, syncOpenViking: false });
     const { agentBehavior: _ignored, ...oldClient } = saved;
-    await updateRepresentativeSetup({ representativeSlug: created.slug, input: { ...oldClient, tone: "Updated wording" }, syncOpenViking: false });
+    await updateRepresentativeSetup({ changedBy: owner.id, operationId: randomUUID(), representativeSlug: created.slug, input: { ...oldClient, tone: "Updated wording" }, syncOpenViking: false });
     expect((await getRepresentativeSetupSnapshot(created.slug))?.agentBehavior).toEqual(open);
   });
   it("keeps legacy behavior absent, saves an independent draft, pins published policy, and restores the selected version", async () => {
@@ -35,13 +35,13 @@ suite("Agent behavior save/publish/pin against isolated PostgreSQL", () => {
     expect((legacy.snapshot as Record<string, unknown>).agentBehavior).toBeUndefined();
     expect((await getRepresentativeRuntimeSetupSnapshot(fixture.slug, legacy.id))?.agentBehavior).toBeUndefined();
     const before = await getRepresentativeSetupSnapshot(fixture.slug);
-    const saved = await updateRepresentativeSetup({ representativeSlug: fixture.slug, input: { ...before!, agentBehavior: open }, syncOpenViking: false });
+    const saved = await updateRepresentativeSetup({ changedBy: fixture.ownerId, operationId: randomUUID(), representativeSlug: fixture.slug, input: { ...before!, agentBehavior: open }, syncOpenViking: false });
     expect(saved.agentBehavior).toEqual(open);
     expect((await getRepresentativeRuntimeSetupSnapshot(fixture.slug))?.agentBehavior).toBeUndefined();
     const v2 = await publish(fixture);
     expect((v2.snapshot as Record<string, unknown>).agentBehavior).toEqual(open);
     expect((await getRepresentativeRuntimeSetupSnapshot(fixture.slug))?.agentBehavior).toEqual(open);
-    const changed = await updateRepresentativeSetup({ representativeSlug: fixture.slug, input: { ...saved, agentBehavior: supportedDefault }, syncOpenViking: false });
+    const changed = await updateRepresentativeSetup({ changedBy: fixture.ownerId, operationId: randomUUID(), representativeSlug: fixture.slug, input: { ...saved, agentBehavior: supportedDefault }, syncOpenViking: false });
     expect(changed.agentBehavior).toEqual(supportedDefault);
     const current = await getRepresentativeRuntimeSetupSnapshot(fixture.slug, v2.id);
     expect(current?.agentBehavior).toEqual(open); expect(current?.compute.enabled).toBe(false);
@@ -61,23 +61,23 @@ suite("Agent behavior save/publish/pin against isolated PostgreSQL", () => {
   it("preserves a saved policy when an older client omits the new field", async () => {
     const fixture = await createFixture();
     const setup = await getRepresentativeSetupSnapshot(fixture.slug);
-    const saved = await updateRepresentativeSetup({ representativeSlug: fixture.slug, input: { ...setup!, agentBehavior: closed }, syncOpenViking: false });
+    const saved = await updateRepresentativeSetup({ changedBy: fixture.ownerId, operationId: randomUUID(), representativeSlug: fixture.slug, input: { ...setup!, agentBehavior: closed }, syncOpenViking: false });
     const { agentBehavior: _ignored, ...oldClient } = saved;
-    await updateRepresentativeSetup({ representativeSlug: fixture.slug, input: { ...oldClient, tone: "updated tone" }, syncOpenViking: false });
+    await updateRepresentativeSetup({ changedBy: fixture.ownerId, operationId: randomUUID(), representativeSlug: fixture.slug, input: { ...oldClient, tone: "updated tone" }, syncOpenViking: false });
     const row = await prisma.representative.findUniqueOrThrow({ where: { id: fixture.id } });
     expect(row.agentBehavior).toEqual(closed); expect(row.tone).toBe("updated tone");
   });
   it("rejects invalid behavior before writing any row or incrementing the draft revision", async () => {
     const fixture = await createFixture(); const setup = await getRepresentativeSetupSnapshot(fixture.slug);
     for (const invalid of [null, { ...open, approvalRequired: false }, { ...closed, knowledgePolicy: "never" }]) {
-      await expect(updateRepresentativeSetup({ representativeSlug: fixture.slug, input: { ...setup!, agentBehavior: invalid } as unknown as RepresentativeSetupUpdateInput, syncOpenViking: false })).rejects.toThrow();
+      await expect(updateRepresentativeSetup({ changedBy: fixture.ownerId, operationId: randomUUID(), representativeSlug: fixture.slug, input: { ...setup!, agentBehavior: invalid } as unknown as RepresentativeSetupUpdateInput, syncOpenViking: false })).rejects.toThrow();
     }
     expect((await prisma.representative.findUniqueOrThrow({ where: { id: fixture.id } })).agentBehavior).toBeNull();
     expect((await getRepresentativeSetupSnapshot(fixture.slug))?.knowledgePackRevision).toBe(setup!.knowledgePackRevision);
   });
   it("uses the existing draft CAS so concurrent owners cannot silently overwrite each other's policy", async () => {
     const fixture = await createFixture(); const setup = await getRepresentativeSetupSnapshot(fixture.slug);
-    const results = await Promise.allSettled([closed, open].map(agentBehavior => updateRepresentativeSetup({ representativeSlug: fixture.slug, input: { ...setup!, agentBehavior }, syncOpenViking: false })));
+    const results = await Promise.allSettled([closed, open].map(agentBehavior => updateRepresentativeSetup({ changedBy: fixture.ownerId, operationId: randomUUID(), representativeSlug: fixture.slug, input: { ...setup!, agentBehavior }, syncOpenViking: false })));
     expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
     const failure = results.find(result => result.status === "rejected") as PromiseRejectedResult;
     expect(failure.reason.code).toBe("KNOWLEDGE_PACK_CONFLICT");
@@ -100,7 +100,7 @@ suite("Agent behavior save/publish/pin against isolated PostgreSQL", () => {
   it("blocks legacy or stale publishers from silently dropping or changing a configured policy", async () => {
     const fixture = await createFixture(); const legacy = await publish(fixture);
     const setup = await getRepresentativeSetupSnapshot(fixture.slug);
-    const closedDraft = await updateRepresentativeSetup({ representativeSlug: fixture.slug, input: { ...setup!, agentBehavior: closed }, syncOpenViking: false });
+    const closedDraft = await updateRepresentativeSetup({ changedBy: fixture.ownerId, operationId: randomUUID(), representativeSlug: fixture.slug, input: { ...setup!, agentBehavior: closed }, syncOpenViking: false });
     for (const snapshot of [legacy.snapshot, { ...(legacy.snapshot as Record<string, any>), agentBehavior: open }]) {
       await expect(prisma.representativeVersion.create({ data: { representativeId: fixture.id, versionNumber: 2, snapshot: snapshot as any } }))
         .rejects.toThrow("representative_agent_behavior_snapshot_mismatch");
@@ -108,7 +108,7 @@ suite("Agent behavior save/publish/pin against isolated PostgreSQL", () => {
     expect(await prisma.representativeVersion.count({ where: { representativeId: fixture.id } })).toBe(1);
     expect((await prisma.representative.findUniqueOrThrow({ where: { id: fixture.id } })).activeVersionId).toBe(legacy.id);
     await expect(publish(fixture)).rejects.toThrow("not supported by the current V2 runtime");
-    await updateRepresentativeSetup({ representativeSlug: fixture.slug, input: { ...closedDraft, agentBehavior: open }, syncOpenViking: false });
+    await updateRepresentativeSetup({ changedBy: fixture.ownerId, operationId: randomUUID(), representativeSlug: fixture.slug, input: { ...closedDraft, agentBehavior: open }, syncOpenViking: false });
     expect((await publish(fixture)).versionNumber).toBe(2);
   });
 });

@@ -97,7 +97,7 @@ describe("representative setup save requests", () => {
     expect(result.bindingError).toBe(bindingFailure);
   });
 
-  it("reloads the latest setup and shows an actionable message after a 409", () => {
+  it("keeps unsaved input separate from the latest server draft after a 409", () => {
     const source = readFileSync(
       new URL(
         "../app/dashboard/dashboard-representative-setup.tsx",
@@ -108,7 +108,11 @@ describe("representative setup save requests", () => {
 
     expect(source).toContain("response.status === 409");
     expect(source).toContain('failure.code === "KNOWLEDGE_PACK_CONFLICT"');
-    expect(source).toContain("refreshSetupAfterConflict");
+    const conflict = source.slice(source.indexOf("async function refreshSetupAfterConflict"), source.indexOf("async function refreshRepresentativeKnowledgeAssets"));
+    expect(conflict).toContain("setConflict(latest)");
+    expect(conflict).not.toContain("setDraft(");
+    expect(source).toContain("setUnsaved(draft)");
+    expect(source).toContain("operationId: pendingSetup.current.id");
     expect(source).toContain("setDraft(cloneSnapshot(nextSnapshot))");
     expect(source).toContain("setError(t.setupConflictMessage)");
   });

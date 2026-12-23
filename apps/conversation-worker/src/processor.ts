@@ -1,4 +1,4 @@
-import { withLocalTrace, localTraceEvent } from "@delegate/runtime/local-trace";
+import { withLocalTrace, localTraceEvent, markLocalTraceSensitive } from "@delegate/runtime/local-trace";
 import { processV2ConversationTurn } from "./processor-v2";
 
 import { isConversationCancellationRequest } from "@delegate/runtime";
@@ -80,7 +80,10 @@ export async function processNextConversationWork(config: ConversationWorkerConf
   });
   if(!item) return { processed: false as const };
   return withLocalTrace("worker", { runId: item.runId, conversationId: item.conversationId, inputMessageId: item.inputMessageId, leaseAttempt: item.leaseAttempt }, async () => {
-    localTraceEvent("worker.claimed", item);
+    if (item.workspaceExecution) {
+      markLocalTraceSensitive();
+      localTraceEvent("worker.claimed", { runId: item.runId, snapshotId: item.workspaceExecution.snapshotId });
+    } else localTraceEvent("worker.claimed", item);
     return processGenerationItem(config, item);
   });
 }

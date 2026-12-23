@@ -1,3 +1,4 @@
+import { InvalidWorkspacePin, readExecution } from "./workspace/history";
 import { stripPublicSkillSelectionPrefix } from "./public-skill-selection";
 import { refreshSkillPublication, validateSkillPublication } from "./skill-trial";
 import { clawHubSkillMatchingRules } from "./clawhub-skill-adapter";
@@ -3654,6 +3655,7 @@ export async function waitGenerationRunForComputeApproval(input: {
 }
 
 export type ClaimedGenerationWorkItem = {
+  workspaceExecution?: { snapshotId: string; prompt: string };
   outboxId: string;
   /**
    * The outbox attempt that owns the current visibility lease. Workers pass
@@ -4433,6 +4435,7 @@ export async function claimNextGenerationWorkItem(
         outputMessage: true,
         episode: {
           select: {
+            workspaceSnapshotId: true,
             representativeVersionId: true,
           },
         },
@@ -4440,6 +4443,7 @@ export async function claimNextGenerationWorkItem(
           include: {
             representative: {
               select: {
+                ownerId: true,
                 slug: true,
                 displayName: true,
                 lifecycleState: true,
@@ -4522,9 +4526,24 @@ export async function claimNextGenerationWorkItem(
       });
       return null;
     }
+    // The episode identifies the formal version, not the instruction revision
+    // for later messages. Never substitute the current pointer on a retry.
+    let workspaceExecution: ClaimedGenerationWorkItem["workspaceExecution"];
+    if (run.status !== GenerationRunStatus.COMPLETED && run.workspaceSnapshotId && run.representativeVersionId) {
+      try {
+        const { snapshotId, prompt } = await readExecution(tx, {
+          ownerId: run.conversation.representative.ownerId, representativeId: run.conversation.representativeId,
+          versionId: run.representativeVersionId, snapshotId: run.workspaceSnapshotId,
+        });
+        workspaceExecution = { snapshotId, prompt };
+      } catch (error) {
+        if (!(error instanceof InvalidWorkspacePin)) throw error;
+      }
+    }
     if (
       run.status !== GenerationRunStatus.COMPLETED
       && (
+        ((run.workspaceSnapshotId != null || run.episode?.workspaceSnapshotId != null) && !workspaceExecution) ||
         !run.representativeVersionId ||
         (
           run.episodeId
@@ -5050,6 +5069,7 @@ export async function claimNextGenerationWorkItem(
       runId: run.id,
       ...(run.contextSnapshot !== null ? { contextSnapshot: run.contextSnapshot } : {}),
       representativeVersionId: run.representativeVersionId,
+      ...(workspaceExecution ? { workspaceExecution } : {}),
       representativeSlug: run.conversation.representative.slug,
       representativeName: run.conversation.representative.displayName,
       conversationId: run.conversationId,
@@ -10502,6 +10522,7 @@ export async function editConversationMessage(input: {
           episodeId: message.episodeId,
           inputMessageId: message.id,
           representativeVersionId: run.representativeVersionId,
+          ...(run.workspaceSnapshotId ? { workspaceSnapshotId: run.workspaceSnapshotId } : {}),
           status: GenerationRunStatus.QUEUED,
           idempotencyKey: `reply:${message.conversationId}:${message.id}:revision:${revision.version}`,
           // A replacement is a new request; its worker pins the selected runtime.

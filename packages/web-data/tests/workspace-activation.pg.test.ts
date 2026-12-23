@@ -1,3 +1,4 @@
+import { claimNextGenerationWorkItem } from "../src/conversation-platform";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
@@ -158,6 +159,68 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     expect(fresh.change).toBe("runtime");
     await apply(t, fresh.previewId!);
     expect((await currentExecution(prisma, t)).prompt).not.toContain("Refund");
+  });
+
+  it("adopts the entire selected parent and rechecks management rights on preview, commit and replay", async () => {
+    const t = await setup("[开]\n# Refund\nLocal");
+    const organization = await prisma.organization.create({ data: { displayName: "Test", slug: randomUUID() } });
+    await prisma.owner.update({ where: { id: t.ownerId }, data: { organizationId: organization.id } });
+    const member = await prisma.organizationMember.create({ data: { ownerId: t.ownerId, organizationId: organization.id,
+      displayName: "Member", canManagePolicies: true } });
+    const access = (canManagePolicies: boolean) =>
+      prisma.organizationMember.update({ where: { id: member.id }, data: { canManagePolicies } });
+    await edit(t, "owner", latest);
+    await edit(t, "representative", "[开]");
+    const initial = await state(t);
+    const p = await preview(t, "personal", "latest");
+    const key = randomUUID();
+    await access(false);
+    await expect(preview(t)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(apply(t, p.previewId!, key)).rejects.toMatchObject({ statusCode: 403 });
+    expect(await state(t)).toEqual(initial);
+    await access(true);
+    const next = await preview(t, "personal", "latest");
+    await apply(t, next.previewId!, key);
+    const execution = await currentExecution(prisma, t);
+    expect(execution.prompt).toMatch(/14 days.*5 days/);
+    expect(execution.prompt).not.toMatch(/7 days|3 days|Local/);
+    await access(false);
+    await expect(apply(t, next.previewId!, key)).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it("claims a queued run using its own instructions after two same-version changes", async () => {
+    const t = await setup("[开]\n# Tone\nEarliest");
+    const first = await currentExecution(prisma, t);
+    const contact = await prisma.contact.create({ data: { representativeId: t.representativeId, sourceChannel: "web" } });
+    const { id: conversationId } = await prisma.conversation.create({ data: {
+      representativeId: t.representativeId, contactId: contact.id, channel: "PRIVATE_CHAT", state: "AI_QUEUED",
+      channelBindings: { create: { kind: "WEB", externalConversationId: randomUUID() } },
+    } });
+    const { id: episodeId } = await prisma.conversationEpisode.create({ data: {
+      conversationId, representativeVersionId: t.versionId, sequence: 1, workspaceSnapshotId: first.snapshotId,
+    } });
+    await edit(t, "representative", "[开]\n# Tone\nMiddle");
+    await apply(t, (await preview(t)).previewId!);
+    const queued = await prisma.$transaction(async tx => {
+      const { snapshotId } = await currentExecution(tx, t);
+      const message = await tx.message.create({ data: { conversationId, episodeId, senderType: "AUDIENCE", text: "Hi" } });
+      const run = await tx.generationRun.create({ data: {
+        conversationId, episodeId, representativeVersionId: t.versionId, inputMessageId: message.id,
+        workspaceSnapshotId: snapshotId, idempotencyKey: randomUUID(), status: "QUEUED",
+      } });
+      await tx.outboxEvent.create({ data: { conversationId, aggregateType: "generation_run",
+        aggregateId: run.id, eventType: "generation.requested", payload: {}, idempotencyKey: randomUUID() } });
+      return run;
+    });
+    await edit(t, "representative", "[开]\n# Tone\nLatest");
+    await apply(t, (await preview(t)).previewId!);
+    const claimed = await claimNextGenerationWorkItem();
+    expect(claimed).toMatchObject({ runId: queued.id, workspaceExecution: {
+      snapshotId: queued.workspaceSnapshotId, prompt: expect.stringContaining("Middle"),
+    } });
+    expect(claimed!.workspaceExecution!.prompt).not.toMatch(/Earliest|Latest/);
+    expect((await currentExecution(prisma, t)).prompt).toContain("Latest");
+    expect((await readExecution(prisma, { ...t, snapshotId: first.snapshotId })).prompt).toContain("Earliest");
   });
 
   it("serializes duplicate operations, rolls back interrupted changes and rejects foreign or revoked replays", async () => {

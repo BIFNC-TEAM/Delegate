@@ -3,6 +3,10 @@ import { renderAgentsPrompt } from "./agents-merge";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { checkWorkspaceChain, resolveWorkspaceChain } from "./scope";
 
+export class InvalidWorkspacePin extends Error {
+  constructor() { super("Invalid workspace snapshot"); }
+}
+
 export type VersionScope = { ownerId: string; representativeId: string; versionId: string };
 
 // This reader accepts only the execution formats it can fully deliver.
@@ -15,7 +19,9 @@ const execution = z.strictObject({
 
 export async function readExecution(tx: Prisma.TransactionClient, input: VersionScope & { snapshotId: string }) {
   const pin = await readWorkspacePin(tx, input);
-  const doc = execution.parse(pin.content);
+  const parsed = execution.safeParse(pin.content);
+  if (!parsed.success) throw new InvalidWorkspacePin();
+  const doc = parsed.data;
   return { snapshotId: pin.id, basisId: pin.basisId, segments: doc.segments, prompt: renderAgentsPrompt(doc.segments) };
 }
 
@@ -31,7 +37,7 @@ export async function currentExecution(tx: Prisma.TransactionClient, input: Vers
 
 export async function readWorkspacePin(tx: Prisma.TransactionClient, input: VersionScope & { snapshotId: string }) {
   const { ownerId, representativeId, versionId, snapshotId } = input;
-  if (!snapshotId || !ownerId || !representativeId || !versionId) throw new Error("Missing workspace reference");
+  if (!snapshotId || !ownerId || !representativeId || !versionId) throw new InvalidWorkspacePin();
   const pin = await tx.workspaceSnapshot.findFirst({
     where: { id: snapshotId, ownerId, representativeId, versionId },
     select: { id: true, content: true, basisId: true },
@@ -39,9 +45,10 @@ export async function readWorkspacePin(tx: Prisma.TransactionClient, input: Vers
   const doc = pin?.content;
   if (!pin || !doc || typeof doc !== "object" || Array.isArray(doc)
     || doc.versionId !== versionId || (doc.format !== "legacy" && doc.format !== 1)) {
-    throw new Error("Invalid workspace snapshot");
+    throw new InvalidWorkspacePin();
   }
-  checkWorkspaceChain(doc.chain, { id: representativeId, ownerId });
+  try { checkWorkspaceChain(doc.chain, { id: representativeId, ownerId }); }
+  catch { throw new InvalidWorkspacePin(); }
   return pin;
 }
 

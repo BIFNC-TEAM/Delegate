@@ -55,7 +55,38 @@ beforeEach(() => {
     events: [], spans: [], calls: [], platformSystemRevisions: ["a".repeat(64)], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
 });
 describe("V2 worker integration", () => {
-  it("reserves the current SYSTEM.md and records actual revisions after an intervening update", async () => {
+  it("uses only the pinned workspace for task identity and partitions V2 continuation scope", async () => {
+    const run = async (snapshotId: string, prompt: string) => {
+      const host = makeHost();
+      Object.assign(host.setup, { name: "CARD_NAME", tagline: "CARD_ROLE", tone: "CARD_TONE",
+        languages: ["CARD_LANGUAGE"], handoffPrompt: "CARD_HANDOFF" });
+      Object.assign(host.item, { representativeName: "CARD_NAME", workspaceExecution: { snapshotId, prompt } });
+      await processV2ConversationTurn(host as any);
+      const request = mocks.run.mock.calls.at(-1)![0];
+      expect(request.instructions).not.toMatch(/CARD_|publishedRole|Published response languages/);
+      expect(request.instructions).toContain("PUBLISHED_CAPABILITY_DATA");
+      expect(JSON.stringify(mocks.complete.mock.calls)).not.toContain("PINNED_TASK");
+      return request;
+    };
+    const first = await run("S1", "PINNED_TASK");
+    expect(first.instructions.split("PINNED_TASK")).toHaveLength(2);
+    const second = await run("S2", "");
+    expect(second.instructions).not.toContain("PINNED_TASK");
+    expect(first.scope).not.toBe(second.scope);
+    expect((await run("S1", "PINNED_TASK")).scope).toBe(first.scope);
+  });
+
+  it.each([false, true])("reserves current SYSTEM.md and records dispatch revisions (pinned: %s)", async pinned => {
+    const host = () => {
+      const value = makeHost();
+      if (pinned) {
+        Object.assign(value.item, { representativeName: "LEGACY_CARD", workspaceExecution: {
+          snapshotId: "S1", prompt: "PINNED_TASK_ONLY",
+        } });
+        Object.assign(value.setup, { name: "LEGACY_CARD", tone: "LEGACY_TONE", tagline: "LEGACY_ROLE" });
+      }
+      return value;
+    };
     const directory = mkdtempSync(join(tmpdir(), "worker-platform-"));
     vi.stubEnv("DELEGATE_PLATFORM_SYSTEM_DIR", directory);
     const release = (id: string, marker: string) => {
@@ -65,7 +96,7 @@ describe("V2 worker integration", () => {
     };
     try {
       const initial = release("1", "SMALL");
-      await processV2ConversationTurn(makeHost() as any);
+      await processV2ConversationTurn(host() as any);
       const firstBudget = mocks.safeHistory.mock.calls[0]![0].byteBudget;
       const reserved = release("2", "LARGE".repeat(200));
       const revisions: string[] = [];
@@ -91,10 +122,16 @@ describe("V2 worker integration", () => {
           provider: faux.provider.id, modelId: "faux", model: faux.getModel(), streamFn: models.streamSimple.bind(models),
         } });
       });
-      await processV2ConversationTurn(makeHost() as any);
+      await processV2ConversationTurn(host() as any);
       const secondBudget = mocks.safeHistory.mock.calls[1]![0].byteBudget;
       expect(firstBudget - secondBudget).toBe(Buffer.byteLength(JSON.stringify(reserved.content)) - Buffer.byteLength(JSON.stringify(initial.content)));
       expect(prompts).toHaveLength(2);
+      if (pinned) {
+        for (const prompt of prompts) {
+          expect(prompt.split("PINNED_TASK_ONLY")).toHaveLength(2);
+          expect(prompt).not.toMatch(/LEGACY_CARD|LEGACY_TONE|LEGACY_ROLE/);
+        }
+      }
       expect(prompts[0]).toContain("AT_SEND");
       expect(prompts[1]).toContain("AFTER_TOOL");
       expect(prompts[1]).not.toContain("AT_SEND");

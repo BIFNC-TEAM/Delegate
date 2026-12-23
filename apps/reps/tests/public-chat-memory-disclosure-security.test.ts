@@ -56,6 +56,7 @@ vi.mock("@delegate/web-data", () => ({
   },
   getPublicConversationHistory: vi.fn(),
   getPublicRepresentativeRuntime: mocks.getPublicRepresentativeRuntime,
+  getPublicRepresentativeAccess: mocks.getPublicRepresentativeRuntime,
   getUserAgentWalletBalance: mocks.getUserAgentWalletBalance,
   PublicChatRateLimitError: mocks.PublicChatRateLimitError,
   resolvePublicAudienceWalletExternalUserId:

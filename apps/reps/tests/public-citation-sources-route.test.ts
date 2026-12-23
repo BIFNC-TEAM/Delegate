@@ -4,7 +4,7 @@ const mocks = vi.hoisted(() => {
   return { runtime: vi.fn(), principal: vi.fn(), sources: vi.fn(), cookie: vi.fn(), CitationError };
 });
 vi.mock("next/headers", () => ({ cookies: async () => ({ get: vi.fn() }) }));
-vi.mock("@delegate/web-data", () => ({ getPublicRepresentativeRuntime: mocks.runtime, getPublicCitationSources: mocks.sources, PublicCitationSourceError: mocks.CitationError }));
+vi.mock("@delegate/web-data", () => ({ getPublicRepresentativeAccess: mocks.runtime, getPublicCitationSources: mocks.sources, PublicCitationSourceError: mocks.CitationError }));
 vi.mock("../app/reps/[slug]/public-principal", () => ({ resolvePublicAudienceRequestPrincipal: mocks.principal,
   publicAudiencePrincipalErrorStatus: (error: unknown) => error instanceof Error && error.message === "unauthorized" ? 401 : null, setPublicAudienceSessionCookie: mocks.cookie }));
 import { POST } from "../app/reps/[slug]/chat/citation-sources/route";

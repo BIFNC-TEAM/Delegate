@@ -20,6 +20,7 @@ import {
   ConversationIngressValidationError,
   getUserAgentWalletBalance,
   getPublicConversationHistory,
+  getPublicRepresentativeAccess,
   getPublicRepresentativeRuntime,
   resolvePublicAudienceWalletExternalUserId,
   enforcePublicChatNetworkAdmission,
@@ -52,7 +53,7 @@ export async function GET(
   { params }: { params: Promise<{ slug: string }> },
 ) {
   const { slug } = await params;
-  const runtime = await getPublicRepresentativeRuntime(slug);
+  const runtime = await getPublicRepresentativeAccess(slug);
   if (runtime.status !== "available") return publicRuntimeError(runtime.status);
 
   try {

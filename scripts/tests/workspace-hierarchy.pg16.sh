@@ -31,6 +31,13 @@ if [[ "${1:-}" == "--recovery" ]]; then
   DELEGATE_WORKSPACE_RECOVERY=1 pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/workspace-recovery.pg.test.ts
   exit 0
 fi
+if [[ "${1:-}" == "--catalog" ]]; then
+  metrics=$(mktemp)
+  trap 'docker stop "$name" >/dev/null; rm -f -- "$metrics"' EXIT
+  DELEGATE_CATALOG_REPORT="$metrics" pnpm --filter @delegate/reps exec vitest run tests/workspace-catalog.pg.test.ts
+  cat "$metrics"
+  exit 0
+fi
 if [[ "${1:-}" == "--scale" ]]; then
   metrics=$(mktemp)
   trap 'docker stop "$name" >/dev/null; rm -f -- "$metrics"' EXIT

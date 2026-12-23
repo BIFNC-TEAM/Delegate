@@ -7,7 +7,7 @@ import {
   buildWebAudienceExternalUserId,
   getUserAgentWalletBalance,
   getPublicConversationHistory,
-  getPublicRepresentativeRuntime,
+  getPublicRepresentativeAccess,
   resolvePublicAudienceWalletExternalUserId,
 } from "@delegate/web-data";
 
@@ -28,7 +28,7 @@ export async function GET(
   { params }: { params: Promise<{ slug: string }> },
 ) {
   const { slug } = await params;
-  const runtime = await getPublicRepresentativeRuntime(slug);
+  const runtime = await getPublicRepresentativeAccess(slug);
   if (runtime.status !== "available") {
     return new Response(JSON.stringify({ error: "Representative is not publicly available." }), {
       status: runtime.status === "paused" ? 423 : 404,
@@ -106,6 +106,8 @@ export async function GET(
         while (!request.signal.aborted) {
           if (Date.now() >= nextPrincipalRevalidationAt) {
             await revalidate();
+            const current = await getPublicRepresentativeAccess(slug);
+            if (current.status !== "available" || current.setup.id !== runtime.setup.id) break;
             nextPrincipalRevalidationAt =
               Date.now() + PRINCIPAL_REVALIDATION_INTERVAL_MS;
           }

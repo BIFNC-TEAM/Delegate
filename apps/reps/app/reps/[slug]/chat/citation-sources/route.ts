@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
-import { getPublicCitationSources, getPublicRepresentativeRuntime, PublicCitationSourceError } from "@delegate/web-data";
+import { getPublicCitationSources, getPublicRepresentativeAccess, PublicCitationSourceError } from "@delegate/web-data";
 import { publicAudiencePrincipalErrorStatus, resolvePublicAudienceRequestPrincipal, setPublicAudienceSessionCookie } from "../../public-principal";
 
 const privateJson = (body: unknown, status: number) => NextResponse.json(body, { status, headers: { "Cache-Control": "private, no-store" } });
@@ -8,7 +8,7 @@ const privateJson = (body: unknown, status: number) => NextResponse.json(body, {
 export async function POST(request: Request, { params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
   try {
-    const runtime = await getPublicRepresentativeRuntime(slug);
+    const runtime = await getPublicRepresentativeAccess(slug);
     if (runtime.status !== "available") return privateJson({ error: "Representative is not publicly available." }, runtime.status === "paused" ? 423 : 404);
     const payload: unknown = await request.json().catch(() => null);
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) return privateJson({ error: "Invalid citation request." }, 400);

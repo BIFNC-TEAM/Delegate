@@ -61,7 +61,7 @@ import { beginRepresentativeCreation } from "./workspace/creation-receipt";
 export { RepresentativeCreationConflictError } from "./workspace/creation-receipt";
 import { initializeDefaultSkills } from "./workspace/initialize-skills";
 import { verifyWorkspaceClawHubTextContent } from "./workspace-skill-content";
-import { inspectClawHubRuntimeRelease } from "./clawhub-runtime-release";
+import { indexClawHubPins, inspectClawHubBatch } from "./clawhub-runtime-release";
 
 export { inspectClawHubRuntimeRelease, resolveClawHubRuntimeRelease } from "./clawhub-runtime-release";
 
@@ -819,54 +819,44 @@ export async function getRepresentativeRuntimeSetupSnapshot(
     return cloneRepresentativeSetupSnapshot(getOrCreateDemoFallbackSetupSnapshot());
   }
 
+  return (await loadRuntimeSetup(representativeSlug, requestedVersionId))?.setup ?? null;
+}
+
+// Public FAQ and runtime configuration must refer to the very same version.
+// Read the snapshot once, then recheck live grants in bounded batches.
+async function loadRuntimeSetup(slug: string, versionId: string | null) {
+  const version = await prisma.representativeVersion.findFirst({
+    where: {
+      representative: { slug }, status: "PUBLISHED",
+      ...(versionId ? { id: versionId } : { activeForRepresentatives: { some: { slug } } }),
+    },
+    select: { representativeId: true, snapshot: true },
+  });
+  if (!version || !publishedDisplayName(version.snapshot)) return null;
+
+  const { pins, livePackIds } = indexClawHubPins(version.snapshot);
   const representative = await prisma.representative.findUnique({
-    where: { slug: representativeSlug },
+    where: { id: version.representativeId, slug },
     include: {
       ...representativeSetupInclude,
-      activeVersion: true,
+      skillPackLinks: {
+        ...representativeSetupInclude.skillPackLinks,
+        where: { enabled: true, skillPackId: { in: [...livePackIds] } },
+      },
     },
   });
   if (!representative) return null;
 
-  const version = requestedVersionId
-    ? await prisma.representativeVersion.findFirst({
-        where: {
-          id: requestedVersionId,
-          representativeId: representative.id,
-        },
-      })
-    : representative.activeVersion;
-  if (!version || version.status !== "PUBLISHED" || !publishedDisplayName(version.snapshot)) return null;
-
-  const permittedClawHubReleases = new Set<string>();
-  let clawHubCatalogIncomplete = false;
-  const publishedSkills = asJsonRecord(version.snapshot)?.skills;
-  if (Array.isArray(publishedSkills)) {
-    const pinnedClawHubReleases = publishedSkills.flatMap((value) => {
-      const result = skillPackSchema.safeParse(value);
-      if (!result.success || result.data.source !== "clawhub" || !result.data.enabled) return [];
-      const { releaseId, contentDigest } = result.data;
-      return releaseId && contentDigest ? [{ releaseId, contentDigest }] : [];
-    });
-    for (let index = 0; index < pinnedClawHubReleases.length; index += 4) {
-      await Promise.all(pinnedClawHubReleases.slice(index, index + 4).map(async (pin) => {
-        const inspection = await inspectClawHubRuntimeRelease({
-          representativeId: representative.id,
-          publishedVersionId: version.id,
-          ...pin,
-        }).catch(() => ({ status: "unavailable" as const }));
-        if (inspection.status === "unavailable") clawHubCatalogIncomplete = true;
-        if (inspection.status === "available") {
-          permittedClawHubReleases.add(skillReleasePinKey(pin.releaseId, pin.contentDigest));
-        }
-      }));
-    }
-  }
-  return applyRepresentativeVersionSnapshot(
-    { ...serializeRepresentativeSetup(representative), ...(clawHubCatalogIncomplete ? { clawHubCatalogIncomplete } : {}) },
-    version.snapshot,
-    permittedClawHubReleases,
+  const { authorized, unavailable } = await inspectClawHubBatch(
+    { representativeId: representative.id, ownerId: representative.ownerId, published: true },
+    [...pins.values()], false,
   );
+  const permitted = new Set([...authorized].map(([id, row]) => skillReleasePinKey(id, row.content.contentDigest)));
+  const setup = applyRepresentativeVersionSnapshot(
+    { ...serializeRepresentativeSetup(representative), ...(unavailable ? { clawHubCatalogIncomplete: true } : {}) },
+    version.snapshot, permitted,
+  );
+  return { setup, snapshot: version.snapshot };
 }
 
 /**
@@ -1048,14 +1038,17 @@ function publicAvailability(representative: Prisma.RepresentativeGetPayload<{ se
   });
 }
 
-// A picker checks live admission first. Only the episode's catalog loader should
-// fetch and inspect a version snapshot, once, after audience revalidation.
-export async function getPublicSkillCatalogAccess(slug: string) {
-  if (!process.env.DATABASE_URL?.trim()) return { status: "not_found" };
+// A stream or a picker checks admission without loading instructions, catalog
+// entries or private drafts. The catalog itself follows the visitor's episode.
+export async function getPublicRepresentativeAccess(slug: string): Promise<
+  | { status: "available"; accessMode: RepresentativeAccessMode; setup: { id: string; contract: { freeReplyLimit: number } } }
+  | Exclude<PublicRepresentativeRuntimeResult, { status: "available" }>
+> {
+  if (!process.env.DATABASE_URL?.trim()) return getPublicRepresentativeRuntime(slug);
   const rep = await prisma.representative.findUnique({
     where: { slug },
     select: {
-      ...publicAvailabilitySelect, id: true,
+      ...publicAvailabilitySelect, id: true, accessMode: true, freeReplyLimit: true,
       activeVersion: { select: { representativeId: true, status: true } },
     },
   });
@@ -1063,7 +1056,15 @@ export async function getPublicSkillCatalogAccess(slug: string) {
   if (rep.activeVersion?.representativeId !== rep.id || rep.activeVersion.status !== "PUBLISHED") {
     return { status: "unpublished" };
   }
-  return { status: publicAvailability(rep) };
+  const status = publicAvailability(rep);
+  if (status !== "available") return { status };
+  return { status, accessMode: rep.accessMode, setup: { id: rep.id, contract: { freeReplyLimit: rep.freeReplyLimit } } };
+}
+
+export async function getPublicSkillCatalogAccess(slug: string) {
+  if (!process.env.DATABASE_URL?.trim()) return { status: "not_found" };
+  const { status } = await getPublicRepresentativeAccess(slug);
+  return { status };
 }
 
 export async function getPublicRepresentativeRuntime(
@@ -1093,7 +1094,6 @@ export async function getPublicRepresentativeRuntime(
     select: {
       accessMode: true,
       ...publicAvailabilitySelect,
-      ...(options?.includePublishedFaq ? { activeVersion: { select: { status: true, snapshot: true } } } : {}),
       memoryPolicy: {
         select: {
           longTermMemoryEnabled: true,
@@ -1116,11 +1116,10 @@ export async function getPublicRepresentativeRuntime(
   const availability = publicAvailability(representative);
   if (availability !== "available") return { status: availability };
 
-  const setup = await getRepresentativeRuntimeSetupSnapshot(
-    representativeSlug,
-    representative.activeVersionId,
-  );
-  if (!setup) return { status: "unpublished" };
+  if (!representative.activeVersionId) return { status: "unpublished" };
+  const runtime = await loadRuntimeSetup(representativeSlug, representative.activeVersionId);
+  if (!runtime) return { status: "unpublished" };
+  const { setup, snapshot: publishedSnapshot } = runtime;
 
   const governedContextEnvironment = resolveOpenVikingEnv();
   const governedMemoryDisclosure = resolvePublicGovernedMemoryDisclosure({
@@ -1128,9 +1127,6 @@ export async function getPublicRepresentativeRuntime(
     environmentEnabled: governedContextEnvironment.enabled,
     modelCredentialsAvailable: governedContextEnvironment.hasModelCredentials,
   });
-  const publishedSnapshot = representative.activeVersion?.status === "PUBLISHED"
-    ? representative.activeVersion.snapshot
-    : undefined;
   return {
     status: "available",
     setup,

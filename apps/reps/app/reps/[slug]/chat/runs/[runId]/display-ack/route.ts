@@ -6,7 +6,7 @@ import {
   acknowledgePublicMemoryDisplay,
   MemoryUseExecutionError,
   PublicMemoryDisplayError,
-  getPublicRepresentativeRuntime,
+  getPublicRepresentativeAccess,
 } from "@delegate/web-data";
 
 import {
@@ -31,7 +31,7 @@ async function postDisplayAck(
   const { slug, runId } = await params;
 
   try {
-    const runtime = await getPublicRepresentativeRuntime(slug);
+    const runtime = await getPublicRepresentativeAccess(slug);
     if (runtime.status !== "available") {
       return privateJson(
         { error: "Representative is not publicly available." },

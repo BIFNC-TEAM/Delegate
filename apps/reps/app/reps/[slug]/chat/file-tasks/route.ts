@@ -13,7 +13,7 @@ import {
   enforcePublicChatNetworkAdmission,
   enforcePublicChatPrincipalAdmission,
   fileTaskCommandSchema,
-  getPublicRepresentativeRuntime,
+  getPublicRepresentativeAccess,
   inspectCsv,
   listFileTasks,
   readDelegateAuthSessionSecret,
@@ -223,7 +223,7 @@ async function handle(request: Request, context: Context) {
     if (!auth || principal?.mode !== "authenticated" || !principal.sourceIdentityLinkId) {
       return reply({ code: "authentication_required" }, 401);
     }
-    const runtime = await getPublicRepresentativeRuntime(slug);
+    const runtime = await getPublicRepresentativeAccess(slug);
     if (runtime.status !== "available") return reply({ code: "not_found" }, 404);
     const actor: FileActor = {
       representativeId: runtime.setup.id,

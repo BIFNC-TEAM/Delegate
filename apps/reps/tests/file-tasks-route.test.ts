@@ -13,7 +13,7 @@ vi.mock("../app/reps/[slug]/public-principal", async original => ({
 }));
 vi.mock("@delegate/web-data", async original => ({
   ...(await original<typeof import("@delegate/web-data")>()),
-  getPublicRepresentativeRuntime: mocks.runtime, enforcePublicChatNetworkAdmission: mocks.network,
+  getPublicRepresentativeAccess: mocks.runtime, enforcePublicChatNetworkAdmission: mocks.network,
   enforcePublicChatPrincipalAdmission: mocks.admission, resolveWebAudienceContact: mocks.contact,
   resolveWebAudienceConversation: mocks.conversation, listFileTasks: mocks.list,
   changeFileTask: mocks.change, submitFileTask: mocks.submit, writeArtifactObject: mocks.store,

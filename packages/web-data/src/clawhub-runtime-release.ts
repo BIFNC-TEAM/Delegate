@@ -41,6 +41,7 @@ export function indexClawHubPins(snapshot: unknown) {
   const values = verdictEvidence(snapshot).skills;
   const pins = new Map<string, SkillPack & ClawHubPin>();
   const builtin: SkillPack[] = [];
+  const livePackIds = new Set<string>();
   const seen = new Map<string, string>();
   const ambiguous = new Set<string>();
   let incomplete = !Array.isArray(values);
@@ -51,6 +52,10 @@ export function indexClawHubPins(snapshot: unknown) {
       continue;
     }
     const skill = parsed.data;
+    // Legacy packs without immutable coordinates still need their live binding.
+    if (skill.enabled && (skill.source !== "clawhub" || (!skill.releaseId && !skill.contentDigest))) {
+      livePackIds.add(skill.id);
+    }
     if (skill.enabled && skill.source === "builtin") builtin.push(skill);
     if (skill.source !== "clawhub" || !skill.enabled) continue;
     const { releaseId, version, contentDigest } = skill;
@@ -71,7 +76,7 @@ export function indexClawHubPins(snapshot: unknown) {
     pins.set(releaseId, { ...skill, releaseId, version, contentDigest });
   }
   for (const key of ambiguous) pins.delete(key);
-  return { pins, builtin, incomplete };
+  return { pins, builtin, incomplete, livePackIds };
 }
 
 export async function readAuthorizedClawHubReleases(

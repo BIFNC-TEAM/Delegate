@@ -6,7 +6,7 @@ import { auditErrorCode } from "@delegate/runtime";
 import {
   getPublicGenerationRunSnapshot,
   getPublicGenerationRunControlSnapshot,
-  getPublicRepresentativeRuntime,
+  getPublicRepresentativeAccess,
 } from "@delegate/web-data";
 
 import {
@@ -63,7 +63,7 @@ export async function GET(
         while (!request.signal.aborted && Date.now() - startedAt < RUN_STREAM_WINDOW_MS) {
           if (Date.now() >= nextPrincipalRevalidationAt) {
             await revalidate();
-            serviceAvailable = (await getPublicRepresentativeRuntime(slug)).status === "available";
+            serviceAvailable = (await getPublicRepresentativeAccess(slug)).status === "available";
             nextPrincipalRevalidationAt =
               Date.now() + PRINCIPAL_REVALIDATION_INTERVAL_MS;
           }

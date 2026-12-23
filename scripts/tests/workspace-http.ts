@@ -1,4 +1,6 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { V2_SYSTEM_PROMPT } from "../../packages/model-runtime/src/v2/prompt";
+import { preparePlatformSystemRelease } from "../../packages/model-runtime/src/v2/platform-system";
+import { writeFileSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer as createHttpServer } from "node:http";
@@ -33,11 +35,15 @@ async function main() {
   const secret = randomBytes(32).toString("hex");
   // Exercise the real V2 provider/streaming path against a loopback-only stub.
   const modelRequests: string[] = [];
+  let onDispatch: (() => void) | undefined;
   const model = createHttpServer(async (request, response) => {
     let raw = "";
     request.setEncoding("utf8");
     for await (const part of request) raw += part;
     modelRequests.push(raw);
+    const hook = onDispatch;
+    onDispatch = undefined;
+    hook?.();
     const frames = [{ delta: { role: "assistant", content: raw.includes("Preserve dates") ? "Fixture answer" : "Original answer" }, finish_reason: null },
       { delta: {}, finish_reason: "stop" }].map(choice => "data: " + JSON.stringify({
         id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture",
@@ -50,10 +56,14 @@ async function main() {
   const mock = model.address();
   assert(mock && typeof mock !== "string");
   const traceDir = mkdtempSync(join(tmpdir(), "c015-trial-"));
+  const platformDir = mkdtempSync(join(tmpdir(), "c015-platform-"));
+  const release = (id: string, text: string) => writeFileSync(join(platformDir, "SYSTEM.md"),
+    preparePlatformSystemRelease(id, V2_SYSTEM_PROMPT + "\n" + text));
+  release("1", "PLATFORM_FIRST");
   const server = spawn(process.execPath, ["node_modules/next/dist/bin/next", "dev", "--turbopack",
     "--hostname", "127.0.0.1", "--port", port], {
     cwd: "apps/web", detached: true, stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, DELEGATE_LOCAL_TRACE_ENABLED: "1", DELEGATE_LOCAL_TRACE_DIR: traceDir,
+    env: { ...process.env, DELEGATE_PLATFORM_SYSTEM_DIR: platformDir, DELEGATE_LOCAL_TRACE_ENABLED: "1", DELEGATE_LOCAL_TRACE_DIR: traceDir,
       DELEGATE_ACCOUNT_SESSION_MODE: "legacy", DELEGATE_AUTH_SESSION_SECRET: secret,
       DELEGATE_V2_MODEL_BASE_URL: "http://127.0.0.1:" + mock.port + "/v1",
       DELEGATE_V2_MODEL_ID: "fixture", DELEGATE_V2_MODEL_API_KEY: randomUUID(),
@@ -520,9 +530,75 @@ async function main() {
         assert(!JSON.parse(request).tools?.length);
       }
     }
+
+    // Explicitly adopting the latest parent is independent of unpublished
+    // drafts and of the platform release read just before a provider call.
+    await verifySharedChanges();
+    async function verifySharedChanges() {
+      const live = (label: string, body: unknown) => call(label, cookie(a.id), body, "", liveEndpoint);
+      const state = async () => prisma.representative.findUniqueOrThrow({ where: { id: rep.id },
+        select: { activeVersionId: true, publicationSequence: true, workspaceSequence: true } });
+      const original = await state();
+      const draft = (await call("read candidate", cookie(a.id))).body;
+      const edit = async (scope: "owner" | "representative", expectedRevision: string | null, marker: string) => {
+        const result = await call("save " + marker, cookie(a.id), { action: "save", scope, expectedRevision,
+          operationId: randomUUID(), text: "[开]\n# " + scope + "\n" + marker,
+          ...(scope === "representative" ? { selection: { owner: true, representative: true } } : {}) });
+        assert.equal(result.status, 200);
+        return result.body.revisionId;
+      };
+      const parent = await edit("owner", draft.owner.revisionId, "PARENT_ONE");
+      const child = await edit("representative", draft.representative.revisionId, "LOCAL_ACTIVE");
+      const nextTrial = { ...sample, revisionId: child, ownerRevisionId: parent, operationId: randomUUID() };
+      const start = modelRequests.length;
+      assert.equal((await run(nextTrial)).status, 200);
+      for (const tag of ["PARENT_ONE", "LOCAL_ACTIVE", "PLATFORM_FIRST"]) assert.equal(modelRequests.at(-1)!.split(tag).length, 2);
+      const adopt = async () => {
+        const plan = await live("preview explicit parent", { action: "preview", mode: "personal", owner: "latest", revisionId: child });
+        assert.equal(plan.status, 200);
+        return { action: "confirm", previewId: plan.body.previewId, operationId: randomUUID(), versionId: plan.body.versionId };
+      };
+      const stale = await adopt();
+      const changed = await edit("owner", parent, "PARENT_TWO");
+      assert.equal((await live("expired shared preview", stale)).status, 409);
+      assert.equal((await run({ ...nextTrial, operationId: randomUUID() })).status, 409);
+      assert.equal(modelRequests.length, start + 1);
+      assert.deepEqual(await state(), original);
+      const selected = { ...nextTrial, ownerRevisionId: changed, operationId: randomUUID() };
+      onDispatch = () => release("2", "PLATFORM_SECOND");
+      const interrupted = await run(selected);
+      assert.equal(interrupted.status, 409);
+      assert(!interrupted.body.text);
+      assert.equal((await run({ ...selected, operationId: randomUUID() })).status, 200);
+      const sent = modelRequests.at(-1)!;
+      assert(sent.includes("PLATFORM_SECOND") && sent.includes("PARENT_TWO") && sent.includes("LOCAL_ACTIVE"));
+      assert(!/PLATFORM_FIRST|PARENT_ONE/.test(sent));
+      release("3", "PLATFORM_FIRST");
+      assert.equal((await run({ ...selected, operationId: randomUUID() })).status, 200);
+      assert(modelRequests.at(-1)!.includes("PLATFORM_FIRST") && !modelRequests.at(-1)!.includes("PLATFORM_SECOND"));
+      assert.deepEqual(await state(), original);
+      assert.equal((await live("adopt current parent", await adopt())).status, 200);
+      const unselected = await edit("owner", changed, "PARENT_THREE");
+      const impact = await live("shared impact", { action: "impact", revisionId: unselected });
+      assert.equal(impact.status, 200);
+      assert.deepEqual(impact.body.items.map((item: { slug: string }) => item.slug), [slug]);
+      await edit("representative", child, "LOCAL_PENDING");
+      const batch = { action: "apply", batchId: impact.body.batchId, selection: { slug } };
+      const updated = await live("apply selected parent only", batch);
+      assert.deepEqual(updated.body.items, [{ slug, status: "applied" }]);
+      assert.deepEqual((await live("replay selected parent", batch)).body, updated.body);
+      const active = await prisma.workspaceVersion.findUniqueOrThrow({ where: { versionId: version.id },
+        select: { current: { select: { content: true } } } });
+      const text = JSON.stringify(active.current.content);
+      assert(text.includes("PARENT_THREE") && text.includes("LOCAL_ACTIVE"));
+      assert(!/LOCAL_PENDING|PLATFORM_FIRST|PLATFORM_SECOND/.test(text));
+      assert.deepEqual(await state(), { ...original, workspaceSequence: original.workspaceSequence + 2 });
+      assert.equal(modelRequests.length, start + 4);
+    }
   } finally {
     stop();
     model.close();
+    rmSync(platformDir, { recursive: true, force: true });
     rmSync(traceDir, { recursive: true, force: true });
     await prisma.$disconnect();
   }

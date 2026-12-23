@@ -312,6 +312,8 @@ async function main() {
       const query = "?" + new URLSearchParams({ rep: created.slug, operationId: input.operationId });
       assert.deepEqual((await call("trial status", session, undefined, query, trials)).body, { status: "completed" });
       assert.equal((await call("other owner status", cookie(a.id), undefined, query, trials)).status, 403);
+      assert.deepEqual((await call("check effective trial", session, undefined, query + "&verify=1", trials)).body,
+        { status: "completed", current: true });
       const confirm = { action: "confirm", id: output.candidate.trialId, rep: created.slug };
       const proof = { mode: input.action, operationId: input.operationId, candidateText: output.candidate.text,
         baselineText: output.baseline?.text };
@@ -397,6 +399,9 @@ async function main() {
     const remembered = afterToggles.body.items.find((i: { installId: string }) => i.installId === sheet.installId);
     assert.equal((await call("include shared addition", session, { ...patch, enabled: true,
       expectedRevision: remembered.revision, operationId: randomUUID() }, "", skills)).status, 200);
+    const status = "?" + new URLSearchParams({ rep: created.slug, operationId: localOnly.operationId, verify: "1" });
+    assert.deepEqual((await call("verify changed choice", session, undefined, status, trials)).body,
+      { status: "completed", current: false });
     const layered = await trial({ ...trialInput, operationId: randomUUID() });
     assert.equal(layered.status, 200);
     assert.deepEqual(layered.body.candidate.patchScopes, ["owner", "representative"]);
@@ -697,6 +702,10 @@ async function main() {
     assert.deepEqual((await trial(changing)).body, { status: "incomplete" });
     assert.equal(modelRequests.length, afterMixed);
     assert.equal(await comparisonCount(), originalCount);
+    if (process.env.DELEGATE_TEST_PLAYWRIGHT_ROOT) {
+      const { verifyWorkspaceEditor } = await import("./workspace-browser.mjs");
+      await verifyWorkspaceEditor(origin, created.slug, session, false, "skill-console");
+    }
     async function verifySharedChanges() {
       const live = (label: string, body: unknown) => call(label, cookie(a.id), body, "", liveEndpoint);
       const state = async () => prisma.representative.findUniqueOrThrow({ where: { id: rep.id },

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { WorkspaceSkillSnapshot } from "@delegate/web-data";
 
 type Skill = WorkspaceSkillSnapshot["skills"][number];
@@ -83,14 +83,27 @@ function Output({ result, title, zh }: { result: Result; title: string; zh: bool
   </article>;
 }
 
-function Trial({ release, rep, zh, published }: { release: Release; rep: string; zh: boolean; published: boolean }) {
+function Trial({ release, rep, zh, published, patchEpoch }: { patchEpoch: number; release: Release; rep: string; zh: boolean; published: boolean }) {
   const [sample, setSample] = useState("");
   const [explicit, setExplicit] = useState(false);
   const [busy, setBusy] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const [message, setMessage] = useState("");
-  const [results, setResults] = useState<{ candidate: Result; baseline?: Result }>();
+  const [results, setResults] = useState<{ candidate: Result; baseline?: Result; epoch: number }>();
   const [attempt, setAttempt] = useState<{ operationId: string; mode: TrialMode }>();
+  const outdated = !!results && results.epoch !== patchEpoch;
+  const operationId = attempt?.operationId;
+  useEffect(() => {
+    if (!outdated || !operationId || !results?.candidate.trialId) return;
+    const controller = new AbortController();
+    const query = new URLSearchParams({ rep, operationId, verify: "1" });
+    void fetch(endpoint + "?" + query, { signal: controller.signal, cache: "no-store" })
+      .then(async response => {
+        if (!response.ok || (await response.json()).current !== true || controller.signal.aborted) return;
+        setResults(previous => previous === results ? { ...previous, epoch: patchEpoch } : previous);
+      }).catch(() => { /* Keep results historical if access or relevance cannot be verified. */ });
+    return () => controller.abort();
+  }, [rep, operationId, results, patchEpoch, outdated]);
   function reset() { setAttempt(undefined); setResults(undefined); setConfirmed(false); setMessage(""); }
   function showStatus(status: string) {
     setMessage(status === "completed"
@@ -127,7 +140,7 @@ function Trial({ release, rep, zh, published }: { release: Release; rep: string;
       const data = await response.json();
       if (action === "confirm") setConfirmed(data.confirmed === true);
       else if (data.status) showStatus(data.status);
-      else setResults(data);
+      else setResults({ ...data, epoch: patchEpoch });
     } catch {
       setMessage(action === "confirm" ? (zh ? "连接中断，可再次确认以查询回执。" : "Retry confirmation for a receipt.")
         : (zh ? "连接中断，请先查询状态。另开试用会再次调用模型。" : "Check status first. A new trial calls the model again."));
@@ -160,19 +173,20 @@ function Trial({ release, rep, zh, published }: { release: Release; rep: string;
         <p role="alert">{zh ? "对比不完整，可重新对比或单次试用。" : "Incomplete comparison. Compare again or run a single trial."}</p>}
       <div className="skills-trial-results" aria-live="polite">
         {results.baseline && <Output result={results.baseline} title={attempt?.mode === "patch" ? (zh ? "原技能" : "Original") : (zh ? "基准" : "Baseline")} zh={zh} />}
-        <Output result={results.candidate} title={zh ? "当前草稿" : "Draft"} zh={zh} />
+        <Output result={results.candidate} title={outdated ? zh ? "历史试用" : "Past trial" : zh ? "当前草稿" : "Draft"} zh={zh} />
       </div>
       {!results.candidate.trialId && results.candidate.error !== "trial_platform_changed" && <p>{zh ? "未完成目标技能试用。请核对绑定，调整样例或明确指定后重试。" : "Check binding, edit the sample or select the skill explicitly."}</p>}
-      {results.candidate.trialId && !confirmed && <button className="dashboard-v2-button-secondary" type="button"
+      {!outdated && results.candidate.trialId && !confirmed && <button className="dashboard-v2-button-secondary" type="button"
         disabled={busy} onClick={() => submit("confirm")}>{zh ? "确认草稿试用结果" : "Confirm draft result"}</button>}
-      {confirmed && <a className="skills-source-link" href={"/dashboard?" + new URLSearchParams({
+      {!outdated && confirmed && <a className="skills-source-link" href={"/dashboard?" + new URLSearchParams({
         rep, view: "representatives", repSection: "operations", lang: zh ? "zh" : "en" })}>
         {zh ? "已确认，前往检查草稿并发布" : "Confirmed. Review draft and publish"} →</a>}
     </>}
   </>;
 }
 
-export function SkillTrials({ snapshot, skill, busy, bind, zh }: {
+export function SkillTrials({ snapshot, skill, busy, bind, zh, patchEpoch = 0 }: {
+  patchEpoch?: number;
   snapshot: WorkspaceSkillSnapshot; skill: Skill; busy: boolean; bind: (slug: string) => void; zh: boolean;
 }) {
   const [selection, select] = useState(snapshot.activeRepresentative.slug);
@@ -193,7 +207,7 @@ export function SkillTrials({ snapshot, skill, busy, bind, zh }: {
         <option value="">{zh ? "稍后绑定" : "Bind later"}</option>
         {snapshot.representatives.map(r => <option key={r.id} value={r.slug}>{r.displayName}</option>)}
       </select>
-      {rep && (bound ? <Trial key={rep + release.id + release.contentDigest} release={release} rep={rep} published={published} zh={zh} />
+      {rep && (bound ? <Trial patchEpoch={patchEpoch} key={rep + release.id + release.contentDigest} release={release} rep={rep} published={published} zh={zh} />
         : <button type="button" className="dashboard-v2-button-secondary" disabled={busy || skill.readiness === "blocked"}
           onClick={() => bind(rep)}>{zh ? "确认绑定草稿" : "Confirm draft binding"}</button>)}
       {rep && <Diagnostics key={rep} rep={rep} zh={zh} />}

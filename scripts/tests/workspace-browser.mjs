@@ -17,6 +17,38 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       ? route.continue() : route.abort());
     const page = await context.newPage();
     page.setDefaultTimeout(12000);
+    if (isolation === "skill-console") {
+      stage = "skill console";
+      await page.goto(origin + "/dashboard?view=skills&lang=zh&rep=" + slug, { waitUntil: "domcontentloaded" });
+      const control = name => page.getByRole("button", { name, exact: true });
+      const rows = page.locator(".skills-installed-layout tbody tr[tabindex]");
+      await rows.filter({ hasText: "spreadsheet-analysis" }).click();
+      const other = rows.filter({ hasText: "founder-core" });
+      await control("本代表补充").click();
+      const editor = page.locator(".workspace-editor textarea");
+      await editor.fill("UNSAVED_ADDITION");
+      stage = "cancel mouse, keyboard and tab navigation";
+      let dialogs = 0;
+      page.on("dialog", async dialog => { dialogs++; await dialog.dismiss(); });
+      await other.click();
+      await other.press("Enter");
+      await control("新代表默认技能").click();
+      assert.equal(dialogs, 3);
+      assert.equal(await editor.inputValue(), "UNSAVED_ADDITION");
+      stage = "check a confirmed trial against a changed patch";
+      await page.getByLabel("试用样例").fill("Analyze the CSV sample");
+      await page.getByLabel(/明确指定此技能/).check();
+      await control("单次试用").click();
+      await control("确认草稿试用结果").click();
+      const confirmed = page.getByText(/已确认，前往检查草稿并发布/);
+      await confirmed.waitFor();
+      await control("保存补充草稿").click();
+      await page.getByText(/历史试用/).first().waitFor();
+      assert.equal(await confirmed.count(), 0);
+      assert.equal(await control("确认草稿试用结果").count(), 0);
+      console.info("Skill console browser passed");
+      return;
+    }
     // Navigation buttons render before React has attached handlers. Observe the
     // settings mount effect on both cold navigation and subsequent reloads.
     const mounted = () => page.waitForResponse(r => new URL(r.url()).pathname.endsWith("/workspace/skills") &&

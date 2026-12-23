@@ -5,7 +5,7 @@ import { SkillPatchEditor } from "./skill-patch-editor";
 import { SkillTrials } from "./skill-trials";
 import { SkillPreview, releaseFailure } from "./skill-preview";
 import type { FormEvent } from "react";
-import { useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
 
 import type { WorkspaceSkillSnapshot } from "@delegate/web-data";
 import type { Locale } from "@delegate/web-ui";
@@ -85,6 +85,16 @@ function RepresentativeSkills({ activeSlug, locale }: { activeSlug: string; loca
   const zh = locale === "zh";
   const [snapshot, setSnapshot] = useState<WorkspaceSkillSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<Tab>("installed");
+  const pendingPatch = useRef<string | null>(null);
+  const trackPatch = useCallback((id: string, dirty: boolean) => {
+    if (dirty) pendingPatch.current = id;
+    else if (pendingPatch.current === id) pendingPatch.current = null;
+  }, []);
+  const mayLeave = () => !pendingPatch.current || window.confirm(zh
+    ? "放弃未保存的技能补充？" : "Discard unsaved skill additions?");
+  function switchTab(next: Tab) {
+    if (next !== activeTab && mayLeave()) setActiveTab(next);
+  }
   const [selectedInstallId, setSelectedInstallId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [registryQuery, setRegistryQuery] = useState("");
@@ -277,6 +287,7 @@ function RepresentativeSkills({ activeSlug, locale }: { activeSlug: string; loca
   }
 
   function updateBinding(skill: Skill, representativeSlug: string, enabled: boolean) {
+    if (!enabled && representativeSlug === activeSlug && pendingPatch.current === skill.installId && !mayLeave()) return;
     const key = `binding:${skill.installId}:${representativeSlug}`;
     setBusyKey(key);
     setMessage(null);
@@ -333,6 +344,7 @@ function RepresentativeSkills({ activeSlug, locale }: { activeSlug: string; loca
   }
 
   function updateArchived(skill: Skill, archived: boolean) {
+    if (archived && pendingPatch.current === skill.installId && !mayLeave()) return;
     const key = `archive:${skill.installId}`;
     setBusyKey(key);
     setMessage(null);
@@ -426,7 +438,7 @@ function RepresentativeSkills({ activeSlug, locale }: { activeSlug: string; loca
           <button className="dashboard-v2-button-secondary" disabled={isPending || busyKey === "check-all"} onClick={checkAllUpdates} type="button">
             {busyKey === "check-all" ? (zh ? "检查中…" : "Checking…") : (zh ? "检查全部更新" : "Check all updates")}
           </button>
-          <button className="dashboard-v2-button-primary" onClick={() => setActiveTab("registry")} type="button">
+          <button className="dashboard-v2-button-primary" onClick={() => switchTab("registry")} type="button">
             + {zh ? "浏览技能市场" : "Browse registry"}
           </button>
         </div>}
@@ -444,7 +456,7 @@ function RepresentativeSkills({ activeSlug, locale }: { activeSlug: string; loca
 
       <nav className="dashboard-v2-subnav" aria-label={zh ? "技能与工具视图" : "Skills and tools views"}>
         {tabs.map((tab) => (
-          <button aria-current={activeTab === tab.id ? "page" : undefined} className={activeTab === tab.id ? "is-active" : undefined} key={tab.id} onClick={() => setActiveTab(tab.id)} type="button">
+          <button aria-current={activeTab === tab.id ? "page" : undefined} className={activeTab === tab.id ? "is-active" : undefined} key={tab.id} onClick={() => switchTab(tab.id)} type="button">
             {tab.label}{typeof tab.count === "number" ? ` ${String(tab.count).padStart(2, "0")}` : ""}
           </button>
         ))}
@@ -467,10 +479,18 @@ function RepresentativeSkills({ activeSlug, locale }: { activeSlug: string; loca
           onBindingChange={updateBinding}
           onCheckUpdate={checkInstalledSkill}
           onComplete={(skill, item) => syncRegistrySkill(skill, false, item, true)}
-          onQueryChange={setQuery}
+          onPatchDirty={trackPatch}
+          onQueryChange={next => {
+            const match = next.trim().toLowerCase();
+            if (!selectedSkill || [selectedSkill.displayName, selectedSkill.slug, selectedSkill.summary,
+              selectedSkill.source, ...selectedSkill.capabilityTags].some(value => value.toLowerCase().includes(match)) ||
+              mayLeave()) setQuery(next);
+          }}
           onPolicyChange={updatePolicy}
           onReleaseAction={reviewRelease}
-          onSelect={setSelectedInstallId}
+          onSelect={id => {
+            if (id !== selectedSkill?.installId && mayLeave()) setSelectedInstallId(id);
+          }}
           query={query}
           selectedSkill={selectedSkill}
           skills={visibleSkills}
@@ -526,6 +546,7 @@ function InstalledSkills({
   onComplete,
   onQueryChange,
   onPolicyChange,
+  onPatchDirty,
   onReleaseAction,
   onSelect,
   query,
@@ -542,6 +563,7 @@ function InstalledSkills({
   onQueryChange: (value: string) => void;
   onPolicyChange: (skill: Skill, updatePolicy: Skill["updatePolicy"]) => void;
   onReleaseAction: (skill: Skill, release: SkillRelease, action: "adopt" | "reject" | "rollback") => void;
+  onPatchDirty: (id: string, dirty: boolean) => void;
   onSelect: (installId: string) => void;
   query: string;
   selectedSkill: Skill | null;
@@ -550,6 +572,7 @@ function InstalledSkills({
 }) {
   const zh = locale === "zh";
   const [completion, setCompletion] = useState<string>();
+  const [patchEpoch, setPatchEpoch] = useState(0);
   return (
     <div className="skills-installed-layout">
       <section className="dashboard-v2-panel skills-list-panel">
@@ -616,11 +639,12 @@ function InstalledSkills({
                 <section className="skills-detail-section">
                   <h3>{zh ? "技能补充" : "Skill additions"}</h3>
                   <SkillPatchEditor key={snapshot.activeRepresentative.slug + ":" + selectedSkill.installId}
+                    onDirty={onPatchDirty} onSaved={() => setPatchEpoch(epoch => epoch + 1)}
                     slug={snapshot.activeRepresentative.slug} installId={selectedSkill.installId} zh={zh} />
                 </section>}
             {(selectedSkill.source === "clawhub" || selectedSkill.source === "builtin") && <SkillTrials
               key={snapshot.activeRepresentative.slug + ":" + selectedSkill.installId}
-              skill={selectedSkill} snapshot={snapshot} busy={!!busyKey} zh={zh}
+              skill={selectedSkill} snapshot={snapshot} busy={!!busyKey} zh={zh} patchEpoch={patchEpoch}
               bind={slug => onBindingChange(selectedSkill, slug, true)} />}
             <section className="skills-detail-section skills-update-policy">
               <h3>{zh ? "更新策略" : "Update policy"}</h3>

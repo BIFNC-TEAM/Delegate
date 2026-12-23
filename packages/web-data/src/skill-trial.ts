@@ -113,13 +113,24 @@ async function lockOperation(tx: Client, op: Operation) {
   return { key, prior };
 }
 
-export async function skillTrialStatus(ownerId: string, slug: string, operationId: string) {
+export async function skillTrialStatus(ownerId: string, slug: string, operationId: string, verify = false) {
   return prisma.$transaction(async tx => {
     const rep = await tx.representative.findFirstOrThrow({ where: { ownerId, slug }, select: { id: true } });
     await lockManagedWorkspace(tx, ownerId, rep.id);
     const prior = await tx.workspaceReceipt.findUnique({ where: { ownerId_operationId: { ownerId, operationId } } });
     if (!prior || (prior.result as { representativeId?: string }).representativeId !== rep.id) return { status: "unknown" };
-    return readStatus(tx, ownerId, operationId);
+    const result = await readStatus(tx, ownerId, operationId);
+    if (!verify || result.status !== "completed") return result;
+    // A completed trial remains a historical fact. Its relevance to this
+    // editor depends on the effective inputs, not the latest save timestamp.
+    const op = prior.result as Partial<Operation>;
+    if (!op.releaseId || !op.contentDigest || !op.mode || typeof op.explicit !== "boolean" || !op.fingerprint) {
+      return { ...result, current: false };
+    }
+    const draft = await loadSkillTrialDraft(slug, ownerId, tx, op.releaseId, { mode: op.mode, explicit: op.explicit });
+    if (draft.rep.id !== rep.id || draft.fingerprint !== op.fingerprint) return { ...result, current: false };
+    await checkRelease(tx, draft, op.releaseId, op.contentDigest);
+    return { ...result, current: true };
   });
 }
 
@@ -137,7 +148,8 @@ export function beginSkillTrial(op: Operation) {
     const { key, prior } = await lockOperation(tx, op);
     if (prior) return readStatus(tx, op.ownerId, op.operationId);
     await tx.workspaceReceipt.create({ data: { ...key, requestDigest: requestDigest(op),
-      result: { fingerprint: op.fingerprint, mode: op.mode, representativeId: op.representativeId } } });
+      result: { fingerprint: op.fingerprint, mode: op.mode, representativeId: op.representativeId,
+        releaseId: op.releaseId, contentDigest: op.contentDigest, explicit: op.explicit } } });
     return null;
   });
 }

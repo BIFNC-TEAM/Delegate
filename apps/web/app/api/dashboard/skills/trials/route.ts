@@ -39,7 +39,7 @@ export async function GET(request: Request) {
     if (params.has("operationId")) {
       const id = operationId.safeParse(params.get("operationId"));
       if (!id.success) return reply({ code: "trial_input_invalid" }, 400);
-      return reply(await skillTrialStatus(ownerId, rep, id.data));
+      return reply(await skillTrialStatus(ownerId, rep, id.data, params.get("verify") === "1"));
     }
     const runId = params.get("runId")?.trim();
     const records = await prisma.representativeSkillDiagnostic.findMany({

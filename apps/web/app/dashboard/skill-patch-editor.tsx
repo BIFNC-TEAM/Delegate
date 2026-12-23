@@ -94,9 +94,9 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty, releas
       const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...payload, operationId: retry.current.operationId }) });
       if (!res.ok) throw new Error();
+      onSaved?.();
       await read("preview");
       setSaved(true);
-      onSaved?.();
     } catch { setProblem(true); }
     finally { setBusy(false); }
   }

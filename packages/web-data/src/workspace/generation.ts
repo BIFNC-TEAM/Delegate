@@ -1,5 +1,5 @@
 import type { Prisma } from "@prisma/client";
-import { InvalidWorkspacePin, readWorkspacePin } from "./history";
+import { InvalidWorkspacePin, readWorkspacePin, validateExecution } from "./history";
 
 const legacyEvent = "generation.requested";
 const pinnedEvent = "generation.workspace.requested";
@@ -54,5 +54,8 @@ export async function pinForGeneration(tx: Tx, input: {
   const pin = await readWorkspacePin(tx, { ...scope, snapshotId: snapshotId ?? state.currentId });
   if ((pin.content as { format: unknown }).format === "legacy") return null;
   if (!snapshotId) throw new InvalidWorkspacePin();
+  // Reject corrupt instructions before reopening a failed episode, writing a
+  // message or reserving credit. No draft reads or Markdown parsing here.
+  validateExecution(scope, pin);
   return snapshotId;
 }

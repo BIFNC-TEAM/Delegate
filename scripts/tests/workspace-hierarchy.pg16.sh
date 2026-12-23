@@ -27,6 +27,10 @@ if [[ "${1:-}" == "--queue" ]]; then
   exit 0
 fi
 export DELEGATE_WORKSPACE_PG_TEST=1 DELEGATE_POSTGRES_E2E=1
+if [[ "${1:-}" == "--recovery" ]]; then
+  DELEGATE_WORKSPACE_RECOVERY=1 pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/workspace-recovery.pg.test.ts
+  exit 0
+fi
 if [[ "${1:-}" == "--scale" ]]; then
   metrics=$(mktemp)
   trap 'docker stop "$name" >/dev/null; rm -f -- "$metrics"' EXIT

@@ -13,53 +13,7 @@ import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor"
 import { createPublishedInstructions, previewInstructions, confirmInstructions } from "../src/workspace/activation";
 import { backfillWorkspaceBatch, currentExecution, readExecution } from "../src/workspace/history";
 
-type Target = { ownerId: string; representativeId: string; versionId: string; slug: string };
-const shared = "[开]\n# Refund\n7 days\n# Shipping\n3 days";
-const latest = shared.replace("7 days", "14 days").replace("3 days", "5 days");
-async function edit(t: Target, scope: "representative" | "owner", text: string, owner = true) {
-  const draft = await readWorkspaceDraft(t);
-  return saveWorkspaceDraft(t, {
-    action: "save", expectedRevision: draft[scope].revisionId, scope, text, operationId: randomUUID(),
-    ...(scope === "representative" ? { selection: { representative: true, owner } } : {}),
-  });
-}
-
-async function setup(text: string, owner = true, upper = shared, existing?: string) {
-  const ownerId = existing ?? (await prisma.owner.create({ data: { displayName: "Fixture" } })).id;
-  const rep = await prisma.representative.create({ data: {
-    ownerId, slug: randomUUID(), displayName: "Shop", roleSummary: "Support", tone: "plain",
-    languages: ["en"], handoffPrompt: "Help", freeScope: [], paywalledIntents: [], allowedSkills: [],
-    actionGate: {}, lifecycleState: "CONFIGURING",
-  } });
-  const version = await prisma.representativeVersion.create({ data: {
-    representativeId: rep.id, versionNumber: 5, snapshot: {
-      identity: { displayName: "Shop", roleSummary: "Support", tone: "plain", languages: ["en"] },
-      conversation: { freeReplyLimit: 2, handoffWindowHours: 24, handoffPrompt: "Help" },
-      publicMode: true, skills: [], knowledge: null,
-    },
-  } });
-  const t = { ownerId, representativeId: rep.id, versionId: version.id, slug: rep.slug };
-  if (!existing) await edit(t, "owner", upper);
-  await edit(t, "representative", text, owner);
-  await prisma.$transaction(async tx => {
-    await tx.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id, lifecycleState: "PUBLISHED" } });
-    await createPublishedInstructions(tx, t);
-  });
-  return t;
-}
-async function newChat(t: Target) {
-  await prisma.representativeChannelBinding.upsert({
-    where: { representativeId_kind: { representativeId: t.representativeId, kind: "WEB" } },
-    create: { representativeId: t.representativeId, kind: "WEB", status: "CONNECTED", healthStatus: "HEALTHY" },
-    update: {},
-  });
-  const contact = await prisma.contact.create({ data: { representativeId: t.representativeId, sourceChannel: "web" } });
-  const { id: conversationId } = await prisma.conversation.create({ data: {
-    representativeId: t.representativeId, contactId: contact.id, channel: "PRIVATE_CHAT", state: "AI_QUEUED",
-    channelBindings: { create: { kind: "WEB", externalConversationId: randomUUID() } },
-  } });
-  return { conversationId, representativeSlug: t.slug, clientMessageId: randomUUID(), text: "Hi", channel: "web" as const };
-}
+import { type Target, edit, setup, newChat, shared, latest } from "./workspace-activation-fixture";
 
 const state = (t: Target) => prisma.workspaceVersion.findUniqueOrThrow({ where: { versionId: t.versionId } });
 const counters = (t: Target) => prisma.representative.findUniqueOrThrow({ where: { id: t.representativeId },

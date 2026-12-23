@@ -24,13 +24,18 @@ export async function readExecution(tx: Prisma.TransactionClient, input: Version
   return decodeExecution(input, pin);
 }
 
-export function decodeExecution(input: VersionScope, pin: { id: string; basisId: string; content: Prisma.JsonValue }) {
+export function validateExecution(input: VersionScope, pin: { content: Prisma.JsonValue }) {
   const parsed = execution.safeParse(pin.content);
   if (!parsed.success) throw new InvalidWorkspacePin();
   const doc = parsed.data;
   if (doc.versionId !== input.versionId) throw new InvalidWorkspacePin();
   try { checkWorkspaceChain(doc.chain, { id: input.representativeId, ownerId: input.ownerId }); }
   catch { throw new InvalidWorkspacePin(); }
+  return doc;
+}
+
+export function decodeExecution(input: VersionScope, pin: { id: string; basisId: string; content: Prisma.JsonValue }) {
+  const doc = validateExecution(input, pin);
   return { snapshotId: pin.id, basisId: pin.basisId, patches: doc.patches, segments: doc.segments, prompt: renderAgentsPrompt(doc.segments) };
 }
 

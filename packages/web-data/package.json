@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./workspace-agents": "./src/workspace/agents.ts",
     "./file-task-fields": "./src/file-task-fields.ts",
     "./notion": "./src/notion/service.ts",
     "./notion-content": "./src/notion/content.ts",
@@ -35,6 +36,7 @@
     "@delegate/artifacts": "workspace:*",
     "@delegate/compute-protocol": "workspace:*",
     "@delegate/domain": "workspace:*",
+    "@delegate/model-runtime": "workspace:*",
     "@delegate/obsidian-sync": "workspace:*",
     "@delegate/openviking": "workspace:*",
     "@delegate/registry": "workspace:*",

@@ -482,6 +482,9 @@ importers:
       '@delegate/domain':
         specifier: workspace:*
         version: link:../domain
+      '@delegate/model-runtime':
+        specifier: workspace:*
+        version: link:../model-runtime
       '@delegate/obsidian-sync':
         specifier: workspace:*
         version: link:../obsidian-sync

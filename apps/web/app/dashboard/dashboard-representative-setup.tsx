@@ -14,6 +14,7 @@ import { DashboardRepresentativeBillingProducts } from "./dashboard-representati
 import { DashboardRepresentativeMemorySettings } from "./dashboard-representative-memory-settings";
 import { saveRepresentativeSetupRequests } from "./representative-setup-save";
 import { ComputePolicyStatus } from "./compute-policy-status";
+import { WorkspaceEditor } from "./workspace-editor";
 import { AgentBehaviorFields } from "./agent-behavior-fields";
 import type { AgentBehavior } from "@delegate/domain";
 
@@ -228,7 +229,7 @@ const setupSections: Array<{
     id: "basics",
     step: "01",
     label: "Basics",
-    blurb: "先定义代表身份、语气和群组触发规则。",
+    blurb: "分别保存工作指令与公开资料。",
   },
   {
     id: "pricing",
@@ -266,7 +267,7 @@ const setupSectionsEn: Array<{
     id: "basics",
     step: "01",
     label: "Basics",
-    blurb: "Define identity, voice, and group activation rules first.",
+    blurb: "Save instructions and the public profile separately.",
   },
   {
     id: "pricing",
@@ -312,6 +313,8 @@ export function DashboardRepresentativeSetup({
   const materialKindOptions = getMaterialKindOptions(locale);
   const [snapshot, setSnapshot] = useState<RepresentativeSetupSnapshot | null>(null);
   const [draft, setDraft] = useState<RepresentativeSetupSnapshot | null>(null);
+  const [incompleteSlug, setIncompleteSlug] = useState<string | null>(null);
+  const initializing = incompleteSlug === representativeSlug;
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [knowledgeAssets, setKnowledgeAssets] = useState<RepresentativeKnowledgeAsset[]>([]);
@@ -402,6 +405,7 @@ export function DashboardRepresentativeSetup({
       const nextSnapshot = (await response.json()) as RepresentativeSetupSnapshot;
       setSnapshot(nextSnapshot);
       setDraft(cloneSnapshot(nextSnapshot));
+      if (initializing) setIncompleteSlug(null);
 
       if (bindingError) {
         throw bindingError;
@@ -606,6 +610,11 @@ export function DashboardRepresentativeSetup({
 
       <div className="representative-config-layout">
       <div className="representative-config-main">
+      {!initializing && snapshot?.slug === representativeSlug && (
+        <div hidden={activeSection !== "basics"}>
+          <WorkspaceEditor key={representativeSlug} slug={representativeSlug} locale={locale} onIncomplete={setIncompleteSlug} />
+        </div>
+      )}
       <form className="setup-stack representative-config-form" onSubmit={handleSubmit}>
         {activeSection === "basics" ? (
           <DashboardSurfaceGrid columns={1}>
@@ -621,6 +630,9 @@ export function DashboardRepresentativeSetup({
                 title={t.basicsTitle}
                 tone="accent"
               >
+                {initializing && <p className="field-hint">{locale === "zh"
+                  ? "请先核对名称、职责、语气、回复语言和转人工用语。保存后可编辑工作指令，后续修改公开介绍不会改写工作指令。"
+                  : "Check the name, responsibilities, tone, reply languages and handoff wording. Save to unlock instructions. Later profile edits stay separate."}</p>}
                 <div className="setup-grid">
                   <label className="field-stack">
                     <span>{t.ownerName}</span>
@@ -658,30 +670,31 @@ export function DashboardRepresentativeSetup({
                 />
               </label>
 
-              <label className="field-stack field-span-full">
-                <span>{t.tone}</span>
-                <textarea
-                  className="text-input textarea-input"
-                  onChange={(event) =>
-                    updateDraft((value) => ({ ...value, tone: event.target.value }))
-                  }
-                  rows={3}
-                  value={draft.tone}
-                />
-              </label>
+              {initializing && <>
+                <label className="field-stack field-span-full">
+                  <span>{t.tone}</span>
+                  <textarea className="text-input textarea-input" rows={3} value={draft.tone}
+                    onChange={event => updateDraft(value => ({ ...value, tone: event.target.value }))} />
+                </label>
+                <label className="field-stack field-span-full">
+                  <span>{locale === "zh" ? "转人工用语" : "Handoff wording"}</span>
+                  <textarea className="text-input textarea-input" rows={3} value={draft.handoffPrompt}
+                    onChange={event => updateDraft(value => ({ ...value, handoffPrompt: event.target.value }))} />
+                </label>
+              </>}
               <AgentBehaviorFields value={draft.agentBehavior} locale={locale} onChange={agentBehavior => updateDraft(value => ({ ...value, agentBehavior }))} />
 
               <label className="field-stack">
-                <span>{t.languages}</span>
+                <span>{initializing ? t.languages : locale === "zh" ? "公开介绍中的语言" : "Public profile languages"}</span>
                 <input
                   className="text-input"
                   onChange={(event) =>
                     updateDraft((value) => ({
                       ...value,
-                      languages: parseCommaSeparatedList(event.target.value),
+                      languages: event.target.value.split(/[,，]/u),
                     }))
                   }
-                  value={draft.languages.join(", ")}
+                  value={draft.languages.join(",")}
                 />
               </label>
 
@@ -1313,12 +1326,12 @@ const setupCopy = {
     stepPreviewTitle: (label: string) => `${label} 应该看起来可发布`,
     stepPreviewCopy: "每一步都不是后台参数页，而是在定义一个对外关系接口该如何被理解、收费和接手。",
     basicsEyebrow: "Basics",
-    basicsTitle: "代表是谁、代表谁、说话风格和群组激活规则。",
+    basicsTitle: "公开资料、回答规则与群组激活",
     ownerName: "Owner name",
-    representativeName: "Representative name",
-    tagline: "Tagline",
-    tone: "Tone",
-    languages: "Languages",
+    representativeName: "代表名称",
+    tagline: "职责简介",
+    tone: "语气",
+    languages: "回复语言（用逗号分隔）",
     groupActivation: "Group activation",
     mode: "Mode",
     publicMode: "Public mode",
@@ -1396,7 +1409,7 @@ const setupCopy = {
     stepPreviewTitle: (label: string) => `${label} should feel publishable`,
     stepPreviewCopy: "Each step defines how an external relationship interface should be understood, priced, and escalated.",
     basicsEyebrow: "Basics",
-    basicsTitle: "Define identity, voice, and group activation rules.",
+    basicsTitle: "Public profile, answer policy and group activation",
     ownerName: "Owner name",
     representativeName: "Representative name",
     tagline: "Tagline",
@@ -2039,13 +2052,6 @@ function cloneSnapshot(snapshot: RepresentativeSetupSnapshot): RepresentativeSet
       capabilityModes: { ...snapshot.compute.capabilityModes },
     },
   };
-}
-
-function parseCommaSeparatedList(value: string): string[] {
-  return value
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
 }
 
 async function extractError(response: Response): Promise<string> {

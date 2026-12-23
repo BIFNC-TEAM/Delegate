@@ -1,3 +1,9 @@
+import { builtinSpreadsheetAnalysisSkill as spreadsheet } from "@delegate/domain";
+import { getWorkspaceSkillSnapshot } from "../src/workspace-skills";
+import { loadSkillTrialDraft, confirmSkillTrial } from "../src/skill-trial";
+import { resolveBuiltinTrialRelease } from "../src/workspace/builtin-trial";
+import { createClawHubSkillAdapter } from "../src/clawhub-skill-adapter";
+import { validateSkillPublication } from "../src/skill-publication";
 import { readPatch, savePatch } from "../src/workspace/patches";
 import { claw } from "./workspace-skill-fixture";
 import { randomUUID } from "node:crypto";
@@ -199,6 +205,48 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
       .rejects.toMatchObject({ code: "P2003" });
     await expect(prisma.workspaceRevision.create({ data: { ownerId, patchInstallId: installId, stream: "agents:owner",
       sequence: 999, content: {} } })).rejects.toThrow();
+  });
+
+  it("loads the exact built-in body for read-only trials, checks again on dispatch and confirmation", async () => {
+    const { id: ownerId } = await fixture();
+    const rep = await create(ownerId);
+    const scope = { ownerId, representativeId: rep.id };
+    const dashboard = await getWorkspaceSkillSnapshot({ ownerId, activeRepresentativeSlug: rep.slug });
+    const sheet = dashboard!.skills.find(item => item.slug === spreadsheet.slug)!;
+    const core = dashboard!.skills.find(item => item.slug === "founder-core")!;
+    expect(core.releases[0]?.trialDigest).toBeUndefined();
+    const release = sheet.releases[0]!;
+    const contentDigest = "sha256:" + spreadsheet.instructionsSha256;
+    expect(release.trialDigest).toEqual(contentDigest);
+    const { builtins, fingerprint } = await loadSkillTrialDraft(rep.slug, ownerId);
+    expect(builtins).toMatchObject([{ releaseId: release.id, contentDigest, source: "builtin" }]);
+    const target = builtins[0]!;
+    const coords = { ...scope, releaseId: release.id, contentDigest };
+    const identity = { id: target.slug, version: release.version, contentDigest, signal: new AbortController().signal };
+    const adapter = createClawHubSkillAdapter({ ...scope, skillPacks: builtins, draftBuiltin: resolveBuiltinTrialRelease });
+    const candidates = await adapter.discover({ query: "统计 CSV", maximumResults: 4, signal: identity.signal });
+    expect(candidates.items).toMatchObject([{ id: target.slug, contentDigest }]);
+    expect(JSON.stringify(candidates)).not.toContain(spreadsheet.instructions);
+    expect(await adapter.load(identity)).toMatchObject({ instructions: spreadsheet.instructions, resources: [] });
+    expect(await adapter.authorize(identity)).toBe(true);
+    await expect(resolveBuiltinTrialRelease({ ...coords, releaseId: core.releases[0]!.id })).resolves.toBeNull();
+    await expect(resolveBuiltinTrialRelease({ ...coords, ownerId: (await fixture()).id })).resolves.toBeNull();
+    const trial = await prisma.representativeSkillTrial.create({ data: {
+      ...coords, configurationFingerprint: fingerprint, evidenceDigest: "fixture",
+    } });
+    const active = { ...scope, representativeSlug: rep.slug, activeVersionId: null, checked: new Map(),
+      snapshot: { skills: [{ ...spreadsheet, id: target.id }] } };
+    const checkPublication = () => prisma.$transaction(tx => validateSkillPublication(tx, active));
+    await checkPublication();
+    await prisma.workspaceSkillRelease.update({ where: { id: release.id }, data: { registryTrustEligible: false } });
+    expect(await adapter.authorize(identity)).toBe(false);
+    await expect(checkPublication()).rejects.toThrow("Skill verification");
+    await expect(confirmSkillTrial({ ownerId, slug: rep.slug, id: trial.id })).rejects.toThrow();
+    await prisma.workspaceSkillRelease.update({ where: { id: release.id },
+      data: { registryTrustEligible: true, instructions: "modified" } });
+    await expect(adapter.load(identity)).rejects.toThrow();
+    await expect(checkPublication()).rejects.toThrow("Skill verification");
+    expect((await prisma.representativeSkillTrial.findUniqueOrThrow({ where: { id: trial.id } })).confirmedAt).toBeNull();
   });
 
   it("never repairs a withdrawn or corrupt default on a new creation, keeps the first receipt", async () => {

@@ -1,3 +1,4 @@
+import { createServer as createHttpServer } from "node:http";
 import assert from "node:assert/strict";
 import { randomUUID, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -25,10 +26,30 @@ async function main() {
   const issuer = "https://workspace.invalid";
   const origin = "http://127.0.0.1:" + port;
   const secret = randomBytes(32).toString("hex");
+  // Exercise the real V2 provider/streaming path against a loopback-only stub.
+  const modelRequests: string[] = [];
+  const model = createHttpServer(async (request, response) => {
+    let raw = "";
+    request.setEncoding("utf8");
+    for await (const part of request) raw += part;
+    modelRequests.push(raw);
+    const frames = [{ delta: { role: "assistant", content: "Fixture answer" }, finish_reason: null },
+      { delta: {}, finish_reason: "stop" }].map(choice => "data: " + JSON.stringify({
+        id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture",
+        choices: [{ index: 0, ...choice }], usage: { prompt_tokens: 64, completion_tokens: 8, total_tokens: 72 },
+      }) + "\n\n");
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(frames.join("") + "data: [DONE]\n\n");
+  }).listen(0, "127.0.0.1");
+  await once(model, "listening");
+  const mock = model.address();
+  assert(mock && typeof mock !== "string");
   const server = spawn(process.execPath, ["node_modules/next/dist/bin/next", "dev", "--turbopack",
     "--hostname", "127.0.0.1", "--port", port], {
     cwd: "apps/web", detached: true, stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, DELEGATE_ACCOUNT_SESSION_MODE: "legacy", DELEGATE_AUTH_SESSION_SECRET: secret,
+      DELEGATE_V2_MODEL_BASE_URL: "http://127.0.0.1:" + mock.port + "/v1",
+      DELEGATE_V2_MODEL_ID: "fixture", DELEGATE_V2_MODEL_API_KEY: randomUUID(),
       DELEGATE_DASHBOARD_AUTH_MODE: mode, NEXT_TELEMETRY_DISABLED: "1",
       NEXT_PUBLIC_DASHBOARD_URL: origin, LOGTO_ENDPOINT: "", DELEGATE_AUTH_DEV_LOGIN: "true",
       DELEGATE_AUTH_DEV_ISSUER: issuer, DELEGATE_AUTH_DEV_OWNER_SUBJECT: subject },
@@ -170,6 +191,27 @@ async function main() {
     assert.equal((await call("stale addition", session, { ...local, operationId: randomUUID() }, "", additions)).status, 409);
     assert.deepEqual((await readPatch("preview")).body.segments, [{ scope: "representative", text: local.text }]);
     assert.deepEqual((await readPatch("owner")).body.items, []);
+    const trials = origin + "/api/dashboard/skills/trials";
+    const [sheetRelease, coreRelease] = await Promise.all([sheet.installId, read.body.items.find(
+      (item: { slug: string }) => item.slug === "founder-core").installId].map(installId =>
+      prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId, status: "INSTALLED" } })));
+    assert(sheetRelease?.instructionsSha256 && coreRelease);
+    const trialInput = { rep: created.slug, releaseId: sheetRelease.id, action: "try", explicit: true,
+      contentDigest: "sha256:" + sheetRelease.instructionsSha256, text: "Analyze the CSV sample" };
+    const trial = (input: unknown) => call("skill trial", session, input, "", trials);
+    assert.equal((await trial({ ...trialInput, action: "compare", releaseId: coreRelease.id })).status, 409);
+    assert.equal((await trial({ ...trialInput, contentDigest: "sha256:" + "0".repeat(64) })).status, 409);
+    assert.equal(modelRequests.length, 0);
+    assert.equal(await prisma.representativeSkillTrial.count({ where: { representativeId: created.id } }), 0);
+    const tried = await trial(trialInput);
+    assert.equal(tried.status, 200);
+    assert.equal(tried.body.candidate?.complete, true);
+    assert(tried.body.candidate?.trialId);
+    assert.equal(modelRequests.length, 1);
+    assert(modelRequests[0]!.includes("Python 标准库 csv"));
+    assert(!modelRequests[0]!.includes(sheetRelease.id));
+    const tools: { function: { name: string } }[] = JSON.parse(modelRequests[0]!).tools ?? [];
+    assert(!tools.some(t => /exec|shell|compute|sandbox/.test(t.function.name)));
     const afterToggles = await call("remember patch", session, undefined, "", skills);
     assert.equal(afterToggles.body.items.find((i: { installId: string }) => i.installId === sheet.installId).useOwner, false);
     console.info(mode, "created", created.id, "enabled", enabled.length);
@@ -230,6 +272,7 @@ async function main() {
     assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 0);
   } finally {
     stop();
+    model.close();
     await prisma.$disconnect();
   }
 }

@@ -618,7 +618,7 @@ function InstalledSkills({
                   <SkillPatchEditor key={snapshot.activeRepresentative.slug + ":" + selectedSkill.installId}
                     slug={snapshot.activeRepresentative.slug} installId={selectedSkill.installId} zh={zh} />
                 </section>}
-            {selectedSkill.source === "clawhub" && <SkillTrials
+            {(selectedSkill.source === "clawhub" || selectedSkill.source === "builtin") && <SkillTrials
               key={snapshot.activeRepresentative.slug + ":" + selectedSkill.installId}
               skill={selectedSkill} snapshot={snapshot} busy={!!busyKey} zh={zh}
               bind={slug => onBindingChange(selectedSkill, slug, true)} />}

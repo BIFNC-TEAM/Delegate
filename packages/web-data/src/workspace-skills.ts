@@ -25,7 +25,7 @@ import {
 } from "@prisma/client";
 
 import { lockManagedWorkspace } from "./workspace/scope";
-import { inspectDefaultInstalls } from "./workspace/default-eligibility";
+import { inspectBuiltin, inspectDefaultInstalls } from "./workspace/default-eligibility";
 import {
   asRecord, buildSkillReleaseDigest, normalizeRuntimeRequirements, parseWorkspaceSkillRuntimeRequirements,
   readString, readStringArray,
@@ -206,6 +206,7 @@ export type WorkspaceSkillSnapshot = {
       provenanceDigest: string | null;
       contentDigest?: string | null;
       contentState?: "complete" | "metadata_only";
+      trialDigest?: string;
       contentChanged?: boolean;
       textResources?: Array<{ path: string; size: number; sha256: string }>;
       signatureStatus: "unavailable" | "unverified" | "verified" | "invalid";
@@ -2576,6 +2577,10 @@ function serializeWorkspaceSkill(
         ...(install.skillPack.source === SkillPackSource.CLAWHUB ? describeClawHubReleaseContent(
           release, installedRelease?.contentDigest ?? null,
         ) : {}),
+        ...(install.skillPack.source === "BUILTIN" && release.status === "INSTALLED" && release.instructionsSha256 &&
+          inspectBuiltin({ ...release, skillPackId: install.skillPackId, slug: install.skillPack.slug,
+            packExecutes: install.skillPack.executesCode }).ok
+          ? { trialDigest: "sha256:" + release.instructionsSha256 } : {}),
         signatureStatus: release.signatureStatus.toLowerCase() as "unavailable" | "unverified" | "verified" | "invalid",
         signatureAlgorithm: release.signatureAlgorithm,
         signatureKeyId: release.signatureKeyId,

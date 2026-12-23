@@ -13,6 +13,7 @@ type RuntimeScope = {
   ownerId?: string;
   publishedVersionId?: string;
   catalogIncomplete?: boolean;
+  draftBuiltin?: (input: { ownerId: string; representativeId: string; releaseId: string; contentDigest: string }) => Promise<Release | null>;
   matchingRules?: { version: number; digest: string };
   // A comparison may read one previous target under its published scope.
   publishedTarget?: { releaseId: string; versionId: string };
@@ -177,9 +178,22 @@ export function createClawHubSkillAdapter(scope: RuntimeScope) {
     } else available.set(skill.slug, skill);
   }
 
+  function fixed(skill: SkillPack): skill is FixedSkillPack {
+    return isFixed(skill) || (!!scope.draftBuiltin && !!scope.ownerId && !scope.publishedVersionId
+      && skill.source === "builtin" && !!skill.releaseId && !!skill.version && !!skill.contentDigest);
+  }
+
   async function inspectExact(skill: FixedSkillPack, signal: AbortSignal) {
     signal.throwIfAborted();
     if (!scope.representativeId || !scope.ownerId && !scope.publishedVersionId) return { status: "blocked" } as const;
+    if (skill.source === "builtin") {
+      if (!scope.ownerId || !scope.draftBuiltin || scope.publishedVersionId) return { status: "blocked" } as const;
+      const content = await scope.draftBuiltin({ ownerId: scope.ownerId, representativeId: scope.representativeId,
+        releaseId: skill.releaseId, contentDigest: skill.contentDigest });
+      signal.throwIfAborted();
+      return content?.contentDigest === skill.contentDigest
+        ? { status: "available", content } as const : { status: "blocked" } as const;
+    }
     const versionId = scope.ownerId && scope.publishedTarget?.releaseId === skill.releaseId
       ? scope.publishedTarget.versionId : scope.publishedVersionId;
     const release = await inspectClawHubRuntimeRelease({
@@ -203,7 +217,7 @@ export function createClawHubSkillAdapter(scope: RuntimeScope) {
 
   const readForIdentity = (identity: SkillIdentity, signal: AbortSignal) => {
     const skill = available.get(identity.id);
-    return skill && isFixed(skill) && identity.version === skill.version && identity.contentDigest === skill.contentDigest
+    return skill && fixed(skill) && identity.version === skill.version && identity.contentDigest === skill.contentDigest
       ? readExact(skill, signal)
       : Promise.resolve(null);
   };
@@ -224,7 +238,7 @@ export function createClawHubSkillAdapter(scope: RuntimeScope) {
       for (const skill of matching.slice(offset, offset + input.maximumResults * 2)) {
         if (items.length === input.maximumResults) break;
         checked++;
-        if (!isFixed(skill)) {
+        if (!fixed(skill)) {
           items.push(descriptor(skill));
           continue;
         }
@@ -246,7 +260,7 @@ export function createClawHubSkillAdapter(scope: RuntimeScope) {
     async load(input: { id: string; version?: string; signal: AbortSignal }) {
       const skill = available.get(input.id);
       if (!skill || input.version !== undefined && input.version !== (skill.version ?? "1")) throw new Error("clawhub_release_unavailable");
-      if (!isFixed(skill)) return undefined;
+      if (!fixed(skill)) return undefined;
       const release = await readExact(skill, input.signal);
       if (!release) throw new Error("clawhub_release_unavailable");
       const view = readOnlySkillPackage(release, scope.taskText);

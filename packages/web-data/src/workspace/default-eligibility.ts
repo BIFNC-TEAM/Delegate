@@ -26,7 +26,11 @@ const unavailable = { ok: false, reason: "unavailable" } as const;
 const untrusted = { ok: false, reason: "untrusted" } as const;
 const invalid = { ok: false, reason: "invalid" } as const;
 
-function inspectBuiltin(row: InstalledRelease): DefaultInstallEligibility {
+export function inspectBuiltin(row: Pick<InstalledRelease,
+  "skillPackId" | "slug" | "version" | "registryTrustSource" | "registryTrustEvidence" | "registryTrustEligible"
+  | "registryVerified" | "packExecutes" | "executesCode" | "instructions" | "instructionsSha256" | "contentDigest"
+  | "textResources" | "contentIndex" | "resources" | "provenanceDigest" | "signatureStatus">): DefaultInstallEligibility {
+  if (!row.registryVerified || !row.registryTrustEligible || row.signatureStatus === "INVALID") return untrusted;
   const { skillPackId, slug, version, registryTrustEvidence: evidence } = row;
   if (row.registryTrustSource !== "delegate_builtin" || row.packExecutes !== row.executesCode) return untrusted;
   if (row.contentDigest !== null || row.textResources !== null || row.contentIndex !== null) return invalid;

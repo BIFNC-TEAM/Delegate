@@ -144,13 +144,18 @@ export function SkillTrials({ snapshot, skill, busy, bind, zh }: {
   snapshot: WorkspaceSkillSnapshot; skill: Skill; busy: boolean; bind: (slug: string) => void; zh: boolean;
 }) {
   const [selection, select] = useState(snapshot.activeRepresentative.slug);
-  const release = skill.releases.find(r => r.status === "installed");
-  if (!release?.contentDigest || skill.status === "archived") return null;
+  const installed = skill.releases.find(r => r.status === "installed");
+  const digest = skill.source === "builtin" ? installed?.trialDigest : skill.source === "clawhub" ? installed?.contentDigest : null;
+  if (!installed || !digest || skill.status === "archived") return null;
+  const release = { ...installed, contentDigest: digest };
   const rep = snapshot.representatives.find(r => r.slug === selection)?.slug;
   const bound = skill.bindings.some(b => b.representativeSlug === rep && b.enabled);
-  const published = skill.impact.publishedRepresentatives.some(r => r.slug === rep && r.usesInstalledVersion === false);
+  const published = skill.source === "clawhub" && skill.impact.publishedRepresentatives.some(r => r.slug === rep && r.usesInstalledVersion === false);
   return <section className="skills-detail-section skills-trials">
     <h3>{zh ? "草稿试用" : "Draft trial"} · v{release.version}</h3>
+    {skill.source === "builtin" && <p>{zh
+      ? "仅试用表格分析方法，不运行代码，也不能读取本地文件。请在样例中提供数据。"
+      : "Test the method with data in the sample. No code runs or local files are read."}</p>}
     {!snapshot.representatives.length ? <p>{zh ? "暂无可用代表。安装已保留。" : "No available representative. Installation retained."}</p> : <>
       <select aria-label={zh ? "试用代表" : "Trial representative"} disabled={busy} value={rep || ""} onChange={e => select(e.target.value)}>
         <option value="">{zh ? "稍后绑定" : "Bind later"}</option>

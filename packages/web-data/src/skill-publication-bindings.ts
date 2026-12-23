@@ -1,8 +1,8 @@
-import { builtinSkillCatalog, type SkillPack } from "@delegate/domain";
+import type { SkillPack } from "@delegate/domain";
 import type { Prisma } from "@prisma/client";
 import { resolveRepresentativeRuntimeMcpBindings } from "./representative-setup";
 import { workspaceSkillInstructionsDigest } from "./workspace-skill-content";
-import { isWorkspaceSkillReleaseRuntimeTrusted } from "./workspace-skills";
+import { inspectBuiltin } from "./workspace/default-eligibility";
 
 export const verificationFailed = () => new Error("Skill verification is unavailable. Recheck the skill before publishing.");
 
@@ -54,12 +54,14 @@ export async function assertBuiltinPublication(tx: Prisma.TransactionClient, sco
     where: { representativeId: scope.representativeId, enabled: true, skillPackId: { in: skills.map(s => s.id) },
       skillPack: { source: "BUILTIN" } },
     select: {
-      skillPackId: true, skillPack: { select: { slug: true } }, installedVersion: true,
+      skillPackId: true, skillPack: { select: { slug: true, executesCode: true } }, installedVersion: true,
       workspaceInstall: { select: {
         ownerId: true, skillPackId: true, status: true, reviewStatus: true, installedVersion: true,
         releases: { where: { status: scope.pinned ? { in: ["INSTALLED", "SUPERSEDED"] } : "INSTALLED" }, select: {
           version: true, executesCode: true, signatureStatus: true, registryTrustEligible: true,
-          instructions: true, instructionsSha256: true,
+          instructions: true, instructionsSha256: true, registryVerified: true, registryTrustSource: true,
+          contentDigest: true, resources: true, textResources: true, contentIndex: true, provenanceDigest: true,
+          registryTrustEvidence: true, approvalRequest: { select: { status: true } },
         } },
       } },
     },
@@ -70,16 +72,15 @@ export async function assertBuiltinPublication(tx: Prisma.TransactionClient, sco
     const link = byId.get(skill.id);
     const install = link?.workspaceInstall;
     const release = install?.releases.find(r => r.version === skill.version);
-    const standard = builtinSkillCatalog.find(item => item.slug === skill.slug && item.version === skill.version);
     if (!install || !release || install.ownerId !== scope.ownerId || install.skillPackId !== skill.id
       || link?.skillPack.slug !== skill.slug || install.status === "ARCHIVED"
       || (install.reviewStatus !== "APPROVED" && !(install.reviewStatus === "NEEDS_REVIEW" && install.status === "UPDATE_AVAILABLE"))
       || (!scope.pinned && (install.installedVersion !== skill.version || link.installedVersion !== skill.version))
       || release.executesCode !== skill.executesCode || release.signatureStatus === "INVALID"
-      || !isWorkspaceSkillReleaseRuntimeTrusted({ ...release, source: "BUILTIN" })
+      || (release.approvalRequest && release.approvalRequest.status !== "APPROVED")
+      || !inspectBuiltin({ ...release, skillPackId: skill.id, slug: skill.slug, packExecutes: link.skillPack.executesCode }).ok
       || (skill.instructions ?? null) !== release.instructions
       || (skill.instructionsSha256 ?? null) !== release.instructionsSha256
-      || (standard && standard.instructionsSha256 !== release.instructionsSha256)
       || (release.instructions ? workspaceSkillInstructionsDigest(release.instructions) !== release.instructionsSha256
         : release.instructionsSha256 !== null)) throw verificationFailed();
   }

@@ -6,7 +6,7 @@ import {
   assertOwnerCanManageSkills, clawHubSkillResourceId, confirmSkillTrial,
   createClawHubSkillAdapter, getRepresentativeRuntimeSetupSnapshot, getRepresentativeSetupSnapshot,
   loadSkillTrialDraft, prisma, recordRepresentativeSkillDiagnostic, resolveClawHubRuntimeRelease,
-  summarizeRepresentativeSkillDiagnostic,
+  summarizeRepresentativeSkillDiagnostic, resolveBuiltinTrialRelease,
 } from "@delegate/web-data";
 import { dashboardAuthErrorResponse, requireDashboardRepresentativeAccess } from "../../auth";
 import { withPrivateNoStore } from "../../../private-response";
@@ -54,11 +54,18 @@ export async function POST(request: Request) {
       await confirmSkillTrial({ ownerId, slug: body.rep, id: body.id });
       return reply({ confirmed: true });
     }
-    const { fingerprint, rep, platformRevision } = await loadSkillTrialDraft(body.rep, ownerId);
+    const { fingerprint, rep, platformRevision, builtins = [] } = await loadSkillTrialDraft(body.rep, ownerId);
     const draft = await getRepresentativeSetupSnapshot(body.rep);
-    const packs = draft?.skillPacks.filter(p => p.enabled && p.source === "clawhub" && p.releaseId && p.contentDigest) ?? [];
+    const packs = [...(draft?.skillPacks.filter(p => p.enabled && p.source === "clawhub" && p.releaseId && p.contentDigest) ?? []),
+      ...builtins];
     const target = packs.find(p => p.releaseId === body.releaseId && p.contentDigest === body.contentDigest);
     if (!target || !draft || draft.id !== rep.id) return reply({ code: "trial_binding_changed" }, 409);
+    const builtin = target.source === "builtin" ? {
+      representativeId: rep.id, ownerId, releaseId: body.releaseId, contentDigest: body.contentDigest,
+    } : null;
+    if (builtin && (body.action === "upgrade" || !await resolveBuiltinTrialRelease(builtin))) {
+      return reply({ code: "trial_binding_changed" }, 409);
+    }
     const binding = createV2ModelBindingFromEnv();
     if (!binding.ok) return reply({ code: "trial_model_unavailable" }, 503);
     const model = binding.binding;
@@ -70,7 +77,9 @@ export async function POST(request: Request) {
     const checkDraft = async () => {
       const current = await loadSkillTrialDraft(body.rep, ownerId);
       if (current.platformRevision !== platformRevision) platformChanged = true;
-      if (current.fingerprint !== fingerprint) throw new Error("trial_binding_changed");
+      if (current.fingerprint !== fingerprint || (builtin && !await resolveBuiltinTrialRelease(builtin))) {
+        throw new Error("trial_binding_changed");
+      }
     };
     const compare = body.action !== "try";
     const run = async (baseline: boolean) => {
@@ -79,14 +88,14 @@ export async function POST(request: Request) {
       const historical = baseline && body.action === "upgrade";
       const publishedVersionId = historical ? rep.activeVersionId : null;
       const published = publishedVersionId ? await getRepresentativeRuntimeSetupSnapshot(body.rep, publishedVersionId) : null;
-      const old = published?.skillPacks.find(p => p.id === target.id && p.enabled && p.releaseId && p.contentDigest && p.releaseId !== target.releaseId);
+      const old = published?.skillPacks.find(p => p.source === "clawhub" && p.id === target.id && p.enabled && p.releaseId && p.contentDigest && p.releaseId !== target.releaseId);
       if (historical && !old) return { error: "baseline_unavailable" };
       const chosen = baseline ? old : target;
       const requested = chosen?.contentDigest && chosen.version
         ? { id: chosen.slug, version: chosen.version, contentDigest: chosen.contentDigest } : undefined;
       const other = packs.filter(p => p.id !== target.id);
       const fixedSkills = createClawHubSkillAdapter({
-        taskText: body.text,
+        taskText: body.text, draftBuiltin: resolveBuiltinTrialRelease,
         ...contextOwner, skillPacks: chosen ? [...other, chosen] : other,
         ...(old?.releaseId && publishedVersionId ? {
           publishedTarget: { releaseId: old.releaseId, versionId: publishedVersionId },
@@ -114,7 +123,9 @@ export async function POST(request: Request) {
       const evidence = summarizeRepresentativeSkillDiagnostic(diagnostic);
 
       const delivery = evidence.delivered.filter(d => d.id === requested?.id && d.version === requested.version && d.contentDigest === requested.contentDigest);
-      const content = chosen?.releaseId && chosen.contentDigest ? await resolveClawHubRuntimeRelease({
+      const content = chosen?.source === "builtin" && builtin
+        ? await resolveBuiltinTrialRelease(builtin)
+        : chosen?.releaseId && chosen.contentDigest ? await resolveClawHubRuntimeRelease({
         ...contextOwner, releaseId: chosen.releaseId, contentDigest: chosen.contentDigest,
         ...(publishedVersionId ? { publishedVersionId } : {}),
       }) : null;

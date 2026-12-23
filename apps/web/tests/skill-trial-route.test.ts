@@ -3,7 +3,7 @@ import { POST } from "../app/api/dashboard/skills/trials/route";
 
 const mocks = vi.hoisted(() => ({
   run: vi.fn(), create: vi.fn(), load: vi.fn(), published: vi.fn(), draft: vi.fn(), record: vi.fn(),
-  authorize: vi.fn(), fixed: vi.fn(),
+  authorize: vi.fn(), fixed: vi.fn(), builtin: vi.fn(),
 }));
 vi.mock("../app/api/dashboard/auth", () => ({
   dashboardAuthErrorResponse: () => null, requireDashboardRepresentativeAccess: mocks.authorize,
@@ -22,7 +22,7 @@ vi.mock("@delegate/web-data", async () => ({
   getRepresentativeRuntimeSetupSnapshot: mocks.published,
   createClawHubSkillAdapter: mocks.fixed,
   clawHubSkillResourceId: () => "b".repeat(64),
-  resolveClawHubRuntimeRelease: mocks.load,
+  resolveClawHubRuntimeRelease: mocks.load, resolveBuiltinTrialRelease: mocks.builtin,
   recordRepresentativeSkillDiagnostic: mocks.record,
   summarizeRepresentativeSkillDiagnostic: (await import("../../../packages/web-data/src/representative-skill-diagnostics")).summarizeRepresentativeSkillDiagnostic,
   prisma: { representativeSkillTrial: { create: mocks.create } },
@@ -54,6 +54,38 @@ describe("trial credentials require actual delivery to the model", () => {
     mocks.fixed.mockImplementation(({skillPacks}) => ({skillPacks}));
     mocks.run.mockResolvedValue(ok);
     mocks.create.mockResolvedValue({ id: "receipt" });
+  });
+
+  it("reads a built-in only from its verified release and gives no code tools to the model", async () => {
+    const sheet = { ...pack, source: "builtin", id: "sheet", slug: "builtin/spreadsheet-analysis", releaseId: "sheet-v1" };
+    mocks.draft.mockResolvedValue({ fingerprint: "draft", platformRevision: "platform-1",
+      rep: { id: "rep" }, builtins: [sheet] });
+    mocks.builtin.mockResolvedValue({ instructions: "root", textResources: [], contentIndex: { required: [], scenes: {} } });
+    mocks.run.mockResolvedValue({ ...ok, deliveredSkillContent: [{ ...instructions, id: sheet.slug }] });
+    const request = () => new Request("https://local.test/trials", {
+      method: "POST", body: JSON.stringify({ rep: "lin", text: "CSV", action: "try", explicit: true,
+        releaseId: sheet.releaseId, contentDigest: sheet.contentDigest }),
+    });
+    const response = await POST(request());
+    expect(response.status).toBe(200);
+    expect((await response.json()).candidate).toMatchObject({ complete: true, trialId: "receipt", required: [] });
+    expect(mocks.run.mock.calls[0]![0].selectedSkill.id).toBe(sheet.slug);
+    expect(mocks.fixed.mock.calls[0]![0].draftBuiltin).toBe(mocks.builtin);
+    expect(mocks.load).not.toHaveBeenCalled();
+    mocks.builtin.mockResolvedValue(null);
+    expect((await POST(request())).status).toBe(409);
+    expect(mocks.run).toHaveBeenCalledTimes(1);
+    expect(mocks.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a direct metadata-only comparison without calling the model", async () => {
+    const response = await POST(new Request("https://local.test/trials", {
+      method: "POST", body: JSON.stringify({ rep: "lin", text: "FAQ", action: "compare", explicit: true,
+        releaseId: "founder-core", contentDigest: identity.contentDigest }),
+    }));
+    expect(response.status).toBe(409);
+    expect(mocks.run).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 
   it.each([

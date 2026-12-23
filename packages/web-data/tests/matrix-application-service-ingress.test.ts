@@ -2387,7 +2387,7 @@ describe("Matrix application service ingress", () => {
       where: {
         aggregateType: "generation_run",
         aggregateId: "run-completed",
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: { in: ["PENDING", "PROCESSING", "FAILED"] },
       },
       data: {

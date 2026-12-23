@@ -1933,7 +1933,7 @@ describe("conversation runtime version pin", () => {
         id: "outbox-telegram-reassigned",
         aggregateType: "generation_run",
         aggregateId: "run-telegram-reassigned",
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: "PROCESSING",
         attemptCount: 1,
       },

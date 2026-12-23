@@ -1,10 +1,10 @@
-import { claimNextGenerationWorkItem } from "../src/conversation-platform";
+import { acceptInboundConversationMessage, claimNextGenerationWorkItem, editConversationMessage } from "../src/conversation-platform";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
 import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
 import { createPublishedInstructions, previewInstructions, confirmInstructions } from "../src/workspace/activation";
-import { currentExecution, readExecution } from "../src/workspace/history";
+import { backfillWorkspaceBatch, currentExecution, readExecution } from "../src/workspace/history";
 
 type Target = { ownerId: string; representativeId: string; versionId: string; slug: string };
 const shared = "[开]\n# Refund\n7 days\n# Shipping\n3 days";
@@ -36,6 +36,15 @@ async function setup(text: string, owner = true, upper = shared) {
   });
   return t;
 }
+async function newChat(t: Target) {
+  const contact = await prisma.contact.create({ data: { representativeId: t.representativeId, sourceChannel: "web" } });
+  const { id: conversationId } = await prisma.conversation.create({ data: {
+    representativeId: t.representativeId, contactId: contact.id, channel: "PRIVATE_CHAT", state: "AI_QUEUED",
+    channelBindings: { create: { kind: "WEB", externalConversationId: randomUUID() } },
+  } });
+  return { conversationId, representativeSlug: t.slug, clientMessageId: randomUUID(), text: "Hi", channel: "web" as const };
+}
+
 const state = (t: Target) => prisma.workspaceVersion.findUniqueOrThrow({ where: { versionId: t.versionId } });
 const counters = (t: Target) => prisma.representative.findUniqueOrThrow({ where: { id: t.representativeId },
   select: { workspaceSequence: true, publicationSequence: true } });
@@ -191,36 +200,113 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
   it("claims a queued run using its own instructions after two same-version changes", async () => {
     const t = await setup("[开]\n# Tone\nEarliest");
     const first = await currentExecution(prisma, t);
-    const contact = await prisma.contact.create({ data: { representativeId: t.representativeId, sourceChannel: "web" } });
-    const { id: conversationId } = await prisma.conversation.create({ data: {
-      representativeId: t.representativeId, contactId: contact.id, channel: "PRIVATE_CHAT", state: "AI_QUEUED",
-      channelBindings: { create: { kind: "WEB", externalConversationId: randomUUID() } },
-    } });
-    const { id: episodeId } = await prisma.conversationEpisode.create({ data: {
-      conversationId, representativeVersionId: t.versionId, sequence: 1, workspaceSnapshotId: first.snapshotId,
-    } });
+    const inbound = await newChat(t);
+    const { conversationId } = inbound;
+    const start = await acceptInboundConversationMessage({ ...inbound, clientMessageId: randomUUID(), queueGeneration: false });
+    const episodeId = start.message.episodeId!;
+    const episode = await prisma.conversationEpisode.findUniqueOrThrow({ where: { id: episodeId } });
+    expect(episode.workspaceSnapshotId).toBe(first.snapshotId);
     await edit(t, "representative", "[开]\n# Tone\nMiddle");
     await apply(t, (await preview(t)).previewId!);
-    const queued = await prisma.$transaction(async tx => {
-      const { snapshotId } = await currentExecution(tx, t);
-      const message = await tx.message.create({ data: { conversationId, episodeId, senderType: "AUDIENCE", text: "Hi" } });
-      const run = await tx.generationRun.create({ data: {
-        conversationId, episodeId, representativeVersionId: t.versionId, inputMessageId: message.id,
-        workspaceSnapshotId: snapshotId, idempotencyKey: randomUUID(), status: "QUEUED",
-      } });
-      await tx.outboxEvent.create({ data: { conversationId, aggregateType: "generation_run",
-        aggregateId: run.id, eventType: "generation.requested", payload: {}, idempotencyKey: randomUUID() } });
-      return run;
-    });
+    const queued = (await acceptInboundConversationMessage(inbound)).run!;
+    expect(queued.episodeId).toBe(episodeId);
+    expect(queued.workspaceSnapshotId).toBe((await currentExecution(prisma, t)).snapshotId);
+    const event = await prisma.outboxEvent.findUniqueOrThrow({ where: { idempotencyKey: "generation.requested:" + queued.id } });
+    expect(event.eventType).toBe("generation.workspace.requested");
+    expect(event.payload).toMatchObject({ workspaceSnapshotId: queued.workspaceSnapshotId, messageId: queued.inputMessageId });
+    expect(JSON.stringify(event.payload)).not.toContain("Middle");
+    expect(await prisma.outboxEvent.count({ where: { aggregateId: queued.id, eventType: "generation.requested" } })).toBe(0);
+    await expect(prisma.outboxEvent.update({ where: { id: event.id },
+      data: { payload: { workspaceSnapshotId: first.snapshotId } } })).rejects.toThrow();
+    await expect(prisma.generationRun.create({ data: { conversationId, episodeId, representativeVersionId: t.versionId,
+      inputMessageId: queued.inputMessageId, idempotencyKey: randomUUID(), status: "QUEUED" } })).rejects.toThrow();
     await edit(t, "representative", "[开]\n# Tone\nLatest");
     await apply(t, (await preview(t)).previewId!);
+    const replay = await acceptInboundConversationMessage(inbound);
+    expect(replay).toMatchObject({ replayed: true, run: { id: queued.id, workspaceSnapshotId: queued.workspaceSnapshotId } });
     const claimed = await claimNextGenerationWorkItem();
     expect(claimed).toMatchObject({ runId: queued.id, workspaceExecution: {
       snapshotId: queued.workspaceSnapshotId, prompt: expect.stringContaining("Middle"),
     } });
     expect(claimed!.workspaceExecution!.prompt).not.toMatch(/Earliest|Latest/);
+    const oldCount = await prisma.message.count({ where: { conversationId } });
+    await expect(acceptInboundConversationMessage({ ...inbound, clientMessageId: randomUUID(),
+      text: "$@author/polish~" + "0".repeat(64) + " rewrite",
+    })).rejects.toMatchObject({ statusCode: 409, message: "skill_selection_unavailable" });
+    expect(await prisma.message.count({ where: { conversationId } })).toBe(oldCount);
+    const next = await acceptInboundConversationMessage({ ...inbound, clientMessageId: randomUUID(), text: "Next" });
+    expect(next.run!.episodeId).toBe(episodeId);
+    expect(next.run!.workspaceSnapshotId).toBe((await currentExecution(prisma, t)).snapshotId);
+    expect((await prisma.conversationEpisode.findUniqueOrThrow({ where: { id: episodeId } })).workspaceSnapshotId).toBe(first.snapshotId);
     expect((await currentExecution(prisma, t)).prompt).toContain("Latest");
     expect((await readExecution(prisma, { ...t, snapshotId: first.snapshotId })).prompt).toContain("Earliest");
+  });
+
+  it("keeps the queued revision on edit and holds new messages during human control", async () => {
+    const t = await setup("[开]\n# Tone\nFirst");
+    const inbound = await newChat(t);
+    const { conversationId, representativeSlug } = inbound;
+    const { message, run } = await acceptInboundConversationMessage(inbound);
+    await edit(t, "representative", "[开]\n# Tone\nSecond");
+    const changed = await apply(t, (await preview(t)).previewId!);
+    expect(changed.snapshotId).not.toBe(run!.workspaceSnapshotId);
+    await editConversationMessage({ conversationId, representativeSlug, messageId: message.id, text: "Revised", editedBy: "user" });
+    const replacement = await prisma.generationRun.findFirstOrThrow({
+      where: { inputMessageId: message.id, id: { not: run!.id } },
+    });
+    expect(replacement.workspaceSnapshotId).toBe(run!.workspaceSnapshotId);
+    const event = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: replacement.id } });
+    expect(event.payload).toMatchObject({ workspaceSnapshotId: run!.workspaceSnapshotId, messageId: message.id });
+    await prisma.conversationEpisode.update({ where: { id: message.episodeId! }, data: { status: "HUMAN_ACTIVE" } });
+    const held = await acceptInboundConversationMessage({ ...inbound, clientMessageId: randomUUID() });
+    expect(held).toMatchObject({ heldForOperator: true, run: null });
+    expect(held.message.episodeId).toBe(message.episodeId);
+  });
+
+  it("reopens on the prior formal version, advances on waiting and starts a fresh phase after resolution", async () => {
+    const t = await setup("[开]\n# Tone\nFirst");
+    const inbound = await newChat(t);
+    const send = () => acceptInboundConversationMessage({ ...inbound, clientMessageId: randomUUID() });
+    const original = (await send()).run!;
+    await edit(t, "representative", "[开]\n# Tone\nSecond");
+    const changed = await apply(t, (await preview(t)).previewId!);
+    const version = await prisma.representativeVersion.create({ data: {
+      representativeId: t.representativeId, versionNumber: 6, snapshot: { skills: [] }, status: "PUBLISHED",
+    } });
+    const next = { ...t, versionId: version.id };
+    await prisma.$transaction(async tx => {
+      await tx.representative.update({ where: { id: t.representativeId }, data: { activeVersionId: version.id } });
+      await createPublishedInstructions(tx, next);
+    });
+    const latest = await currentExecution(prisma, next);
+    await prisma.conversationEpisode.update({ where: { id: original.episodeId! }, data: { status: "ARCHIVED" } });
+    expect((await send()).run).toMatchObject({ episodeId: original.episodeId, representativeVersionId: t.versionId,
+      workspaceSnapshotId: changed.snapshotId });
+    await prisma.conversationEpisode.update({ where: { id: original.episodeId! }, data: { status: "WAITING_USER" } });
+    const advanced = (await send()).run!;
+    expect(advanced.episodeId).not.toBe(original.episodeId);
+    expect(advanced).toMatchObject({ representativeVersionId: version.id, workspaceSnapshotId: latest.snapshotId });
+    await prisma.conversationEpisode.update({ where: { id: advanced.episodeId! }, data: { status: "RESOLVED" } });
+    const fresh = (await send()).run!;
+    expect(fresh.episodeId).not.toBe(advanced.episodeId);
+    expect(fresh.workspaceSnapshotId).toBe(latest.snapshotId);
+  });
+
+  it("keeps an existing version on the legacy queue after historical backfill", async () => {
+    const t = await setup("[开]");
+    const version = await prisma.representativeVersion.create({ data: {
+      representativeId: t.representativeId, versionNumber: 6, status: "PUBLISHED", snapshot: { skills: [] },
+    } });
+    await prisma.representative.update({ where: { id: t.representativeId }, data: { activeVersionId: version.id } });
+    const inbound = await newChat(t);
+    const first = (await acceptInboundConversationMessage(inbound)).run!;
+    expect(first.workspaceSnapshotId).toBeNull();
+    await backfillWorkspaceBatch(prisma, { ownerId: t.ownerId, limit: 10 });
+    const second = (await acceptInboundConversationMessage({ ...inbound, clientMessageId: randomUUID() })).run!;
+    expect(second).toMatchObject({ episodeId: first.episodeId, workspaceSnapshotId: null, representativeVersionId: version.id });
+    const event = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: second.id } });
+    expect(event.eventType).toBe("generation.requested");
+    expect(event.payload).not.toHaveProperty("workspaceSnapshotId");
   });
 
   it("serializes duplicate operations, rolls back interrupted changes and rejects foreign or revoked replays", async () => {

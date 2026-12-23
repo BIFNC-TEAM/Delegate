@@ -1,3 +1,4 @@
+import { generationRequests } from "./workspace/generation";
 import type { FileTask, FileTaskSource, Prisma } from "@prisma/client";
 import { AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE } from "./service-entitlements";
 import {
@@ -176,7 +177,7 @@ export async function hasCredit(tx: Tx, { conv, rep, actor }: Scope) {
     const retry = await tx.outboxEvent.findMany({
       where: {
         conversationId: conv.id,
-        eventType: "generation.requested",
+        eventType: generationRequests,
         status: "FAILED",
         attemptCount: { lt: 5 },
       },

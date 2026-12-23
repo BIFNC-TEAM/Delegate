@@ -239,7 +239,7 @@ export async function evaluateExecutionRequest(sessionId: string, rawInput: unkn
       const lease = input.generationWorkLease;
       const current = lease ? await prisma.outboxEvent.findFirst({ where: {
         id: lease.outboxId, aggregateType: "generation_run", aggregateId: context.session.generationRunId,
-        eventType: "generation.requested", status: "PROCESSING", attemptCount: lease.leaseAttempt, availableAt: { gt: new Date() },
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] }, status: "PROCESSING", attemptCount: lease.leaseAttempt, availableAt: { gt: new Date() },
       }, select: { id: true } }) : null;
       if (!current) throw new SessionError(409, "isolated_python_work_lease_lost");
     }

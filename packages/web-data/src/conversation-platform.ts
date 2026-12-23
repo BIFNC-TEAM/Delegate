@@ -1,7 +1,9 @@
+import { generationEvent, generationRequests, matchesEnqueueRecord, pinForGeneration, versionMapping } from "./workspace/generation";
 import { InvalidWorkspacePin, readExecution } from "./workspace/history";
-import { stripPublicSkillSelectionPrefix } from "./public-skill-selection";
+import { publicSkillSelectionPrefix, stripPublicSkillSelectionPrefix } from "./public-skill-selection";
 import { refreshSkillPublication, validateSkillPublication } from "./skill-trial";
-import { clawHubSkillMatchingRules } from "./clawhub-skill-adapter";
+import { indexClawHubPins } from "./clawhub-runtime-release";
+import { clawHubSkillMatchingRules, parseClawHubSkillSelection } from "./clawhub-skill-adapter";
 import { readRequestInteraction, requestInteractionDisplayText } from "./conversation-service-request-contract";
 import { clarificationRetryRunKey, readClarificationRetryBinding, type ClarificationRetryBinding } from "./clarification-retry-run";
 import { readPublicSuggestedActions, type PublicSuggestedAction, readPublicAgentProgress, readPublicAnswerSources, readPublicExecution, type PublicExecutionCall, type PublicAnswerSource, type PublicAgentStage } from "./public-agent-presentation";
@@ -1774,6 +1776,7 @@ async function acceptConversationInput(
             id: true,
             accessMode: true,
             freeReplyLimit: true,
+            activeVersion: versionMapping,
             activeVersionId: true,
             lifecycleState: true,
             publicMode: true,
@@ -1789,7 +1792,8 @@ async function acceptConversationInput(
             },
           },
         },
-        episodes: { orderBy: { sequence: "desc" }, take: 1 },
+        episodes: { orderBy: { sequence: "desc" }, take: 1,
+          include: { representativeVersion: versionMapping } },
         channelBindings: {
           include: {
             representativeBinding: {
@@ -1958,7 +1962,30 @@ async function acceptConversationInput(
     if (reusedAnswer && !shouldQueueAi) {
       return { message: reusedAnswer.message, run: null, heldForOperator: true, walletReservation: null, replayed: false };
     }
-    let episode = latestEpisode;
+    const startEpisode = !latestEpisode || shouldAdvancePublishedVersion || action === "start_new_episode";
+    const chosenVersion = startEpisode ? conversation.representative.activeVersionId : latestEpisode.representativeVersionId;
+    const workspaceSnapshotId = startEpisode || shouldQueueAi ? await pinForGeneration(tx, {
+      representativeId: conversation.representative.id,
+      versionId: chosenVersion,
+      mapping: startEpisode ? conversation.representative.activeVersion : latestEpisode.representativeVersion,
+      ...(reusedAnswer ? { retry: { conversationId: conversation.id, messageId: reusedAnswer.message.id } } : {}),
+    }) : null;
+    if (shouldQueueAi && !startEpisode && latestEpisode.workspaceSnapshotId && !workspaceSnapshotId) {
+      throw new InvalidWorkspacePin();
+    }
+    // The public catalog may have changed after the web preflight. Recheck
+    // the exact menu choice before persisting the message or reserving credit.
+    if (shouldQueueAi && !reusedAnswer && publicSkillSelectionPrefix.exec(text)?.[2]) {
+      const version = chosenVersion && await tx.representativeVersion.findFirst({
+        where: { id: chosenVersion, representativeId: conversation.representative.id, status: "PUBLISHED" },
+        select: { id: true, snapshot: true },
+      });
+      if (!version || parseClawHubSkillSelection(text, [...indexClawHubPins(version.snapshot).pins.values()],
+        version.id, workspaceSnapshotId ?? undefined).kind !== "explicit") {
+        throw new ConversationIngressValidationError("skill_selection_unavailable", 409);
+      }
+    }
+    let episode: Omit<NonNullable<typeof latestEpisode>, "representativeVersion"> | undefined = latestEpisode;
     if (episode && shouldAdvancePublishedVersion) {
       assertConversationEpisodeTransition(latestState, "resolved");
       await tx.conversationEpisode.update({
@@ -1973,6 +2000,7 @@ async function acceptConversationInput(
         data: {
           conversationId: conversation.id,
           representativeVersionId: conversation.representative.activeVersionId,
+          ...(workspaceSnapshotId ? { workspaceSnapshotId } : {}),
           sequence: episode.sequence + 1,
           status: ConversationEpisodeStatus.ACTIVE,
         },
@@ -1982,6 +2010,7 @@ async function acceptConversationInput(
         data: {
           conversationId: conversation.id,
           representativeVersionId: conversation.representative.activeVersionId,
+          ...(workspaceSnapshotId ? { workspaceSnapshotId } : {}),
           sequence: (latestEpisode?.sequence ?? 0) + 1,
           status: ConversationEpisodeStatus.ACTIVE,
         },
@@ -2044,7 +2073,7 @@ async function acceptConversationInput(
               where: {
                 conversationId: conversation.id,
                 aggregateType: "generation_run",
-                eventType: "generation.requested",
+                eventType: generationRequests,
                 status: "FAILED",
                 attemptCount: { lt: 5 },
               },
@@ -2178,6 +2207,7 @@ async function acceptConversationInput(
             episodeId: episode.id,
             inputMessageId: message.id,
             representativeVersionId: episode.representativeVersionId,
+            ...(workspaceSnapshotId ? { workspaceSnapshotId } : {}),
             status: GenerationRunStatus.QUEUED,
             idempotencyKey: runKey,
             // Select the agent under the worker lease. A PI protocol here would
@@ -2264,7 +2294,7 @@ async function acceptConversationInput(
           conversationId: conversation.id,
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationEvent(run.workspaceSnapshotId),
           ...(binding?.transport ? { transport: binding.transport } : {}),
           ...(binding?.sourceProvider
             ? { sourceProvider: binding.sourceProvider }
@@ -2272,7 +2302,8 @@ async function acceptConversationInput(
           ...(binding?.connectionId
             ? { connectionId: binding.connectionId }
             : {}),
-          payload: { runId: run.id, conversationId: conversation.id, messageId: message.id },
+          payload: { runId: run.id, conversationId: conversation.id, messageId: message.id,
+            ...(run.workspaceSnapshotId ? { workspaceSnapshotId: run.workspaceSnapshotId } : {}) },
           idempotencyKey: `generation.requested:${run.id}`,
         },
       });
@@ -2541,7 +2572,7 @@ export async function authorizeGenerationRunFreeUsage(input: {
         where: {
           conversationId: run.conversationId,
           aggregateType: "generation_run",
-          eventType: "generation.requested",
+          eventType: generationRequests,
           status: "FAILED",
           attemptCount: { lt: 5 },
         },
@@ -2893,7 +2924,7 @@ export async function completeInlineGenerationRun(input: {
           id: input.outboxId,
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationRequests,
           status: "PROCESSING",
           attemptCount: input.leaseAttempt,
         },
@@ -3380,7 +3411,7 @@ export async function completeInlineGenerationRun(input: {
           id: input.outboxId,
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationRequests,
           status: "PROCESSING",
           attemptCount: input.leaseAttempt,
         },
@@ -3814,7 +3845,7 @@ export async function fenceGenerationWorkLease(
       id: input.outboxId,
       aggregateType: "generation_run",
       aggregateId: input.runId,
-      eventType: "generation.requested",
+      eventType: generationRequests,
       status: "PROCESSING",
       attemptCount: input.leaseAttempt,
       availableAt: { gt: new Date() },
@@ -4212,7 +4243,7 @@ export async function claimNextGenerationWorkItem(
       FROM "OutboxEvent" AS outbox
       LEFT JOIN "GenerationRun" AS run
         ON run."id" = outbox."aggregateId"
-      WHERE outbox."eventType" = 'generation.requested'
+      WHERE outbox."eventType" IN ('generation.requested', 'generation.workspace.requested')
         AND outbox."availableAt" <= NOW()
         AND (
           (
@@ -4265,7 +4296,7 @@ export async function claimNextGenerationWorkItem(
       LEFT JOIN "GenerationRun" AS run
         ON run."id" = outbox."aggregateId"
       WHERE outbox."id" = ${selectedCandidate.id}
-        AND outbox."eventType" = 'generation.requested'
+        AND outbox."eventType" IN ('generation.requested', 'generation.workspace.requested')
         AND outbox."availableAt" <= NOW()
         AND run."conversationId"
           IS NOT DISTINCT FROM ${selectedCandidate.conversationId}
@@ -4529,7 +4560,8 @@ export async function claimNextGenerationWorkItem(
     // The episode identifies the formal version, not the instruction revision
     // for later messages. Never substitute the current pointer on a retry.
     let workspaceExecution: ClaimedGenerationWorkItem["workspaceExecution"];
-    if (run.status !== GenerationRunStatus.COMPLETED && run.workspaceSnapshotId && run.representativeVersionId) {
+    const matchesEnqueue = matchesEnqueueRecord(outbox, run);
+    if (matchesEnqueue && run.status !== GenerationRunStatus.COMPLETED && run.workspaceSnapshotId && run.representativeVersionId) {
       try {
         const { snapshotId, prompt } = await readExecution(tx, {
           ownerId: run.conversation.representative.ownerId, representativeId: run.conversation.representativeId,
@@ -4543,6 +4575,7 @@ export async function claimNextGenerationWorkItem(
     if (
       run.status !== GenerationRunStatus.COMPLETED
       && (
+        !matchesEnqueue ||
         ((run.workspaceSnapshotId != null || run.episode?.workspaceSnapshotId != null) && !workspaceExecution) ||
         !run.representativeVersionId ||
         (
@@ -5713,7 +5746,7 @@ export async function deferGenerationRunForHuman(input: {
         id: input.outboxId,
         aggregateType: "generation_run",
         aggregateId: run.id,
-        eventType: "generation.requested",
+        eventType: generationRequests,
         status: "PROCESSING",
         attemptCount: input.leaseAttempt,
       },
@@ -5862,7 +5895,7 @@ export async function markGenerationDeliveryComplete(input: {
         id: input.outboxId,
         aggregateType: "generation_run",
         aggregateId: input.runId,
-        eventType: "generation.requested",
+        eventType: generationRequests,
         status: "PROCESSING",
         attemptCount: input.leaseAttempt,
       },
@@ -6299,7 +6332,7 @@ async function revalidateGenerationMessageMemoryDeliveryInTransaction(
       id: input.outboxId,
       aggregateType: "generation_run",
       aggregateId: input.runId,
-      eventType: "generation.requested",
+      eventType: generationRequests,
       status: "PROCESSING",
       attemptCount: input.leaseAttempt,
     },
@@ -6666,7 +6699,7 @@ export async function retryGenerationDelivery(input: {
         id: input.outboxId,
         aggregateType: "generation_run",
         aggregateId: input.runId,
-        eventType: "generation.requested",
+        eventType: generationRequests,
         status: "PROCESSING",
         attemptCount: input.leaseAttempt,
       },
@@ -6934,7 +6967,7 @@ export async function recordGenerationMessageProviderAcceptance(input: {
       !outbox
       || outbox.aggregateType !== "generation_run"
       || outbox.aggregateId !== input.runId
-      || outbox.eventType !== "generation.requested"
+      || !generationRequests.in.includes(outbox.eventType)
       || !run
       || run.outputMessageId !== input.outputMessageId
     ) {
@@ -7129,7 +7162,7 @@ async function terminalizeGenerationMessageDeliveryInTransaction(
       id: input.outboxId,
       aggregateType: "generation_run",
       aggregateId: input.runId,
-      eventType: "generation.requested",
+      eventType: generationRequests,
       status: "PROCESSING",
       attemptCount: input.attemptNumber,
     },
@@ -8610,7 +8643,7 @@ export async function failGenerationRun(input: {
         id: input.outboxId,
         aggregateType: "generation_run",
         aggregateId: run.id,
-        eventType: "generation.requested",
+        eventType: generationRequests,
         status: "PROCESSING",
         attemptCount: input.leaseAttempt,
       },
@@ -8747,7 +8780,7 @@ export async function getPublicGenerationRunSnapshot(input: {
             where: {
               aggregateType: "generation_run",
               aggregateId: input.runId,
-              eventType: "generation.requested",
+              eventType: generationRequests,
             },
             orderBy: { createdAt: "desc" },
             take: 1,
@@ -10462,7 +10495,7 @@ export async function editConversationMessage(input: {
           where: {
             aggregateType: "generation_run",
             aggregateId: run.id,
-            eventType: "generation.requested",
+            eventType: generationRequests,
             status: { in: [...activeGenerationOutboxStatuses] },
           },
           select: { id: true },
@@ -10507,7 +10540,7 @@ export async function editConversationMessage(input: {
         where: {
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationRequests,
           status: { in: [...activeGenerationOutboxStatuses] },
         },
         data: {
@@ -10589,8 +10622,9 @@ export async function editConversationMessage(input: {
           conversationId: message.conversationId,
           aggregateType: "generation_run",
           aggregateId: replacement.id,
-          eventType: "generation.requested",
-          payload: { runId: replacement.id, conversationId: message.conversationId, messageId: message.id },
+          eventType: generationEvent(run.workspaceSnapshotId),
+          payload: { runId: replacement.id, conversationId: message.conversationId, messageId: message.id,
+            ...(run.workspaceSnapshotId ? { workspaceSnapshotId: run.workspaceSnapshotId } : {}) },
           idempotencyKey: `generation.requested:${replacement.id}`,
         },
       });
@@ -10750,7 +10784,7 @@ export async function redactConversationMessage(input: {
         where: {
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationRequests,
           status: { in: [...activeGenerationOutboxStatuses] },
         },
         select: {
@@ -10789,7 +10823,7 @@ export async function redactConversationMessage(input: {
           where: {
             aggregateType: "generation_run",
             aggregateId: run.id,
-            eventType: "generation.requested",
+            eventType: generationRequests,
             status: { in: [...activeGenerationOutboxStatuses] },
           },
           data: {
@@ -11415,7 +11449,7 @@ export async function assignConversationOperator(input: {
           where: {
             aggregateType: "generation_run",
             aggregateId: { in: runIds },
-            eventType: "generation.requested",
+            eventType: generationRequests,
             status: { in: [...activeGenerationOutboxStatuses] },
           },
           select: {
@@ -11470,7 +11504,7 @@ export async function assignConversationOperator(input: {
         where: {
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationRequests,
           status: { in: [...activeGenerationOutboxStatuses] },
         },
         data: {

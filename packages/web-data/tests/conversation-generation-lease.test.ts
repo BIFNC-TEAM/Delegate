@@ -259,7 +259,7 @@ describe("conversation generation work leases", () => {
     });
   });
 
-  it.each(["ok", "missing", "unsupported", "unbound"])("uses the run pin, never the episode or latest pointer (%s)", async kind => {
+  it.each(["ok", "missing", "unsupported", "unbound", "swapped"])("uses the run pin, never the episode or latest pointer (%s)", async kind => {
     mocks.tx.$queryRaw.mockResolvedValue([{
       id: "outbox-stale", aggregateId: validRun.id, conversationId: validRun.conversationId,
       delegationTaskId: null, status: "PROCESSING", attemptCount: 2,
@@ -269,6 +269,11 @@ describe("conversation generation work leases", () => {
       episode: { ...validRun.episode, workspaceSnapshotId: "first-pin" },
       conversation: { ...validRun.conversation, representative: { ...validRun.conversation.representative, ownerId: "owner" } },
     });
+    mocks.tx.outboxEvent.update.mockResolvedValueOnce({
+      id: "outbox-stale", aggregateId: validRun.id, attemptCount: 3, eventType: "generation.workspace.requested",
+      payload: { runId: validRun.id, conversationId: validRun.conversationId, messageId: validRun.inputMessageId,
+        workspaceSnapshotId: kind === "swapped" ? "another-same-version-pin" : "run-pin" },
+    });
     mocks.tx.workspaceSnapshot.findFirst.mockResolvedValue(kind === "missing" ? null : {
       id: "run-pin", basisId: "original", content: {
         format: 1, versionId: "version-1", chain: { platform: "platform", owner: "owner", representative: "representative-1" },
@@ -276,7 +281,8 @@ describe("conversation generation work leases", () => {
       },
     });
     const claimed = await claimNextGenerationWorkItem();
-    if (kind !== "unbound") expect(mocks.tx.workspaceSnapshot.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+    if (kind === "unbound" || kind === "swapped") expect(mocks.tx.workspaceSnapshot.findFirst).not.toHaveBeenCalled();
+    else expect(mocks.tx.workspaceSnapshot.findFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: { ownerId: "owner", representativeId: "representative-1", versionId: "version-1", id: "run-pin" },
     }));
     if (kind === "ok") {
@@ -567,7 +573,7 @@ describe("conversation generation work leases", () => {
         id: "outbox-stale",
         aggregateType: "generation_run",
         aggregateId: "run-stale",
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: "PROCESSING",
         attemptCount: 1,
       },
@@ -714,7 +720,7 @@ describe("conversation generation work leases", () => {
         id: "outbox-stale",
         aggregateType: "generation_run",
         aggregateId: "run-stale",
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: "PROCESSING",
         attemptCount: 3,
       },

@@ -1,3 +1,4 @@
+import { generationEvent } from "./workspace/generation";
 import {
   ConversationEpisodeStatus,
   GenerationRunStatus,
@@ -96,6 +97,7 @@ export async function finalizeComputeApprovalConversation(input: {
         && !message.externalMessageId
       ) {
         await enqueueComputeApprovalDeliveryInTransaction(tx, {
+          workspaceSnapshotId: run.workspaceSnapshotId,
           runId: run.id,
           conversationId: run.conversationId,
           inputMessageId: run.inputMessageId,
@@ -247,11 +249,12 @@ export async function finalizeComputeApprovalConversation(input: {
           conversationId: run.conversationId,
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationEvent(run.workspaceSnapshotId),
           payload: {
             runId: run.id,
             conversationId: run.conversationId,
             messageId: run.inputMessageId,
+            ...(run.workspaceSnapshotId ? { workspaceSnapshotId: run.workspaceSnapshotId } : {}),
             approvalId: approval.id,
             approvalContinuation: true,
           },
@@ -402,6 +405,7 @@ export async function finalizeComputeApprovalConversation(input: {
       }
     }
     await enqueueComputeApprovalDeliveryInTransaction(tx, {
+      workspaceSnapshotId: run.workspaceSnapshotId,
       runId: run.id,
       conversationId: run.conversationId,
       inputMessageId: run.inputMessageId,
@@ -423,6 +427,7 @@ async function enqueueComputeApprovalDeliveryInTransaction(
     runId: string;
     conversationId: string;
     inputMessageId: string;
+    workspaceSnapshotId: string | null;
     outputMessageId: string;
     approvalId: string;
   },
@@ -436,11 +441,12 @@ async function enqueueComputeApprovalDeliveryInTransaction(
       conversationId: input.conversationId,
       aggregateType: "generation_run",
       aggregateId: input.runId,
-      eventType: "generation.requested",
+      eventType: generationEvent(input.workspaceSnapshotId),
       payload: {
         runId: input.runId,
         conversationId: input.conversationId,
         messageId: input.inputMessageId,
+        ...(input.workspaceSnapshotId ? { workspaceSnapshotId: input.workspaceSnapshotId } : {}),
         outputMessageId: input.outputMessageId,
         approvalId: input.approvalId,
         deliveryOnly: true,

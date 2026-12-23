@@ -365,6 +365,9 @@ async function postChat(
     localTraceEvent("http.error", { error });
     if (error instanceof Error && error.message === "public_task_control_conflict") return privateJson({ error: "Task state changed. Check its current state before trying again.", code: "task_control_conflict" }, 409);
     if (error instanceof ConversationIngressValidationError) {
+      if (error.message === "skill_selection_unavailable") {
+        return privateJson({ error: "The selected skill is unavailable. Refresh the skill list.", code: error.message }, 409);
+      }
       return privateJson(
         {
           error: error.message,

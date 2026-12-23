@@ -163,7 +163,7 @@ describe("V2 worker integration", () => {
     expect(onPlatformSystemRevisions).toHaveBeenCalledExactlyOnceWith(revisions);
     expect(mocks.complete).not.toHaveBeenCalled();
   });
-  it("passes a visible selected version to V2 and removes only its first-line control prefix", async () => {
+  it.each(["manual", "current", "stale"])("checks the visible skill against the queued revision (%s)", async choice => {
     const host = makeHost();
     host.item.userText = "$@owner/rewrite 润色周报";
     host.setup.skillPacks = [{
@@ -171,7 +171,18 @@ describe("V2 worker integration", () => {
       enabled: true, installStatus: "installed", executesCode: false, capabilityTags: [],
       version: "1.0.0", releaseId: "release", contentDigest: "sha256:" + "a".repeat(64),
     }] as never[];
+    if (choice !== "manual") {
+      const { describePublicClawHubSkillChoices } = await import("../../../packages/web-data/src/clawhub-skill-adapter");
+      const [menu] = describePublicClawHubSkillChoices(host.setup.skillPacks, host.item.representativeVersionId, "S2");
+      host.item.userText = "$" + menu!.choice + " 润色周报";
+      Object.assign(host.item, { workspaceExecution: { snapshotId: choice === "current" ? "S2" : "S3", prompt: "Tone" } });
+    }
     await processV2ConversationTurn(host as any);
+    if (choice === "stale") {
+      expect(mocks.run).not.toHaveBeenCalled();
+      expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({ replyText: expect.stringContaining("所选技能当前不可用") }));
+      return;
+    }
     expect(mocks.run).toHaveBeenCalledWith(expect.objectContaining({
       userText: "润色周报", selectedSkill: { id: "@owner/rewrite", version: "1.0.0", contentDigest: "sha256:" + "a".repeat(64) },
     }));

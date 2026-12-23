@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { afterAll, describe, expect, it } from "vitest";
+import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
+import { createPublishedInstructions, previewInstructions, confirmInstructions } from "../src/workspace/activation";
 import { prisma } from "../src/prisma";
 import { c008Fixture, serviceRequestPostgresEnabled } from "./c008-postgres-fixture";
-import { submitServiceRequestForm, prepareInitialRequestTool, editPreparation, confirmInitialPreparation, publishConfirmedInitial,
+import { prepareWebServiceRequestContext, submitServiceRequestForm, prepareInitialRequestTool, editPreparation, confirmInitialPreparation, publishConfirmedInitial,
   answerClarification, retryClarification, listPreparations, serviceRequestMessageBinding } from "../src/service-request-preparations";
 import { serviceRequestPublicResult } from "../src/service-request-api";
 import { acceptInboundConversationMessage, assignConversationOperator, claimNextGenerationWorkItem, completeInlineGenerationRun,
@@ -400,5 +402,44 @@ describe.skipIf(!enabled)("c008 current policy and clarification recovery", () =
       expect(await prisma.conversationEpisode.findUniqueOrThrow({ where: { id: run.episodeId! } })).toMatchObject({ status: "WAITING_USER" });
       await expect(retryClarification(context, { id: row.id, revision: retried.revision })).rejects.toThrow("invalid_target");
     }
+  });
+  it("pins a saved clarification retry to the original instructions after an instant change", async () => {
+    const f = await c008Fixture();
+    const target = { slug: f.rep.slug, representativeId: f.rep.id, ownerId: f.owner.id, versionId: f.version.id };
+    async function edit(tone: string) {
+      const draft = await readWorkspaceDraft(target);
+      await saveWorkspaceDraft(target, {
+        action: "save", expectedRevision: draft.representative.revisionId, scope: "representative",
+        text: "[开]\n# Tone\n" + tone, operationId: randomUUID(), selection: { owner: false, representative: true },
+      });
+    }
+    await edit("Initial");
+    await prisma.$transaction(tx => createPublishedInstructions(tx, target));
+    // The service form can start a phase before the first chat message.
+    await prisma.conversation.update({ where: { id: f.context.conversationId }, data: { activeEpisodeId: null } });
+    const context = await prepareWebServiceRequestContext({
+      slug: f.rep.slug, audienceId: f.audienceId, audienceIdentityId: f.audience.id,
+    });
+    const phase = await prisma.conversationEpisode.findFirstOrThrow({
+      where: { conversationId: context.conversationId }, orderBy: { sequence: "desc" },
+    });
+    const { runId, answer, row } = await clarification(f);
+    const original = await prisma.generationRun.findUniqueOrThrow({ where: { id: runId } });
+    expect(original.workspaceSnapshotId).toBeTruthy();
+    expect(original.workspaceSnapshotId).toBe(phase.workspaceSnapshotId);
+    await prisma.generationRun.update({ where: { id: runId }, data: { status: "FAILED" } });
+    await prisma.outboxEvent.updateMany({ where: { aggregateId: runId }, data: { status: "DEAD_LETTER" } });
+    await edit("Updated");
+    const plan = await prisma.$transaction(tx => previewInstructions(tx, target, { mode: "personal" }));
+    const update = await prisma.$transaction(tx => confirmInstructions(tx, target, { previewId: plan.previewId!, operationId: randomUUID() }));
+    expect(update.snapshotId).not.toBe(original.workspaceSnapshotId);
+    await retryClarification(f.context, { id: row.id, revision: row.revision });
+    const replacement = await prisma.generationRun.findFirstOrThrow({
+      where: { inputMessageId: answer.messageId, id: { not: runId } },
+    });
+    expect(replacement.workspaceSnapshotId).toBe(original.workspaceSnapshotId);
+    const event = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: replacement.id } });
+    expect(event.eventType).toBe("generation.workspace.requested");
+    expect(event.payload).toMatchObject({ workspaceSnapshotId: original.workspaceSnapshotId });
   });
 });

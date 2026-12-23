@@ -78,6 +78,26 @@ describe("scoped published skill catalog", () => {
     expect(mocks.request).not.toHaveBeenCalled();
   });
 
+  it("binds a public choice to the effective revision without exposing its content", async () => {
+    const { skill } = arrange(1)[0]!;
+    const first = await listPublicClawHubSkillCatalog(scope, 0);
+    const map = (id: string, format: number | string) => mocks.version.mockResolvedValue({
+      representativeId: "rep", snapshot: { skills: [skill] },
+      workspaceVersion: { current: { id, content: { format, privateText: "never share" } } },
+    });
+    map("backfill", "legacy");
+    expect(await listPublicClawHubSkillCatalog(scope, 0)).toEqual(first);
+    map("private-first", 1);
+    const current = await listPublicClawHubSkillCatalog(scope, 0);
+    expect(current.snapshotKey).not.toBe(first.snapshotKey);
+    expect(JSON.stringify(current)).not.toMatch(/private-first|never share/);
+    const message = "$" + current.skills[0]!.choice + " rewrite";
+    expect(await checkPublicClawHubSkillSelection(scope, message)).toBe(true);
+    map("private-second", 1);
+    expect(await checkPublicClawHubSkillSelection(scope, message)).toBe(false);
+    expect((await listPublicClawHubSkillCatalog(scope, 0)).snapshotKey).not.toBe(current.snapshotKey);
+  });
+
   it("rechecks authorization on explicit selection and each subsequent page", async () => {
     arrange(26);
     const first = await listPublicClawHubSkillCatalog(scope, 0);

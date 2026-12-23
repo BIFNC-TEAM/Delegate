@@ -121,9 +121,9 @@ function isFixed(skill: SkillPack): skill is FixedSkillPack {
 
 export { clawHubSkillResourceId };
 
-function skillSelectionProof(representativeVersionId: string, skill: FixedSkillPack) {
+function skillSelectionProof(representativeVersionId: string, skill: FixedSkillPack, snapshotId?: string) {
   return createHash("sha256").update(JSON.stringify([representativeVersionId, skill.slug, skill.releaseId,
-    skill.version, skill.contentDigest])).digest("hex");
+    skill.version, skill.contentDigest, ...(snapshotId ? [snapshotId] : [])])).digest("hex");
 }
 
 // Historical installs can retain their original unqualified database slug.
@@ -133,16 +133,16 @@ function publicReference(skill: FixedSkillPack) {
   return skill.ownerHandle ? "@" + skill.ownerHandle + "/" + skill.slug : null;
 }
 
-export function describePublicClawHubSkillChoices(skillPacks: SkillPack[], representativeVersionId: string) {
+export function describePublicClawHubSkillChoices(skillPacks: SkillPack[], representativeVersionId: string, snapshotId?: string) {
   return skillPacks.filter(skill => skill.enabled).filter(isFixed).flatMap(skill => {
     const slug = publicReference(skill);
     if (!slug) return [];
     return [{ slug, name: skill.displayName, version: skill.version,
-      choice: slug + "~" + skillSelectionProof(representativeVersionId, skill) }];
+      choice: slug + "~" + skillSelectionProof(representativeVersionId, skill, snapshotId) }];
   });
 }
 
-export function parseClawHubSkillSelection(text: string, skillPacks: SkillPack[], representativeVersionId?: string):
+export function parseClawHubSkillSelection(text: string, skillPacks: SkillPack[], representativeVersionId?: string, snapshotId?: string):
   | { kind: "automatic"; text: string }
   | { kind: "explicit"; text: string; selectedSkill: SkillIdentity }
   | { kind: "unavailable" } {
@@ -154,14 +154,14 @@ export function parseClawHubSkillSelection(text: string, skillPacks: SkillPack[]
   const remainder = text.slice(match[0].length).trimStart();
   if (!remainder.trim()) return { kind: "unavailable" };
   if (match[2] && representativeVersionId) {
-    const pinned = matching.filter(item => skillSelectionProof(representativeVersionId, item) === match[2]);
+    const pinned = matching.filter(item => skillSelectionProof(representativeVersionId, item, snapshotId) === match[2]);
     if (pinned.length !== 1) return { kind: "unavailable" };
     const item = pinned[0]!;
     return { kind: "explicit", text: remainder, selectedSkill: { id: item.slug, version: item.version, contentDigest: item.contentDigest } };
   }
   if (matching.length !== 1) return { kind: "unavailable" };
   const skill = matching[0]!;
-  if (match[2] && (!representativeVersionId || match[2] !== skillSelectionProof(representativeVersionId, skill))) return { kind: "unavailable" };
+  if (match[2] && (!representativeVersionId || match[2] !== skillSelectionProof(representativeVersionId, skill, snapshotId))) return { kind: "unavailable" };
   return { kind: "explicit", text: remainder, selectedSkill: { id: skill.slug, version: skill.version, contentDigest: skill.contentDigest } };
 }
 

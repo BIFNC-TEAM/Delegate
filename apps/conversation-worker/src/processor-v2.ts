@@ -39,7 +39,9 @@ export async function processV2ConversationTurn(input: HostInput & {
   const { item, setup, workLease, leaseGuard } = input;
   const hasFixedSkills = hasClawHubSkillContent(setup.skillPacks ?? []) || setup.clawHubCatalogIncomplete === true;
   if (item.workspaceExecution || hasFixedSkills || item.userText.startsWith("$@")) markLocalTraceSensitive();
-  const selection = parseClawHubSkillSelection(item.userText, setup.skillPacks ?? [], item.representativeVersionId ?? undefined);
+  const selection = parseClawHubSkillSelection(
+    item.userText, setup.skillPacks ?? [], item.representativeVersionId ?? undefined, item.workspaceExecution?.snapshotId,
+  );
   const suggestionCodes = new Set<string>();
   const budget = resolveV2Budget();
   localTraceEvent("worker.preparing", { runId: item.runId, userText: item.userText, budget });

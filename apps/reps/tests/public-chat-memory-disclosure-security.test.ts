@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   acceptInboundConversationMessage: vi.fn(),
+  checkPublicClawHubSkillSelection: vi.fn(),
   buildRepresentativeRuntimeProfile: vi.fn(),
   buildWebAudienceExternalUserId: vi.fn(),
   cookies: vi.fn(),
@@ -42,6 +43,7 @@ vi.mock("@delegate/runtime", async (original) => ({
 
 vi.mock("@delegate/web-data", () => ({
   acceptInboundConversationMessage: mocks.acceptInboundConversationMessage,
+  checkPublicClawHubSkillSelection: mocks.checkPublicClawHubSkillSelection,
   AgentWalletReconciliationError: class AgentWalletReconciliationError extends Error {},
   buildRepresentativeRuntimeProfile: mocks.buildRepresentativeRuntimeProfile,
   buildWebAudienceExternalUserId: mocks.buildWebAudienceExternalUserId,
@@ -228,6 +230,19 @@ describe("public chat memory disclosure boundary", () => {
     expectNoPostDisclosureSideEffects();
   });
 
+  it("asks for a refresh if the skill choice changes after preflight", async () => {
+    const { ConversationIngressValidationError } = await import("@delegate/web-data");
+    mocks.checkPublicClawHubSkillSelection.mockResolvedValueOnce(true);
+    mocks.acceptInboundConversationMessage.mockRejectedValueOnce(new ConversationIngressValidationError("skill_selection_unavailable"));
+    const response = await postPublicChat(publicChatRequest({
+      policyRevision: currentDisclosure.policyRevision, fingerprint: currentDisclosure.fingerprint,
+    }, "$@author/polish~" + "1".repeat(64) + " rewrite"), { params: Promise.resolve({ slug: "delegate" }) });
+    expect(mocks.checkPublicClawHubSkillSelection).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "skill_selection_unavailable", error: expect.stringContaining("Refresh") });
+    expect(mocks.runAgent).not.toHaveBeenCalled();
+  });
+
   it("accepts an exact current proof and only then enters the message pipeline", async () => {
     const response = await postPublicChat(
       publicChatRequest({
@@ -364,12 +379,13 @@ function publicChatRequest(
   memoryDisclosure:
     | { policyRevision: number | null; fingerprint: string }
     | undefined,
+  message = "hello",
 ) {
   return new Request("http://localhost/reps/delegate/chat", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      message: "hello",
+      message,
       clientMessageId: "message-1",
       ...(memoryDisclosure ? { memoryDisclosure } : {}),
     }),

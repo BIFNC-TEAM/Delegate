@@ -1,3 +1,4 @@
+import { generationRequests } from "./workspace/generation";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
 
@@ -63,7 +64,7 @@ async function loadOriginalDelivery(
   });
   if (!outbox || outbox.conversationId !== input.conversationId
     || outbox.aggregateType !== "generation_run" || outbox.aggregateId !== run.id
-    || outbox.eventType !== "generation.requested"
+    || !generationRequests.in.includes(outbox.eventType)
     || (outbox.transport !== null && outbox.transport !== provider)
     || (outbox.sourceProvider !== null && outbox.sourceProvider !== provider)) return null;
 

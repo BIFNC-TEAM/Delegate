@@ -72,7 +72,7 @@ if [[ "${1:-}" == "--scale" ]]; then
   cat "$metrics"
   exit 0
 fi
-pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/workspace-hierarchy.pg.test.ts tests/workspace-publication.pg.test.ts tests/workspace-defaults.pg.test.ts tests/workspace-activation.pg.test.ts \
+pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/workspace-hierarchy.pg.test.ts tests/workspace-publication.pg.test.ts tests/workspace-defaults.pg.test.ts tests/workspace-activation.pg.test.ts tests/workspace-queued-entitlement.pg.test.ts \
   tests/postgres-agent-behavior.integration.test.ts tests/postgres-owner-policy-preservation.integration.test.ts
 if [[ "${1:-}" == "--publication" ]]; then
   pnpm --filter @delegate/web-data test:postgres:openviking

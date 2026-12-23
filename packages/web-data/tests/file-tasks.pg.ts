@@ -82,6 +82,16 @@ assert.equal((await listFileTasks(actor, false))[0]?.id, a.id);
 await assert.rejects(submitFileTask(actor, { ...request, checksum: "b".repeat(64) }), { code: "conflict" });
 const task = await db.fileTask.findUniqueOrThrow({ where: { id: a.id } });
 assert.equal(task.workspaceSnapshotId, s1);
+if (workspaceFileFixture(target)) {
+  const { rotateDuringFileWait } = await import("./workspace-platform-dispatch");
+  await rotateDuringFileWait(async () => {
+    const current = await db.representative.findUniqueOrThrow({ where: { id: repId } });
+    assert.equal(current.activeVersionId, scope.versionId);
+    assert.equal(current.publicationSequence, task.publicationSequence);
+    assert.equal(current.workspaceSequence, rep.workspaceSequence);
+    assert.deepEqual(await db.fileTask.findUniqueOrThrow({ where: { id: task.id } }), task);
+  });
+}
 const s2 = pinned ? await changeInstructions("S2") : null;
 if (pinned) {
   assert.notEqual(s1, s2);

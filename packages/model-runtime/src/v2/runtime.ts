@@ -74,7 +74,7 @@ export class DelegateAgentV2 {
     const budget = v2BudgetSchema.parse(input.budget ?? {});
     const automaticSkillQuery = !input.selectedSkill && input.tools.some(tool => tool.category === "skill"
       && tool.name === "discover_skills" && tool.fixedSkillDirectory) ? truncateUtf8(input.userText, 2_000) : undefined;
-    const skillSensitive = !!input.selectedSkill || input.tools.some(tool => tool.category === "skill")
+    const skillSensitive = !!input.trialReference || !!input.selectedSkill || input.tools.some(tool => tool.category === "skill")
       || history.some(message => message.role === "toolResult" && isSkillToolName(message.toolName)
         || message.role === "assistant" && message.content.some(item => item.type === "toolCall" && isSkillToolName(item.name)));
     if (skillSensitive || input.instructions || process.env.DELEGATE_PLATFORM_SYSTEM_DIR !== undefined) markLocalTraceSensitive();
@@ -1062,7 +1062,8 @@ export class DelegateAgentV2 {
         }
       });
       signal.addEventListener("abort", abort, { once: true });
-      await bounded(() => agent!.prompt(input.userText), signal);
+      const userMessage = input.trialReference ? input.trialReference + "\n本次问题\n" + input.userText : input.userText;
+      await bounded(() => agent!.prompt(userMessage), signal);
       await checkRecordedUsage();
       if (signal.aborted) throw signal.reason;
       if (stopped) throw stopped === "operation_failed" ? new Error(stopped) : new V2Error(stopped as V2Error["code"]);

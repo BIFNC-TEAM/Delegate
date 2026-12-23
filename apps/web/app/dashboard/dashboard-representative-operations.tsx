@@ -12,6 +12,7 @@ import type {
 } from "@delegate/web-data";
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
 
+import { InstructionTrial } from "./workspace-trial";
 import { DashboardRepresentativeDirectory } from "./dashboard-representative-directory";
 import {
   DashboardRepresentativeSetup,
@@ -96,6 +97,7 @@ export function DashboardRepresentativeOperations({
     commitRepresentativeSectionNavigation(window.history, navigation);
   }
 
+  const knowledgeSummary = "Public knowledge update.";
   function publishVersion(mode: Review["mode"], confirmation?: Review) {
     if (confirmation && confirmation.slug !== activeSlug) return;
     if (!confirmation) setReview(undefined);
@@ -129,7 +131,7 @@ export function DashboardRepresentativeOperations({
         const response = await fetch(`/api/dashboard/representatives/${encodeURIComponent(activeSlug)}/versions`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode, changeSummary: mode === "full" ? "Published from dashboard readiness review." : "Public knowledge update.",
+          body: JSON.stringify({ mode, changeSummary: mode === "full" ? "Published from dashboard readiness review." : knowledgeSummary,
             ...(confirmation ? { action: "confirm", previewId: confirmation.previewId, operationId: confirmation.operationId }
               : { action: "preview" }) }),
         });
@@ -311,6 +313,9 @@ export function DashboardRepresentativeOperations({
           {review.before && <KnowledgeReview data={review.before} label={zh ? "目前线上" : "Current"} zh={zh} />}
           <KnowledgeReview data={review.after} label={zh ? "发布后" : "After publication"} zh={zh} />
         </details>
+        {review.mode === "knowledge" && <InstructionTrial key={review.previewId} zh={zh}
+          url={`/api/dashboard/representatives/` + encodeURIComponent(activeSlug) + "/workspace"}
+          previewId={review.previewId} changeSummary={knowledgeSummary} />}
         <div className="workspace-row">
           <button className="button-primary" type="button" disabled={isPending} onClick={() => publishVersion(review.mode, review)}>
             {zh ? "确认发布" : "Confirm publication"}

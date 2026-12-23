@@ -2,9 +2,19 @@
 
 import { useRef, useState } from "react";
 
-export function InstructionTrial({ zh, url, revisionId, ownerRevisionId, setBusy }: {
-  zh: boolean; url: string; revisionId: string; ownerRevisionId: string | null; setBusy: (busy: boolean) => void;
-}) {
+type TrialProps = { zh: boolean; url: string } & (
+  | { previewId: string; changeSummary: string }
+  | { revisionId: string; ownerRevisionId: string | null; setBusy: (busy: boolean) => void }
+);
+
+export function InstructionTrial(props: TrialProps) {
+  const { zh, url } = props;
+  const knowledge = "previewId" in props;
+  const setBusy = (value: boolean) => {
+    if (!knowledge) props.setBusy(value);
+    setRunning(value);
+  };
+  const [running, setRunning] = useState(false);
   const pending = useRef(false);
   const [sample, setSample] = useState("");
   const [lookup, setLookup] = useState<string | null>(null);
@@ -22,7 +32,8 @@ export function InstructionTrial({ zh, url, revisionId, ownerRevisionId, setBusy
       const result = await fetch(url + "/trial", {
         method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
         body: JSON.stringify(prior ? { action: "status", operationId } :
-          { action: "try", operationId, text: sample, revisionId, ownerRevisionId }),
+          knowledge ? { action: "knowledge", operationId, text: sample, previewId: props.previewId, changeSummary: props.changeSummary }
+            : { action: "try", operationId, text: sample, revisionId: props.revisionId, ownerRevisionId: props.ownerRevisionId }),
       });
       if (result.status >= 500) throw new Error();
       setLookup(null);
@@ -51,20 +62,22 @@ export function InstructionTrial({ zh, url, revisionId, ownerRevisionId, setBusy
   }
 
   return <details className="workspace-preview">
-    <summary>{zh ? "只试用工作指令（可选）" : "Try instructions only (optional)"}</summary>
-    <p>{zh ? "使用已保存的草稿和勾选的共享指令。每次试用会调用模型，不使用知识库、技能或工具，不改变线上设置。"
+    <summary>{knowledge ? (zh ? "试用这次知识修正（可选）" : "Try this knowledge update (optional)") : zh ? "只试用工作指令（可选）" : "Try instructions only (optional)"}</summary>
+    <p>{knowledge ? (zh ? "每次试用会调用模型，使用预览中的问答、资料和允许问答的资产，沿用线上指令、技能与补充。不会执行外部操作或发布。"
+      : "Each trial calls the model with the reviewed FAQs, materials and approved Q&A content, using live instructions and skills. No external actions or publication.")
+      : zh ? "使用已保存的草稿和勾选的共享指令。每次试用会调用模型，不使用知识库、技能或工具，不改变线上设置。"
       : "Uses saved drafts and selected shared instructions. Each trial calls the model without knowledge, skills or tools. Live settings stay unchanged."}</p>
     <label>{zh ? "试用问题" : "Sample question"}
-      <textarea rows={3} maxLength={12000} value={sample} onChange={e => {
+      <textarea disabled={running} rows={3} maxLength={12000} value={sample} onChange={e => {
         setSample(e.target.value);
         if (!lookup) { setMessage(""); setAnswer(""); }
       }} />
     </label>
     <div className="workspace-row">
-      <button type="button" className="button-secondary" disabled={!sample.trim()} onClick={() => submit()}>
-        {lookup ? (zh ? "发起新试用" : "Start a new trial") : (zh ? "试用指令" : "Try instructions")}
+      <button type="button" className="button-secondary" disabled={running || !sample.trim()} onClick={() => submit()}>
+        {lookup ? (zh ? "发起新试用" : "Start a new trial") : knowledge ? (zh ? "试用知识修正" : "Try knowledge update") : (zh ? "试用指令" : "Try instructions")}
       </button>
-      {lookup && <button type="button" className="workspace-link" onClick={() => submit(lookup)}>
+      {lookup && <button type="button" className="workspace-link" disabled={running} onClick={() => submit(lookup)}>
         {zh ? "查询试用状态" : "Check trial status"}
       </button>}
     </div>

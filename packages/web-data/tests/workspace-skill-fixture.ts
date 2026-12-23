@@ -7,12 +7,12 @@ const base = {
   version: "1.0.0", adoptedAt: new Date(), approval: null,
 };
 
-export function claw(version = base.version) {
+export function claw(version = base.version, name = "polish") {
   const instructions = "Read references/rules.md";
   const guide = { path: "references/rules.md", text: "Keep dates", size: 10, sha256: hash("Keep dates") };
   const content = { instructions, textResources: [guide], contentIndex: { required: [guide.path], scenes: {}, evidence: {} } };
   const metadata = {
-    slug: "@writer/polish", ownerHandle: "writer", version, displayName: "Polish", summary: "Edit text",
+    slug: "@writer/" + name, ownerHandle: "writer", version, displayName: name === "polish" ? "Polish" : "Rewrite", summary: "Edit text",
     capabilityTags: ["edit"], executesCode: false, runtimeRequirements: null,
   };
   const manifestDigest = "sha256:" + hash(instructions);
@@ -31,9 +31,9 @@ export function claw(version = base.version) {
   };
 }
 
-export async function textInstallFixture() {
+export async function textInstallFixture(name = "polish") {
   const { prisma } = await import("../src/prisma");
-  const skill = claw();
+  const skill = claw(base.version, name);
   const releaseData = (skill: ReturnType<typeof claw>) => {
     const { displayName, summary, ownerHandle, capabilityTags, version, executesCode, instructions, instructionsSha256,
       contentDigest, textResources, contentIndex, provenanceDigest, registryTrustSource, registryTrustEligible,

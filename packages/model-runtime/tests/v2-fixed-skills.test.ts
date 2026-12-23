@@ -247,6 +247,18 @@ describe("V2 fixed skill delivery", () => {
     expect(result.deliveredSkillContent).toBeUndefined();
   });
 
+  it("keeps knowledge trial references out of the skill query and system instructions", async () => {
+    const adapter = fixtures();
+    const trialReference = "FAQ: Use CSV or rewrite";
+    const input = await setup(adapter, [context => {
+      expect(context.systemPrompt).not.toContain(trialReference);
+      expect(JSON.stringify(context.messages.filter(m => m.role === "user"))).toContain(trialReference);
+      return answer("12月18日");
+    }], { userText: "订单日期？", trialReference });
+    expect((await new DelegateAgentV2().run(input)).status).toBe("completed");
+    expect(adapter.discover).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ query: input.userText }));
+  });
+
   it("does not offer a model a load tool after a complete empty lookup", async () => {
     const adapter = fixtures({ discover: vi.fn(async () => ({ items: [], status: "complete" as const })) });
     let names: string[] | undefined;

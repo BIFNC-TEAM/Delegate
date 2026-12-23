@@ -12191,6 +12191,21 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
   return { representative, plan };
 }
 
+// A trial may read the same reviewed projection as a knowledge-only commit.
+// It never creates a review, consumes a confirmation, or switches a version.
+export async function readReviewedKnowledge(tx: Prisma.TransactionClient,
+  request: { ownerId: string; slug: string; previewId: string; changeSummary: string }) {
+  const input = reviewRequest.parse({ ownerId: request.ownerId, representativeSlug: request.slug,
+    mode: "knowledge", changeSummary: request.changeSummary });
+  const target = await lockPublication(tx, input);
+  if (!target.activeVersionId) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  const { representative, plan } = await prepareRepresentativePublication(tx, input, target);
+  await verifyReview(tx, plan, request);
+  const sources = representative.knowledgeAssetLinks.filter(link => link.usageMode !== "PUBLIC_MATERIAL");
+  return { plan, versionId: target.activeVersionId, sources: sources.map(link => link.assetId),
+    faq: representative.knowledgePack?.faq ?? [], materials: representative.knowledgePack?.materials ?? [] };
+}
+
 export async function previewRepresentativeVersion(request: unknown) {
   const input = reviewRequest.parse(request);
   return runWithPrismaWriteConflictRetry(() => prisma.$transaction(async tx => {

@@ -144,7 +144,7 @@ export async function writeReview(tx: Tx, plan: Plan, input: Input) {
     before: prior ? publicKnowledge(prior) : null, after: publicKnowledge(snapshot) };
 }
 
-export async function verifyReview(tx: Tx, plan: Plan, input: Commit) {
+export async function verifyReview(tx: Tx, plan: Plan, input: Pick<Commit, "ownerId" | "previewId">) {
   const row = await tx.workspaceReceipt.findUnique({ where: { ownerId_operationId: previewKey(input.ownerId, input.previewId) } });
   if (!row || row.requestDigest !== plan.digest) conflict();
   const saved = reviewed.parse(row.result);

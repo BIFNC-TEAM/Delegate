@@ -1,4 +1,4 @@
-import { matchClawHubSkillPacks } from "../src/clawhub-skill-adapter";
+import { createClawHubSkillAdapter, matchClawHubSkillPacks } from "../src/clawhub-skill-adapter";
 import { beginSkillTrial, confirmSkillTrial, finishSkillTrial, loadSkillTrialDraft } from "../src/skill-trial";
 import { generateAgentsMd } from "../src/workspace/agents";
 import { newChat } from "./workspace-activation-fixture";
@@ -161,6 +161,55 @@ describe.skipIf(!enabled)("reviewed publication", () => {
     expect((await publish(input)).versionNumber).toBe(1);
     expect(await counts()).toEqual([1, 1, 1, 1, 0]);
   });
+  it("reviews public sources as one set and stops the trial and release when the tool or grant is revoked", async () => {
+    const { ownerId, rep, target, where, full, knowledge, command, setup, counts } = await fixture();
+    await setup();
+    const link = await db.representativeSkillPack.findFirstOrThrow({ where: { ...where, enabled: true,
+      skillPack: { slug: "spreadsheet-analysis" } } });
+    const tool = await db.representativeMcpBinding.create({ data: { ...where, representativeSkillPackLinkId: link.id,
+      slug: "lookup", displayName: "Lookup", serverUrl: "https://mcp.example.com/mcp",
+      allowedToolNames: ["lookup"], defaultToolName: "lookup", approvalRequired: true } });
+    const one = await publish(command((await preview(full)).previewId));
+    const asset = async (text: string, usageMode: "QA_SOURCE" | "PUBLIC_MATERIAL") =>
+      db.knowledgeAsset.create({ data: { ownerId, kind: "TEXT", status: "READY", title: text, extractedText: text,
+        checksum: createHash("sha256").update(text).digest("hex"), processingVersion: 1, visibility: "PUBLIC_MATERIAL",
+        representativeLinks: { create: { ...where, usageMode, reviewStatus: "APPROVED", enabled: true } } } });
+    const terms = await asset("ELIGIBLE_TERMS", "QA_SOURCE");
+    const flyer = await asset("DOWNLOAD_ONLY", "PUBLIC_MATERIAL");
+    const materials = [{ id: "cases", kind: "case_study", title: "Examples", summary: "NEW_EXAMPLE" }];
+    await db.knowledgePack.update({ where, data: { faq: faq("21 days"), materials, identitySummary: "IDENTITY_DRAFT",
+      policies: faq("POLICY_DRAFT"), serviceBoundaries: { marker: "BOUNDARY_DRAFT" } } });
+    const review = await preview(knowledge);
+    expect(review.after.knowledgeAssets).toHaveLength(2);
+    const { prepareKnowledgeTrial } = await import("../src/workspace/knowledge-trial");
+    const request = { ...target, previewId: review.previewId, changeSummary: "", text: "When can I return this?" };
+    const sample = await prepareKnowledgeTrial(request);
+    for (const word of ["21 days", "NEW_EXAMPLE", "ELIGIBLE_TERMS"]) expect(sample.trialReference).toContain(word);
+    expect(sample.instructions + sample.trialReference).not.toMatch(/DOWNLOAD_ONLY|IDENTITY_DRAFT|POLICY_DRAFT|BOUNDARY_DRAFT/);
+    const commit = command(review.previewId, "knowledge");
+    await db.representativeMcpBinding.update({ where: { id: tool.id }, data: { enabled: false } });
+    await expect(sample.authorize()).rejects.toThrow();
+    await expect(publish(commit)).rejects.toThrow();
+    expect(await counts()).toEqual([1, 1, 1, 1, 0]);
+    await db.representativeMcpBinding.update({ where: { id: tool.id }, data: { enabled: true } });
+    const next = await preview(knowledge);
+    const two = await publish(command(next.previewId, "knowledge"));
+    expect(two.snapshot).toMatchObject({ knowledge: { faq: faq("21 days"), materials },
+      mcpBindings: (one.snapshot as { mcpBindings: unknown }).mcpBindings });
+    expect(JSON.stringify(two.snapshot)).not.toMatch(/IDENTITY_DRAFT|POLICY_DRAFT|BOUNDARY_DRAFT/);
+    expect((two.snapshot as { knowledgeAssets: unknown[] }).knowledgeAssets).toHaveLength(2);
+    await db.knowledgePack.update({ where, data: { faq: faq("22 days") } });
+    const third = await preview(knowledge);
+    const revised = await prepareKnowledgeTrial({ ...request, previewId: third.previewId });
+    await db.knowledgeAsset.update({ where: { id: terms.id }, data: { archivedAt: new Date() } });
+    await expect(revised.authorize()).rejects.toThrow();
+    await expect(publish(command(third.previewId, "knowledge"))).rejects.toThrow();
+    await expect(preview(knowledge)).rejects.toThrow();
+    expect(await counts()).toEqual([2, 2, 2, 2, 0]);
+    expect((await db.representative.findUniqueOrThrow({ where: { id: rep.id } })).activeVersionId).toBe(two.id);
+    expect(JSON.stringify(two.snapshot)).toContain(flyer.id);
+  });
+
   it("rejects a different asset grant even when the body and checksum are unchanged", async () => {
     const { ownerId, where, full, knowledge, command, setup, counts, edit } = await fixture();
     await setup();
@@ -539,6 +588,82 @@ const verdictEndpoint = () => vi.fn(async (input: Request | URL | string, init?:
 
 describe.skipIf(!enabled)("published skill choices", () => {
   afterEach(() => vi.unstubAllGlobals());
+  it("tries and releases only reviewed knowledge against two superseded packages without affecting the sibling", async () => {
+    const { setup, ownerId, target, rep, full, knowledge, command, where, execution, edit } = await fixture();
+    await setup();
+    vi.stubGlobal("fetch", verdictEndpoint());
+    const sibling = await createRepresentative({ ownerName: "Store", representativeName: "Sales" }, { ownerId, operationId: randomUUID() });
+    await updateRepresentativeSetup({ representativeSlug: sibling.slug, changedBy: ownerId, operationId: randomUUID(),
+      syncOpenViking: false, input: { ...sibling, publicMode: true, knowledgePack: { ...sibling.knowledgePack, faq: faq("5 days") } } });
+    const bindPackage = async (name: string) => {
+      const { skill, install, releaseData } = await textInstallFixture(name);
+      const { id: installId } = await install(ownerId);
+      const old = await db.workspaceSkillRelease.findFirstOrThrow({ where: { installId } });
+      for (const representativeSlug of [rep.slug, sibling.slug]) {
+        await setWorkspaceSkillRepresentativeBinding({ ownerId, representativeSlug, installId, enabled: true, changedBy: ownerId });
+      }
+      await savePatch({ ...target, installId }, { scope: "representative", releaseId: old.id, expectedRevision: null,
+        expectedChoice: 0, text: "PIN_" + name, operationId: randomUUID() });
+      return { name, installId, old, skill, releaseData };
+    };
+    const skills = [await bindPackage("polish"), await bindPackage("rewrite")];
+    await edit("[开]\n# Style\nLIVE_ONLY");
+    const one = await publish(command((await preview(full)).previewId));
+    const sisterReview = await preview({ ...full, representativeSlug: sibling.slug });
+    const sister = await publish({ ...command(sisterReview.previewId), representativeSlug: sibling.slug });
+    for (const { name, installId, old, releaseData } of skills) {
+      const next = claw("1.1.0", name);
+      await db.$transaction([
+        db.workspaceSkillRelease.update({ where: { id: old.id }, data: { status: "SUPERSEDED" } }),
+        db.workspaceSkillRelease.create({ data: { installId, ...releaseData(next) } }),
+        db.workspaceSkillInstall.update({ where: { id: installId }, data: { installedVersion: next.version } }),
+        db.representativeSkillPack.updateMany({ where: { workspaceInstallId: installId }, data: { installedVersion: next.version } }),
+      ]);
+    }
+    await edit("[开]\n# Style\nDRAFT_ONLY");
+    await db.knowledgePack.update({ where, data: { faq: faq("20 days"), identitySummary: "IDENTITY_DRAFT" } });
+    const review = await preview(knowledge);
+    const { prepareKnowledgeTrial } = await import("../src/workspace/knowledge-trial");
+    const request = { ...target, previewId: review.previewId, changeSummary: "", text: "Polish and rewrite" };
+    await expect(prepareKnowledgeTrial({ ...request, slug: sibling.slug })).rejects.toThrow();
+    const candidate = await prepareKnowledgeTrial(request);
+    expect(candidate.trialReference).toContain("20 days");
+    expect(candidate.instructions).toContain("LIVE_ONLY");
+    expect(candidate.instructions + candidate.trialReference).not.toMatch(/DRAFT_ONLY|IDENTITY_DRAFT|5 days/);
+    const signal = new AbortController().signal;
+    const inspect = async (adapter: typeof candidate.fixedSkills) => {
+      const result = await adapter.discover({ query: request.text, maximumResults: 5, signal });
+      expect(result.items.map(p => p.id)).toEqual(skills.map(s => s.skill.slug));
+      return Promise.all(result.items.map(async (entry, i) => {
+        expect(entry.version).toEqual("1.0.0");
+        const pack = await adapter.load({ ...entry, signal });
+        if (!pack) throw Error("Expected pinned contents");
+        expect(pack.instructions).toContain("PIN_" + skills[i]!.name);
+        return [entry, pack.instructions];
+      }));
+    };
+    const before = await inspect(candidate.fixedSkills);
+    const live = await getRepresentativeSetupSnapshot(rep.slug);
+    await updateRepresentativeSetup({ representativeSlug: rep.slug, changedBy: ownerId, operationId: randomUUID(),
+      syncOpenViking: false, input: { ...live!, name: "Unsaved name" } });
+    await candidate.authorize();
+    const commit = command(review.previewId, "knowledge");
+    const two = await publish(commit);
+    expect((await publish(commit)).id).toBe(two.id);
+    await expect(candidate.authorize()).rejects.toThrow();
+    const published = (await getRepresentativeRuntimeSetupSnapshot(rep.slug, two.id))!;
+    const workspace = await execution(two.id);
+    const adapter = createClawHubSkillAdapter({ representativeId: rep.id, publishedVersionId: two.id,
+      taskText: request.text, workspace, skillPacks: published.skillPacks,
+      ...(published.skillMatchingRules ? { matchingRules: published.skillMatchingRules } : {}) });
+    expect(published.skillMatchingRules).toEqual(candidate.rules);
+    expect(await inspect(adapter)).toEqual(before);
+    expect(workspace.patches).toEqual((await execution(one.id)).patches);
+    expect(await db.representativeVersion.count({ where })).toBe(2);
+    expect((await getRepresentativeSetupSnapshot(rep.slug))?.name).toBe("Unsaved name");
+    expect((await db.representative.findUniqueOrThrow({ where: { id: sibling.id } })).activeVersionId).toBe(sister.id);
+  });
+
   it("invalidates a changed patch and full review but keeps exactly the other selected result", async () => {
     const { setup, ownerId, target, rep, full, command, where } = await fixture();
     await setup();

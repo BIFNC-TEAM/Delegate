@@ -614,8 +614,17 @@ async function main() {
       };
       const queued = await queue(oldChat);
       assert.equal(queued.representativeVersionId, published.id);
-      await saveFaq(stored.slug, "SUPPORT_ONLY_AFTER");
+      await saveFaq(stored.slug, "SUPPORT_ONLY_AFTER. Download CSV if needed.");
       await verifyWorkspaceEditor(origin, stored.slug, session, false, { sibling: sibling.slug, other: slug, faq: salesFaq });
+      assert.equal(modelRequests.length, calls + 2);
+      const sent = modelRequests[calls]!;
+      assert.match(sent, /REFUND_KNOWLEDGE_SAMPLE/);
+      assert.match(sent, /SUPPORT_ONLY_AFTER/);
+      assert.doesNotMatch(sent, /SALES_ONLY|RETRIED_DRAFT|LOCAL_ONLY|SHARED_ONLY/);
+      // A reference to CSV in the FAQ must not select a spreadsheet method.
+      assert.deepEqual(JSON.parse(sent).tools ?? [], []);
+      const trialTools = (JSON.parse(modelRequests[calls + 1]!).tools ?? []).map((t: { function: { name: string } }) => t.function.name);
+      assert(trialTools.length && trialTools.every((name: string) => name.includes("skill")));
       assert.deepEqual(await untouched(sibling.id), beforeSales);
       assert.deepEqual(await untouched(rep.id), beforeOther);
       const v2 = await prisma.representativeVersion.findFirstOrThrow({ where: { representativeId: stored.id, versionNumber: 2 } });
@@ -642,8 +651,8 @@ async function main() {
       assert.equal((await call("verify restriction", session, undefined, "", policy)).body.runtimeCeiling.enabled, false);
       await verifyWorkspaceEditor(origin, slug, cookie(a.id));
       assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 4);
-      assert.equal(modelRequests.length, calls + 2);
-      for (const request of modelRequests.slice(calls)) {
+      assert.equal(modelRequests.length, calls + 4);
+      for (const request of modelRequests.slice(calls + 2)) {
         assert(request.includes("处理退换货"));
         assert(!JSON.parse(request).tools?.length);
       }

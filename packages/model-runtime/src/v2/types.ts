@@ -38,6 +38,8 @@ export type V2TraceCall = {
 export type V2RunInput = {
   requestId: string; sessionId: string; scope: string; userText: string; timezone: string;
   currentTime?: string; instructions?: string; model: PiModelBinding; tools: V2Tool[];
+  /** Read-only material for an isolated trial. Never used to discover skills or added to system instructions. */
+  trialReference?: string;
   /** Optional location already authorized by the host; never inferred from timezone/IP/tool output. */
   authorizedUserLocation?: string;
   context: PiToolContext; budget?: Partial<V2Budget>; session?: V2Session;

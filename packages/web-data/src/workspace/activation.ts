@@ -115,7 +115,11 @@ export async function evaluateChange({ rep, scope, drafts, state, confirmed, act
   confirmed: AgentsBasis; active: Awaited<ReturnType<typeof readExecution>>; request: z.infer<typeof choice>; cache: AgentsParseCache;
 }) {
   const online = await planAgents({ mode: "online" }, confirmed, drafts, cache);
-  if (JSON.stringify(online.merged.segments) !== JSON.stringify(active.segments)) invalid();
+  // Snapshots compiled before the language hint retain their original prompt.
+  // Compare their exact ordered text and sources without inventing that hint.
+  const previous = active.segments.some(s => "languageRule" in s) ? online.merged.segments
+    : online.merged.segments.map(({ scope, text }) => ({ scope, text }));
+  if (JSON.stringify(previous) !== JSON.stringify(active.segments)) invalid();
   const operation = request.mode === "shared" ? request : {
     mode: "personal" as const, owner: request.owner ?? (confirmed.owner ? "confirmed" : "latest"),
   };

@@ -5,7 +5,7 @@ import { readPublishedKnowledgeByProjectionInTransaction, readPublishedKnowledge
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
-import { checkAgentsMd, updateAgentsForm } from "../src/workspace/agents";
+import { checkAgentsMd, generateAgentsMd, updateAgentsForm } from "../src/workspace/agents";
 import { changeSharedInstructions } from "../src/workspace/impact";
 import { changeLiveInstructions } from "../src/workspace/live";
 import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
@@ -109,6 +109,38 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     await edit(t, "owner", "[开]\n# 基础配置\n```yaml\n名称: CHANGED\n```");
     expect((await currentExecution(prisma, t)).prompt).toBe(active.prompt);
     expect(await prisma.representativeVersionResource.count({ where: { publishedVersionId: version.id } })).toBe(2);
+  });
+
+  it("pins resolved languages, never restores the profile list after disabling or breaking the base", async () => {
+    const local = generateAgentsMd({ name: "Task", roleSummary: "Support", tone: "Formal",
+      languages: { 继承: "最近上级" }, handoffMessage: "Wait" });
+    const t = await setup(local, true, "[开]\n# 基础配置\n```yaml\n回复语言: [zh-CN, fr, ja]\n```");
+    const original = await currentExecution(prisma, t);
+    expect(original.prompt).toMatch(/简体中文/);
+    expect(original.prompt).not.toContain("最近上级");
+    expect(original.segments.map(s => s.text).join("")).toContain('回复语言: ["zh-CN","fr","ja"]');
+    const updated = updateAgentsForm(local, { languages: ["ja"] });
+    await edit(t, "representative", updated);
+    expect((await currentExecution(prisma, t)).prompt).toBe(original.prompt);
+    const activate = async () => {
+      await apply(t, (await preview(t)).previewId!);
+      return currentExecution(prisma, t);
+    };
+    const japanese = await activate();
+    expect(japanese.prompt).toContain("ja");
+    expect(japanese.prompt).not.toMatch(/zh-CN|简体中文|"en"/);
+    await edit(t, "representative", updated.replace("# 基础配置", "# 基础配置 [关]") + "\n# Rules\nKeep amounts");
+    const excluded = await activate();
+    expect(excluded.prompt).toContain("Keep amounts");
+    expect(excluded.prompt).not.toMatch(/回复语言|简体中文|ja|zh-CN|跟随访客/);
+    await edit(t, "representative", "[开]\n# 基础配置\nHANDWRITTEN");
+    const raw = await activate();
+    expect(raw.prompt).toContain("HANDWRITTEN");
+    expect(raw.prompt).not.toMatch(/回复语言|简体中文|ja|zh-CN|跟随访客/);
+    await edit(t, "representative", local);
+    expect((await activate()).prompt).toBe(original.prompt);
+    expect((await readExecution(prisma, { ...t, snapshotId: japanese.snapshotId })).prompt).toBe(japanese.prompt);
+    expect((await prisma.representative.findUniqueOrThrow({ where: { id: t.representativeId } })).languages).toEqual(["en"]);
   });
 
   it("retains an explicit declaration without changing execution, then blocks a broken reference", async () => {

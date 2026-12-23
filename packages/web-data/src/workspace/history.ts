@@ -11,7 +11,8 @@ export type VersionScope = { ownerId: string; representativeId: string; versionI
 
 // This reader accepts only the execution formats it can fully deliver.
 // A legacy version must continue through its original published setup.
-const segment = z.strictObject({ scope: z.enum(["owner", "representative"]), text: z.string() });
+const plainSegment = z.strictObject({ scope: z.enum(["owner", "representative"]), text: z.string() });
+const segment = z.union([plainSegment, plainSegment.extend({ languageRule: z.enum(["match", "simplified"]) })]);
 const execution = z.strictObject({
   format: z.literal(1), versionId: z.string().min(1), chain: z.unknown(),
   segments: z.array(segment), patches: z.tuple([]),

@@ -272,6 +272,8 @@ async function main() {
       assert(!/NEVER_SEND|BEFORE_TONE|继承: Owner|继承: 最近上级|# Instructions \[开\]/u.test(request));
       assert(request.indexOf("THIRD_OWNER") < request.indexOf("THIRD_REP"));
       assert(request.includes("Python 标准库 csv"));
+      assert.equal(request.split("跟随访客当前消息").length, 2);
+      assert(request.includes("简体中文"));
     }
     const hidden = await call("closed branch edit", session, { ...prompt, operationId: randomUUID(),
       expectedRevision: instructions.body.revisionId, text: text.replace("NEVER_SEND", "HIDDEN_NEW_VALUE") }, "", draftUrl);

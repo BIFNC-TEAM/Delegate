@@ -206,6 +206,17 @@ describe("AGENTS.md prompt", () => {
 });
 
 describe("revision and diagnostic boundaries", () => {
+  it.each(["zh-CN", "Zh-Hans", "fr", "zh-TW"])("derives the language hint from the resolved list only (%s)", language => {
+    const upper = owner(base("回复语言: [" + language + ", ja]"));
+    const merged = mergeAgentsMd([upper, withForm({ languages: fixed, tone: "zh-CN" })]);
+    const prompt = renderAgentsPrompt(merged.segments);
+    expect(prompt.split("跟随访客当前消息")).toHaveLength(2);
+    expect(prompt.includes("简体中文")).toBe(["zh-CN", "Zh-Hans"].includes(language));
+    expect(prompt).not.toContain("languageRule");
+    expect(merged.text).not.toContain("跟随访客当前消息");
+    expect(renderAgentsPrompt([], merged.segments)).not.toContain("跟随访客当前消息");
+  });
+
   it("keeps basic tone as fallback, removes a disabled override and never restores a disabled base", () => {
     const local = withForm({ tone: "DEFAULT_TONE" });
     const preview = (base: boolean, custom: boolean) => {

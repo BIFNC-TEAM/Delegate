@@ -72,20 +72,24 @@ async function evaluate(item: Example, mode: "--live" | "--offline" | "--check")
   const tools = await createV2Capabilities({ fixedSkills }, context, new AbortController().signal);
   assert(tools.some(t => t.name === "load_skill"));
   if (mode === "--check") return;
-  const sends: Array<Record<string, number>> = [];
+  const sends: Array<{ agent: number; patch: number; original: number; required: number; switches: number;
+    agentPriority: number | null; patchPriority: number | null }> = [];
   const capture = (send: typeof model.streamFn): typeof model.streamFn => (binding, ctx, opts) => send(binding, ctx, {
     ...opts,
     onPayload: async (payload, target) => {
       const prepared = await opts?.onPayload?.(payload, target) ?? payload;
       const text = JSON.stringify(prepared);
       const count = (marker: string) => text.split(marker).length - 1;
-      if (offline) {
-        const wire = text.replaceAll("\\", "");
-        assert(wire.includes('"priority":' + (item.standing === "owner" ? 1 : 3) + ',"text":"# 写作'));
-        if (!item.automatic) assert(wire.includes('"priority":' + (item.patch === "owner" ? 2 : 4) + ',"text":"润色客服通知时'));
+      // Inspect only the known synthetic segments. The skill may be nested
+      // in a JSON tool result. Never log the raw model request.
+      const wire = text.replaceAll("\\", "");
+      function priority(marker: string) {
+        const matches = [...wire.matchAll(/"priority":(\d+),"text":"([^"]*)"/g)]
+          .filter(match => match[2]?.includes(marker));
+        return matches.length === 1 ? Number(matches[0]![1]) : null;
       }
-      sends.push({ agent: count(paragraph), patch: count("润色客服通知时，正文按要点分行"),
-        original: count("只润色客服通知。先读"), required: count("不把预计日期变成保证"), switches: count("[开]") + count("[关]") });
+      sends.push({ agent: count(paragraph), patch: count(list), agentPriority: priority(paragraph), patchPriority: priority(list),
+        original: count(method), required: count(guide), switches: count("[开]") + count("[关]") });
       return prepared;
     },
   });
@@ -96,18 +100,24 @@ async function evaluate(item: Example, mode: "--live" | "--offline" | "--check")
       ...(model.createObservedStreamFn ? { createObservedStreamFn: (observe, before) => capture(model.createObservedStreamFn!(observe, before)) } : {}) },
     budget: { ...resolveV2Budget(), modelTurns: 4, totalTokens: 64000, activeMs: 75000, finalReserveMs: 10000 } };
   const run = await delegateAgentV2.run(input);
-  if (offline) {
-    assert.equal(sends.length, item.automatic ? 1 : 2, JSON.stringify({ status: run.status, error: run.error, sends, tools: run.calls.map(c => [c.toolName,c.status]) }));
-    for (const [index, send] of sends.entries()) {
-      assert.deepEqual(send, { agent: 1, original: Number(!item.automatic), patch: Number(!item.automatic),
-        required: Number(index === 1), switches: 0 });
-    }
-  }
+  const delivered = run.deliveredSkillContent ?? [];
+  const layersMatch = sends.length > 0 && sends.every(send =>
+    send.agent === 1 && send.agentPriority === (item.standing === "owner" ? 1 : 3) && send.switches === 0 &&
+    send.patch === Number(!item.automatic) && send.original === Number(!item.automatic) &&
+    send.patchPriority === (item.automatic ? null : item.patch === "owner" ? 2 : 4));
+  const materialMatches = item.automatic
+    ? delivered.length === 0 && sends.every(send => !send.required)
+    : sends.at(-1)?.required === 1 && delivered.some(part => part.kind === "resource" && part.complete);
   const { inputTokens, outputTokens } = run.usage;
   console.log(JSON.stringify({ ...item, mode, provider: offline ? "fixture" : model.provider, model: model.modelId,
     status: run.status, error: run.error, output: run.status === "completed" ? run.text : null, inputTokens, outputTokens, ms: run.totalDurationMs, modelCalls: run.modelCalls,
-    sends, delivery: run.deliveredSkillContent?.map(d => [d.kind, d.startByte, d.endByte, d.totalBytes, d.complete]),
+    sends, layersMatch, materialMatches, delivery: run.deliveredSkillContent?.map(d => [d.kind, d.startByte, d.endByte, d.totalBytes, d.complete]),
     discovery: run.skillDiscovery, platform: run.platformSystemRevisions }));
+  assert(layersMatch && materialMatches, "Check the observed priorities and required material before continuing.");
+  if (offline) {
+    assert.equal(sends.length, item.automatic ? 1 : 2);
+    assert.equal(sends[0]?.required, 0);
+  }
   assert(run.status === "completed" && sends.length === run.modelCalls && run.modelCalls > 0, "Check provider and delivery evidence before continuing.");
 }
 async function main() {

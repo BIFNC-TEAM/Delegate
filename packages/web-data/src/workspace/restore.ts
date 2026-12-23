@@ -110,6 +110,7 @@ async function verifyLayers(tx: Tx, scope: VersionScope, snapshot: Prisma.InputJ
     install: { select: { skillPackId: true, status: true } } } });
   const byRelease = new Map(releases.map(r => [r.id, r]));
   const layers = patches.flatMap(p => p.layers.map(layer => ({ ...layer,
+    liveStream: patchSource({ ownerId: scope.ownerId, installId: p.installId }, scope.representativeId, layer.scope, p.releaseId).stream,
     ...patchSource({ ownerId: scope.ownerId, installId: p.installId }, scope.representativeId, layer.scope) })));
   const docs = layers.length ? await tx.workspaceRevision.findMany({ where: { ownerId: scope.ownerId,
     id: { in: layers.map(l => l.revisionId) } }, select: {
@@ -118,7 +119,7 @@ async function verifyLayers(tx: Tx, scope: VersionScope, snapshot: Prisma.InputJ
   const byId = new Map(docs.map(d => [d.id, d]));
   for (const layer of layers) {
     const row = byId.get(layer.revisionId);
-    if (!row || row.stream !== layer.stream || row.representativeId !== layer.representativeId ||
+    if (!row || (row.stream !== layer.stream && row.stream !== layer.liveStream) || row.representativeId !== layer.representativeId ||
       row.patchInstallId !== layer.patchInstallId || patchBody.parse(row.content).text !== layer.text) conflict();
   }
   for (const p of patches) {

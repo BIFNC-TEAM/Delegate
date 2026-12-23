@@ -160,6 +160,43 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
         }
       }
       console.info("Skill patch browser passed");
+      // Exercise the version selector separately from the real release and
+      // trust checks covered by workspace-publication.pg.test.ts.
+      stage = "switch a simulated pending upgrade to the published patch editor";
+      const endpoint = "**/workspace/skills/*";
+      let edited;
+      const fixture = async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (request.method() === "POST") {
+          edited = request.postDataJSON();
+          return route.fulfill({ json: { revisionId: "pinned-edit" } });
+        }
+        const live = url.searchParams.get("onlineVersionId") === "published";
+        return route.fulfill({ json: { items: [], segments: [], comparison: null, before: null,
+          useLocal: true, useOwner: true, choiceRevision: live ? 2 : 4, canApply: live,
+          fallback: live && url.searchParams.get("scope") === "representative" ? "Old text" : "",
+          ...(live ? { releaseId: "old", version: "1.0", onlineVersionId: "published" }
+            : { releaseId: "new", version: "2.0", online: { versionId: "published", version: "1.0" } }) } });
+      };
+      await page.route(endpoint, fixture);
+      await button("组合预览").click();
+      await button("编辑线上技能补充 · v1.0").click();
+      await button("返回升级草稿").waitFor();
+      await button("本代表补充").click();
+      await panel.locator("textarea").waitFor();
+      assert.equal(await panel.locator("textarea").inputValue(), "Old text");
+      await panel.getByLabel("采用此版本的 Owner 补充").uncheck();
+      await button("保存补充草稿").click();
+      await panel.getByText("已保存到草稿，线上未变。").waitFor();
+      assert.equal(edited.onlineVersionId, "published");
+      assert.equal(edited.releaseId, "old");
+      assert.equal(edited.expectedChoice, 2);
+      assert.equal(edited.useOwner, false);
+      await button("返回升级草稿").click();
+      await button("编辑线上技能补充 · v1.0").waitFor();
+      await page.unroute(endpoint, fixture);
+      console.info("Simulated patch switch browser passed");
       stage = "preview original and later revision";
       await page.getByRole("button", { name: "发布与运行", exact: true }).click();
       await page.getByRole("button", { name: "查看修订", exact: true }).click();

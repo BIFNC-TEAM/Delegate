@@ -39,12 +39,23 @@ async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsP
   const { ownerId } = target;
   const anchor = await authorizeWorkspaceTarget(tx, target);
   const source = installId ? patchSource({ ownerId, installId }, anchor, "owner") : stream({ id: anchor, ownerId }, "owner");
-  const latest = await tx.workspaceRevision.findFirst({
+  let latest = await tx.workspaceRevision.findFirst({
     where: source, select: { id: true, content: true }, orderBy: { sequence: "desc" },
   });
+  const live = !!installId && latest?.id !== revisionId;
+  if (installId && live) {
+    const row = await tx.workspaceRevision.findFirst({
+      where: { ownerId, id: revisionId, patchInstallId: installId, representativeId: null }, select: { content: true },
+    });
+    if (!row) conflict();
+    latest = await tx.workspaceRevision.findFirst({
+      where: patchSource({ ownerId, installId }, anchor, "owner", patchBody.parse(row.content).releaseId),
+      select: { id: true, content: true }, orderBy: { sequence: "desc" },
+    });
+  }
   if (!latest || latest.id !== revisionId) conflict();
   const shared = installId ? { mode: "sharedPatch" as const, installId, revisionId,
-    releaseId: patchBody.parse(latest.content).releaseId } : null;
+    releaseId: patchBody.parse(latest.content).releaseId, ...(live ? { live: true as const } : {}) } : null;
   const parent = shared ? null : { id: latest.id, ...ownerBody.parse(latest.content) };
   // Only confirmed sources count. No mutable local draft joins or reads of
   // knowledge or unrelated profile fields. Project only the pinned skill catalog.
@@ -90,7 +101,7 @@ async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsP
       const active = decodeExecution(scope, { id: row.currentId, content: row.content, basisId: row.snapshotBasis });
       const pins = confirmedPatches(active.patches, links.patchChoices);
       if (shared) {
-        if (!pins.some(p => p.installId === shared.installId && p.useOwner)) continue;
+        if (!pins.some(p => p.installId === shared.installId && p.releaseId === shared.releaseId && p.useOwner)) continue;
         const patch = planPatch(pins, shared, { owner: latest, local: null, useOwner: true, useLocal: null });
         if (patch.change === "none") continue;
         capacity(index, active.prompt, patchAdditions(patch.patches));

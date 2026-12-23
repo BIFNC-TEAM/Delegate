@@ -6,7 +6,9 @@ import { renderAgentsPrompt } from "./agents-merge";
 const id = z.string().min(1);
 const scope = z.enum(["owner", "representative"]);
 export const patchText = z.string().refine(value => !value.includes("\0"));
-export const patchBody = z.strictObject({ text: patchText, releaseId: id, version: id });
+export const patchBody = z.strictObject({ text: patchText, releaseId: id, version: id,
+  liveChoice: z.strictObject({ useOwner: z.boolean(), useLocal: z.boolean().nullable() }).optional(),
+});
 const digest = (text: string) => "sha256:" + createHash("sha256").update(text).digest("hex");
 const sha = z.string().regex(/^sha256:[0-9a-f]{64}$/u);
 const layer = z.strictObject({ scope, revisionId: id, text: patchText, digest: sha })
@@ -20,10 +22,11 @@ type Choice = { useOwner: boolean; useLocal: boolean | null };
 type Layer = z.infer<typeof layer>;
 type Target = { ownerId: string; installId: string };
 
-export function patchSource(target: Target, rep: string, level: Layer["scope"]) {
+export function patchSource(target: Target, rep: string, level: Layer["scope"], liveReleaseId?: string) {
   const { ownerId, installId } = target;
   const representativeId = level === "owner" ? null : rep;
-  const prefix = "patch:" + [...installId].length + ":" + installId + ":";
+  const live = liveReleaseId ? "live:" + [...liveReleaseId].length + ":" + liveReleaseId + ":" : "";
+  const prefix = live + "patch:" + [...installId].length + ":" + installId + ":";
   const stream = prefix + (representativeId ? "rep:" + representativeId : "owner");
   return { ownerId, patchInstallId: installId, representativeId, stream };
 }

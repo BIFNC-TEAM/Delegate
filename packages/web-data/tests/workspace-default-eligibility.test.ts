@@ -40,7 +40,8 @@ describe("default install checks before a representative exists", () => {
     expect(await inspectDefaultInstalls(tx, "owner", [])).toEqual(new Map());
     const result = await inspectDefaultInstalls(tx, "owner", ["sheet", "edit", "founder", "sheet", "missing"]);
     expect($queryRaw).toHaveBeenCalledTimes(1);
-    const [query, owner, ids] = $queryRaw.mock.calls[0]!;
+    const [query, release, owner, ids] = $queryRaw.mock.calls[0]!;
+    expect(release.sql).toBe("r.status = 'INSTALLED'");
     expect(query.join(" ")).toMatch(/i\."ownerId" = .*i\.id IN .*FOR SHARE/s);
     expect(owner).toBe("owner");
     expect(ids.values.sort()).toEqual(["edit", "founder", "missing", "sheet"]);

@@ -88,8 +88,8 @@ function inspectClawHub(row: InstalledRelease): DefaultInstallEligibility {
   return { ok: true, skillPackId: row.skillPackId, version, hasBody: true };
 }
 
-function inspect(row: InstalledRelease): DefaultInstallEligibility {
-  if (row.installStatus === "ARCHIVED" || !row.adoptedAt || !row.version.trim() || row.version !== row.installedVersion
+function inspect(row: InstalledRelease, pinned: boolean): DefaultInstallEligibility {
+  if (row.installStatus === "ARCHIVED" || !row.adoptedAt || !row.version.trim() || (!pinned && row.version !== row.installedVersion)
     || (row.reviewStatus !== "APPROVED" && !(row.reviewStatus === "NEEDS_REVIEW" && row.installStatus === "UPDATE_AVAILABLE"))) {
     return unavailable;
   }
@@ -103,6 +103,19 @@ function inspect(row: InstalledRelease): DefaultInstallEligibility {
 // Before creation there is no representative binding. Hold shared locks through the caller's
 // writes, including on any update approval. The database allows one installed release per install.
 export async function inspectDefaultInstalls(tx: Prisma.TransactionClient, ownerId: string, installIds: string[]) {
+  return inspectReleases(tx, ownerId, installIds);
+}
+
+// Only the already-published pin may address a superseded release. This
+// inspection never grants a new installation or replaces final live checks.
+export async function inspectPinnedPatch(tx: Prisma.TransactionClient, ownerId: string,
+  pin: { installId: string; releaseId: string; sourceDigest: string; version: string }) {
+  const rows = await inspectReleases(tx, ownerId, [pin.installId], pin);
+  return rows.get(pin.installId);
+}
+
+async function inspectReleases(tx: Prisma.TransactionClient, ownerId: string, installIds: string[],
+  pin?: { releaseId: string; sourceDigest: string; version: string }) {
   const results = new Map<string, DefaultInstallEligibility>(installIds.map(id => [id, unavailable]));
   if (!results.size) return results;
   const rows = await tx.$queryRaw<InstalledRelease[]>`
@@ -117,12 +130,15 @@ export async function inspectDefaultInstalls(tx: Prisma.TransactionClient, owner
               FROM "ApprovalRequest" a WHERE a."workspaceSkillReleaseId" = r.id FOR SHARE) AS approval
       FROM "WorkspaceSkillInstall" i
       JOIN "SkillPack" p ON p.id = i."skillPackId"
-      JOIN "WorkspaceSkillRelease" r ON r."installId" = i.id AND r.status = 'INSTALLED'
+      JOIN "WorkspaceSkillRelease" r ON r."installId" = i.id AND ${pin
+        ? Prisma.sql`r.status = 'SUPERSEDED' AND r.id = ${pin.releaseId} AND r.version = ${pin.version}
+            AND r."contentDigest" = ${pin.sourceDigest} AND p.source = 'CLAWHUB'`
+        : Prisma.sql`r.status = 'INSTALLED'`}
      WHERE i."ownerId" = ${ownerId} AND i.id IN (${Prisma.join([...results.keys()])})
      ORDER BY i.id FOR SHARE OF i, p, r`;
   for (const row of rows) {
     if (row.ownerId !== ownerId || !results.has(row.installId)) continue;
-    results.set(row.installId, inspect(row));
+    results.set(row.installId, inspect(row, !!pin));
   }
   // Expiry can advance during verification. Never call the registry inside this transaction.
   const now = Date.now();

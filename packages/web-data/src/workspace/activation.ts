@@ -195,7 +195,7 @@ async function planChange(tx: Tx, ctx: Context, request: z.infer<typeof requestS
   const active = await activeExecution(tx, scope, state.currentId);
   active.patches = confirmedPatches(active.patches, choices);
   if (request.mode === "patch" || request.mode === "sharedPatch") {
-    const patch = planPatch(active.patches, request, await patchSources(tx, scope, request));
+    const patch = planPatch(active.patches, request, await patchSources(tx, scope, request, active.patches));
     const online = await planAgents({ mode: "online" }, confirmed, drafts, cache);
     checkActiveSegments(online, active);
     const digest = patchReviewDigest(scope, rep, state, request, patch);

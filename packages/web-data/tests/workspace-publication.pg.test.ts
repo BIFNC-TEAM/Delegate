@@ -1053,14 +1053,61 @@ describe.skipIf(!enabled)("published skill choices", () => {
     ]);
     await expect(publish(command(approved.previewId))).rejects.toThrow("WORKSPACE_CONFLICT");
     await expect(save(rep.slug, "Old editor", old.id, last.revisionId, 1)).rejects.toMatchObject({ status: 409 });
-    const comparison = { version: skill.version, number: 1, layers: [{ scope: "representative", text: "Keep dates" }] };
+    const previous = await execution(first.id);
+    const online = { onlineVersionId: first.id };
+    const live = await readPatch(patch, { scope: "representative", ...online });
+    expect(live).toMatchObject({ releaseId: old.id, useLocal: true, fallback: "Keep dates", items: [] });
+    const saveLive = { ...online, scope: "representative", expectedChoice: live.choiceRevision,
+      text: "Only live dates", operationId: randomUUID(), releaseId: old.id, expectedRevision: null };
+    await expect(savePatch(patch, { ...saveLive, releaseId: current.id })).rejects.toMatchObject({ status: 409 });
+    await expect(savePatch({ ...patch, slug: sibling.slug }, saveLive)).rejects.toMatchObject({ status: 409 });
+    const saved = await savePatch(patch, saveLive);
+    expect(await savePatch(patch, saveLive)).toEqual(saved);
+    const shared = await savePatch(patch, { ...online, scope: "owner", text: "Live owner",
+      expectedRevision: null, operationId: randomUUID(), releaseId: old.id });
+    const affected = await changeSharedInstructions(target, { action: "impact", revisionId: shared.revisionId, installId });
+    expect(affected).toMatchObject({ items: [{ status: "ready", slug: rep.slug }] });
+    if (affected.action !== "impact" || !affected.batchId) throw new Error("Expected shared preview");
+    const apply = { action: "apply", selection: "all", batchId: affected.batchId };
+    expect(await changeSharedInstructions(target, apply)).toMatchObject({ items: [{ status: "applied" }] });
+    expect(await changeSharedInstructions(target, apply)).toMatchObject({ items: [{ status: "applied" }] });
+    expect((await execution(first.id)).patches.find(p => p.installId === installId)?.layers)
+      .toMatchObject([{ text: "Live owner" }, { text: "Keep dates" }]);
+    const candidate = await readPatch(patch, { scope: "preview", ...online });
+    expect(candidate).toMatchObject({ canApply: true, releaseId: old.id,
+      segments: [{ text: "Live owner" }, { text: "Only live dates" }] });
+    const previewLive = await changeLiveInstructions(target, { ...online, action: "preview", mode: "patch",
+      installId, releaseId: old.id, choiceRevision: candidate.choiceRevision });
+    if (previewLive.action !== "preview") throw new Error("Expected preview");
+    await changeLiveInstructions(target, { action: "confirm", versionId: first.id,
+      previewId: previewLive.previewId, operationId: randomUUID() });
+    const now = await execution(first.id);
+    expect(now.snapshotId).not.toBe(previous.snapshotId);
+    expect((await readExecution(db, { ownerId, ...where, versionId: first.id, snapshotId: previous.snapshotId }))
+      .patches.find(p => p.installId === installId)?.layers).toMatchObject([{ text: "Keep dates" }]);
+    expect(await readPatch(patch, { scope: "representative" })).toMatchObject({ items: [
+      { revisionId: last.revisionId, text: "Keep dates and sums" }, { text: "Keep dates and names" }, { text: "Keep dates" },
+    ] });
+    const optOut = { ...saveLive, expectedChoice: candidate.choiceRevision, expectedRevision: saved.revisionId,
+      useOwner: false, operationId: randomUUID() };
+    await savePatch(patch, optOut);
+    expect((await readPatch(patch, { scope: "preview", ...online })).segments)
+      .toEqual([{ scope: "representative", text: "Only live dates" }]);
+    await expect(savePatch(patch, { ...optOut, operationId: randomUUID() })).rejects.toMatchObject({ status: 409 });
+    expect(await readPatch(patch, { scope: "preview" })).toMatchObject({
+      online: { version: skill.version, versionId: first.id }, useOwner: true, choiceRevision: 1,
+    });
+    const comparison = { version: skill.version, number: 1,
+      layers: [{ scope: "owner", text: "Live owner" }, { scope: "representative", text: "Only live dates" }] };
     expect(await readPatch(patch, { scope: "preview" })).toMatchObject({ comparison, canApply: false, version: next.version });
     const upgraded = await preview(full);
     expect(upgraded.skills.find(s => s.slug === skill.slug)).toMatchObject({ version: next.version, comparison,
       additions: [{ scope: "representative", text: "Keep dates and sums" }] });
     const second = await publish(command(upgraded.previewId));
     const pin = async (id: string) => (await execution(id)).patches.find(p => p.installId === installId);
-    expect(await pin(first.id)).toMatchObject({ releaseId: old.id, layers: [{ text: "Keep dates" }] });
+    expect(await pin(first.id)).toMatchObject({ releaseId: old.id, layers: comparison.layers });
+    await expect(readPatch(patch, { scope: "preview", ...online })).rejects.toMatchObject({ status: 409 });
+    await expect(savePatch(patch, { ...saveLive, operationId: randomUUID() })).rejects.toMatchObject({ status: 409 });
     expect(await pin(second.id)).toMatchObject({ releaseId: current.id, layers: [{ text: "Keep dates and sums" }] });
     await savePatch(patch, { scope: "owner", text: "Keep amounts", operationId: randomUUID(),
       releaseId: current.id, expectedRevision: null });
@@ -1068,9 +1115,10 @@ describe.skipIf(!enabled)("published skill choices", () => {
       releaseId: current.id, choiceRevision: 1 });
     if (planPatch.action !== "preview") throw new Error("Expected preview");
     expect(planPatch.text).toMatch(/Keep amounts.*Keep dates and sums/s);
-    const restoreTarget = { ownerId, representativeSlug: rep.slug, versionId: first.id };
+    const restoreTarget = { ownerId, representativeSlug: rep.slug, versionId: first.id, snapshotId: now.snapshotId };
     const review = await reviewRestore(restoreTarget);
     await restore({ ...restoreTarget, activatedBy: ownerId, previewId: review.previewId, operationId: randomUUID() });
+    expect((await execution(first.id)).patches.find(p => p.installId === installId)?.layers).toMatchObject(comparison.layers);
     expect((await readPatch(patch, { scope: "preview" })).comparison?.number).toBe(1);
     expect(await db.workspaceSkillRelease.findUnique({ where: { id: current.id } })).toMatchObject({
       instructions: current.instructions, contentDigest: current.contentDigest, provenanceDigest: current.provenanceDigest,

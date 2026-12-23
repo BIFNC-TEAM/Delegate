@@ -9,7 +9,7 @@ type Review = Extract<Awaited<ReturnType<typeof changeLiveInstructions>>, { acti
 type Request = { action: "confirm"; versionId: string; previewId: string; operationId: string };
 
 type LiveTarget = { revisionId: string; patch?: never } |
-  { revisionId?: never; patch: { installId: string; releaseId: string; choiceRevision: number } };
+  { revisionId?: never; patch: { installId: string; releaseId: string; choiceRevision: number; onlineVersionId?: string } };
 
 export function LiveInstructions({ revisionId, locale, url, busy, setBusy, patch }: LiveTarget & {
   locale: Locale; url: string; busy: boolean; setBusy: (value: boolean) => void;

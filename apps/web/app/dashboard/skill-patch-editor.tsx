@@ -16,13 +16,15 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty, releas
   const [draft, setDraft] = useState<PatchDraft>();
   const [previewEpoch, setPreviewEpoch] = useState(releaseEpoch);
   const [text, setText] = useState("");
+  const [owner, setOwner] = useState(false);
   const [choice, setChoice] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState(false);
   const [saved, setSaved] = useState(false);
   const retry = useRef<{ body: string; operationId: string } | null>(null);
   const current = draft?.items[0];
-  const dirty = !!draft && (text !== (current?.text ?? "") || choice !== draft.useLocal);
+  const dirty = !!draft && (text !== (current?.text ?? draft.fallback ?? "") ||
+    choice !== draft.useLocal || owner !== draft.useOwner);
   const labels = zh ? { preview: "组合预览", owner: "Owner 共享补充", representative: "本代表补充" }
     : { preview: "Preview", owner: "Owner additions", representative: "Representative additions" };
   const local = tab === "representative";
@@ -55,8 +57,11 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty, releas
     };
   }, [dirty, zh]);
 
-  async function read(scope: Tab, before?: number) {
-    const res = await fetch(url + "?scope=" + scope + (before ? "&before=" + before : ""), { cache: "no-store" });
+  async function read(scope: Tab, before?: number, target: string | null | undefined = draft?.onlineVersionId) {
+    const params = new URLSearchParams({ scope });
+    if (before) params.set("before", String(before));
+    if (target) params.set("onlineVersionId", target);
+    const res = await fetch(url + "?" + params, { cache: "no-store" });
     if (!res.ok) throw new Error();
     const next: PatchDraft = await res.json();
     if (before && draft) {
@@ -67,16 +72,17 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty, releas
     setTab(scope);
     setDraft(next);
     setChoice(next.useLocal);
-    setText(next.items[0]?.text ?? "");
+    setOwner(next.useOwner);
+    setText(next.items[0]?.text ?? next.fallback ?? "");
     retry.current = null;
   }
 
-  async function open(scope: Tab, before?: number) {
+  async function open(scope: Tab, before?: number, target?: string | null) {
     if (busy || (!before && !discard())) return;
     setBusy(true);
     setProblem(false);
     setSaved(false);
-    try { await read(scope, before); }
+    try { await read(scope, before, target); }
     catch { setProblem(true); }
     finally { setBusy(false); }
   }
@@ -87,7 +93,8 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty, releas
     setProblem(false);
     setSaved(false);
     try {
-      const payload = { scope: tab, text, releaseId: draft.releaseId, expectedRevision: current?.revisionId ?? null,
+      const payload = { scope: tab, text, onlineVersionId: draft.onlineVersionId,
+        ...(local && draft.onlineVersionId ? { useOwner: owner } : {}), releaseId: draft.releaseId, expectedRevision: current?.revisionId ?? null,
         ...(local ? { expectedChoice: draft.choiceRevision, ...(choice !== null ? { useLocal: choice } : {}) } : {}) };
       const body = JSON.stringify(payload);
       if (retry.current?.body !== body) retry.current = { body, operationId: crypto.randomUUID() };
@@ -111,6 +118,16 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty, releas
       {problem && <p role="alert">{zh ? "未能确认操作。请保留输入，检查权限、技能版本和最新草稿。" : "Could not confirm the operation. Keep your text and check access, version and draft."}</p>}
       {saved && <p role="status">{zh ? "已保存到草稿，线上未变。" : "Draft saved. Live settings are unchanged."}</p>}
       {draft && <small>SKILL.patch.md · v{draft.version}</small>}
+      {draft?.online && <button className="button-secondary" type="button"
+        onClick={() => void open("preview", undefined, draft.online!.versionId)}>
+        {zh ? "编辑线上技能补充" : "Edit live additions"} · v{draft.online.version}
+      </button>}
+      {draft?.onlineVersionId && <div className="workspace-row">
+        <strong>{zh ? "正在编辑线上技能的补充，升级草稿会保留。" : "Editing the live skill. The upgrade draft is preserved."}</strong>
+        <button className="button-secondary" type="button" onClick={() => void open("preview", undefined, null)}>
+          {zh ? "返回升级草稿" : "Back to upgrade draft"}
+        </button>
+      </div>}
       {draft && tab === "preview" && previewEpoch !== releaseEpoch &&
         <p role="status">{zh ? "正式版本已变更，请重新点击组合预览。" : "The release changed. Open Preview again."}</p>}
       {draft && (tab !== "preview" || previewEpoch === releaseEpoch) && (tab === "preview" ? <>
@@ -125,7 +142,8 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty, releas
         {draft.segments.map(segment => <div key={segment.scope}><strong>{labels[segment.scope]}</strong>
           <p style={{ whiteSpace: "pre-wrap" }}>{segment.text}</p></div>)}
         {draft.canApply && <LiveInstructions url={workspace} locale={zh ? "zh" : "en"} busy={busy} setBusy={setBusy}
-          patch={{ installId, releaseId: draft.releaseId, choiceRevision: draft.choiceRevision }} />}
+          patch={{ installId, releaseId: draft.releaseId, choiceRevision: draft.choiceRevision,
+            ...(draft.onlineVersionId ? { onlineVersionId: draft.onlineVersionId } : {}) }} />}
       </> : <>
         {!local && <p>{zh ? "编辑共享草稿。只有选用这份补充的代表会在预览里看到变化。" : "Only representatives using this shared draft see the change in their preview."}</p>}
         {current && current.releaseId !== draft.releaseId && <p role="status">{zh ? "补充来自旧版，请复核" : "Review additions from"} v{current.version}</p>}
@@ -133,6 +151,8 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty, releas
           <textarea className="text-input" rows={5} value={text} onChange={event => { setText(event.target.value); setSaved(false); }} />
         </label>
         <div className="workspace-row">
+          {local && draft.onlineVersionId && <label><input type="checkbox" checked={owner} onChange={event => setOwner(event.target.checked)} />
+            {zh ? "采用此版本的 Owner 补充" : "Use Owner additions for this version"}</label>}
           {local && <label><input type="checkbox" checked={useLocal} onChange={event => setChoice(event.target.checked)} />
             {zh ? "采用本代表补充" : "Use this addition"}</label>}
           <button className="button-secondary" type="button" onClick={() => setText("")}>{zh ? "清空本层" : "Clear this layer"}</button>

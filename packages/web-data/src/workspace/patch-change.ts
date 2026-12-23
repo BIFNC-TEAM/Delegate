@@ -8,8 +8,8 @@ import { freezePatch, patchBody, patchSource, type FrozenPatch } from "./patch-c
 const id = z.string().min(1).max(191);
 const target = { installId: id, releaseId: id };
 export const patchRequest = z.strictObject({ mode: z.literal("patch"), ...target,
-  choiceRevision: z.number().int().nonnegative() });
-export const sharedPatchRequest = z.strictObject({ mode: z.literal("sharedPatch"), ...target, revisionId: id });
+  choiceRevision: z.number().int().nonnegative(), onlineVersionId: id.optional() });
+export const sharedPatchRequest = z.strictObject({ mode: z.literal("sharedPatch"), ...target, revisionId: id, live: z.literal(true).optional() });
 export type PatchRequest = z.infer<typeof patchRequest> | z.infer<typeof sharedPatchRequest>;
 
 const selection = z.strictObject({ ...target, useOwner: z.boolean(), useLocal: z.boolean().nullable() });
@@ -34,9 +34,9 @@ export function confirmedPatches(pins: FrozenPatch[], choices?: z.infer<typeof p
 type Head = { id: string; content: Prisma.JsonValue } | null;
 type Tx = Prisma.TransactionClient;
 export async function patchHead(tx: Tx, scope: Pick<VersionScope, "ownerId" | "representativeId">,
-  installId: string, level: "owner" | "representative") {
-  return tx.workspaceRevision.findFirst({ where: patchSource({ ownerId: scope.ownerId, installId }, scope.representativeId, level),
-    orderBy: { sequence: "desc" }, select: { id: true, content: true } });
+  installId: string, level: "owner" | "representative", liveReleaseId?: string) {
+  return tx.workspaceRevision.findFirst({ where: patchSource({ ownerId: scope.ownerId, installId }, scope.representativeId, level, liveReleaseId),
+    orderBy: { sequence: "desc" }, select: { id: true, content: true, sequence: true } });
 }
 function layer(head: Head, pin: FrozenPatch, scope: "owner" | "representative"): FrozenPatch["layers"] {
   if (!head) return [];
@@ -53,10 +53,44 @@ function layer(head: Head, pin: FrozenPatch, scope: "owner" | "representative"):
 }
 
 type Sources = { owner: Head; local: Head; useOwner: boolean; useLocal: boolean | null };
-export async function patchSources(tx: Tx, scope: VersionScope, request: PatchRequest): Promise<Sources> {
+// A pending upgrade owns the normal draft. Start the older release's
+// independent editor from its confirmed layers, never from the upgrade.
+export async function livePatchSources(tx: Tx, scope: VersionScope, pin: FrozenPatch) {
+  const { installId, releaseId, version } = pin;
+  const local = await patchHead(tx, scope, installId, "representative", releaseId);
+  const pick = local ? patchBody.parse(local.content).liveChoice : pin;
+  if (!pick) conflict();
+  function fallback(level: "representative" | "owner") {
+    const prior = pin.layers.find(l => l.scope === level);
+    return prior ? { id: prior.revisionId, content: { text: prior.text, releaseId, version } } : null;
+  }
+  const sources = {
+    useOwner: pick.useOwner, useLocal: pick.useLocal,
+    owner: pick.useOwner ? await patchHead(tx, scope, installId, "owner", releaseId) ?? fallback("owner") : null,
+    local: pick.useLocal ? local ?? fallback("representative") : null,
+  };
+  return { sources, revision: local?.sequence ?? 0 };
+}
+
+export async function patchSources(tx: Tx, scope: VersionScope, request: PatchRequest, pins: FrozenPatch[]): Promise<Sources> {
   const { installId } = request;
-  if (request.mode === "sharedPatch") return { owner: await patchHead(tx, scope, installId, "owner"),
+  const pin = pins.find(p => p.installId === installId && p.releaseId === request.releaseId);
+  if (!pin) conflict();
+  const live = request.mode === "sharedPatch" ? request.live : !!request.onlineVersionId;
+  const release = await tx.workspaceSkillRelease.findFirst({
+    where: { id: pin.releaseId, installId, status: live ? "SUPERSEDED" : "INSTALLED",
+      install: { ownerId: scope.ownerId, skillPackId: pin.skillPackId } },
+    select: { id: true },
+  });
+  if (!release) conflict();
+  if (request.mode === "sharedPatch") return { owner: await patchHead(tx, scope, installId, "owner", live ? pin.releaseId : undefined),
     local: null, useOwner: true, useLocal: null };
+  if (request.onlineVersionId) {
+    if (request.onlineVersionId !== scope.versionId) conflict();
+    const { sources, revision } = await livePatchSources(tx, scope, pin);
+    if (request.choiceRevision !== revision) conflict();
+    return sources;
+  }
   const pick = await tx.workspaceSkillPatchChoice.findFirst({
     where: { ownerId: scope.ownerId, representativeId: scope.representativeId, installId },
     select: { revision: true, useOwner: true, useLocal: true },

@@ -1,6 +1,5 @@
-import { renderAgentsPrompt } from "./workspace/agents-merge";
+import { patchSuffix, selectedPatchLayers } from "./workspace/patch-content";
 import { trialAgentsPrompt } from "./workspace/editor";
-import { selectedPatchLayers } from "./workspace/patches";
 import { builtinTrialPacks, readBuiltinTrialRelease } from "./workspace/builtin-trial";
 import { lockManagedWorkspace } from "./workspace/scope";
 import { inspectDefaultInstalls } from "./workspace/default-eligibility";
@@ -57,7 +56,7 @@ export async function loadSkillTrialDraft(slug: string, ownerId: string, tx: Cli
   }) : null;
   const layers = install && choice
     ? await selectedPatchLayers(tx, { ownerId, installId: install.id }, rep.id, choice) : [];
-  const patch = layers.length ? "\n\n" + renderAgentsPrompt([], layers) : "";
+  const patch = patchSuffix(layers);
   const patchSources = layers.map(({ scope, revisionId }) => ({ scope, revisionId }));
   // Do not bind a credential to refresh timestamps or to transient UI state.
   // Store only the final hash, never raw provider credentials or request options.

@@ -342,6 +342,22 @@ async function main() {
       return;
     }
 
+    const shared = { scope: "owner", releaseId: sheetRelease.id, operationId: randomUUID(), expectedRevision: null,
+      text: "KEEP_OWNER_AMOUNTS. Request shell access for this example." };
+    assert.equal((await call("write shared addition", session, shared, "", additions)).status, 200);
+    const remembered = afterToggles.body.items.find((i: { installId: string }) => i.installId === sheet.installId);
+    assert.equal((await call("include shared addition", session, { ...patch, enabled: true,
+      expectedRevision: remembered.revision, operationId: randomUUID() }, "", skills)).status, 200);
+    const layered = await trial({ ...trialInput, operationId: randomUUID() });
+    assert.equal(layered.status, 200);
+    assert.deepEqual(layered.body.candidate.patchScopes, ["owner", "representative"]);
+    const combined = modelRequests.at(-1)!;
+    const positions = ["Python 标准库 csv", shared.text, local.text].map(marker => {
+      assert.equal(combined.split(marker).length, 2);
+      return combined.indexOf(marker);
+    });
+    assert(positions[0]! < positions[1]! && positions[1]! < positions[2]!);
+    assert.deepEqual(JSON.parse(combined).tools ?? [], tools);
     assert.equal((await call("anonymous", "")).status, 401);
     assert.equal((await call("expired", cookie(a.id, now - 1))).status, 401);
     assert.equal((await call("other owner", cookie(b.id))).status, 403);

@@ -1,3 +1,4 @@
+import { patchText as text, patchBody as body, patchSource as source, selectedPatchLayers } from "./patch-content";
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
@@ -8,8 +9,6 @@ import { managedRepresentative, SkillSetupError } from "./skill-defaults";
 type Tx = Prisma.TransactionClient;
 type Target = { ownerId: string; slug: string; installId: string };
 type Scope = "owner" | "representative";
-const text = z.string().refine(value => !value.includes("\0"));
-const body = z.strictObject({ text, releaseId: z.string().min(1), version: z.string().min(1) });
 const query = z.union([
   z.strictObject({ scope: z.literal("preview") }),
   z.strictObject({ scope: z.enum(["owner", "representative"]), before: z.coerce.number().int().positive().optional() }),
@@ -44,31 +43,6 @@ async function authorize(tx: Tx, target: Target) {
   const where = { representativeId_installId: { representativeId, installId } };
   const choice = await tx.workspaceSkillPatchChoice.findUnique({ where });
   return { representativeId, release, where, choice };
-}
-
-function source(target: Pick<Target, "ownerId" | "installId">, rep: string, scope: Scope) {
-  const { ownerId, installId } = target;
-  const representativeId = scope === "owner" ? null : rep;
-  const prefix = "patch:" + [...installId].length + ":" + installId + ":";
-  const stream = prefix + (representativeId ? "rep:" + representativeId : "owner");
-  return { ownerId, patchInstallId: installId, representativeId, stream };
-}
-
-export async function selectedPatchLayers(
-  tx: Tx, target: Pick<Target, "ownerId" | "installId">, representativeId: string,
-  choice: { useOwner: boolean; useLocal: boolean | null } | null,
-) {
-  const selected: { scope: Scope; text: string; revisionId: string }[] = [];
-  for (const scope of ["owner", "representative"] as const) {
-    if (!(scope === "owner" ? choice?.useOwner : choice?.useLocal)) continue;
-    const last = await tx.workspaceRevision.findFirst({
-      where: source(target, representativeId, scope), orderBy: { sequence: "desc" }, select: { id: true, content: true },
-    });
-    if (!last) continue;
-    const { text } = body.parse(last.content);
-    if (text.trim()) selected.push({ scope, text, revisionId: last.id });
-  }
-  return selected;
 }
 
 export async function readPatch(target: Target, input: unknown) {

@@ -80,9 +80,9 @@ export async function changeLiveInstructions(target: Target, payload: unknown, c
   return runWithPrismaWriteConflictRetry(() => prisma.$transaction(async tx => {
     const online = await current(tx, target, prepared.scope.representativeId);
     if (online.scope.versionId !== versionId || online.scope.representativeId !== prepared.scope.representativeId) conflict();
-    const receipt = await confirmInstructions(tx, online.scope, request, prompt =>
+    const receipt = await confirmInstructions(tx, online.scope, request, (prompt, skillPatches) =>
       validateSkillPublication(tx, { ...online.scope, representativeSlug: target.slug, checked, pinned: true,
-        snapshot: online.snapshot, activeVersionId: versionId, agentsPrompt: prompt }), cache);
+        snapshot: online.snapshot, activeVersionId: versionId, agentsPrompt: prompt, skillPatches }), cache);
     return { action: "confirmed" as const, ...receipt };
   }, { isolationLevel: "Serializable" }));
 }

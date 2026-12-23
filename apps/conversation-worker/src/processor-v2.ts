@@ -37,7 +37,7 @@ export async function processV2ConversationTurn(input: HostInput & {
   onPlatformSystemRevisions?: (revisions: string[]) => void;
 }) {
   const { item, setup, workLease, leaseGuard } = input;
-  const hasFixedSkills = hasClawHubSkillContent(setup.skillPacks ?? []) || setup.clawHubCatalogIncomplete === true;
+  const hasFixedSkills = !!item.workspaceExecution?.patches?.length || hasClawHubSkillContent(setup.skillPacks ?? []) || setup.clawHubCatalogIncomplete === true;
   if (item.workspaceExecution || hasFixedSkills || item.userText.startsWith("$@")) markLocalTraceSensitive();
   const selection = parseClawHubSkillSelection(
     item.userText, setup.skillPacks ?? [], item.representativeVersionId ?? undefined, item.workspaceExecution?.snapshotId,
@@ -358,6 +358,9 @@ export async function processV2ConversationTurn(input: HostInput & {
       representativeId: setup.id, runId: item.runId, mode: "public", selection: selection.kind,
       ...(item.representativeVersionId ? { publishedRead: {
         versionId: item.representativeVersionId, skills: setup.skillPacks ?? [], query: selection.text,
+        ...(item.workspaceExecution?.patches?.length ? { workspace: {
+          snapshotId: item.workspaceExecution.snapshotId, patches: item.workspaceExecution.patches,
+        } } : {}),
       } } : {}),
       ...(selection.kind === "explicit" ? { target: selection.selectedSkill } : {}), result,
     }).catch(() => localTraceEvent("skill.diagnostic_unavailable"));

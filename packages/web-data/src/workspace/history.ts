@@ -1,3 +1,4 @@
+import { frozenPatches } from "./patch-content";
 import { z } from "zod";
 import { renderAgentsPrompt } from "./agents-merge";
 import type { Prisma, PrismaClient } from "@prisma/client";
@@ -15,7 +16,7 @@ const plainSegment = z.strictObject({ scope: z.enum(["owner", "representative"])
 const segment = z.union([plainSegment, plainSegment.extend({ languageRule: z.enum(["match", "simplified"]) })]);
 const execution = z.strictObject({
   format: z.literal(1), versionId: z.string().min(1), chain: z.unknown(),
-  segments: z.array(segment), patches: z.tuple([]),
+  segments: z.array(segment), patches: frozenPatches,
 });
 
 export async function readExecution(tx: Prisma.TransactionClient, input: VersionScope & { snapshotId: string }) {
@@ -30,7 +31,7 @@ export function decodeExecution(input: VersionScope, pin: { id: string; basisId:
   if (doc.versionId !== input.versionId) throw new InvalidWorkspacePin();
   try { checkWorkspaceChain(doc.chain, { id: input.representativeId, ownerId: input.ownerId }); }
   catch { throw new InvalidWorkspacePin(); }
-  return { snapshotId: pin.id, basisId: pin.basisId, segments: doc.segments, prompt: renderAgentsPrompt(doc.segments) };
+  return { snapshotId: pin.id, basisId: pin.basisId, patches: doc.patches, segments: doc.segments, prompt: renderAgentsPrompt(doc.segments) };
 }
 
 // Only independent messages select a current pointer. Continuing an existing

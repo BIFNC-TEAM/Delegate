@@ -286,7 +286,7 @@ describe("conversation generation work leases", () => {
       where: { ownerId: "owner", representativeId: "representative-1", versionId: "version-1", id: "run-pin" },
     }));
     if (kind === "ok") {
-      expect(claimed?.workspaceExecution).toEqual({ snapshotId: "run-pin", prompt: expect.stringContaining("PINNED_TEXT") });
+      expect(claimed?.workspaceExecution).toEqual({ snapshotId: "run-pin", patches: [], prompt: expect.stringContaining("PINNED_TEXT") });
       expect(mocks.releaseConversationWalletUsage).not.toHaveBeenCalled();
     } else {
       expect(claimed).toBeNull();

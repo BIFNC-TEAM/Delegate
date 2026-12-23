@@ -64,8 +64,10 @@ export function buildAgentCapabilities(input: {
   registerToolSource?(executionId: string): Promise<string | undefined>;
   onPendingApproval(approvalId: string): void;
 }): V2CapabilityAdapters {
+  const workspace = input.item.workspaceExecution;
+  const pinned = new Set(workspace?.patches?.map(p => p.skillPackId));
   const legacySkills = input.setup.skillPacks.filter(skill =>
-    skill.enabled && skill.source !== "clawhub");
+    skill.enabled && skill.source !== "clawhub" && !pinned.has(skill.id));
   const readCurrentArtifact = async (artifact: { id: string; sizeBytes: number }, executionId: string, maximumBytes: number) => {
     if(!input.item.audienceIdentityId || artifact.sizeBytes > maximumBytes) return null;
     const result = await getPublicConversationArtifactDownload({
@@ -681,10 +683,11 @@ export function buildAgentCapabilities(input: {
         }
       }
       : {}),
-    ...(input.item.representativeVersionId && (hasClawHubSkillContent(input.setup.skillPacks)
+    ...(input.item.representativeVersionId && (pinned.size || hasClawHubSkillContent(input.setup.skillPacks)
       || input.setup.clawHubCatalogIncomplete)
       ? { fixedSkills: createClawHubSkillAdapter({
           taskText: input.item.userText,
+          ...(workspace ? { workspace: { snapshotId: workspace.snapshotId, patches: workspace.patches } } : {}),
           skillPacks: input.setup.skillPacks,
           representativeId: input.setup.id,
           publishedVersionId: input.item.representativeVersionId,

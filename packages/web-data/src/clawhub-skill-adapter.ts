@@ -1,3 +1,4 @@
+import { patchSuffix, type FrozenPatch } from "./workspace/patch-content";
 import { createHash } from "node:crypto";
 import type { SkillPack } from "@delegate/domain";
 import { readOnlySkillPackage, skillDescriptor as descriptor, skillResourceId as clawHubSkillResourceId } from "@delegate/registry";
@@ -13,6 +14,7 @@ type RuntimeScope = {
   ownerId?: string;
   publishedVersionId?: string;
   catalogIncomplete?: boolean;
+  workspace?: { snapshotId: string; patches: FrozenPatch[] };
   addition?: { releaseId: string; text: string };
   draftBuiltin?: (input: { ownerId: string; representativeId: string; releaseId: string; contentDigest: string }) => Promise<Release | null>;
   matchingRules?: { version: number; digest: string };
@@ -170,23 +172,42 @@ export function hasClawHubSkillContent(skillPacks: SkillPack[]): boolean {
 }
 
 export function createClawHubSkillAdapter(scope: RuntimeScope) {
+  const published = scope.publishedVersionId && !scope.ownerId ? scope.workspace : undefined;
+  const pins = new Map(published?.patches.map(pin => [pin.skillPackId, pin]));
   const available = new Map<string, SkillPack>();
   const ambiguous = new Set<string>();
   for (const skill of scope.skillPacks.filter(skill => skill.enabled && (skill.source !== "clawhub" || isFixed(skill)))) {
     if (available.has(skill.slug) || ambiguous.has(skill.slug)) {
       available.delete(skill.slug);
       ambiguous.add(skill.slug);
-    } else available.set(skill.slug, skill);
+    } else {
+      const pin = pins.get(skill.id);
+      available.set(skill.slug, skill.source === "builtin" && pin
+        ? { ...skill, releaseId: pin.releaseId, contentDigest: pin.sourceDigest } : skill);
+    }
   }
 
   function fixed(skill: SkillPack): skill is FixedSkillPack {
-    return isFixed(skill) || (!!scope.draftBuiltin && !!scope.ownerId && !scope.publishedVersionId
+    return isFixed(skill) || ((pins.has(skill.id) || (!!scope.draftBuiltin && !!scope.ownerId && !scope.publishedVersionId))
       && skill.source === "builtin" && !!skill.releaseId && !!skill.version && !!skill.contentDigest);
   }
 
   async function inspectExact(skill: FixedSkillPack, signal: AbortSignal) {
     signal.throwIfAborted();
     if (!scope.representativeId || !scope.ownerId && !scope.publishedVersionId) return { status: "blocked" } as const;
+    const pin = pins.get(skill.id);
+    if (published && scope.publishedVersionId && pin) {
+      const { verifyPinnedSkill } = await import("./workspace/runtime-patches");
+      const current = await verifyPinnedSkill({ representativeId: scope.representativeId,
+        versionId: scope.publishedVersionId, snapshotId: published.snapshotId }, skill, pin);
+      signal.throwIfAborted();
+      if (!current) return { status: "blocked" } as const;
+      if (skill.source === "builtin" && skill.instructions) {
+        const content: Release = { instructions: skill.instructions, contentDigest: skill.contentDigest,
+          textResources: [], contentIndex: { required: [], scenes: {}, evidence: {} } };
+        return { status: "available", content } as const;
+      }
+    }
     if (skill.source === "builtin") {
       if (!scope.ownerId || !scope.draftBuiltin || scope.publishedVersionId) return { status: "blocked" } as const;
       const content = await scope.draftBuiltin({ ownerId: scope.ownerId, representativeId: scope.representativeId,
@@ -265,13 +286,15 @@ export function createClawHubSkillAdapter(scope: RuntimeScope) {
       const release = await readExact(skill, input.signal);
       if (!release) throw new Error("clawhub_release_unavailable");
       const view = readOnlySkillPackage(release, scope.taskText);
+      const pin = pins.get(skill.id);
+      const addition = pin ? patchSuffix(pin.layers) : scope.ownerId && !scope.publishedVersionId &&
+        scope.publishedTarget?.releaseId !== skill.releaseId && scope.addition?.releaseId === skill.releaseId ? scope.addition.text : "";
       return {
         descriptor: descriptor(skill),
         contentDigest: release.contentDigest,
         // Never expose additions in discovery or resource lookups. The host
         // records the combined byte range, including any paged suffix.
-        instructions: view.instructions + (scope.ownerId && !scope.publishedVersionId &&
-          scope.publishedTarget?.releaseId !== skill.releaseId && scope.addition?.releaseId === skill.releaseId ? scope.addition.text : ""),
+        instructions: view.instructions + addition,
         resources: view.directory,
       };
     },

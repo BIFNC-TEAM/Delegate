@@ -1,4 +1,5 @@
 import { generationEvent, generationRequests, matchesEnqueueRecord, pinForGeneration, versionMapping } from "./workspace/generation";
+import type { FrozenPatch } from "./workspace/patch-content";
 import { InvalidWorkspacePin, readExecution } from "./workspace/history";
 import { publicSkillSelectionPrefix, stripPublicSkillSelectionPrefix } from "./public-skill-selection";
 import { refreshSkillPublication, validateSkillPublication } from "./skill-trial";
@@ -3686,7 +3687,7 @@ export async function waitGenerationRunForComputeApproval(input: {
 }
 
 export type ClaimedGenerationWorkItem = {
-  workspaceExecution?: { snapshotId: string; prompt: string };
+  workspaceExecution?: { snapshotId: string; prompt: string; patches: FrozenPatch[] };
   outboxId: string;
   /**
    * The outbox attempt that owns the current visibility lease. Workers pass
@@ -4568,11 +4569,11 @@ export async function claimNextGenerationWorkItem(
     const matchesEnqueue = matchesEnqueueRecord(outbox, run);
     if (matchesEnqueue && run.status !== GenerationRunStatus.COMPLETED && run.workspaceSnapshotId && run.representativeVersionId) {
       try {
-        const { snapshotId, prompt } = await readExecution(tx, {
+        const { snapshotId, prompt, patches } = await readExecution(tx, {
           ownerId: run.conversation.representative.ownerId, representativeId: run.conversation.representativeId,
           versionId: run.representativeVersionId, snapshotId: run.workspaceSnapshotId,
         });
-        workspaceExecution = { snapshotId, prompt };
+        workspaceExecution = { snapshotId, prompt, patches };
       } catch (error) {
         if (!(error instanceof InvalidWorkspacePin)) throw error;
       }

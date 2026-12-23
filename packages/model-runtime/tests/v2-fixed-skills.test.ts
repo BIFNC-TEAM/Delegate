@@ -17,6 +17,7 @@ const descriptor = { id: identity.id, version: identity.version, name: "润色�
 const guide = { id: "guide", name: "references/指南.md", sizeBytes: 200 };
 const unused = { id: "examples", name: "examples/样例.md", sizeBytes: 100 };
 const body = "只在申请润色时使用这个方法。";
+const layeredBody = body + '\n\n[{"priority":2,"text":"保留金额。"},{"priority":4,"text":"不要客套。"}]';
 const toolArgs = { id: identity.id, version: identity.version };
 const call = (name: string, args: Record<string, unknown>) =>
   fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
@@ -185,7 +186,7 @@ describe("V2 fixed skill delivery", () => {
 
   it.each([false, true])("keeps the loader through the last UTF-8 body and directory page, explicit=%s", async explicit => {
     const limit = 1350;
-    const instructions = '润色“好吗”\\保持原意。\n\n'.repeat(64) + "【正文尾端】";
+    const instructions = '润色“好吗”\\保持原意。\n\n'.repeat(64) + "【正文尾端】" + layeredBody;
     const resource = '保留金额 "1280" 与日期。\n\n'.repeat(83) + "【末段独有规则】";
     const seen: Record<string, string> = {};
     let resourceId: string | undefined;
@@ -456,17 +457,18 @@ describe("V2 fixed skill delivery", () => {
     expect(result.skillDeliveryIssue).toBe("permission_denied");
   });
 
-  it("blocks serialization retries and subsequent turns when a delivered page is revoked", async () => {
+  it.each([body, layeredBody])("blocks serialization retries after revocation, body variant %#", async instructions => {
     let granted = true;
     let attemptedHttp = 0;
-    const adapter = fixtures({ authorize: vi.fn(async () => granted) });
+    const adapter = fixtures({ authorize: vi.fn(async () => granted),
+      load: async () => ({ descriptor, contentDigest: identity.contentDigest, instructions, resources: [guide, unused] }) });
     const input = await setup(adapter, [answer()], { selectedSkill: identity });
     const underlying = input.model.streamFn;
     input.model.createObservedStreamFn = (observe, beforeRequest) => async (model, context, options) => {
       await beforeRequest?.();
       observe({ type: "start", logicalCallId: "hidden", attempt: 1 });
       attemptedHttp++;
-      expect(lastPage(context)).toMatchObject({ kind: "instructions", text: body });
+      expect(lastPage(context)).toMatchObject({ kind: "instructions", text: instructions });
       granted = false;
       await beforeRequest?.();
       observe({ type: "start", logicalCallId: "hidden", attempt: 2 });

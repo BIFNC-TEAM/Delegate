@@ -1,9 +1,13 @@
+import { recordRepresentativeSkillDiagnostic } from "../src/representative-skill-diagnostics";
+import { createPublishedInstructions, previewInstructions, confirmInstructions } from "../src/workspace/activation";
+import { currentExecution } from "../src/workspace/history";
+import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
 import { builtinSpreadsheetAnalysisSkill as spreadsheet } from "@delegate/domain";
 import { getWorkspaceSkillSnapshot } from "../src/workspace-skills";
 import { loadSkillTrialDraft, confirmSkillTrial, beginSkillTrial, finishSkillTrial } from "../src/skill-trial";
 import { resolveBuiltinTrialRelease } from "../src/workspace/builtin-trial";
-import { createClawHubSkillAdapter } from "../src/clawhub-skill-adapter";
-import { validateSkillPublication } from "../src/skill-publication";
+import { clawHubSkillResourceId, createClawHubSkillAdapter } from "../src/clawhub-skill-adapter";
+import { assertSkillDeliveryFits, SkillDeliveryBudgetError, validateSkillPublication } from "../src/skill-publication";
 import { readPatch, savePatch } from "../src/workspace/patches";
 import { claw } from "./workspace-skill-fixture";
 import { randomUUID } from "node:crypto";
@@ -18,6 +22,24 @@ const create = (ownerId: string, operationId = randomUUID(), name = "Support") =
   createRepresentative({ ownerName: "Store", representativeName: name }, { ownerId, operationId });
 const toggle = (installId: string, enabled: boolean, expectedRevision = 0) =>
   ({ installId, enabled, expectedRevision, operationId: randomUUID() });
+
+async function textInstallFixture() {
+  const skill = claw();
+  const { slug, displayName, summary, ownerHandle, capabilityTags, version, executesCode, instructions, instructionsSha256,
+    contentDigest, textResources, contentIndex, provenanceDigest, registryTrustSource, registryTrustEligible,
+    registryVerified, registryTrustEvidence, adoptedAt } = skill;
+  const pack = await prisma.skillPack.upsert({ where: { source_slug: { source: "CLAWHUB", slug } }, update: {}, create: {
+    slug, displayName, summary, ownerHandle, capabilityTags, version, executesCode, source: "CLAWHUB",
+  } });
+  const install = (ownerId: string) => prisma.workspaceSkillInstall.create({
+    data: { ownerId, skillPackId: pack.id, installedVersion: version, releases: { create: {
+      displayName, summary, ownerHandle, capabilityTags, version, executesCode, instructions, instructionsSha256,
+      contentDigest, textResources, contentIndex, provenanceDigest, registryTrustSource, registryTrustEligible,
+      registryVerified, registryTrustEvidence, adoptedAt, status: "INSTALLED",
+    } } },
+  });
+  return { pack, install, skill };
+}
 
 describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representative skill defaults", () => {
   it("does not require an active representative or mutate installs just to read defaults", async () => {
@@ -84,20 +106,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
   it("isolates the exact Owner install, applies it only to future reps, and preserves per-rep choices", async () => {
     const { id } = await fixture();
     const other = await fixture();
-    const skill = claw();
-    const { slug, displayName, summary, ownerHandle, capabilityTags, version, executesCode, instructions, instructionsSha256,
-      contentDigest, textResources, contentIndex, provenanceDigest, registryTrustSource, registryTrustEligible,
-      registryVerified, registryTrustEvidence, adoptedAt } = skill;
-    const pack = await prisma.skillPack.create({ data: {
-      slug, displayName, summary, ownerHandle, capabilityTags, version, executesCode, source: "CLAWHUB",
-    } });
-    const install = (ownerId: string) => prisma.workspaceSkillInstall.create({
-      data: { ownerId, skillPackId: pack.id, installedVersion: version, releases: { create: {
-        displayName, summary, ownerHandle, capabilityTags, version, executesCode, instructions, instructionsSha256,
-        contentDigest, textResources, contentIndex, provenanceDigest, registryTrustSource, registryTrustEligible,
-        registryVerified, registryTrustEvidence, adoptedAt, status: "INSTALLED",
-      } } },
-    });
+    const { pack, install } = await textInstallFixture();
     const mine = await install(id);
     const theirs = await install(other.id);
     const get = async () => (await getDefaultSkills(id)).items.filter(i => !i.platform);
@@ -213,6 +222,144 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
       .rejects.toMatchObject({ code: "P2003" });
     await expect(prisma.workspaceRevision.create({ data: { ownerId, patchInstallId: installId, stream: "agents:owner",
       sequence: 999, content: {} } })).rejects.toThrow();
+  });
+
+  it("isolates two same-name ClawHub installations at discovery, loading, resource reads and reauthorization", async () => {
+    const { pack, install, skill } = await textInstallFixture();
+    const prepare = async (label: string, useOwner: boolean) => {
+      const { id: ownerId } = await fixture();
+      const { id: installId } = await install(ownerId);
+      await setDefaultSkill(ownerId, toggle(installId, true));
+      const rep = await create(ownerId);
+      await updateRepresentativeSetup({ representativeSlug: rep.slug, input: rep, syncOpenViking: false });
+      const target = { ownerId, slug: rep.slug, installId };
+      const release = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId } });
+      const upper = { scope: "owner", expectedRevision: null, text: label + "_UPPER", releaseId: release.id, operationId: randomUUID() };
+      const saved = await savePatch(target, upper);
+      if (!useOwner) await setPatchChoice(target, toggle(installId, false));
+      await savePatch(target, { ...upper, scope: "representative", text: label + "_LOCAL", operationId: randomUUID(),
+        expectedChoice: useOwner ? 0 : 1 });
+      const trial = await loadSkillTrialDraft(rep.slug, ownerId, prisma, release.id);
+      expect(trial.prompt).not.toContain(label);
+      if (!useOwner) {
+        await savePatch(target, { ...upper, expectedRevision: saved.revisionId, text: "UNSELECTED", operationId: randomUUID() });
+        expect((await loadSkillTrialDraft(rep.slug, ownerId, prisma, release.id)).fingerprint).toBe(trial.fingerprint);
+      }
+      const pin = { id: pack.id, slug: skill.slug, source: "clawhub" as const, displayName: skill.displayName, summary: skill.summary,
+        ownerHandle: skill.ownerHandle, version: skill.version, capabilityTags: skill.capabilityTags, executesCode: false,
+        enabled: true, installStatus: "installed" as const, releaseId: release.id, contentDigest: skill.contentDigest };
+      const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1,
+        snapshot: { identity: { displayName: rep.name }, agentBehavior: { ...rep.agentBehavior }, skills: [pin] } } });
+      const scope = { representativeId: rep.id, ownerId, versionId: version.id };
+      await prisma.$transaction(async tx => {
+        await tx.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id, lifecycleState: "PUBLISHED" } });
+        await createPublishedInstructions(tx, scope);
+      });
+      const workspace = await currentExecution(prisma, scope);
+      const args = { representativeId: rep.id, publishedVersionId: version.id, skillPacks: [pin], workspace };
+      const adapter = createClawHubSkillAdapter(args);
+      return { args, adapter, trial, release };
+    };
+    const a = await prepare("FIRST_STORE", true);
+    const b = await prepare("SECOND_STORE", false);
+    const input = { id: skill.slug, version: skill.version, contentDigest: skill.contentDigest, signal: new AbortController().signal };
+    for (const { adapter, trial } of [a, b]) {
+      const listed = await adapter.discover({ query: "Polish", maximumResults: 10, signal: input.signal });
+      expect(listed.items).toHaveLength(1);
+      expect(JSON.stringify(listed)).not.toMatch(/STORE|UNSELECTED/);
+      expect(await adapter.load(input)).toMatchObject({ instructions: skill.instructions + trial.patch, contentDigest: skill.contentDigest });
+      expect(await adapter.readResource({ ...input, resourceId: clawHubSkillResourceId("references/rules.md") }))
+        .toEqual({ text: "Keep dates" });
+      expect(await adapter.authorize(input)).toBe(true);
+    }
+    expect(a.trial.patch).toMatch(/FIRST_STORE_UPPER.*FIRST_STORE_LOCAL/);
+    expect(a.trial.patch).not.toMatch(/SECOND_STORE/);
+    expect(b.trial.patch).toContain("SECOND_STORE_LOCAL");
+    expect(b.trial.patch).not.toMatch(/UPPER|FIRST_STORE|UNSELECTED/);
+    await expect(createClawHubSkillAdapter({ ...a.args, workspace: b.args.workspace }).load(input)).rejects.toThrow();
+    await prisma.workspaceSkillRelease.update({ where: { id: a.release.id }, data: { registryTrustEligible: false } });
+    expect(await a.adapter.authorize(input)).toBe(false);
+    await expect(a.adapter.load(input)).rejects.toThrow();
+    expect(await b.adapter.authorize(input)).toBe(true);
+  });
+
+  it("pins only selected additions and keeps both layers out of discovery and independent instruction changes", async () => {
+    const { id: ownerId } = await fixture();
+    const rep = await create(ownerId);
+    await updateRepresentativeSetup({ representativeSlug: rep.slug, input: rep, syncOpenViking: false });
+    const install = (await getDefaultSkills(ownerId)).items.find(i => i.slug === spreadsheet.slug)!;
+    const target = { ownerId, slug: rep.slug, installId: install.installId };
+    const release = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId: target.installId } });
+    const original = { scope: "owner", operationId: randomUUID(), releaseId: release.id, text: "UPPER_PRIVATE", expectedRevision: null };
+    const initial = await savePatch(target, original);
+    await savePatch(target, { ...original, scope: "representative", operationId: randomUUID(),
+      expectedChoice: 0, text: "LOCAL_PRIVATE" });
+    const pack = { ...spreadsheet, id: (await prisma.workspaceSkillInstall.findUniqueOrThrow({ where: { id: target.installId } })).skillPackId };
+    const { patch } = await loadSkillTrialDraft(rep.slug, ownerId, prisma, release.id);
+    const version = await prisma.representativeVersion.create({ data: {
+      representativeId: rep.id, versionNumber: 1, snapshot: { skills: [pack], agentBehavior: { ...rep.agentBehavior }, identity: { displayName: rep.name } },
+    } });
+    const scope = { ownerId, representativeId: rep.id, versionId: version.id };
+    await prisma.$transaction(async tx => {
+      await tx.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id, lifecycleState: "PUBLISHED" } });
+      await createPublishedInstructions(tx, scope);
+    });
+    const snapshot = await currentExecution(prisma, scope);
+    expect(snapshot.prompt).not.toContain("_PRIVATE");
+    expect(snapshot.patches).toHaveLength(1);
+    const make = (workspace = snapshot) => createClawHubSkillAdapter({ representativeId: rep.id,
+      publishedVersionId: version.id, skillPacks: [pack], workspace });
+    const adapter = make();
+    const signal = new AbortController().signal;
+    const input = { id: pack.slug, version: release.version, signal };
+    const identity = { ...input, contentDigest: "sha256:" + spreadsheet.instructionsSha256 };
+    const matches = await adapter.discover({ query: "CSV", maximumResults: 10, signal });
+    expect(matches.items).toMatchObject([{ id: pack.slug, contentDigest: identity.contentDigest }]);
+    expect(JSON.stringify(matches)).not.toContain("_PRIVATE");
+    expect(patch).toMatch(/"priority":2.*UPPER_PRIVATE.*"priority":4.*LOCAL_PRIVATE/);
+    const expected = { instructions: spreadsheet.instructions + patch, contentDigest: identity.contentDigest };
+    expect(await adapter.load(input)).toMatchObject(expected);
+    expect(await adapter.authorize(identity)).toBe(true);
+    const content = { instructions: spreadsheet.instructions!, textResources: [], contentIndex: { required: [], scenes: {} } };
+    expect(() => assertSkillDeliveryFits(pack, content, snapshot.prompt, patch)).not.toThrow();
+    expect(() => assertSkillDeliveryFits(pack, content, snapshot.prompt, patch + "追加".repeat(100_000)))
+      .toThrow(SkillDeliveryBudgetError);
+    const totalBytes = Buffer.byteLength(expected.instructions);
+    const split = Buffer.byteLength(spreadsheet.instructions);
+    for (const full of [false, true]) {
+      const runId = randomUUID();
+      const parts = full ? [[0, split], [split, totalBytes]] : [[split, totalBytes]];
+      await recordRepresentativeSkillDiagnostic({ representativeId: rep.id, runId, mode: "public", selection: "automatic",
+        publishedRead: { skills: [pack], versionId: version.id, workspace: snapshot, query: "PRIVATE_INPUT" },
+        result: { status: "completed", usage: { inputTokens: 64, outputTokens: 2 }, totalDurationMs: 12, calls: [],
+          deliveredSkillContent: parts.map(([start, end]) => ({ id: pack.slug, version: release.version,
+            contentDigest: identity.contentDigest, kind: "instructions", startByte: start!, endByte: end!,
+            totalBytes, complete: end === totalBytes })) } });
+      const { evidence } = await prisma.representativeSkillDiagnostic.findFirstOrThrow({ where: { runId } });
+      expect(evidence).toMatchObject({ stage: full ? "loaded" : "incomplete" });
+      if (full) expect(evidence).toMatchObject({ patches: [{ digest: snapshot.patches[0]!.digest,
+        layers: [{ scope: "owner" }, { scope: "representative" }] }] });
+      else expect(evidence).not.toHaveProperty("patches");
+      expect(JSON.stringify(evidence)).not.toMatch(/PRIVATE|Python/);
+    }
+    await expect(make({ ...snapshot, snapshotId: randomUUID() }).load(input)).rejects.toThrow();
+    const corrupted = structuredClone(snapshot);
+    corrupted.patches[0]!.layers[0]!.text = "Wrong";
+    await expect(make(corrupted).load(input)).rejects.toThrow();
+    await savePatch(target, { ...original, operationId: randomUUID(), expectedRevision: initial.revisionId, text: "UNREVIEWED" });
+    const draft = await readWorkspaceDraft(target);
+    await saveWorkspaceDraft(target, { action: "save", scope: "representative", operationId: randomUUID(),
+      expectedRevision: draft.representative.revisionId, selection: draft.selection, text: "[开]\n# New tone\nBe brief" });
+    const plan = await prisma.$transaction(tx => previewInstructions(tx, scope, { mode: "personal" }));
+    await prisma.$transaction(tx => confirmInstructions(tx, scope, { previewId: plan.previewId, operationId: randomUUID() }));
+    const changed = await currentExecution(prisma, scope);
+    expect(changed.snapshotId).not.toBe(snapshot.snapshotId);
+    expect(changed.patches).toEqual(snapshot.patches);
+    expect(await make(changed).load(input)).toMatchObject(expected);
+    expect(await adapter.load(input)).toMatchObject(expected);
+    await prisma.workspaceSkillRelease.update({ where: { id: release.id }, data: { registryTrustEligible: false } });
+    await expect(adapter.load(input)).rejects.toThrow();
+    await expect(make(changed).load(input)).rejects.toThrow();
   });
 
   it("loads the exact built-in body for read-only trials, checks again on dispatch and confirmation", async () => {

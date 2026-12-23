@@ -1,3 +1,5 @@
+import { collectPublicationPatches } from "./patch-snapshot";
+import { patchSuffix, type FrozenPatch } from "./patch-content";
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
@@ -81,10 +83,10 @@ async function writeBasis(tx: Tx, ctx: Context, basis: AgentsBasis) {
   return row.id;
 }
 
-async function writeSnapshot(tx: Tx, ctx: Context, basisId: string, segments: AgentsSegment[]) {
+async function writeSnapshot(tx: Tx, ctx: Context, basisId: string, segments: AgentsSegment[], patches: FrozenPatch[]) {
   const row = await tx.workspaceSnapshot.create({
     data: { ...ctx.scope, basisId, content: { format: 1, chain: ctx.chain,
-      versionId: ctx.scope.versionId, segments, patches: [] } }, select: { id: true },
+      versionId: ctx.scope.versionId, segments, patches } }, select: { id: true },
   });
   return row.id;
 }
@@ -96,7 +98,12 @@ export async function createPublishedInstructions(tx: Tx, target: VersionScope) 
   const plan = await planAgents({ mode: "personal", owner: "latest" }, null, ctx.drafts);
   if (!plan.merged.ok) invalid();
   const basisId = await writeBasis(tx, ctx, plan.basis);
-  const publishedId = await writeSnapshot(tx, ctx, basisId, plan.merged.segments);
+  const { snapshot } = await tx.representativeVersion.findUniqueOrThrow({
+    where: { id: target.versionId, representativeId: target.representativeId, status: "PUBLISHED" },
+    select: { snapshot: true },
+  });
+  const patches = await collectPublicationPatches(tx, target, snapshot);
+  const publishedId = await writeSnapshot(tx, ctx, basisId, plan.merged.segments, patches);
   await tx.workspaceVersion.create({ data: { ...ctx.scope, basisId, publishedId, currentId: publishedId } });
   return publishedId;
 }
@@ -128,7 +135,7 @@ export async function evaluateChange({ rep, scope, drafts, state, confirmed, act
     state.currentId, state.basisId, state.confirmation, rep.workspaceSequence, rep.publicationSequence,
     operation.mode, operation.mode === "personal" ? operation.owner : null,
     declarations(plan.basis.local, cache), plan.change, plan.merged.segments]);
-  return { plan, state, digest, confirmed, online };
+  return { plan, state, digest, confirmed, online, patches: active.patches };
 }
 
 export const previewKey = (ownerId: string, previewId: string) =>
@@ -173,7 +180,7 @@ export async function replayInstructions(tx: Tx, scope: VersionScope, input: z.i
 }
 
 export async function confirmInstructions(tx: Tx, target: VersionScope, input: unknown,
-  verify?: (prompt: string) => Promise<() => void>, cache?: AgentsParseCache) {
+  verify?: (prompt: string, skillPatches: ReadonlyMap<string, string>) => Promise<() => void>, cache?: AgentsParseCache) {
   const { operationId, previewId } = confirmation.parse(input);
   const ctx = await lock(tx, target);
   const { rep, scope } = ctx;
@@ -187,14 +194,15 @@ export async function confirmInstructions(tx: Tx, target: VersionScope, input: u
   });
   if (!preview) conflict();
   const { request, links } = reviewed.parse(preview.result);
-  const { state, plan, digest } = await planChange(tx, ctx, request, cache);
+  const { state, plan, digest, patches } = await planChange(tx, ctx, request, cache);
   if (digest !== preview.requestDigest || plan.change === "none" || plan.change === "blocked") conflict();
-  const assertFresh = await verify?.(renderAgentsPrompt(plan.merged.segments));
+  const additions = new Map(patches.map(p => [p.source === "builtin" ? p.skillPackId : p.releaseId, patchSuffix(p.layers)]));
+  const assertFresh = await verify?.(renderAgentsPrompt(plan.merged.segments), additions);
   // A hidden change can leave the effective candidate identical. Always
   // commit the exact reviewed documents, never the newer unreviewed draft.
   const basisId = await writeBasis(tx, ctx, await readLinks(tx, ctx, links));
   const runtime = plan.change === "runtime";
-  const snapshotId = runtime ? await writeSnapshot(tx, ctx, basisId, plan.merged.segments) : state.currentId;
+  const snapshotId = runtime ? await writeSnapshot(tx, ctx, basisId, plan.merged.segments, patches) : state.currentId;
   const moved = await tx.workspaceVersion.updateMany({
     where: { ...scope, currentId: state.currentId, confirmation: state.confirmation, basisId: state.basisId },
     data: { basisId, currentId: snapshotId, confirmation: { increment: 1 } },

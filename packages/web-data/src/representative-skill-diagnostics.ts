@@ -1,3 +1,4 @@
+import { patchSuffix, type FrozenPatch } from "./workspace/patch-content";
 import type { SkillPack } from "@delegate/domain";
 import { resolveClawHubRuntimeRelease } from "./clawhub-runtime-release";
 import { clawHubSkillResourceId } from "./clawhub-skill-adapter";
@@ -92,6 +93,7 @@ type PublishedRead = {
   versionId: string;
   skills: SkillPack[];
   query: string;
+  workspace?: { snapshotId: string; patches: FrozenPatch[] };
 };
 
 /** A public run can finish with a reply even if the model skipped a required guide. */
@@ -99,17 +101,35 @@ async function checkPublicDelivery(
   representativeId: string,
   scope: PublishedRead,
   evidence: ReturnType<typeof summarizeRepresentativeSkillDiagnostic>,
+  verified: Array<{ id: string; digest: string; layers: { scope: string; revisionId: string; digest: string }[] }>,
 ) {
   if (evidence.stage !== "loaded") return;
   const used = new Set(evidence.delivered.filter(part => part.kind === "instructions").map(part => part.id));
   for (const id of used) {
-    const pack = scope.skills.find(item => item.slug === id && item.enabled && item.source === "clawhub");
-    if (!pack?.releaseId || !pack.contentDigest) return "denied";
-    const content = await resolveClawHubRuntimeRelease({ representativeId, publishedVersionId: scope.versionId,
-      releaseId: pack.releaseId, contentDigest: pack.contentDigest }).catch(() => null);
+    const matches = scope.skills.filter(item => item.slug === id && item.enabled);
+    const pack = matches[0];
+    if (!pack || matches.length !== 1) return "denied";
+    const workspace = scope.workspace;
+    const pin = workspace?.patches.find(p => p.skillPackId === pack.id);
+    const digest = pin?.sourceDigest ?? pack.contentDigest;
+    if (!digest) return "denied";
+    if (pin && workspace) {
+      const { verifyPinnedSkill } = await import("./workspace/runtime-patches");
+      const skill = pack.source === "builtin" ? { ...pack, contentDigest: digest, releaseId: pin.releaseId } : pack;
+      if (!await verifyPinnedSkill({ representativeId, versionId: scope.versionId,
+        snapshotId: workspace.snapshotId }, skill, pin).catch(() => false)) return "denied";
+    }
+    const content = pack.source === "builtin" && pin && pack.instructions
+      ? { instructions: pack.instructions, textResources: [], contentIndex: { required: [], scenes: {}, evidence: {} } }
+      : pack.source === "clawhub" && pack.releaseId
+        ? await resolveClawHubRuntimeRelease({ representativeId, publishedVersionId: scope.versionId,
+          releaseId: pack.releaseId, contentDigest: digest }).catch(() => null) : null;
     if (!content) return "denied";
-    const ranges = evidence.delivered.filter(part => part.id === id && part.contentDigest === pack.contentDigest && part.version === pack.version);
-    if (!hasCompleteDelivery(ranges.filter(part => part.kind === "instructions"), Buffer.byteLength(content.instructions))) return "incomplete";
+    const ranges = evidence.delivered.filter(part => part.id === id && part.contentDigest === digest && part.version === pack.version);
+    const bytes = Buffer.byteLength(content.instructions + patchSuffix(pin?.layers ?? []));
+    if (!hasCompleteDelivery(ranges.filter(part => part.kind === "instructions"), bytes)) return "incomplete";
+    if (pin?.layers.length) verified.push({ id, digest: pin.digest,
+      layers: pin.layers.map(({ scope, revisionId, digest }) => ({ scope, revisionId, digest })) });
     for (const path of requiredForSample(content.contentIndex, scope.query)) {
       const resource = content.textResources.find(file => file.path === path);
       const key = clawHubSkillResourceId(path);
@@ -130,11 +150,13 @@ export async function recordRepresentativeSkillDiagnostic(input: {
   target?: SkillIdentity;
   result: SkillRunEvidence;
 }) {
-  const evidence = summarizeRepresentativeSkillDiagnostic(input);
+  const summary = summarizeRepresentativeSkillDiagnostic(input);
+  const verified: Parameters<typeof checkPublicDelivery>[3] = [];
   // Only the sanitized evidence below reaches Prisma. The query stays in memory.
   if (input.mode === "public" && input.publishedRead) {
-    evidence.stage = await checkPublicDelivery(input.representativeId, input.publishedRead, evidence) ?? evidence.stage;
+    summary.stage = await checkPublicDelivery(input.representativeId, input.publishedRead, summary, verified) ?? summary.stage;
   }
+  const evidence = verified.length && summary.stage === "loaded" ? { ...summary, patches: verified } : summary;
   return runWithPrismaWriteConflictRetry(() => prisma.$transaction(async tx => {
     const representative = await tx.representative.findFirst({
       where: { id: input.representativeId, ...(input.ownerId ? { ownerId: input.ownerId } : {}) },

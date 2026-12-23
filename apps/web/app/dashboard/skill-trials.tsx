@@ -5,7 +5,9 @@ import type { WorkspaceSkillSnapshot } from "@delegate/web-data";
 
 type Skill = WorkspaceSkillSnapshot["skills"][number];
 type Release = Skill["releases"][number];
+type TrialMode = "try" | "compare" | "upgrade" | "patch";
 type Result = {
+  patchScopes?: string[];
   runId?: string; error?: string; trialId?: string; stage?: string; loaded?: string[];
   files?: string[]; required?: string[]; version?: string; disabled?: boolean; complete?: boolean;
   text?: string; durationMs?: number; usage?: { inputTokens: number; outputTokens: number };
@@ -71,6 +73,8 @@ function Output({ result, title, zh }: { result: Result; title: string; zh: bool
       : result.error ? (zh ? "试用失败，请重试" : "Trial failed, retry")
       : result.disabled && result.complete ? (zh ? "已完成" : "Completed") : stage(result.stage, zh)}</div>
     <p>{result.text}</p>
+    {!!result.patchScopes?.length && <div>{zh ? "已加载补充" : "Loaded additions"} · {result.patchScopes.map(
+      scope => scope === "owner" ? "Owner" : zh ? "本代表" : "Representative").join(" + ")}</div>}
     <div>{zh ? "实际加载" : "Loaded"} · {result.loaded?.join(", ") || "—"}</div>
     <div>{zh ? "所需资料" : "Required files"} · {result.required?.join(", ") || "—"}</div>
     <div>{zh ? "完整读取" : "Fully read"} · {result.files?.join(", ") || "—"}</div>
@@ -86,15 +90,35 @@ function Trial({ release, rep, zh, published }: { release: Release; rep: string;
   const [confirmed, setConfirmed] = useState(false);
   const [message, setMessage] = useState("");
   const [results, setResults] = useState<{ candidate: Result; baseline?: Result }>();
-  function reset() { setResults(undefined); setConfirmed(false); setMessage(""); }
-  async function submit(action: "try" | "compare" | "upgrade" | "confirm") {
-    if (action !== "confirm") reset();
+  const [attempt, setAttempt] = useState<{ operationId: string; mode: TrialMode }>();
+  function reset() { setAttempt(undefined); setResults(undefined); setConfirmed(false); setMessage(""); }
+  function showStatus(status: string) {
+    setMessage(status === "completed"
+      ? (zh ? "试用已完成，但无法找回回答。需要确认时请另开试用。" : "Completed. Answers are unavailable. Run a new trial to confirm.")
+      : status === "incomplete" ? (zh ? "试用未完整完成，无法确认。" : "Trial incomplete. Cannot confirm.")
+      : (zh ? "暂时无法确认试用状态，请稍后查询。" : "Status unknown. Check again later."));
+  }
+  async function checkStatus() {
+    if (!attempt) return;
+    setBusy(true);
+    try {
+      const response = await fetch(endpoint + "?" + new URLSearchParams({ rep, operationId: attempt.operationId }));
+      if (!response.ok) throw new Error();
+      showStatus((await response.json()).status);
+    } catch { setMessage(zh ? "查询失败，请检查权限后重试。" : "Check access and retry."); }
+    finally { setBusy(false); }
+  }
+  async function submit(action: TrialMode | "confirm") {
+    const current = action === "confirm" ? attempt : { operationId: crypto.randomUUID(), mode: action };
+    if (!current) return;
+    if (action !== "confirm") { reset(); setAttempt(current); }
     setBusy(true);
     setMessage("");
     try {
       const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(action === "confirm" ? { action, rep, id: results?.candidate.trialId } :
-          { action, rep, releaseId: release.id, contentDigest: release.contentDigest, explicit, text: sample }) });
+        body: JSON.stringify(action === "confirm" ? { action, rep, id: results?.candidate.trialId,
+          proof: { ...current, candidateText: results?.candidate.text, baselineText: results?.baseline?.text } } :
+          { action, rep, operationId: current.operationId, releaseId: release.id, contentDigest: release.contentDigest, explicit, text: sample }) });
       if (!response.ok) {
         setMessage(response.status === 409 ? (zh ? "草稿或授权已变更，请刷新后重新试用。" : "Draft or access changed. Refresh and try again.")
           : (zh ? "请求失败，请检查权限与模型配置后重试。" : "Check permissions and model settings, then retry."));
@@ -102,8 +126,12 @@ function Trial({ release, rep, zh, published }: { release: Release; rep: string;
       }
       const data = await response.json();
       if (action === "confirm") setConfirmed(data.confirmed === true);
+      else if (data.status) showStatus(data.status);
       else setResults(data);
-    } catch { setMessage(zh ? "连接中断，请重试。" : "Connection lost, retry."); }
+    } catch {
+      setMessage(action === "confirm" ? (zh ? "连接中断，可再次确认以查询回执。" : "Retry confirmation for a receipt.")
+        : (zh ? "连接中断，请先查询状态。另开试用会再次调用模型。" : "Check status first. A new trial calls the model again."));
+    }
     finally { setBusy(false); }
   }
   return <>
@@ -118,16 +146,20 @@ function Trial({ release, rep, zh, published }: { release: Release; rep: string;
       <summary>{zh ? "对比效果 · 会额外调用模型" : "Compare · extra model usage"}</summary>
       <button type="button" className="dashboard-v2-button-secondary" disabled={!sample.trim() || busy}
         onClick={() => submit("compare")}>{zh ? "与关闭此技能对比" : "Compare with skill off"}</button>
+      <button type="button" className="dashboard-v2-button-secondary" disabled={!sample.trim() || busy}
+        onClick={() => submit("patch")}>{zh ? "与不带补充的原技能对比" : "Compare without additions"}</button>
       {published && <button type="button" className="dashboard-v2-button-secondary" disabled={!sample.trim() || busy}
         onClick={() => submit("upgrade")}>{zh ? "与已发布旧版对比" : "Compare with published version"}</button>}
     </details>
     {busy && <p role="status">{zh ? "处理中…" : "Working…"}</p>}
     {message && <p role="alert">{message}</p>}
+    {attempt && !results && !busy && <button type="button" className="dashboard-v2-button-secondary"
+      onClick={checkStatus}>{zh ? "仅查询试用状态" : "Check trial status only"}</button>}
     {results && <>
       {results.baseline && (!results.candidate.complete || !results.baseline.complete) &&
         <p role="alert">{zh ? "对比不完整，可重新对比或单次试用。" : "Incomplete comparison. Compare again or run a single trial."}</p>}
       <div className="skills-trial-results" aria-live="polite">
-        {results.baseline && <Output result={results.baseline} title={zh ? "基准" : "Baseline"} zh={zh} />}
+        {results.baseline && <Output result={results.baseline} title={attempt?.mode === "patch" ? (zh ? "原技能" : "Original") : (zh ? "基准" : "Baseline")} zh={zh} />}
         <Output result={results.candidate} title={zh ? "当前草稿" : "Draft"} zh={zh} />
       </div>
       {!results.candidate.trialId && results.candidate.error !== "trial_platform_changed" && <p>{zh ? "未完成目标技能试用。请核对绑定，调整样例或明确指定后重试。" : "Check binding, edit the sample or select the skill explicitly."}</p>}

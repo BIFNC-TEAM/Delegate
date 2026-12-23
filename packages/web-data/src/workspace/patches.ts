@@ -46,12 +46,29 @@ async function authorize(tx: Tx, target: Target) {
   return { representativeId, release, where, choice };
 }
 
-function source(target: Target, rep: string, scope: Scope) {
+function source(target: Pick<Target, "ownerId" | "installId">, rep: string, scope: Scope) {
   const { ownerId, installId } = target;
   const representativeId = scope === "owner" ? null : rep;
   const prefix = "patch:" + [...installId].length + ":" + installId + ":";
   const stream = prefix + (representativeId ? "rep:" + representativeId : "owner");
   return { ownerId, patchInstallId: installId, representativeId, stream };
+}
+
+export async function selectedPatchLayers(
+  tx: Tx, target: Pick<Target, "ownerId" | "installId">, representativeId: string,
+  choice: { useOwner: boolean; useLocal: boolean | null } | null,
+) {
+  const selected: { scope: Scope; text: string; revisionId: string }[] = [];
+  for (const scope of ["owner", "representative"] as const) {
+    if (!(scope === "owner" ? choice?.useOwner : choice?.useLocal)) continue;
+    const last = await tx.workspaceRevision.findFirst({
+      where: source(target, representativeId, scope), orderBy: { sequence: "desc" }, select: { id: true, content: true },
+    });
+    if (!last) continue;
+    const { text } = body.parse(last.content);
+    if (text.trim()) selected.push({ scope, text, revisionId: last.id });
+  }
+  return selected;
 }
 
 export async function readPatch(target: Target, input: unknown) {
@@ -64,16 +81,8 @@ export async function readPatch(target: Target, input: unknown) {
     const items: { revisionId: string; sequence: number; version: string; releaseId: string; text: string; date: string }[] = [];
     let before: number | null = null;
     if (request.scope === "preview") {
-      // This preview must never fetch a disabled source. Explicit editing below is separate.
-      for (const scope of ["owner", "representative"] as const) {
-        if (!(scope === "owner" ? choice?.useOwner : choice?.useLocal)) continue;
-        const last = await tx.workspaceRevision.findFirst({
-          where: source(target, representativeId, scope), orderBy: { sequence: "desc" }, select: { content: true },
-        });
-        if (!last) continue;
-        const { text } = body.parse(last.content);
-        if (text.trim()) segments.push({ scope, text });
-      }
+      const selected = await selectedPatchLayers(tx, target, representativeId, choice);
+      segments.push(...selected.map(({ scope, text }) => ({ scope, text })));
     } else {
       const revisions = await tx.workspaceRevision.findMany({
         where: { ...source(target, representativeId, request.scope),

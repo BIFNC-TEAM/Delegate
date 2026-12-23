@@ -1,9 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { POST } from "../app/api/dashboard/skills/trials/route";
 
 const mocks = vi.hoisted(() => ({
   run: vi.fn(), create: vi.fn(), load: vi.fn(), published: vi.fn(), draft: vi.fn(), record: vi.fn(),
-  authorize: vi.fn(), fixed: vi.fn(), builtin: vi.fn(),
+  authorize: vi.fn(), fixed: vi.fn(), builtin: vi.fn(), begin: vi.fn(), finish: vi.fn(),
 }));
 vi.mock("../app/api/dashboard/auth", () => ({
   dashboardAuthErrorResponse: () => null, requireDashboardRepresentativeAccess: mocks.authorize,
@@ -17,7 +18,7 @@ vi.mock("@delegate/model-runtime/v2", () => ({
 vi.mock("@delegate/web-data", async () => ({
   ...await import("../../../packages/web-data/src/skill-delivery"),
   assertOwnerCanManageSkills: vi.fn(), confirmSkillTrial: vi.fn(),
-  loadSkillTrialDraft: mocks.draft,
+  loadSkillTrialDraft: mocks.draft, beginSkillTrial: mocks.begin, finishSkillTrial: mocks.finish,
   getRepresentativeSetupSnapshot: () => ({ id: "rep", skillPacks: [pack] }),
   getRepresentativeRuntimeSetupSnapshot: mocks.published,
   createClawHubSkillAdapter: mocks.fixed,
@@ -37,7 +38,7 @@ const ok = { status: "completed", text: "output", skillDiscovery: "matched", cal
 
 async function trial(action = "try") {
   const response = await POST(new Request("https://local.test/trials", {
-    method: "POST", body: JSON.stringify({ rep: "lin", text: "Rewrite", explicit: false,
+    method: "POST", body: JSON.stringify({ rep: "lin", operationId: randomUUID(), text: "Rewrite", explicit: false,
       action, releaseId: pack.releaseId, contentDigest: identity.contentDigest }),
   }));
   expect(response.headers.get("Cache-Control")).toBe("private, no-store");
@@ -51,9 +52,11 @@ describe("trial credentials require actual delivery to the model", () => {
     mocks.draft.mockResolvedValue({ fingerprint: "draft", platformRevision: "platform-1", rep: { id: "rep", activeVersionId: "v1" } });
     mocks.load.mockResolvedValue({ instructions: "root", textResources: [{ path: "guide", size: 4 }],
       contentIndex: { required: ["guide"], scenes: {} } });
-    mocks.fixed.mockImplementation(({skillPacks}) => ({skillPacks}));
+    mocks.fixed.mockImplementation(options => options);
     mocks.run.mockResolvedValue(ok);
     mocks.create.mockResolvedValue({ id: "receipt" });
+    mocks.begin.mockResolvedValue(null);
+    mocks.finish.mockImplementation(async data => data.success ? mocks.create(data.evidence) : null);
   });
 
   it("reads a built-in only from its verified release and gives no code tools to the model", async () => {
@@ -63,7 +66,7 @@ describe("trial credentials require actual delivery to the model", () => {
     mocks.builtin.mockResolvedValue({ instructions: "root", textResources: [], contentIndex: { required: [], scenes: {} } });
     mocks.run.mockResolvedValue({ ...ok, deliveredSkillContent: [{ ...instructions, id: sheet.slug }] });
     const request = () => new Request("https://local.test/trials", {
-      method: "POST", body: JSON.stringify({ rep: "lin", text: "CSV", action: "try", explicit: true,
+      method: "POST", body: JSON.stringify({ rep: "lin", operationId: randomUUID(), text: "CSV", action: "try", explicit: true,
         releaseId: sheet.releaseId, contentDigest: sheet.contentDigest }),
     });
     const response = await POST(request());
@@ -80,10 +83,75 @@ describe("trial credentials require actual delivery to the model", () => {
 
   it("refuses a direct metadata-only comparison without calling the model", async () => {
     const response = await POST(new Request("https://local.test/trials", {
-      method: "POST", body: JSON.stringify({ rep: "lin", text: "FAQ", action: "compare", explicit: true,
+      method: "POST", body: JSON.stringify({ rep: "lin", operationId: randomUUID(), text: "FAQ", action: "compare", explicit: true,
         releaseId: "founder-core", contentDigest: identity.contentDigest }),
     }));
     expect(response.status).toBe(409);
+    expect(mocks.run).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it("runs the same skill twice with common instructions, using additions only on the candidate", async () => {
+    const draft = { fingerprint: "draft", platformRevision: "platform-1", rep: { id: "rep" },
+      prompt: "SAME_GROUND", patch: " +local", patchSources: [{ scope: "representative", revisionId: "rev" }] };
+    mocks.draft.mockResolvedValue(draft);
+    mocks.run.mockImplementation(async ({ tools }) => {
+      const size = Buffer.byteLength("root" + (tools.addition?.text ?? ""));
+      return { ...ok, deliveredSkillContent: [{ ...instructions, endByte: size, totalBytes: size }, resource] };
+    });
+    const { candidate, baseline } = await trial("patch");
+    expect(candidate.trialId).toBe("receipt");
+    expect(baseline.complete).toBe(true);
+    expect(mocks.fixed.mock.calls.map(([options]) => options.skillPacks)).toEqual([[pack], [pack]]);
+    expect(mocks.fixed.mock.calls.map(([options]) => options.addition?.text)).toEqual([" +local", undefined]);
+    for (const [call] of mocks.run.mock.calls) {
+      expect(call.instructions).toContain("SAME_GROUND");
+      expect(call.instructions).not.toContain(" +local");
+    }
+  });
+
+  it.each([true, false])("waits for both sides in either order (candidate first: %s)", async first => {
+    function deferred() {
+      let resolve!: (result: typeof ok) => void;
+      const promise = new Promise<typeof ok>(done => { resolve = done; });
+      return { promise, resolve };
+    }
+    const left = deferred();
+    const right = deferred();
+    mocks.run.mockReturnValueOnce(right.promise).mockReturnValueOnce(left.promise);
+    const comparison = trial("patch");
+    await vi.waitFor(() => expect(mocks.run).toHaveBeenCalledTimes(2));
+    (first ? right : left).resolve(ok);
+    await vi.waitFor(() => expect(mocks.record).toHaveBeenCalledTimes(1));
+    expect(mocks.finish).not.toHaveBeenCalled();
+    (first ? left : right).resolve(ok);
+    const result = await comparison;
+    expect(result.candidate.trialId).toBe("receipt");
+    expect(result.baseline.trialId).toBeUndefined();
+    expect(mocks.finish).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects an undelivered addition even when the entire original skill arrived", async () => {
+    mocks.draft.mockResolvedValue({ fingerprint: "draft", platformRevision: "platform-1",
+      rep: { id: "rep" }, patch: " +local" });
+    const { candidate, baseline } = await trial("patch");
+    expect(candidate).toMatchObject({ complete: false, stage: "incomplete" });
+    expect(baseline.complete).toBe(true);
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it("does not let a completed right side escape a failed patch comparison", async () => {
+    mocks.run.mockResolvedValueOnce(ok).mockRejectedValueOnce(new Error("timeout"));
+    const { candidate, baseline } = await trial("patch");
+    expect(candidate.text).toBe("output");
+    expect(candidate.trialId).toBeUndefined();
+    expect(baseline.error).toBe("trial_unavailable");
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it("never starts another run when the operation has a receipt", async () => {
+    mocks.begin.mockResolvedValue({ status: "completed" });
+    expect(await trial("patch")).toEqual({ status: "completed" });
     expect(mocks.run).not.toHaveBeenCalled();
     expect(mocks.create).not.toHaveBeenCalled();
   });

@@ -5,16 +5,20 @@ import { createV2Capabilities, createV2ModelBindingFromEnv, delegateAgentV2, res
 import {
   assertOwnerCanManageSkills, clawHubSkillResourceId, confirmSkillTrial,
   createClawHubSkillAdapter, getRepresentativeRuntimeSetupSnapshot, getRepresentativeSetupSnapshot,
-  loadSkillTrialDraft, prisma, recordRepresentativeSkillDiagnostic, resolveClawHubRuntimeRelease,
+  beginSkillTrial, finishSkillTrial, skillTrialStatus, loadSkillTrialDraft, prisma, recordRepresentativeSkillDiagnostic, resolveClawHubRuntimeRelease,
   summarizeRepresentativeSkillDiagnostic, resolveBuiltinTrialRelease,
 } from "@delegate/web-data";
 import { dashboardAuthErrorResponse, requireDashboardRepresentativeAccess } from "../../auth";
 import { withPrivateNoStore } from "../../../private-response";
 import { hasCompleteDelivery, requiredForSample } from "./delivery";
 
+const modeSchema = z.enum(["try", "compare", "upgrade", "patch"]);
+const operationId = z.string().uuid().toLowerCase();
 const payload = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("confirm"), rep: z.string().min(1), id: z.string().min(1) }).strict(),
-  z.object({ action: z.enum(["try", "compare", "upgrade"]), rep: z.string().min(1),
+  z.object({ action: z.literal("confirm"), rep: z.string().min(1), id: z.string().min(1),
+    proof: z.object({ operationId, mode: modeSchema, candidateText: z.string().min(1),
+      baselineText: z.string().optional() }).strict() }).strict(),
+  z.object({ action: modeSchema, operationId, rep: z.string().min(1),
     releaseId: z.string().min(1), contentDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     explicit: z.boolean(), text: z.string().trim().min(1).max(12000) }).strict(),
 ]);
@@ -32,6 +36,11 @@ export async function GET(request: Request) {
     const rep = params.get("rep")?.trim();
     if (!rep) return reply({ code: "rep_required" }, 400);
     const ownerId = await authorize(rep);
+    if (params.has("operationId")) {
+      const id = operationId.safeParse(params.get("operationId"));
+      if (!id.success) return reply({ code: "trial_input_invalid" }, 400);
+      return reply(await skillTrialStatus(ownerId, rep, id.data));
+    }
     const runId = params.get("runId")?.trim();
     const records = await prisma.representativeSkillDiagnostic.findMany({
       where: { ownerId, representative: { slug: rep, ownerId }, ...(runId ? { runId } : {}) },
@@ -51,10 +60,10 @@ export async function POST(request: Request) {
   try {
     const ownerId = await authorize(body.rep);
     if (body.action === "confirm") {
-      await confirmSkillTrial({ ownerId, slug: body.rep, id: body.id });
+      await confirmSkillTrial({ ownerId, slug: body.rep, id: body.id, proof: body.proof });
       return reply({ confirmed: true });
     }
-    const { fingerprint, rep, platformRevision, builtins = [] } = await loadSkillTrialDraft(body.rep, ownerId);
+    const { fingerprint, rep, platformRevision, builtins = [], prompt = "", patch = "", patchSources = [] } = await loadSkillTrialDraft(body.rep, ownerId, prisma, body.releaseId);
     const draft = await getRepresentativeSetupSnapshot(body.rep);
     const packs = [...(draft?.skillPacks.filter(p => p.enabled && p.source === "clawhub" && p.releaseId && p.contentDigest) ?? []),
       ...builtins];
@@ -73,9 +82,13 @@ export async function POST(request: Request) {
     const selection = body.explicit ? "explicit" as const : "automatic" as const;
     const contextOwner = { representativeId: rep.id, ownerId };
     let platformChanged = false;
-    let candidateEvidenceDigest: string | undefined;
+    const op = { ...contextOwner, slug: body.rep, operationId: body.operationId, mode: body.action,
+      releaseId: body.releaseId, contentDigest: body.contentDigest, fingerprint, explicit: body.explicit, text: body.text };
+    const replay = await beginSkillTrial(op);
+    if (replay) return reply(replay);
+    const digests: { candidate?: string; baseline?: string } = {};
     const checkDraft = async () => {
-      const current = await loadSkillTrialDraft(body.rep, ownerId);
+      const current = await loadSkillTrialDraft(body.rep, ownerId, prisma, body.releaseId);
       if (current.platformRevision !== platformRevision) platformChanged = true;
       if (current.fingerprint !== fingerprint || (builtin && !await resolveBuiltinTrialRelease(builtin))) {
         throw new Error("trial_binding_changed");
@@ -90,12 +103,14 @@ export async function POST(request: Request) {
       const published = publishedVersionId ? await getRepresentativeRuntimeSetupSnapshot(body.rep, publishedVersionId) : null;
       const old = published?.skillPacks.find(p => p.source === "clawhub" && p.id === target.id && p.enabled && p.releaseId && p.contentDigest && p.releaseId !== target.releaseId);
       if (historical && !old) return { error: "baseline_unavailable" };
-      const chosen = baseline ? old : target;
+      const chosen = baseline && body.action !== "patch" ? old : target;
+      const addition = baseline ? "" : patch;
       const requested = chosen?.contentDigest && chosen.version
         ? { id: chosen.slug, version: chosen.version, contentDigest: chosen.contentDigest } : undefined;
       const other = packs.filter(p => p.id !== target.id);
       const fixedSkills = createClawHubSkillAdapter({
         taskText: body.text, draftBuiltin: resolveBuiltinTrialRelease,
+        ...(addition ? { addition: { releaseId: body.releaseId, text: addition } } : {}),
         ...contextOwner, skillPacks: chosen ? [...other, chosen] : other,
         ...(old?.releaseId && publishedVersionId ? {
           publishedTarget: { releaseId: old.releaseId, versionId: publishedVersionId },
@@ -112,9 +127,8 @@ export async function POST(request: Request) {
         instructions: [
           "This is an isolated owner draft trial. Respond to the supplied task using only permitted methods.",
           "For method tasks discover relevant skills, then load the chosen skill and read its required references. Do not claim access to other tools.",
-          "Representative: " + rep.displayName + ". Role: " + rep.roleSummary + ". Tone: " + rep.tone,
-          "Languages and policy: " + JSON.stringify([rep.languages, rep.agentBehavior]),
-        ].join("\n"),
+          prompt,
+        ].filter(Boolean).join("\n"),
         authorize: checkDraft,
       });
       if (!Array.isArray(result.platformSystemRevisions) || result.platformSystemRevisions.length !== result.modelCalls
@@ -133,17 +147,18 @@ export async function POST(request: Request) {
       const required = content ? requiredForSample(content.contentIndex, body.text) : [];
       const complete = result.status === "completed" && result.modelCalls > 0 && !!result.text.trim() && !result.skillDeliveryIssue &&
         (!chosen || (content && evidence.stage === "loaded" &&
-          hasCompleteDelivery(delivery.filter(d => d.kind === "instructions"), Buffer.byteLength(content.instructions)) &&
+          hasCompleteDelivery(delivery.filter(d => d.kind === "instructions"), Buffer.byteLength(content.instructions + addition)) &&
           required.every(path => {
             const file = sources.find(f => f.path === path);
             return file && hasCompleteDelivery(delivery.filter(d => d.resourceId === clawHubSkillResourceId(path)), file.size);
           })));
       await recordRepresentativeSkillDiagnostic(!complete && evidence.stage === "loaded"
         ? { ...diagnostic, result: { ...result, requiredDeliveryIncomplete: true } } : diagnostic);
-      if (complete && !baseline) {
-        candidateEvidenceDigest = createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
+      if (complete) {
+        digests[baseline ? "baseline" : "candidate"] = createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
       }
-      return { runId, text: result.text, stage: !complete && evidence.stage === "loaded" ? "incomplete" : evidence.stage,
+      return { runId, text: result.text, patchScopes: complete && addition ? patchSources.map(p => p.scope) : [],
+        stage: !complete && evidence.stage === "loaded" ? "incomplete" : evidence.stage,
         complete: !!complete, required, files: sources.filter(f => hasCompleteDelivery(delivery.filter(d => d.resourceId === clawHubSkillResourceId(f.path)), f.size)).map(f => f.path), version: delivery.length ? requested?.version : null,
         disabled: !chosen, usage: result.modelCalls ? evidence.usage : null, durationMs: evidence.durationMs,
         loaded: [...new Set(evidence.delivered.filter(d => d.kind === "instructions").map(d => d.id + "@" + d.version))] };
@@ -153,18 +168,20 @@ export async function POST(request: Request) {
     // Existing skill-on/off and upgrade comparisons retain an independently
     // successful candidate on baseline timeout. A change of policy invalidates
     // the whole comparison, even if the candidate completed before the change.
-    if (candidateEvidenceDigest && !platformChanged && "complete" in candidate && candidate.complete) {
-      try {
-        await checkDraft();
-        const trial = await prisma.representativeSkillTrial.create({ data: {
-          ...contextOwner, releaseId: body.releaseId, contentDigest: body.contentDigest,
-          configurationFingerprint: fingerprint, evidenceDigest: candidateEvidenceDigest,
-        } });
-        return reply({ candidate: { ...candidate, trialId: trial.id }, baseline });
-      } catch {
-        if (!platformChanged) return reply({ candidate: { error: "trial_unavailable" }, baseline });
-      }
+    const ready = !!digests.candidate && (body.action !== "patch" || !!digests.baseline);
+    if (ready && !platformChanged) {
+      try { await checkDraft(); }
+      catch { return reply({ candidate: { ...candidate, complete: false, error: "trial_binding_changed" }, baseline }); }
     }
+    const trial = await finishSkillTrial({
+      op, success: ready && !platformChanged,
+      evidence: createHash("sha256").update(JSON.stringify([digests.candidate, digests.baseline])).digest("hex"),
+      candidateText: "text" in candidate ? candidate.text : "",
+      ...("runId" in candidate ? { candidateRun: candidate.runId } : {}),
+      ...(baseline && "text" in baseline ? { baselineText: baseline.text, baselineRun: baseline.runId } : {}),
+      sources: digests.candidate ? patchSources : [],
+    });
+    if (trial) return reply({ candidate: { ...candidate, trialId: trial.id }, baseline });
     if (platformChanged) {
       return reply({ candidate: { ...candidate, complete: false, error: "trial_platform_changed" }, baseline });
     }

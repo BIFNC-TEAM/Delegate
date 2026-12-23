@@ -102,6 +102,25 @@ describe("ClawHub authorized runtime skill directory", () => {
     expect(parseClawHubSkillSelection(text, [{ ...skill, version: "2.0.0" }], "published-v1")).toEqual({ kind: "unavailable" });
   });
 
+  it("applies a draft addition only when that exact release is loaded, preserving the original and its guides", async () => {
+    resolveRelease.mockReset().mockResolvedValue(approved);
+    const scope = { skillPacks: [skill], representativeId: "rep", ownerId: "owner" };
+    const addition = { releaseId: "release", text: "\n\nPRESERVE_AMOUNTS" };
+    const adapter = createClawHubSkillAdapter({ ...scope, addition });
+    const discover = await adapter.discover({ query: "润色", maximumResults: 4, signal });
+    expect(JSON.stringify(discover)).not.toContain("PRESERVE_AMOUNTS");
+    expect(await adapter.load({ ...identity, signal })).toMatchObject({
+      instructions: approved.instructions + addition.text, contentDigest: digest,
+    });
+    const resourceId = clawHubSkillResourceId("references/guide.md");
+    expect(await adapter.readResource({ ...identity, resourceId, signal })).toEqual({ text: "Guide content." });
+    for (const config of [scope, { ...scope, addition: { ...addition, releaseId: "different" } },
+      { ...scope, addition, publishedTarget: { releaseId: "release", versionId: "old" } }]) {
+      expect(await createClawHubSkillAdapter(config).load({ ...identity, signal }))
+        .toMatchObject({ instructions: approved.instructions });
+    }
+  });
+
   it("uses representative and published version boundaries on every read, including late revocation", async () => {
     resolveRelease.mockReset().mockResolvedValue({ ...approved, contentIndex: {
       ...approved.contentIndex, required: ["references/guide.md"],

@@ -3,6 +3,7 @@ import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { RepresentativeAccessError } from "../owner-access";
 import { prisma } from "../prisma";
+import { mergeAgentsMd, renderAgentsPrompt } from "./agents-merge";
 import { agentsFormSchema } from "./agents-form";
 import { generateAgentsMd } from "./agents";
 import { lockManagedWorkspace, workspaceSelection } from "./scope";
@@ -88,6 +89,20 @@ export async function initializeWorkspaceDraft(tx: Tx, before: Rep, after: Rep) 
     data: { ...stream(after, "representative"), sequence: 1, content: { text, selection } },
     select: { id: true },
   });
+}
+
+// Trial and editor derive the same initial file. Read a shared body only after
+// the local selection authorizes that source.
+export async function trialAgentsPrompt(tx: Tx, rep: Rep) {
+  const local = await localHead(tx, rep);
+  const owner = local.selection.owner ? await head(tx, rep, "owner") : null;
+  const merged = mergeAgentsMd([
+    ...(local.selection.owner ? [{ scope: "owner" as const, selected: true,
+      revisionId: owner?.id ?? "empty", text: owner ? ownerBody.parse(owner.content).text : "[关]" }] : []),
+    { scope: "representative", selected: local.selection.representative, revisionId: local.id, text: local.text },
+  ]);
+  if (!merged.ok) throw new WorkspaceEditorError("WORKSPACE_INVALID");
+  return renderAgentsPrompt(merged.segments);
 }
 
 export function readWorkspaceDraft(target: Target) {

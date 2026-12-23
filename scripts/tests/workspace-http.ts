@@ -33,7 +33,7 @@ async function main() {
     request.setEncoding("utf8");
     for await (const part of request) raw += part;
     modelRequests.push(raw);
-    const frames = [{ delta: { role: "assistant", content: "Fixture answer" }, finish_reason: null },
+    const frames = [{ delta: { role: "assistant", content: raw.includes("Preserve dates") ? "Fixture answer" : "Original answer" }, finish_reason: null },
       { delta: {}, finish_reason: "stop" }].map(choice => "data: " + JSON.stringify({
         id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture",
         choices: [{ index: 0, ...choice }], usage: { prompt_tokens: 64, completion_tokens: 8, total_tokens: 72 },
@@ -196,10 +196,19 @@ async function main() {
       (item: { slug: string }) => item.slug === "founder-core").installId].map(installId =>
       prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId, status: "INSTALLED" } })));
     assert(sheetRelease?.instructionsSha256 && coreRelease);
-    const trialInput = { rep: created.slug, releaseId: sheetRelease.id, action: "try", explicit: true,
+    const draftUrl = directory + "/" + created.slug + "/workspace";
+    const basis = await call("trial setup", session, undefined, "", draftUrl);
+    assert.equal(basis.status, 200);
+    const prompt = { action: "save", scope: "representative", operationId: randomUUID(),
+      selection: { owner: false, representative: true }, expectedRevision: basis.body.representative.revisionId,
+      text: "[开]\n# Instructions\nBOTH_SIDES\n# Hidden [关]\nNEVER_SEND" };
+    assert.equal((await call("trial instructions", session, prompt, "", draftUrl)).status, 200);
+    const trialInput = { operationId: randomUUID(), rep: created.slug, releaseId: sheetRelease.id, action: "try", explicit: true,
       contentDigest: "sha256:" + sheetRelease.instructionsSha256, text: "Analyze the CSV sample" };
     const trial = (input: unknown) => call("skill trial", session, input, "", trials);
-    assert.equal((await trial({ ...trialInput, action: "compare", releaseId: coreRelease.id })).status, 409);
+    for (const action of ["try", "compare", "patch"]) {
+      assert.equal((await trial({ ...trialInput, action, releaseId: coreRelease.id })).status, 409);
+    }
     assert.equal((await trial({ ...trialInput, contentDigest: "sha256:" + "0".repeat(64) })).status, 409);
     assert.equal(modelRequests.length, 0);
     assert.equal(await prisma.representativeSkillTrial.count({ where: { representativeId: created.id } }), 0);
@@ -212,6 +221,47 @@ async function main() {
     assert(!modelRequests[0]!.includes(sheetRelease.id));
     const tools: { function: { name: string } }[] = JSON.parse(modelRequests[0]!).tools ?? [];
     assert(!tools.some(t => /exec|shell|compute|sandbox/.test(t.function.name)));
+    assert(modelRequests[0]!.includes(local.text));
+    const compare = { ...trialInput, action: "patch", operationId: randomUUID() };
+    const pair = await Promise.all([trial(compare), trial(compare)]);
+    const trialResult = pair.find(t => t.body.candidate)?.body;
+    const trialReplay = pair.find(t => t.body.status)?.body;
+    assert(trialResult && trialReplay && pair.every(t => t.status === 200));
+    assert.deepEqual(Object.keys(trialReplay), ["status"]);
+    assert.equal(trialResult.candidate.text, "Fixture answer");
+    assert.equal(trialResult.baseline.text, "Original answer");
+    assert.deepEqual(trialResult.candidate.patchScopes, ["representative"]);
+    assert.deepEqual(trialResult.baseline.patchScopes, []);
+    assert.equal(trialResult.baseline.trialId, undefined);
+    assert.equal(Number(modelRequests.length), 3);
+    assert.equal(modelRequests.slice(1).filter(request => request.includes(local.text)).length, 1);
+    for (const request of modelRequests) {
+      assert(request.includes("BOTH_SIDES") && !request.includes("NEVER_SEND"));
+      assert(request.includes("Python 标准库 csv"));
+    }
+    for (const [input, output] of [[trialInput, tried.body], [compare, trialResult]] as const) {
+      assert.deepEqual((await trial(input)).body, { status: "completed" });
+      assert.equal((await trial({ ...input, text: "changed" })).status, 409);
+      const query = "?" + new URLSearchParams({ rep: created.slug, operationId: input.operationId });
+      assert.deepEqual((await call("trial status", session, undefined, query, trials)).body, { status: "completed" });
+      assert.equal((await call("other owner status", cookie(a.id), undefined, query, trials)).status, 403);
+      const confirm = { action: "confirm", id: output.candidate.trialId, rep: created.slug };
+      const proof = { mode: input.action, operationId: input.operationId, candidateText: output.candidate.text,
+        baselineText: output.baseline?.text };
+      assert.equal((await trial(confirm)).status, 400);
+      assert.equal((await trial({ ...confirm, id: input.operationId, proof })).status, 409);
+      assert.equal((await trial({ ...confirm, proof: { ...proof, candidateText: "fake" } })).status, 409);
+      assert.equal((await trial({ ...confirm, proof: { ...proof, mode: "compare" } })).status, 409);
+      if (output.baseline) assert.equal((await trial({ ...confirm, proof: { ...proof, baselineText: undefined } })).status, 409);
+      assert.equal((await call("other owner confirm", cookie(a.id), { ...confirm, proof }, "", trials)).status, 403);
+      for (let i = 0; i < 2; i++) assert.deepEqual((await trial({ ...confirm, proof })).body, { confirmed: true });
+      const receipts = await prisma.workspaceReceipt.findMany({ where: { ownerId: b.id,
+        operationId: { in: [input.operationId, "skill-trial:result:" + input.operationId] } } });
+      assert.equal(receipts.length, 2);
+      assert(![input.text, local.text, output.candidate.text, "Original answer", confirm.id].some(t => JSON.stringify(receipts).includes(t)));
+    }
+    assert.equal(Number(modelRequests.length), 3);
+    assert.equal(await prisma.representativeSkillTrial.count({ where: { representativeId: created.id } }), 2);
     const afterToggles = await call("remember patch", session, undefined, "", skills);
     assert.equal(afterToggles.body.items.find((i: { installId: string }) => i.installId === sheet.installId).useOwner, false);
     console.info(mode, "created", created.id, "enabled", enabled.length);
@@ -238,6 +288,10 @@ async function main() {
       assert.equal((await selected("revoked defaults", session, change)).status, 403);
       assert.equal(await bind(false, session, false), 403);
       assert.equal(await bind(true, session, false), 403);
+      assert.equal((await trial(trialInput)).status, 403);
+      assert.equal((await trial({ action: "confirm", rep: trialInput.rep, id: tried.body.candidate.trialId,
+        proof: { mode: "try", operationId: trialInput.operationId, candidateText: tried.body.candidate.text } })).status, 403);
+      assert.equal(Number(modelRequests.length), 3);
       assert.equal((await call("revoked addition", session, local, "", additions)).status, 403);
       assert.equal((await call("revoked patch", session, patch, "", skills)).status, 403);
       assert.deepEqual(await counts(), after);

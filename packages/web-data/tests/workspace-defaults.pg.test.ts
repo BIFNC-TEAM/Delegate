@@ -1,6 +1,6 @@
 import { builtinSpreadsheetAnalysisSkill as spreadsheet } from "@delegate/domain";
 import { getWorkspaceSkillSnapshot } from "../src/workspace-skills";
-import { loadSkillTrialDraft, confirmSkillTrial } from "../src/skill-trial";
+import { loadSkillTrialDraft, confirmSkillTrial, beginSkillTrial, finishSkillTrial } from "../src/skill-trial";
 import { resolveBuiltinTrialRelease } from "../src/workspace/builtin-trial";
 import { createClawHubSkillAdapter } from "../src/clawhub-skill-adapter";
 import { validateSkillPublication } from "../src/skill-publication";
@@ -52,6 +52,14 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     await expect(setPatchChoice(target, toggle(sheet.installId, false))).rejects.toMatchObject({ status: 409 });
     await updateRepresentativeSetup({ representativeSlug: one.slug, input: one, syncOpenViking: false });
     await expect(setPatchChoice(target, toggle(core.installId, true))).rejects.toMatchObject({ status: 400 });
+    for (const enabled of [false, true]) {
+      await setWorkspaceSkillRepresentativeBinding({ ownerId: owner.id, representativeSlug: one.slug,
+        installId: core.installId, enabled, changedBy: owner.id });
+      expect((await readSkillSetup(target)).items.find(i => i.installId === core.installId)?.enabled).toBe(enabled);
+      expect(await prisma.workspaceSkillPatchChoice.count({ where: {
+        representativeId: one.id, installId: core.installId,
+      } })).toBe(0);
+    }
     const body = toggle(sheet.installId, false);
     await expect(setPatchChoice(target, body)).resolves.toEqual({ enabled: false, revision: 1 });
     await expect(setPatchChoice(target, body)).resolves.toEqual({ enabled: false, revision: 1 });
@@ -231,9 +239,13 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     expect(await adapter.authorize(identity)).toBe(true);
     await expect(resolveBuiltinTrialRelease({ ...coords, releaseId: core.releases[0]!.id })).resolves.toBeNull();
     await expect(resolveBuiltinTrialRelease({ ...coords, ownerId: (await fixture()).id })).resolves.toBeNull();
-    const trial = await prisma.representativeSkillTrial.create({ data: {
-      ...coords, configurationFingerprint: fingerprint, evidenceDigest: "fixture",
-    } });
+    const proof = { mode: "try" as const, operationId: randomUUID(), candidateText: "Answer" };
+    const op = { ...coords, fingerprint, mode: proof.mode, operationId: proof.operationId,
+      slug: rep.slug, explicit: true, text: "CSV" };
+    expect(await beginSkillTrial(op)).toBeNull();
+    const trial = await finishSkillTrial({ op, candidateText: proof.candidateText, success: true,
+      candidateRun: randomUUID(), evidence: "fixture", sources: [] });
+    if (!trial) throw new Error("Expected a trial before revocation");
     const active = { ...scope, representativeSlug: rep.slug, activeVersionId: null, checked: new Map(),
       snapshot: { skills: [{ ...spreadsheet, id: target.id }] } };
     const checkPublication = () => prisma.$transaction(tx => validateSkillPublication(tx, active));
@@ -241,7 +253,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     await prisma.workspaceSkillRelease.update({ where: { id: release.id }, data: { registryTrustEligible: false } });
     expect(await adapter.authorize(identity)).toBe(false);
     await expect(checkPublication()).rejects.toThrow("Skill verification");
-    await expect(confirmSkillTrial({ ownerId, slug: rep.slug, id: trial.id })).rejects.toThrow();
+    await expect(confirmSkillTrial({ ownerId, slug: rep.slug, id: trial.id, proof })).rejects.toThrow();
     await prisma.workspaceSkillRelease.update({ where: { id: release.id },
       data: { registryTrustEligible: true, instructions: "modified" } });
     await expect(adapter.load(identity)).rejects.toThrow();

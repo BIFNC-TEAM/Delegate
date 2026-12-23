@@ -13,6 +13,7 @@ type RuntimeScope = {
   ownerId?: string;
   publishedVersionId?: string;
   catalogIncomplete?: boolean;
+  addition?: { releaseId: string; text: string };
   draftBuiltin?: (input: { ownerId: string; representativeId: string; releaseId: string; contentDigest: string }) => Promise<Release | null>;
   matchingRules?: { version: number; digest: string };
   // A comparison may read one previous target under its published scope.
@@ -267,7 +268,10 @@ export function createClawHubSkillAdapter(scope: RuntimeScope) {
       return {
         descriptor: descriptor(skill),
         contentDigest: release.contentDigest,
-        instructions: view.instructions,
+        // Never expose additions in discovery or resource lookups. The host
+        // records the combined byte range, including any paged suffix.
+        instructions: view.instructions + (scope.ownerId && !scope.publishedVersionId &&
+          scope.publishedTarget?.releaseId !== skill.releaseId && scope.addition?.releaseId === skill.releaseId ? scope.addition.text : ""),
         resources: view.directory,
       };
     },

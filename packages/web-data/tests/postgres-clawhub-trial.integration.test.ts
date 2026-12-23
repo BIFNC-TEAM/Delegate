@@ -13,7 +13,8 @@ import { recordClawHubWorkspaceVerdictDenial } from "../src/clawhub-runtime-rele
 import { refreshPinnedSkillPublication, validateSkillPublication } from "../src/skill-publication";
 import { resolveClawHubRuntimeRelease } from "../src/representative-setup";
 import { clawHubSkillMatchingRules } from "../src/clawhub-skill-adapter";
-import { confirmSkillTrial, loadSkillTrialDraft } from "../src/skill-trial";
+import { buildSkillReleaseDigest } from "../src/skill-release-metadata";
+import { beginSkillTrial, finishSkillTrial, confirmSkillTrial, loadSkillTrialDraft } from "../src/skill-trial";
 
 const enabled = process.env.DELEGATE_POSTGRES_E2E === "1";
 if (enabled) {
@@ -86,12 +87,12 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     expect(await trialState(trial.id)).toMatchObject({ confirmedAt: null, consumedAt: null });
 
     const wrongOwner = await createOwner();
-    await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: wrongOwner.id, id: trial.id }))
+    await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: wrongOwner.id, id: trial.id, proof: trial.proof }))
       .rejects.toThrow();
     await expect(publish(fixture.rep, wrongOwner.id)).rejects.toThrow();
     await expect(assertUnpublished(fixture.rep)).resolves.toBeUndefined();
 
-    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id });
+    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id, proof: trial.proof });
     const requestsBeforePublish = verdict.request.mock.calls.length;
     const commit = vi.spyOn(prisma, "$transaction").mockRejectedValueOnce(publishConflict());
     const first = await publish(fixture.rep).finally(() => commit.mockRestore());
@@ -113,8 +114,9 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     expect(JSON.stringify(first.snapshot)).not.toContain(fixture.instructions);
     expect(await trialState(trial.id)).toMatchObject({ confirmedAt: expect.any(Date), consumedAt: null });
     expect(await prisma.conversation.count({ where: { representativeId: fixture.rep.id } })).toBe(0);
-    await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id }))
-      .rejects.toThrow("Run and confirm a new skill trial");
+    // A lost confirmation reply can be recovered even if the draft has since been published.
+    await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id, proof: trial.proof }))
+      .resolves.toBeUndefined();
 
     await prisma.representative.update({ where: { id: fixture.rep.id }, data: { tone: "Shorter sentences" } });
     const second = await publish(fixture.rep);
@@ -127,7 +129,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     const fixture = await createFixture();
     stubVerdict(fixture);
     const trial = await createSuccessfulTrial(fixture, fixture.rep);
-    const confirm = () => confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id });
+    const confirm = () => confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id, proof: trial.proof });
     const original = { ...clawHubSkillMatchingRules };
     try {
       vi.stubEnv("DELEGATE_V2_MODEL_ID", "other-model");
@@ -157,7 +159,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     const live = runtime.readPlatformSystemPrompt(true);
     const platform = vi.spyOn(runtime, "readPlatformSystemPrompt").mockReturnValue({ ...live, revision: "f".repeat(64) });
     try {
-      await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id }))
+      await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id, proof: trial.proof }))
         .rejects.toThrow("Run and confirm");
       await expect(publish(fixture.rep)).resolves.toMatchObject({ versionNumber: 1 });
       expect(await trialState(trial.id)).toEqual({ confirmedAt: null, consumedAt: null });
@@ -174,8 +176,8 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     stubVerdict(fixture);
 
     const trial = await createSuccessfulTrial(fixture, fixture.rep);
-    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id });
-    await expect(confirmSkillTrial({ slug: other.slug, ownerId: other.ownerId, id: trial.id }))
+    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id, proof: trial.proof });
+    await expect(confirmSkillTrial({ slug: other.slug, ownerId: other.ownerId, id: trial.id, proof: trial.proof }))
       .rejects.toThrow("Run and confirm a new skill trial");
     await expect(publish(other)).resolves.toMatchObject({ representativeId: other.id });
     expect((await trialState(trial.id)).consumedAt).toBeNull();
@@ -190,7 +192,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     const verdict = stubVerdict(fixture);
     const stale = await createSuccessfulTrial(fixture, fixture.rep);
     await prisma.representative.update({ where: { id: fixture.rep.id }, data: { tone: "Edited draft" } });
-    await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: stale.id }))
+    await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: stale.id, proof: stale.proof }))
       .rejects.toThrow("Run and confirm a new skill trial");
     const realTransaction = prisma.$transaction.bind(prisma);
     const transaction = vi.spyOn(prisma, "$transaction").mockImplementation((
@@ -217,7 +219,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
   it("rechecks the official deadline after a serializable write conflict", async () => {
     const fixture = await createFixture();
     const trial = await createSuccessfulTrial(fixture, fixture.rep);
-    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id });
+    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id, proof: trial.proof });
     const start = Date.now() + 100;
     const expiry = start + 2000;
     const verdict = stubVerdict(fixture, expiry);
@@ -241,7 +243,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
   it("rolls back the pin without consuming a credential if the official verdict expires before publishing commits", async () => {
     const fixture = await createFixture();
     const trial = await createSuccessfulTrial(fixture, fixture.rep);
-    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id });
+    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id, proof: trial.proof });
     const start = Date.now() + 100;
     const expiry = start + 2000;
     stubVerdict(fixture, expiry);
@@ -367,7 +369,7 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     const fixture = await createFixture();
     const verdict = stubVerdict(fixture);
     const trial = await createSuccessfulTrial(fixture, fixture.rep);
-    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id });
+    await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id, proof: trial.proof });
 
     verdict.setClean(false);
     await expect(publish(fixture.rep)).rejects.toThrow("Skill verification is unavailable");
@@ -443,7 +445,14 @@ async function createFixture() {
       installId: install.id, version: "1.0.0", status: "INSTALLED",
       displayName: skill.displayName, summary: skill.summary, ownerHandle,
       capabilityTags: [], adoptedAt: new Date(), registryTrustEligible: true, registryVerified: true,
-      registryTrustEvidence: { scanCheckedAt, verdictObservedAt: Date.now() },
+      registryTrustSource: "clawhub-verify-v1",
+      provenanceDigest: buildSkillReleaseDigest({ slug: skill.slug, displayName: skill.displayName,
+        summary: skill.summary, version: "1.0.0", ownerHandle, runtimeRequirements: null, executesCode: false, capabilityTags: [],
+        manifestDigest: "sha256:" + sha(instructions) }),
+      registryTrustEvidence: { scanCheckedAt, verdictObservedAt: Date.now(), source: "clawhub-verify-v1",
+        version: "1.0.0", verified: true, exactVersionMatch: true, exactPublisherMatch: true,
+        decision: "pass", securityStatus: "clean", skillManifestFetched: true, skillManifestParsed: true,
+        metadataOnlyAutoUpdateEligible: true, reasons: [], skillManifestDigest: "sha256:" + sha(instructions) },
     },
   });
   await bind(rep, install);
@@ -488,14 +497,16 @@ function stubVerdict(fixture: Fixture, expiresAt?: number) {
 }
 
 async function createSuccessfulTrial(fixture: Fixture, rep: Representative) {
-  const { fingerprint } = await loadSkillTrialDraft(rep.slug, rep.ownerId);
-  return prisma.representativeSkillTrial.create({
-    data: {
-      ownerId: rep.ownerId, representativeId: rep.id, releaseId: fixture.release.id,
-      configurationFingerprint: fingerprint, contentDigest: fixture.contentDigest,
-      evidenceDigest: sha("Synthetic successful delivery evidence for the transaction test"),
-    },
-  });
+  const { fingerprint } = await loadSkillTrialDraft(rep.slug, rep.ownerId, prisma, fixture.release.id);
+  const proof = { operationId: randomUUID(), mode: "try" as const, candidateText: "Synthetic answer" };
+  const op = { ownerId: rep.ownerId, representativeId: rep.id, slug: rep.slug, releaseId: fixture.release.id,
+    contentDigest: fixture.contentDigest, fingerprint, operationId: proof.operationId, mode: proof.mode,
+    explicit: true, text: "Synthetic task" };
+  expect(await beginSkillTrial(op)).toBeNull();
+  const trial = await finishSkillTrial({ op, success: true, candidateText: proof.candidateText, sources: [],
+    candidateRun: randomUUID(), evidence: sha("Synthetic successful delivery evidence for the transaction test") });
+  if (!trial) throw new Error("Missing trial");
+  return { id: trial.id, proof };
 }
 
 function publish(rep: Representative, ownerId = rep.ownerId) {

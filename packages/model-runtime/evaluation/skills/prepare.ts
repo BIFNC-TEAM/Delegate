@@ -121,7 +121,12 @@ async function prepare(mode: "--drafts" | "--pilot-live" | "--publish-live", ids
         const installIds = target.offset === undefined ? [] : [...decoys];
         if (installId) installIds.splice(target.offset ?? 0, 0, installId);
         for (const id of installIds) {
+          const binding = await data.prisma.representativeSkillPack.findFirst({
+            where: { representative: { slug: target.slug, ownerId: QA_OWNER_ID }, workspaceInstallId: id },
+            select: { bindingRevision: true },
+          });
           await data.setWorkspaceSkillRepresentativeBinding({
+            expectedRevision: binding?.bindingRevision ?? 0, operationId: crypto.randomUUID(),
             ownerId: QA_OWNER_ID, representativeSlug: target.slug, installId: id, enabled: true, changedBy: QA_OWNER_ID,
           });
         }

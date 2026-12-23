@@ -70,7 +70,7 @@ export async function readSkillSetup(target: Target) {
     const origins = new Map(entries.filter(entry => !entry.reason).map(item => [item.installId, item.origin]));
     const bindings = await tx.representativeSkillPack.findMany({
       where: { representativeId, workspaceInstall: { ownerId } }, orderBy: { id: "asc" },
-      select: { enabled: true, skillPackId: true, workspaceInstall: { select: {
+      select: { enabled: true, bindingRevision: true, skillPackId: true, workspaceInstall: { select: {
         id: true, skillPackId: true, skillPack: { select: packFields },
         patchChoices: { where: { representativeId, ownerId }, select: { useOwner: true, revision: true } },
       } } },
@@ -81,7 +81,7 @@ export async function readSkillSetup(target: Target) {
       if (!install || install.skillPackId !== binding.skillPackId) return [];
       const check = checks.get(install.id);
       const choice = install.patchChoices[0];
-      return [{ installId: install.id, ...install.skillPack, enabled: binding.enabled, available: !!check?.ok,
+      return [{ installId: install.id, ...install.skillPack, enabled: binding.enabled, bindingRevision: binding.bindingRevision, available: !!check?.ok,
         origin: origins.get(install.id) ?? "manual", hasBody: check?.ok && check.hasBody,
         useOwner: choice?.useOwner ?? false, revision: choice?.revision ?? 0 }];
     });

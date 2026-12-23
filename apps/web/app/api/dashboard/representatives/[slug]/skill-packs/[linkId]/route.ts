@@ -2,12 +2,14 @@ import { NextResponse } from "next/server";
 
 import {
   assertOwnerCanManageSkills,
+  bindingChange,
   setRepresentativeSkillPackEnabled,
 } from "@delegate/web-data";
 import {
   dashboardAuthErrorResponse,
   requireDashboardRepresentativeAccess,
 } from "../../../../auth";
+import { workspaceSkillApiErrorResponse } from "../../../../skills/errors";
 
 export async function PATCH(
   request: Request,
@@ -20,18 +22,16 @@ export async function PATCH(
       return NextResponse.json({ error: "Authentication required." }, { status: 401 });
     }
     if (session?.ownerId) await assertOwnerCanManageSkills(session.ownerId);
-    const body = (await request.json().catch(() => null)) as {
-      enabled?: unknown;
-    } | null;
-    if (typeof body?.enabled !== "boolean") {
-      return NextResponse.json({ error: "enabled must be a boolean." }, { status: 400 });
+    const change = bindingChange.safeParse(await request.json().catch(() => null));
+    if (!change.success || change.data.beforeFirstPublish !== undefined) {
+      return NextResponse.json({ error: "Refresh skill settings before editing." }, { status: 400 });
     }
 
     const skillPack = await setRepresentativeSkillPackEnabled({
       ...(session?.ownerId ? { ownerId: session.ownerId } : {}),
       representativeSlug: slug,
       linkId,
-      enabled: body.enabled,
+      ...change.data,
     });
 
     return NextResponse.json({ skillPack });
@@ -41,12 +41,6 @@ export async function PATCH(
       return authResponse;
     }
 
-    return NextResponse.json(
-      {
-        error:
-          error instanceof Error ? error.message : "Failed to update representative skill pack.",
-      },
-      { status: 500 },
-    );
+    return workspaceSkillApiErrorResponse(error, "Failed to update representative skill pack.");
   }
 }

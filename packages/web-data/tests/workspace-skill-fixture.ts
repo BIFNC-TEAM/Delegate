@@ -1,6 +1,20 @@
 import { clawHubContentDigest } from "@delegate/registry";
 import { workspaceSkillInstructionsDigest as hash } from "../src/workspace-skill-content";
-import { buildSkillReleaseDigest } from "../src/workspace-skills";
+import { buildSkillReleaseDigest, setWorkspaceSkillRepresentativeBinding } from "../src/workspace-skills";
+import { randomUUID } from "node:crypto";
+import { prisma } from "../src/prisma";
+
+export async function bindAtCurrentRevision(
+  input: Omit<Parameters<typeof setWorkspaceSkillRepresentativeBinding>[0], "operationId" | "expectedRevision">,
+) {
+  const current = await prisma.representativeSkillPack.findFirst({
+    where: { representative: { slug: input.representativeSlug }, workspaceInstallId: input.installId },
+    select: { bindingRevision: true },
+  });
+  return setWorkspaceSkillRepresentativeBinding({
+    ...input, expectedRevision: current?.bindingRevision ?? 0, operationId: randomUUID(),
+  });
+}
 
 const base = {
   ownerId: "owner", installStatus: "INSTALLED", reviewStatus: "APPROVED", installedVersion: "1.0.0",

@@ -297,7 +297,8 @@ function RepresentativeSkills({ activeSlug, locale }: { activeSlug: string; loca
         const response = await fetch(`/api/dashboard/skills/${encodeURIComponent(skill.installId)}/bindings`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ representativeSlug, enabled }),
+          body: JSON.stringify({ representativeSlug, enabled, operationId: crypto.randomUUID(),
+            expectedRevision: skill.bindings.find(entry => entry.representativeSlug === representativeSlug)?.bindingRevision ?? 0 }),
         });
         if (!response.ok) throw new Error(await extractError(response));
         await refreshSnapshot(activeSlug);

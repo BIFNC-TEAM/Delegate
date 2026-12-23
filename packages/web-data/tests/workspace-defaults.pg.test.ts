@@ -1,3 +1,4 @@
+import { bindAtCurrentRevision } from "./workspace-skill-fixture";
 import { changeLiveInstructions } from "../src/workspace/live";
 import { changeSharedInstructions } from "../src/workspace/impact";
 import { recordRepresentativeSkillDiagnostic } from "../src/representative-skill-diagnostics";
@@ -35,6 +36,37 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     await expect(setDefaultSkill(owner.id, toggle(list.items[0]!.installId, false))).rejects.toMatchObject({ status: 404 });
   });
 
+  it("replays a binding receipt without overwriting later choices and rejects stale prepublication edits", async () => {
+    const { id: ownerId } = await fixture();
+    const rep = await create(ownerId);
+    const sheet = (await getDefaultSkills(ownerId)).items.find(i => i.slug === "spreadsheet-analysis")!;
+    await updateRepresentativeSetup({ changedBy: ownerId, operationId: randomUUID(), representativeSlug: rep.slug, input: rep, syncOpenViking: false });
+    const input = { ownerId, representativeSlug: rep.slug, installId: sheet.installId,
+      enabled: false, expectedRevision: 1, operationId: randomUUID(), beforeFirstPublish: true };
+    const send = (body: unknown) => setWorkspaceSkillRepresentativeBinding(body as typeof input);
+    const where = { representativeId: rep.id, workspaceInstallId: sheet.installId };
+    const [saved, retry] = await Promise.all([send(input), send(input)]);
+    expect(retry).toEqual(saved);
+    expect(saved).toMatchObject({ enabled: false, bindingRevision: 2 });
+    await expect(send({ ...input, operationId: randomUUID() })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(send({ ...input, expectedRevision: 2, enabled: true })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(send({ ...input, expectedRevision: undefined, operationId: randomUUID() })).rejects.toThrow();
+    const next = { ...input, expectedRevision: 2, operationId: randomUUID(), enabled: true };
+    await send(next);
+    expect(await send(input)).toEqual(saved);
+    expect(await prisma.representativeSkillPack.findFirst({ where })).toMatchObject({ enabled: true, bindingRevision: 3 });
+    expect(await prisma.eventAudit.count({ where: { representativeId: rep.id, type: "SKILL_BINDING_CHANGED" } })).toBe(2);
+    const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1,
+      snapshot: { identity: { displayName: rep.name }, agentBehavior: { ...rep.agentBehavior }, skills: [] } } });
+    await prisma.$transaction(async tx => {
+      await tx.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id, lifecycleState: "PUBLISHED" } });
+      await createPublishedInstructions(tx, { ownerId, representativeId: rep.id, versionId: version.id });
+    });
+    await expect(send({ ...input, expectedRevision: 3, operationId: randomUUID() })).rejects.toMatchObject({ statusCode: 409 });
+    expect(await send(input)).toEqual(saved);
+    expect((await prisma.representativeSkillPack.findFirstOrThrow({ where })).enabled).toBe(true);
+  });
+
   it("binds only the two platform defaults once, without enabling tools or publishing", async () => {
     const owner = await fixture();
     const id = randomUUID();
@@ -59,7 +91,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     await updateRepresentativeSetup({ changedBy: owner.id, operationId: randomUUID(), representativeSlug: one.slug, input: one, syncOpenViking: false });
     await expect(setPatchChoice(target, toggle(core.installId, true))).rejects.toMatchObject({ status: 400 });
     for (const enabled of [false, true]) {
-      await setWorkspaceSkillRepresentativeBinding({ ownerId: owner.id, representativeSlug: one.slug,
+      await bindAtCurrentRevision({ ownerId: owner.id, representativeSlug: one.slug,
         installId: core.installId, enabled, changedBy: owner.id });
       expect((await readSkillSetup(target)).items.find(i => i.installId === core.installId)?.enabled).toBe(enabled);
       expect(await prisma.workspaceSkillPatchChoice.count({ where: {
@@ -70,7 +102,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     await expect(setPatchChoice(target, body)).resolves.toEqual({ enabled: false, revision: 1 });
     await expect(setPatchChoice(target, body)).resolves.toEqual({ enabled: false, revision: 1 });
     await expect(setPatchChoice(target, toggle(sheet.installId, true))).rejects.toMatchObject({ status: 409 });
-    const setBinding = (enabled: boolean) => setWorkspaceSkillRepresentativeBinding({
+    const setBinding = (enabled: boolean) => bindAtCurrentRevision({
       ownerId: owner.id, representativeSlug: one.slug, installId: sheet.installId, enabled, changedBy: owner.id,
     });
     await setBinding(false);
@@ -150,10 +182,10 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     expect(await links(after.id)).toHaveLength(1);
     expect(await links((await create(id)).id)).toHaveLength(0);
     await prisma.representativeSkillPack.create({ data: { representativeId: before.id, skillPackId: pack.id, enabled: false } });
-    await setWorkspaceSkillRepresentativeBinding({
+    await bindAtCurrentRevision({
       representativeSlug: before.slug, ownerId: id, installId: mine.id, enabled: false,
     });
-    await setWorkspaceSkillRepresentativeBinding({
+    await bindAtCurrentRevision({
       representativeSlug: before.slug, ownerId: id, installId: mine.id, enabled: true,
     });
     expect(await prisma.workspaceSkillPatchChoice.findFirst({

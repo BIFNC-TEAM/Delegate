@@ -1,3 +1,4 @@
+import { bindAtCurrentRevision } from "./workspace-skill-fixture";
 import { createHash, randomUUID } from "node:crypto";
 
 import { ClawHubTextReleaseError, clawHubContentDigest, type ClawHubTextRelease } from "@delegate/registry";
@@ -140,17 +141,17 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(release.verdictObservedAt);
     try {
       const { installId } = await installClawHubSkillForWorkspace(installScope(fixture, release));
-      const binding = { installId, representativeSlug: fixture.representativeSlug, enabled: true };
+      const binding = { installId, representativeSlug: fixture.representativeSlug, enabled: true, expectedRevision: 0, operationId: randomUUID() };
       const where = { representativeId: fixture.representativeId, workspaceInstallId: installId };
       await expect(setWorkspaceSkillRepresentativeBinding(binding)).rejects.toThrow();
       await expect(setWorkspaceSkillRepresentativeBinding({ ...binding, ownerId: fixture.ownerId, changedBy: fixture.otherOwnerId })).rejects.toThrow();
       expect(await prisma.representativeSkillPack.count({ where })).toBe(0);
       clock.mockReturnValue(release.verdictObservedAt + 301000);
-      await setWorkspaceSkillRepresentativeBinding({ ...binding, ownerId: fixture.ownerId });
+      await bindAtCurrentRevision({ ...binding, ownerId: fixture.ownerId });
       const choice = { representativeId_installId: { representativeId: fixture.representativeId, installId } };
       expect(await prisma.workspaceSkillPatchChoice.findUnique({ where: choice })).toMatchObject({ useOwner: true });
       await prisma.workspaceSkillPatchChoice.update({ where: choice, data: { useOwner: false } });
-      for (const enabled of [false, true]) await setWorkspaceSkillRepresentativeBinding({ ...binding, ownerId: fixture.ownerId, enabled });
+      for (const enabled of [false, true]) await bindAtCurrentRevision({ ...binding, ownerId: fixture.ownerId, enabled });
       expect(await prisma.workspaceSkillPatchChoice.findUnique({ where: choice })).toMatchObject({ useOwner: false });
     } finally {
       clock.mockRestore();
@@ -168,7 +169,7 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
       const initial = await installClawHubSkillForWorkspace(installScope(fixture, release));
       const stored = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId: initial.installId } });
       expect(stored.registryTrustEvidence).toMatchObject({ verdictExpiresAt: release.verdictExpiresAt });
-      await setWorkspaceSkillRepresentativeBinding({
+      await bindAtCurrentRevision({
         ownerId: fixture.ownerId, installId: initial.installId,
         representativeSlug: fixture.representativeSlug, enabled: true,
       });
@@ -225,7 +226,7 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
       await checkClawHubSkillUpdateForWorkspace(installScope(fixture, patch));
       const v1 = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId: installed.installId, version: first.version } });
       const v2 = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId: installed.installId, version: patch.version } });
-      await setWorkspaceSkillRepresentativeBinding({
+      await bindAtCurrentRevision({
         ownerId: fixture.ownerId, installId: installed.installId,
         representativeSlug: fixture.representativeSlug, enabled: true,
       });
@@ -343,7 +344,7 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
       await prisma.workspaceSkillInstall.update({
         where: { id: initial.installId }, data: { updatePolicy: "PATCH_AUTO" },
       });
-      await setWorkspaceSkillRepresentativeBinding({
+      await bindAtCurrentRevision({
         ownerId: fixture.ownerId, installId: initial.installId,
         representativeSlug: fixture.representativeSlug, enabled: true,
       });
@@ -446,7 +447,7 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
         vi.unstubAllGlobals();
       }
 
-      await setWorkspaceSkillRepresentativeBinding({
+      await bindAtCurrentRevision({
         ownerId: fixture.ownerId, installId: initial.installId,
         representativeSlug: fixture.representativeSlug, enabled: false,
       });
@@ -493,7 +494,10 @@ async function cleanup(fixture: Fixture) {
   await prisma.workspaceSkillInstall.deleteMany({ where: { ownerId: fixture.ownerId } });
   await prisma.skillPack.deleteMany({ where: { slug: fixture.reference } });
   await prisma.representative.delete({ where: { id: fixture.representativeId } });
-  await prisma.owner.deleteMany({ where: { id: { in: [fixture.ownerId, fixture.otherOwnerId] } } });
+  // Binding receipts are immutable. Their owner lives until the isolated test database is dropped.
+  const receipt = await prisma.workspaceReceipt.findFirst({ where: { ownerId: fixture.ownerId }, select: { operationId: true } });
+  const disposable = receipt ? [fixture.otherOwnerId] : [fixture.ownerId, fixture.otherOwnerId];
+  await prisma.owner.deleteMany({ where: { id: { in: disposable } } });
 }
 
 function textRelease(reference: string, version = "1.0.0", guide = "Use the partner's direct language."): ClawHubTextRelease {

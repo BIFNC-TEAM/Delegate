@@ -15,6 +15,7 @@ import {
 
 type DashboardSkillPack = {
   linkId: string;
+  bindingRevision: number;
   id: string;
   slug: string;
   displayName: string;
@@ -185,7 +186,7 @@ export function DashboardSkillPacks({
     });
   }
 
-  function handleToggle(linkId: string, nextEnabled: boolean, label: string) {
+  function handleToggle(linkId: string, nextEnabled: boolean, label: string, expectedRevision: number) {
     setBusyKey(`toggle:${linkId}`);
     setMessage(null);
     setError(null);
@@ -198,7 +199,7 @@ export function DashboardSkillPacks({
             headers: {
               "Content-Type": "application/json",
             },
-            body: JSON.stringify({ enabled: nextEnabled }),
+            body: JSON.stringify({ enabled: nextEnabled, expectedRevision, operationId: crypto.randomUUID() }),
           },
         );
 
@@ -318,7 +319,7 @@ export function DashboardSkillPacks({
                       className={skillPack.enabled ? "button-secondary" : "button-primary"}
                       disabled={isPending || busyKey === `toggle:${skillPack.linkId}`}
                       onClick={() =>
-                        handleToggle(skillPack.linkId, !skillPack.enabled, skillPack.displayName)
+                        handleToggle(skillPack.linkId, !skillPack.enabled, skillPack.displayName, skillPack.bindingRevision)
                       }
                       type="button"
                     >

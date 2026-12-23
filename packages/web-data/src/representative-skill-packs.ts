@@ -16,6 +16,7 @@ import {
 
 export type DashboardRepresentativeSkillPack = DomainSkillPack & {
   linkId: string;
+  bindingRevision: number;
   installedAt?: string;
 };
 
@@ -94,6 +95,8 @@ export async function setRepresentativeSkillPackEnabled(params: {
   ownerId?: string;
   representativeSlug: string;
   linkId: string;
+  expectedRevision: number;
+  operationId: string;
   enabled: boolean;
 }): Promise<DashboardRepresentativeSkillPack> {
   if (shouldUseStaticFallbackMode(params.representativeSlug)) {
@@ -124,6 +127,9 @@ export async function setRepresentativeSkillPackEnabled(params: {
       installId: link.workspaceInstallId,
       representativeSlug: params.representativeSlug,
       enabled: params.enabled,
+      expectedRevision: params.expectedRevision,
+      operationId: params.operationId,
+      linkId: params.linkId,
     });
     const snapshot = await getRepresentativeSkillPackSnapshot(params.representativeSlug);
     const updated = snapshot?.skillPacks.find((pack) => pack.linkId === link.id);
@@ -143,6 +149,7 @@ function serializeLinkedSkillPack(
   const release = link.workspaceInstall?.releases[0];
   return {
     linkId: link.id,
+    bindingRevision: link.bindingRevision,
     id: link.skillPack.id,
     slug: link.skillPack.slug,
     displayName: release?.displayName ?? link.skillPack.displayName,
@@ -175,6 +182,7 @@ function getOrCreateDemoFallbackSnapshot(): RepresentativeSkillPackSnapshot {
         publicMode: true,
       },
       skillPacks: demoRepresentative.skillPacks.map((pack, index) => ({
+        bindingRevision: 1,
         linkId: buildDemoFallbackLinkId(pack.slug, index),
         ...pack,
         ...(pack.installStatus === "available" ? {} : { installedAt: new Date().toISOString() }),

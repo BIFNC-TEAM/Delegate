@@ -1,3 +1,4 @@
+import { bindAtCurrentRevision } from "./workspace-skill-fixture";
 import { createClawHubSkillAdapter, matchClawHubSkillPacks } from "../src/clawhub-skill-adapter";
 import { beginSkillTrial, confirmSkillTrial, finishSkillTrial, loadSkillTrialDraft } from "../src/skill-trial";
 import { generateAgentsMd } from "../src/workspace/agents";
@@ -17,7 +18,6 @@ import { changeSharedInstructions } from "../src/workspace/impact";
 import { readPatch, savePatch } from "../src/workspace/patches";
 import { currentExecution, readExecution } from "../src/workspace/history";
 import { getDefaultSkills, readSkillSetup, setPatchChoice } from "../src/workspace/skill-defaults";
-import { setWorkspaceSkillRepresentativeBinding } from "../src/workspace-skills";
 import { changeLiveInstructions } from "../src/workspace/live";
 
 const enabled = process.env.DELEGATE_WORKSPACE_PG_TEST === "1" && process.env.DELEGATE_POSTGRES_E2E === "1";
@@ -78,7 +78,7 @@ describe.skipIf(!enabled)("reviewed publication", () => {
     const { target, full, command, setup, edit, rep, ownerId, execution, counts } = await fixture();
     await setup();
     const list = (await getDefaultSkills(ownerId)).items;
-    await setWorkspaceSkillRepresentativeBinding({ ownerId, representativeSlug: rep.slug,
+    await bindAtCurrentRevision({ ownerId, representativeSlug: rep.slug,
       installId: list.find(i => i.slug === "founder-core")!.installId, enabled: false, changedBy: ownerId });
     await setPatchChoice(target, { installId: list.find(i => i.slug === "spreadsheet-analysis")!.installId,
       expectedRevision: 0, operationId: randomUUID(), enabled: false });
@@ -682,7 +682,7 @@ describe.skipIf(!enabled)("published skill choices", () => {
       const { id: installId } = await install(ownerId);
       const old = await db.workspaceSkillRelease.findFirstOrThrow({ where: { installId } });
       for (const representativeSlug of [rep.slug, sibling.slug]) {
-        await setWorkspaceSkillRepresentativeBinding({ ownerId, representativeSlug, installId, enabled: true, changedBy: ownerId });
+        await bindAtCurrentRevision({ ownerId, representativeSlug, installId, enabled: true, changedBy: ownerId });
       }
       await savePatch({ ...target, installId }, { scope: "representative", releaseId: old.id, expectedRevision: null,
         expectedChoice: 0, text: "PIN_" + name, operationId: randomUUID() });
@@ -751,7 +751,7 @@ describe.skipIf(!enabled)("published skill choices", () => {
     await setup();
     const { install } = await textInstallFixture();
     const { id: installId } = await install(ownerId);
-    const bind = (enabled: boolean) => setWorkspaceSkillRepresentativeBinding({ ownerId, installId, enabled,
+    const bind = (enabled: boolean) => bindAtCurrentRevision({ ownerId, installId, enabled,
       representativeSlug: rep.slug, changedBy: ownerId });
     await bind(true);
     const sheet = (await getDefaultSkills(ownerId)).items.find(i => i.slug === "spreadsheet-analysis")!;
@@ -1023,7 +1023,7 @@ describe.skipIf(!enabled)("published skill choices", () => {
       input: { ...sibling, publicMode: true, knowledgePack: { ...sibling.knowledgePack, faq: faq("7 days") } },
       changedBy: ownerId, operationId: randomUUID() });
     for (const representativeSlug of [rep.slug, sibling.slug]) {
-      await setWorkspaceSkillRepresentativeBinding({ ownerId, representativeSlug, installId, enabled: true, changedBy: ownerId });
+      await bindAtCurrentRevision({ ownerId, representativeSlug, installId, enabled: true, changedBy: ownerId });
     }
     const patch = { ...target, installId };
     const save = (slug: string, text: string, releaseId: string, expectedRevision: string | null, expectedChoice: number) =>
@@ -1093,7 +1093,7 @@ describe.skipIf(!enabled)("published skill choices", () => {
     await updateRepresentativeSetup({ representativeSlug: other.slug, input: other, changedBy: ownerId, operationId: randomUUID() });
     const release = await db.workspaceSkillRelease.findFirstOrThrow({ where: { installId, status: "INSTALLED" } });
     const patch = { ...target, installId };
-    const bind = (enabled: boolean) => setWorkspaceSkillRepresentativeBinding({ ownerId, installId, enabled,
+    const bind = (enabled: boolean) => bindAtCurrentRevision({ ownerId, installId, enabled,
       representativeSlug: rep.slug, changedBy: ownerId });
     const ownerPatch = (text: string, expectedRevision: string | null) => savePatch(sibling,
       { text, scope: "owner", releaseId: release.id, expectedRevision, operationId: randomUUID() });

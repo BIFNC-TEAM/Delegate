@@ -172,12 +172,15 @@ async function main() {
     const sheet = read.body.items.find((i: { slug: string }) => i.slug === "spreadsheet-analysis");
     assert.equal(sheet.useOwner, true);
     const link = enabled.find(item => item.workspaceInstallId === sheet.installId)!;
-    const bind = async (legacy: boolean, token: string, enabled: boolean) => {
+    let revision = sheet.bindingRevision;
+    assert.equal(revision, 1);
+    const bind = async (legacy: boolean, token: string, enabled: boolean,
+      edit: object = { expectedRevision: revision, operationId: randomUUID() }) => {
       const url = legacy ? directory + "/" + created.slug + "/skill-packs/" + link.id
         : origin + "/api/dashboard/skills/" + sheet.installId + "/bindings";
       const reply = await fetch(url, {
         method: "PATCH", headers: { "Content-Type": "application/json", ...(token ? { Cookie: token } : {}) },
-        body: JSON.stringify({ representativeSlug: created.slug, enabled }), signal: AbortSignal.timeout(90000),
+        body: JSON.stringify({ representativeSlug: created.slug, enabled, ...edit }), signal: AbortSignal.timeout(90000),
       });
       console.info(mode, legacy ? "link" : "install", enabled, reply.status);
       return reply.status;
@@ -190,8 +193,17 @@ async function main() {
     for (const legacy of [false, true]) {
       assert.equal(await bind(legacy, "", false), 401);
       assert.equal(await bind(legacy, cookie(a.id), false), 403);
-      assert.equal(await bind(legacy, session, false), 200);
+      assert.equal(await bind(legacy, session, false, {}), 400);
+      const original = { expectedRevision: revision, operationId: randomUUID() };
+      assert.equal(await bind(legacy, session, false, original), 200);
+      revision++;
       assert.equal(await bind(legacy, session, true), 200);
+      revision++;
+      assert.equal(await bind(legacy, session, false, original), 200);
+      assert.equal(await bind(legacy, session, false, { ...original, operationId: randomUUID() }), 409);
+      const after = await prisma.representativeSkillPack.findUniqueOrThrow({ where: { id: link.id } });
+      assert.equal(after.bindingRevision, revision);
+      assert.equal(after.enabled, true);
     }
     const additions = skills + "/" + sheet.installId;
     const readPatch = (scope: string, token = session) => call("patch " + scope, token, undefined, "?scope=" + scope, additions);

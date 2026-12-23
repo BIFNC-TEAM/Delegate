@@ -4,7 +4,7 @@ import { SkillSetupPanel } from "../app/dashboard/workspace-skill-setup";
 
 const item = {
   installId: "core", slug: "founder-core", source: "BUILTIN" as const, displayName: "Founder Core",
-  enabled: true, available: true, origin: "platform", hasBody: false, useOwner: false, revision: 0,
+  enabled: true, bindingRevision: 1, available: true, origin: "platform", hasBody: false, useOwner: false, revision: 0,
 };
 const setup = {
   ready: true, published: false, items: [item, {

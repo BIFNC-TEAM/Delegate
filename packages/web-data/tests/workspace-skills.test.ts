@@ -716,7 +716,7 @@ describe("workspace skill governance", () => {
 
   it("blocks unreviewed installs and executable third-party packages", () => {
     const binding = [{
-      linkId: "binding-1",
+      linkId: "binding-1", bindingRevision: 1,
       representativeId: "rep-1",
       representativeSlug: "rep",
       representativeName: "Representative",
@@ -780,7 +780,7 @@ describe("workspace skill governance", () => {
       reviewStatus: WorkspaceSkillReviewStatus.NEEDS_REVIEW,
       status: WorkspaceSkillInstallStatus.UPDATE_AVAILABLE,
       bindings: [{
-        linkId: "binding-1",
+        linkId: "binding-1", bindingRevision: 1,
         representativeId: "rep-1",
         representativeSlug: "rep",
         representativeName: "Representative",
@@ -799,7 +799,7 @@ describe("workspace skill governance", () => {
       reviewStatus: WorkspaceSkillReviewStatus.APPROVED,
       status: WorkspaceSkillInstallStatus.INSTALLED,
       bindings: [{
-        linkId: "binding-1",
+        linkId: "binding-1", bindingRevision: 1,
         representativeId: "rep-1",
         representativeSlug: "rep",
         representativeName: "Representative",

@@ -2877,6 +2877,7 @@ model RepresentativeSkillDiagnostic {
 }
 
 model RepresentativeSkillPack {
+  bindingRevision    Int                        @default(1)
   id                 String                     @id @default(cuid())
   representativeId   String
   skillPackId        String

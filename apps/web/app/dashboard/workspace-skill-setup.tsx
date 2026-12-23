@@ -90,7 +90,8 @@ export function WorkspaceSkillSetupEditor({ slug, locale, initializing, releaseE
     try {
       const response = await fetch(binding ? "/api/dashboard/skills/" + encodeURIComponent(item.installId) + "/bindings" : endpoint, {
         method: binding ? "PATCH" : "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(binding ? { representativeSlug: slug, enabled: !item.enabled }
+        body: JSON.stringify(binding ? { representativeSlug: slug, enabled: !item.enabled,
+          beforeFirstPublish: true, expectedRevision: item.bindingRevision, operationId: crypto.randomUUID() }
           : { installId: item.installId, expectedRevision: item.revision, enabled: !item.useOwner, operationId: crypto.randomUUID() }),
       });
       if (!response.ok) throw new Error();

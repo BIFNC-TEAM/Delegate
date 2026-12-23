@@ -1,4 +1,5 @@
-import { verify as verifyCryptographicSignature } from "node:crypto";
+import { z } from "zod";
+import { createHash, verify as verifyCryptographicSignature } from "node:crypto";
 
 import {
   builtinSkillCatalog,
@@ -256,6 +257,7 @@ export type WorkspaceSkillSnapshot = {
     };
     bindings: Array<{
       linkId: string;
+      bindingRevision: number;
       representativeId: string;
       representativeSlug: string;
       representativeName: string;
@@ -1375,13 +1377,26 @@ async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInpu
   };
 }
 
-export async function setWorkspaceSkillRepresentativeBinding(input: {
+export const bindingChange = z.object({
+  enabled: z.boolean(),
+  operationId: z.string().uuid(),
+  expectedRevision: z.number().int().nonnegative(),
+  beforeFirstPublish: z.boolean().optional(),
+});
+const bindingReceipt = z.object({
+  bindingId: z.string().optional(), enabled: z.boolean(), bindingRevision: z.number().int().nonnegative(),
+});
+
+export async function setWorkspaceSkillRepresentativeBinding(input: z.infer<typeof bindingChange> & {
   ownerId?: string | null;
   installId: string;
   representativeSlug: string;
-  enabled: boolean;
   changedBy?: string;
+  linkId?: string;
 }) {
+  if (!bindingChange.safeParse(input).success) {
+    throw workspaceSkillRejected("Refresh the skill list before changing a binding.");
+  }
   if (!process.env.DATABASE_URL?.trim()) {
     const snapshot = getDemoWorkspaceSkillSnapshot(input.representativeSlug);
     const skill = snapshot?.skills.find((entry) => entry.installId === input.installId);
@@ -1411,8 +1426,11 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
       );
     }
     const binding = skill.bindings.find((entry) => entry.representativeSlug === input.representativeSlug);
-    if (binding) binding.enabled = input.enabled;
-    else skill.bindings.push({
+    if (binding) {
+      if (binding.enabled !== input.enabled) binding.bindingRevision++;
+      binding.enabled = input.enabled;
+    } else skill.bindings.push({
+      bindingRevision: 1,
       linkId: `demo-binding:${skill.slug}`,
       representativeId: demoRepresentative.id,
       representativeSlug: demoRepresentative.slug,
@@ -1421,7 +1439,7 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
       ready: true,
       issue: null,
     });
-    return { enabled: input.enabled };
+    return { enabled: input.enabled, bindingRevision: binding?.bindingRevision ?? 1 };
   }
 
   const ownerId = input.ownerId;
@@ -1449,7 +1467,7 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
       }),
       tx.representative.findFirst({
         where: { slug: input.representativeSlug, ownerId },
-        select: { id: true, ownerId: true },
+        select: { id: true, ownerId: true, activeVersionId: true, lifecycleState: true },
       }),
     ]);
     if (!install || !representative || install.ownerId !== representative.ownerId) {
@@ -1457,6 +1475,36 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
         "Workspace skill install or representative not found.",
       );
     }
+    await lockManagedWorkspace(tx, ownerId, representative.id);
+    const key = { ownerId, operationId: input.operationId.toLowerCase() };
+    const requestDigest = createHash("sha256").update(JSON.stringify([
+      "skill.binding", representative.id, install.id, input.linkId, input.enabled,
+      input.expectedRevision, input.beforeFirstPublish ?? false,
+    ])).digest("hex");
+    const receipt = await tx.workspaceReceipt.findUnique({ where: { ownerId_operationId: key } });
+    if (receipt) {
+      if (receipt.requestDigest !== requestDigest) throw workspaceSkillConflict("Binding operation already used.");
+      return bindingReceipt.parse(receipt.result);
+    }
+    const previous = await tx.representativeSkillPack.findUnique({
+      where: { representativeId_skillPackId: {
+        representativeId: representative.id, skillPackId: install.skillPackId,
+      } },
+      select: { id: true, workspaceInstallId: true, bindingRevision: true, enabled: true,
+        installedVersion: true, installStatus: true },
+    });
+    const revision = previous?.workspaceInstallId === install.id ? previous.bindingRevision : 0;
+    if (input.expectedRevision !== revision || (input.linkId && previous?.id !== input.linkId)
+      || (previous?.workspaceInstallId && previous.workspaceInstallId !== install.id)
+      || (input.beforeFirstPublish && (representative.activeVersionId || representative.lifecycleState === "DRAFT"))) {
+      throw workspaceSkillConflict("Skill settings changed. Refresh the representative before editing.");
+    }
+    const finish = async (result: z.infer<typeof bindingReceipt>) => {
+      await tx.workspaceReceipt.create({ data: { ...key, requestDigest, result } });
+      return result;
+    };
+    // Disabling an unbound candidate must not turn it into a previous installation.
+    if (!input.enabled && !revision) return finish({ enabled: false, bindingRevision: 0 });
     if (input.enabled && install.status === WorkspaceSkillInstallStatus.ARCHIVED) {
       throw workspaceSkillConflict("Archived skills cannot be enabled.");
     }
@@ -1492,15 +1540,10 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
       );
     }
 
-    await lockManagedWorkspace(tx, ownerId, representative.id);
-    const previous = await tx.representativeSkillPack.findUnique({
-      where: { representativeId_skillPackId: {
-        representativeId: representative.id, skillPackId: install.skillPackId,
-      } },
-      select: { workspaceInstallId: true },
-    });
-    // Disabling an unbound candidate must not turn it into a previous installation.
-    if (!input.enabled && !previous?.workspaceInstallId) return { enabled: false };
+    if (revision && previous?.enabled === input.enabled && previous.installStatus === "installed"
+      && previous.installedVersion === install.installedVersion) {
+      return finish({ bindingId: previous.id, enabled: input.enabled, bindingRevision: revision });
+    }
     const binding = await tx.representativeSkillPack.upsert({
       where: {
         representativeId_skillPackId: {
@@ -1548,8 +1591,8 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
         },
       },
     });
-    return { bindingId: binding.id, enabled: binding.enabled };
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+    return finish({ bindingId: binding.id, enabled: binding.enabled, bindingRevision: binding.bindingRevision });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), { additionalRetryableCodes: ["P2002"] });
 }
 
 type WorkspaceSkillReleaseTrustRefresh = {
@@ -2540,6 +2583,7 @@ function serializeWorkspaceSkill(
       : null;
     return {
       linkId: binding.id,
+      bindingRevision: binding.bindingRevision,
       representativeId: binding.representative.id,
       representativeSlug: binding.representative.slug,
       representativeName: binding.representative.displayName,
@@ -3468,6 +3512,7 @@ function getDemoWorkspaceSkillSnapshot(activeRepresentativeSlug: string): Worksp
           publishedRepresentatives: [],
         },
         bindings: pack.enabled ? [{
+          bindingRevision: 1,
           linkId: `demo-binding:${pack.slug}`,
           representativeId: demoRepresentative.id,
           representativeSlug: demoRepresentative.slug,

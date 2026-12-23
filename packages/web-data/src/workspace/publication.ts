@@ -89,7 +89,7 @@ export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Sna
     where: { id: rep.activeVersionId, representativeId: rep.id, status: "PUBLISHED" }, select: { snapshot: true },
   }) : null;
   const prior = active ? object(active.snapshot) : null;
-  const current = rep.activeVersionId ? await publicationBaseline(tx, { ...scope, versionId: rep.activeVersionId }) : null;
+  const current = rep.activeVersionId ? await publicationBaseline(tx, { ...scope, versionId: rep.activeVersionId }, input.mode) : null;
   const pinned = input.mode === "knowledge";
   if (pinned && input.owner) conflict();
   let newerOwner = false;

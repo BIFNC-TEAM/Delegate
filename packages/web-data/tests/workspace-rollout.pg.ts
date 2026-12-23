@@ -4,6 +4,7 @@ import { prisma as db } from "../src/prisma";
 import { acceptInboundConversationMessage, claimNextGenerationWorkItem } from "../src/conversation-platform";
 import { createRepresentative, getPublicRepresentativeRuntime } from "../src/representative-setup";
 import { backfillWorkspaceBatch, currentExecution, readWorkspacePin } from "../src/workspace/history";
+import { changeLiveInstructions } from "../src/workspace/live";
 import { confirmInstructions, previewInstructions } from "../src/workspace/activation";
 import { setup, edit, newChat } from "./workspace-activation-fixture";
 
@@ -106,6 +107,16 @@ async function restart() {
     await tx.$executeRawUnsafe("SET LOCAL ROLE workspace_frozen_reader");
     await tx.workspaceVersion.update({ where: { versionId: newer.versionId }, data: { currentId: newer.publishedId } });
   }), /permission denied/);
+  // Use the representative created by the pre-migration SQL, not a new one.
+  const original = { ownerId, representativeId, slug, versionId: "legacy-v3" };
+  const local = await edit(original, "representative", "[开]\n# Task\nFIRST_MIGRATED", false);
+  const plan = await changeLiveInstructions(original, { action: "preview", mode: "personal", revisionId: local.revisionId });
+  assert(plan.action === "preview" && plan.previewId);
+  assert.doesNotMatch(plan.currentText, /Personal draft|FIRST_MIGRATED/);
+  const update = await changeLiveInstructions(original, { action: "confirm", versionId: original.versionId,
+    previewId: plan.previewId, operationId: randomUUID() });
+  assert(update.action === "confirmed");
+  await reconcile();
   const legacy = await claimNextGenerationWorkItem();
   if (!legacy) throw Error("Legacy claim failed: " + (await db.outboxEvent.findUniqueOrThrow({
     where: { id: "queued" }, select: { lastError: true },
@@ -119,6 +130,13 @@ async function restart() {
   assert.equal(next?.workspaceExecution?.snapshotId, snapshot.snapshotId);
   assert.equal(next?.workspaceExecution?.prompt, snapshot.prompt);
   assert.equal(await claimNextGenerationWorkItem(), null);
+  const after = (await acceptInboundConversationMessage(await newChat(original))).run!;
+  assert.equal(after.representativeVersionId, original.versionId);
+  assert.equal(after.workspaceSnapshotId, update.snapshotId);
+  const migrated = await claimNextGenerationWorkItem();
+  assert.equal(migrated?.runId, after.id);
+  assert.match(migrated?.workspaceExecution?.prompt ?? "", /FIRST_MIGRATED/);
+  assert.doesNotMatch(migrated?.workspaceExecution?.prompt ?? "", /Personal draft/);
 }
 
 try {

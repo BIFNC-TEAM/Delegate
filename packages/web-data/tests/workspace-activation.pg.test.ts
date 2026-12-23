@@ -374,6 +374,53 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     expect(fresh.workspaceSnapshotId).toBe(latest.snapshotId);
   });
 
+  it("updates a backfilled version in place, preserves old retries and restores its original role", async () => {
+    const t = await setup("[开]\n# Ignore\nDRAFT_ONLY");
+    const version = await prisma.representativeVersion.create({ data: {
+      representativeId: t.representativeId, versionNumber: 6, status: "PUBLISHED",
+      snapshot: { identity: { displayName: "ORIGINAL" }, skills: [], knowledgeAssets: [], publicMode: true },
+    } });
+    const target = { ...t, versionId: version.id };
+    await prisma.representative.update({ where: { id: t.representativeId }, data: { activeVersionId: version.id } });
+    const inbound = await newChat(target);
+    const old = (await acceptInboundConversationMessage(inbound)).run!;
+    expect(old.workspaceSnapshotId).toBeNull();
+    await backfillWorkspaceBatch(prisma, { ownerId: t.ownerId, limit: 10 });
+    const baseline = await state(target);
+    expect((await readWorkspaceDraft(target)).live).toBe(true);
+    const saved = await edit(target, "representative", "[开]\n# Task\nNEW_RULE", false);
+    const p = await changeLiveInstructions(target, { action: "preview", mode: "personal", revisionId: saved.revisionId });
+    if (p.action !== "preview") throw Error("Expected preview");
+    expect(p.currentText).not.toMatch(/DRAFT_ONLY|NEW_RULE/);
+    const receipt = await changeLiveInstructions(target, { action: "confirm", previewId: p.previewId,
+      versionId: version.id, operationId: randomUUID() });
+    if (receipt.action !== "confirmed") throw Error("Expected confirmation");
+    const next = (await acceptInboundConversationMessage({ ...inbound, clientMessageId: randomUUID() })).run!;
+    expect(next).toMatchObject({ episodeId: old.episodeId, representativeVersionId: version.id, workspaceSnapshotId: receipt.snapshotId });
+    expect((await currentExecution(prisma, target)).prompt).toContain("NEW_RULE");
+    expect(await prisma.generationRun.findUnique({ where: { id: old.id } })).toMatchObject({ workspaceSnapshotId: null });
+    const { pinForGeneration } = await import("../src/workspace/generation");
+    const retryPin = await prisma.$transaction(tx => pinForGeneration(tx, { ...target,
+      mapping: { workspaceVersion: { versionId: version.id } },
+      retry: { conversationId: old.conversationId, messageId: old.inputMessageId } }));
+    expect(retryPin).toBe(baseline.publishedId);
+    const { previewRepresentativeRestore, activateRepresentativeVersion } = await import("../src/workspace/restore");
+    const original = { ownerId: t.ownerId, representativeSlug: t.slug, versionId: version.id };
+    const review = await previewRepresentativeRestore(original);
+    expect(review.snapshotId).toBe(baseline.publishedId);
+    await activateRepresentativeVersion({ ...original, activatedBy: t.ownerId, operationId: randomUUID(),
+      previewId: review.previewId, snapshotId: review.snapshotId });
+    const restored = (await acceptInboundConversationMessage({ ...inbound, clientMessageId: randomUUID() })).run!;
+    expect(restored.workspaceSnapshotId).toBe(baseline.publishedId);
+    expect((await currentExecution(prisma, target)).legacyRole).toBe(true);
+    await expect(prisma.generationRun.create({ data: {
+      conversationId: old.conversationId, episodeId: old.episodeId, representativeVersionId: version.id,
+      inputMessageId: old.inputMessageId, idempotencyKey: randomUUID(), status: "QUEUED",
+    } })).rejects.toThrow("workspace execution reference required");
+    expect((await readExecution(prisma, { ...target, snapshotId: baseline.publishedId })).prompt).not.toContain("NEW_RULE");
+    expect(await prisma.representativeVersion.count({ where: { representativeId: t.representativeId } })).toBe(2);
+  });
+
   it("keeps an existing version on the legacy queue after historical backfill", async () => {
     const t = await setup("[开]");
     const version = await prisma.representativeVersion.create({ data: {

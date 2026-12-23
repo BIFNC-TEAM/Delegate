@@ -34,7 +34,7 @@ async function current(tx: Prisma.TransactionClient, { slug, ownerId }: Target, 
   const version = await tx.representativeVersion.findFirst({
     where: { representativeId, status: "PUBLISHED",
       representative: { slug, ownerId, lifecycleState: "PUBLISHED" },
-      workspaceVersion: { current: { content: { path: ["format"], equals: 1 } } },
+      workspaceVersion: { isNot: null },
       activeForRepresentatives: { some: { id: representativeId } } },
     select: { id: true, versionNumber: true, snapshot: true },
   });

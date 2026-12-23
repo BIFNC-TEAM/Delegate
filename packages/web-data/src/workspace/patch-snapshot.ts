@@ -8,7 +8,7 @@ function invalid(): never { throw new Error("workspace_patch_binding_invalid"); 
 // Call under the editor lock, alongside publication's independent trust,
 // grant, capability and integrity checks. An older source revision may be
 // intentionally carried forward to a new release of the same installation.
-export async function collectPublicationPatches(tx: Prisma.TransactionClient, scope: Scope, snapshot: unknown) {
+export async function collectPublicationPatches(tx: Prisma.TransactionClient, scope: Scope, snapshot: unknown, legacy = false) {
   if (!snapshot || typeof snapshot !== "object" || !("skills" in snapshot)) return [];
   if (!Array.isArray(snapshot.skills)) invalid();
   const packs = snapshot.skills.map(value => skillPackSchema.parse(value)).filter(skill => skill.enabled &&
@@ -19,8 +19,9 @@ export async function collectPublicationPatches(tx: Prisma.TransactionClient, sc
     where: { representativeId, enabled: true, representative: { ownerId }, skillPackId: { in: packs.map(p => p.id) } },
     select: { skillPackId: true, installedVersion: true, skillPack: { select: { slug: true, source: true } },
       workspaceInstall: { select: { id: true, ownerId: true, skillPackId: true, installedVersion: true,
-        patchChoices: { where: { representativeId, ownerId }, select: { useOwner: true, useLocal: true } },
-        releases: { where: { status: "INSTALLED" }, select: { id: true, ownerHandle: true, version: true,
+        patchChoices: { where: legacy ? { representativeId: { in: [] } } : { representativeId, ownerId }, select: { useOwner: true, useLocal: true } },
+        releases: { where: legacy ? { status: { in: ["INSTALLED", "SUPERSEDED"] },
+          version: { in: packs.map(p => p.version ?? "") } } : { status: "INSTALLED" }, select: { id: true, ownerHandle: true, version: true,
           contentDigest: true, instructionsSha256: true } } } } },
   });
   const byId = new Map(links.map(l => [l.skillPackId, l]));
@@ -28,17 +29,18 @@ export async function collectPublicationPatches(tx: Prisma.TransactionClient, sc
   const bindings = packs.map((skill): PatchBinding => {
     const link = byId.get(skill.id);
     const install = link?.workspaceInstall;
-    const release = install?.releases[0];
-    if (!link || !install || !release || install.releases.length !== 1 || install.ownerId !== ownerId ||
-      install.skillPackId !== skill.id || release.version !== skill.version || link.installedVersion !== release.version ||
-      install.installedVersion !== release.version || link.skillPack.slug !== skill.slug ||
+    const matching = install?.releases.filter(r => r.version === skill.version);
+    const release = matching?.[0];
+    if (!link || !install || !release || matching?.length !== 1 || install.ownerId !== ownerId ||
+      install.skillPackId !== skill.id || (!legacy && (link.installedVersion !== release.version ||
+      install.installedVersion !== release.version || install.releases.length !== 1)) || link.skillPack.slug !== skill.slug ||
       link.skillPack.source.toLowerCase() !== skill.source) invalid();
     const builtin = skill.source === "builtin";
     const sourceDigest = builtin ? "sha256:" + release.instructionsSha256 : release.contentDigest;
     if (!sourceDigest || (builtin ? release.instructionsSha256 !== skill.instructionsSha256
       : skill.releaseId !== release.id || skill.contentDigest !== sourceDigest)) invalid();
     // Unmigrated links do not gain a new choice during a republish.
-    selections.set(install.id, install.patchChoices[0] ?? { useOwner: false, useLocal: null });
+    selections.set(install.id, (legacy ? null : install.patchChoices[0]) ?? { useOwner: false, useLocal: null });
     return { skillPackId: skill.id, installId: install.id, releaseId: release.id, version: release.version,
       slug: skill.slug, publisher: builtin ? "delegate_builtin" : release.ownerHandle ?? "",
       source: builtin ? "builtin" : "clawhub", sourceDigest };

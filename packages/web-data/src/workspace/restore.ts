@@ -160,8 +160,7 @@ async function plan(tx: Tx, scope: VersionScope, input: Request) {
   const snapshotId = input.snapshotId ?? state.publishedId;
   const pin = await readWorkspacePin(tx, { ...scope, snapshotId });
   const legacy = record(pin.content).format === "legacy";
-  if (legacy && (state.publishedId !== snapshotId || state.currentId !== snapshotId ||
-    state.basisId !== pin.basisId)) conflict();
+  if (legacy && state.publishedId !== snapshotId) conflict();
   const composition = legacy ? null : await historicalComposition(tx, scope, snapshotId, rep);
   const patches = composition?.patches ?? [];
   if (!legacy) await verifyLayers(tx, scope, snapshot, patches);

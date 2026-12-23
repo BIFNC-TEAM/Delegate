@@ -3706,7 +3706,7 @@ export async function waitGenerationRunForComputeApproval(input: {
 }
 
 export type ClaimedGenerationWorkItem = {
-  workspaceExecution?: { snapshotId: string; prompt: string; patches: FrozenPatch[] };
+  workspaceExecution?: { snapshotId: string; prompt: string; patches: FrozenPatch[]; legacyRole?: true };
   outboxId: string;
   /**
    * The outbox attempt that owns the current visibility lease. Workers pass
@@ -4589,11 +4589,11 @@ export async function claimNextGenerationWorkItem(
     const matchesEnqueue = matchesEnqueueRecord(outbox, run);
     if (matchesEnqueue && run.status !== GenerationRunStatus.COMPLETED && run.workspaceSnapshotId && run.representativeVersionId) {
       try {
-        const { snapshotId, prompt, patches } = await readExecution(tx, {
+        const { snapshotId, prompt, patches, legacyRole } = await readExecution(tx, {
           ownerId: run.conversation.representative.ownerId, representativeId: run.conversation.representativeId,
           versionId: run.representativeVersionId, snapshotId: run.workspaceSnapshotId,
         });
-        workspaceExecution = { snapshotId, prompt, patches };
+        workspaceExecution = { snapshotId, prompt, patches, ...(legacyRole ? { legacyRole } : {}) };
       } catch (error) {
         if (!(error instanceof InvalidWorkspacePin)) throw error;
       }

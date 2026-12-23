@@ -98,6 +98,17 @@ describe("V2 worker integration", () => {
     }
   });
 
+  it("retains the old published role on an explicitly pinned legacy retry", async () => {
+    const host = makeHost();
+    Object.assign(host.setup, { tagline: "PUBLISHED_BEFORE_MIGRATION" });
+    Object.assign(host.item, { representativeName: "OLD_NAME",
+      workspaceExecution: { snapshotId: "original", legacyRole: true, prompt: "", patches: [] } });
+    await processV2ConversationTurn(host as any);
+    const request = mocks.run.mock.calls.at(-1)![0];
+    expect(request.instructions).toContain("PUBLISHED_BEFORE_MIGRATION");
+    expect(request.instructions).toContain("OLD_NAME");
+  });
+
   it("uses only the pinned workspace for task identity and partitions V2 continuation scope", async () => {
     const run = async (snapshotId: string, prompt: string) => {
       const host = makeHost();

@@ -138,6 +138,29 @@ describe.skipIf(!enabled)("reviewed publication", () => {
     await edit("[开]", "representative", false);
     expect((await preview(full)).files).toEqual({ owner: "unselected", representative: "empty" });
   });
+  it("carries a legacy release through a knowledge correction without copying mutable instructions or patches", async () => {
+    const { full, knowledge, setup, edit, command, where, ownerId, execution, rep } = await fixture();
+    await setup();
+    const first = await publish(command((await preview(full)).previewId));
+    const original = await db.representativeVersion.create({ data: {
+      ...where, versionNumber: 2, status: "PUBLISHED", snapshot: first.snapshot as object,
+    } });
+    await db.representative.update({ where: { id: rep.id }, data: { activeVersionId: original.id } });
+    const { backfillWorkspaceBatch } = await import("../src/workspace/history");
+    await backfillWorkspaceBatch(db, { ownerId, limit: 10 });
+    await edit("[开]\n# Greeting\nDO_NOT_IMPORT");
+    await db.knowledgePack.update({ where, data: { faq: faq("Updated FAQ") } });
+    const review = await preview(knowledge);
+    expect(review.text).not.toContain("DO_NOT_IMPORT");
+    const next = await publish(command(review.previewId, "knowledge"));
+    const result = await execution(next.id);
+    expect(result.prompt).not.toContain("DO_NOT_IMPORT");
+    expect(result.legacyRole).toBe(true);
+    expect(result.patches).toHaveLength(1);
+    expect(result.patches[0]).toMatchObject({ useOwner: false, useLocal: null, layers: [] });
+    expect(next.snapshot).toMatchObject({ knowledge: { faq: faq("Updated FAQ") } });
+  });
+
   it("keeps the active composition and policy when publishing FAQs despite unrelated drafts", async () => {
     const { full, knowledge, command, setup, edit, rep, execution, counts, where, target } = await fixture();
     await setup();

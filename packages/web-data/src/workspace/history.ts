@@ -16,11 +16,15 @@ const plainSegment = z.strictObject({ scope: z.enum(["owner", "representative"])
 const segment = z.union([plainSegment, plainSegment.extend({ languageRule: z.enum(["match", "simplified"]) })]);
 const execution = z.strictObject({
   format: z.literal(1), versionId: z.string().min(1), chain: z.unknown(),
-  segments: z.array(segment), patches: frozenPatches,
+  segments: z.array(segment), patches: frozenPatches, legacyRole: z.literal(true).optional(),
 });
 
 export async function readExecution(tx: Prisma.TransactionClient, input: VersionScope & { snapshotId: string }) {
   const pin = await readWorkspacePin(tx, input);
+  if ((pin.content as { format: unknown }).format === "legacy") {
+    return { snapshotId: pin.id, basisId: pin.basisId, legacyRole: true as const,
+      patches: [], segments: [], prompt: "" };
+  }
   return decodeExecution(input, pin);
 }
 
@@ -28,7 +32,7 @@ export function validateExecution(input: VersionScope, pin: { content: Prisma.Js
   const parsed = execution.safeParse(pin.content);
   if (!parsed.success) throw new InvalidWorkspacePin();
   const doc = parsed.data;
-  if (doc.versionId !== input.versionId) throw new InvalidWorkspacePin();
+  if (doc.versionId !== input.versionId || (doc.legacyRole && doc.segments.length)) throw new InvalidWorkspacePin();
   try { checkWorkspaceChain(doc.chain, { id: input.representativeId, ownerId: input.ownerId }); }
   catch { throw new InvalidWorkspacePin(); }
   return doc;
@@ -36,7 +40,7 @@ export function validateExecution(input: VersionScope, pin: { content: Prisma.Js
 
 export function decodeExecution(input: VersionScope, pin: { id: string; basisId: string; content: Prisma.JsonValue }) {
   const doc = validateExecution(input, pin);
-  return { snapshotId: pin.id, basisId: pin.basisId, patches: doc.patches, segments: doc.segments, prompt: renderAgentsPrompt(doc.segments) };
+  return { snapshotId: pin.id, basisId: pin.basisId, legacyRole: doc.legacyRole, patches: doc.patches, segments: doc.segments, prompt: renderAgentsPrompt(doc.segments) };
 }
 
 // Only independent messages select a current pointer. Continuing an existing
@@ -63,6 +67,16 @@ export async function readWorkspacePin(tx: Prisma.TransactionClient, input: Vers
   }
   try { checkWorkspaceChain(doc.chain, { id: representativeId, ownerId }); }
   catch { throw new InvalidWorkspacePin(); }
+  // A legacy marker is valid only on the original, immutable backfill.
+  // No later snapshot may opt into the old worker path by changing its format.
+  if (doc.format === "legacy") {
+    const mapped = await tx.workspaceVersion.findUnique({
+      where: { ownerId, representativeId, versionId, publishedId: snapshotId },
+      select: { published: { select: { basis: { select: { content: true } } } } },
+    });
+    if (!mapped || !Array.isArray(doc.patches) || doc.patches.length ||
+      JSON.stringify(mapped.published.basis.content) !== JSON.stringify(doc)) throw new InvalidWorkspacePin();
+  }
   return pin;
 }
 

@@ -126,7 +126,7 @@ export function readWorkspaceDraft(target: Target) {
     const owner = await head(tx, rep, "owner");
     const live = rep.activeVersionId && rep.lifecycleState === "PUBLISHED" && await tx.workspaceSnapshot.findFirst({
       where: { ownerId: rep.ownerId, representativeId: rep.id, versionId: rep.activeVersionId,
-        currentFor: { some: { versionId: rep.activeVersionId } }, content: { path: ["format"], equals: 1 } },
+        currentFor: { some: { versionId: rep.activeVersionId } } },
       select: { id: true },
     });
     return {

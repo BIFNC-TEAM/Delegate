@@ -34,8 +34,8 @@ export async function pinForGeneration(tx: Tx, input: {
   const { representativeId, versionId, mapping, retry } = input;
   if (!mapping?.workspaceVersion) return null;
   if (!versionId || versionId !== mapping.workspaceVersion.versionId) throw new InvalidWorkspacePin();
-  const [state] = await tx.$queryRaw<{ ownerId: string; currentId: string }[]>`
-    SELECT "ownerId", "currentId" FROM "WorkspaceVersion"
+  const [state] = await tx.$queryRaw<{ ownerId: string; currentId: string; publishedId: string; confirmation: number }[]>`
+    SELECT "ownerId", "currentId", "publishedId", confirmation FROM "WorkspaceVersion"
     WHERE "versionId" = ${versionId} AND "representativeId" = ${representativeId} FOR SHARE
   `;
   if (!state) throw new InvalidWorkspacePin();
@@ -51,8 +51,12 @@ export async function pinForGeneration(tx: Tx, input: {
     if (prior?.representativeVersionId === versionId) snapshotId = prior.workspaceSnapshotId;
   }
   // A legacy retry can have no pin. It must never adopt a newer non-legacy prompt.
-  const pin = await readWorkspacePin(tx, { ...scope, snapshotId: snapshotId ?? state.currentId });
-  if ((pin.content as { format: unknown }).format === "legacy") return null;
+  const pin = await readWorkspacePin(tx, { ...scope, snapshotId: snapshotId ?? state.publishedId });
+  if ((pin.content as { format: unknown }).format === "legacy") {
+    // After the first activation even restored and retried legacy runs have
+    // an explicit pin. Existing null-pinned work is never rewritten.
+    return state.confirmation > 0 ? pin.id : null;
+  }
   if (!snapshotId) throw new InvalidWorkspacePin();
   // Reject corrupt instructions before reopening a failed episode, writing a
   // message or reserving credit. No draft reads or Markdown parsing here.

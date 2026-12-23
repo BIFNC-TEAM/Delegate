@@ -50,11 +50,20 @@ async function lock(tx: Tx, target: VersionScope) {
 
 type Context = Awaited<ReturnType<typeof lock>>;
 
+// Before workspaces, a published role had no AGENTS.md or selected parent.
+// Reference the original basis, never a file generated from present-day edits.
+function legacyBasis(id: string): AgentsBasis {
+  return { local: { id: "legacy:" + id, text: "[关]", selection: { owner: false, representative: false } }, owner: null };
+}
+
 async function readBasis(tx: Tx, ctx: Pick<Context, 'rep' | 'scope'>, basisId: string) {
   const { rep } = ctx;
   const row = await tx.workspaceRevision.findUniqueOrThrow({
     where: { id: basisId, ownerId: rep.ownerId, representativeId: rep.id, stream: null }, select: { content: true },
   });
+  if ((row.content as { format?: string } | null)?.format === "legacy") {
+    return { basis: legacyBasis(basisId), choices: undefined };
+  }
   const links = revision.parse(row.content);
   return { basis: await readLinks(tx, ctx, links), choices: links.patchChoices };
 }
@@ -62,6 +71,16 @@ async function readBasis(tx: Tx, ctx: Pick<Context, 'rep' | 'scope'>, basisId: s
 async function readLinks(tx: Tx, ctx: Pick<Context, 'rep' | 'scope'>, links: z.infer<typeof revision>): Promise<AgentsBasis> {
   const { rep, scope } = ctx;
   if (links.versionId !== scope.versionId) invalid();
+  if (links.local.startsWith("legacy:")) {
+    const basisId = links.local.slice(7);
+    const original = await tx.workspaceSnapshot.findFirst({
+      where: { ownerId: scope.ownerId, representativeId: scope.representativeId, basisId,
+        publishedFor: { some: {} }, content: { path: ["format"], equals: "legacy" } },
+      select: { id: true },
+    });
+    if (!original || links.owner !== null) invalid();
+    return legacyBasis(basisId);
+  }
   const local = await tx.workspaceRevision.findUniqueOrThrow({
     where: { ...stream(rep, "representative"), id: links.local }, select: { id: true, content: true },
   });
@@ -89,25 +108,42 @@ async function writeBasis(tx: Tx, ctx: Context, basis: AgentsBasis, patches: Fro
   return row.id;
 }
 
-async function writeSnapshot(tx: Tx, ctx: Context, basisId: string, segments: AgentsSegment[], patches: FrozenPatch[]) {
+async function writeSnapshot(tx: Tx, ctx: Context, basisId: string, segments: AgentsSegment[], patches: FrozenPatch[], legacyRole: boolean) {
   const row = await tx.workspaceSnapshot.create({
     data: { ...ctx.scope, basisId, content: { format: 1, chain: ctx.chain,
-      versionId: ctx.scope.versionId, segments, patches } }, select: { id: true },
+      versionId: ctx.scope.versionId, segments, patches, ...(legacyRole ? { legacyRole: true } : {}) } }, select: { id: true },
   });
   return row.id;
 }
 
 export type Composition = { basis: AgentsBasis; segments: AgentsSegment[]; patches: FrozenPatch[] };
 
+async function activeExecution(tx: Tx, scope: VersionScope, snapshotId: string) {
+  const active = await readExecution(tx, { ...scope, snapshotId });
+  if (active.legacyRole && !active.patches.length) {
+    const { snapshot } = await tx.representativeVersion.findUniqueOrThrow({
+      where: { id: scope.versionId, representativeId: scope.representativeId, status: "PUBLISHED" },
+      select: { snapshot: true },
+    });
+    const source = snapshot as { identity?: { displayName?: unknown } } | null;
+    if (typeof source?.identity?.displayName !== "string" || !source.identity.displayName.trim()) invalid();
+    active.patches = await collectPublicationPatches(tx, scope, snapshot, true);
+  }
+  return active;
+}
+
 // Load the current execution AND the separately confirmed empty choices.
 // Neither the setup draft nor a later parent revision participates.
-export async function publicationBaseline(tx: Tx, target: VersionScope) {
+export async function publicationBaseline(tx: Tx, target: VersionScope, mode: "full" | "knowledge") {
   const ctx = await lock(tx, target);
   const state = await tx.workspaceVersion.findUnique({ where: target,
-    select: { currentId: true, confirmation: true, basisId: true, current: { select: { content: true } } } });
-  if (!state || (state.current.content as { format?: unknown })?.format === "legacy") return null;
+    select: { currentId: true, confirmation: true, basisId: true } });
+  if (!state) return null;
   const { basis, choices } = await readBasis(tx, ctx, state.basisId);
-  const active = await readExecution(tx, { ...target, snapshotId: state.currentId });
+  // A full release must still be able to replace an unusable old catalog.
+  // Only the knowledge projection needs to carry that exact catalog forward.
+  if (mode === "full" && basis.local.id.startsWith("legacy:") && !choices) return null;
+  const active = await activeExecution(tx, target, state.currentId);
   checkActiveSegments(await planAgents({ mode: "online" }, basis, ctx.drafts), active);
   const composition = { basis, patches: confirmedPatches(active.patches, choices), segments: active.segments };
   return { composition, currentId: state.currentId, confirmation: state.confirmation, basisId: state.basisId };
@@ -139,7 +175,7 @@ export async function createPublishedInstructions(tx: Tx, target: VersionScope, 
   const { patches, segments } = content;
   checkActiveSegments(await planAgents({ mode: "online" }, basis, ctx.drafts), { segments });
   const basisId = await writeBasis(tx, ctx, basis, patches, mode);
-  const publishedId = await writeSnapshot(tx, ctx, basisId, segments, patches);
+  const publishedId = await writeSnapshot(tx, ctx, basisId, segments, patches, basis.local.id.startsWith("legacy:"));
   await tx.workspaceVersion.create({ data: { ...ctx.scope, basisId, publishedId, currentId: publishedId } });
   return publishedId;
 }
@@ -156,7 +192,7 @@ async function planChange(tx: Tx, ctx: Context, request: z.infer<typeof requestS
   const { rep, scope, drafts } = ctx;
   const state = await tx.workspaceVersion.findUniqueOrThrow({ where: scope });
   const { basis: confirmed, choices } = await readBasis(tx, ctx, state.basisId);
-  const active = await readExecution(tx, { ...scope, snapshotId: state.currentId });
+  const active = await activeExecution(tx, scope, state.currentId);
   active.patches = confirmedPatches(active.patches, choices);
   if (request.mode === "patch" || request.mode === "sharedPatch") {
     const patch = planPatch(active.patches, request, await patchSources(tx, scope, request));
@@ -189,6 +225,8 @@ export async function evaluateChange({ rep, scope, drafts, state, confirmed, act
     mode: "personal" as const, owner: request.owner ?? (confirmed.owner ? "confirmed" : "latest"),
   };
   const plan = await planAgents(operation, confirmed, drafts, cache);
+  // Turning off the first file must suppress the old role fallback too.
+  if (active.legacyRole && request.mode === "personal" && plan.change !== "blocked") plan.change = "runtime";
   const digest = hash(["instructions", scope.ownerId, rep.id, scope.versionId,
     state.currentId, state.basisId, state.confirmation, rep.workspaceSequence, rep.publicationSequence,
     operation.mode, operation.mode === "personal" ? operation.owner : null,
@@ -267,7 +305,7 @@ export async function confirmInstructions(tx: Tx, target: VersionScope, input: u
   // commit the exact reviewed documents, never the newer unreviewed draft.
   const basisId = await writeBasis(tx, ctx, await readLinks(tx, ctx, links), patches, request.mode);
   const runtime = plan.change === "runtime";
-  const snapshotId = runtime ? await writeSnapshot(tx, ctx, basisId, segments, patches) : state.currentId;
+  const snapshotId = runtime ? await writeSnapshot(tx, ctx, basisId, segments, patches, links.local.startsWith("legacy:")) : state.currentId;
   const moved = await tx.workspaceVersion.updateMany({
     where: { ...scope, currentId: state.currentId, confirmation: state.confirmation, basisId: state.basisId },
     data: { basisId, currentId: snapshotId, confirmation: { increment: 1 } },

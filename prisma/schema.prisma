@@ -1263,10 +1263,10 @@ enum ReliableEventStatus {
 }
 
 model Owner {
-  workspaceReceipts WorkspaceReceipt[]
-  workspaceRevisions WorkspaceRevision[]
   id                           String                     @id @default(cuid())
   accountId                    String?                    @unique
+  workspaceReceipts WorkspaceReceipt[]
+  workspaceRevisions WorkspaceRevision[]
   organizationId               String?
   telegramUserId               String?                    @unique
   displayName                  String

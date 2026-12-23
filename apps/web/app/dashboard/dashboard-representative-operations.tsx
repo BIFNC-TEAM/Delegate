@@ -4,6 +4,7 @@ import { usePathname, useSearchParams } from "next/navigation";
 import { useEffect, useState, useTransition } from "react";
 
 import type {
+  previewRepresentativeVersion,
   RepresentativeDirectoryItem,
   RepresentativeOperationsSnapshot,
 } from "@delegate/web-data";
@@ -21,6 +22,7 @@ import {
 } from "./representative-section-navigation";
 import { formatVersionDateTime } from "./dashboard-time";
 
+type Review = Awaited<ReturnType<typeof previewRepresentativeVersion>> & { operationId: string; slug: string };
 export function DashboardRepresentativeOperations({
   accountLabel,
   activeSlug,
@@ -40,6 +42,7 @@ export function DashboardRepresentativeOperations({
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const [snapshot, setSnapshot] = useState(initialSnapshot);
+  const [review, setReview] = useState<Review>();
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
@@ -53,6 +56,7 @@ export function DashboardRepresentativeOperations({
 
   useEffect(() => {
     setSnapshot(initialSnapshot);
+    setReview(undefined);
     setMessage(null);
     setError(null);
   }, [activeSlug, initialSnapshot]);
@@ -76,7 +80,9 @@ export function DashboardRepresentativeOperations({
     commitRepresentativeSectionNavigation(window.history, navigation);
   }
 
-  function publishVersion() {
+  function publishVersion(mode: Review["mode"], confirmation?: Review) {
+    if (confirmation && confirmation.slug !== activeSlug) return;
+    if (!confirmation) setReview(undefined);
     if (!snapshot) return;
     setMessage(null);
     setError(null);
@@ -104,19 +110,35 @@ export function DashboardRepresentativeOperations({
     startTransition(async () => {
       try {
         const response = await fetch(`/api/dashboard/representatives/${encodeURIComponent(activeSlug)}/versions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ changeSummary: "Published from dashboard readiness review." }),
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode, changeSummary: mode === "full" ? "Published from dashboard readiness review." : "Public knowledge update.",
+            ...(confirmation ? { action: "confirm", previewId: confirmation.previewId, operationId: confirmation.operationId }
+              : { action: "preview" }) }),
         });
-        const payload = (await response.json()) as { error?: string; code?: string; version?: { versionNumber: number } };
+        const payload = (await response.json()) as { error?: string; code?: string; version?: { versionNumber: number }; review?: Review };
+        if (!response.ok && response.status < 500) setReview(undefined);
+        if (payload.code === "WORKSPACE_NO_RELEASE_CHANGE") throw new Error(zh
+          ? "没有需要发布的新版本。仅修改指令或技能补充时，请在高级配置中选择“保存并生效”。"
+          : "No versioned changes. Apply instructions or skill additions from advanced settings.");
+        if (zh && payload.code === "WORKSPACE_CONFLICT") throw new Error(mode === "knowledge"
+          ? "请核对公开知识是否有变化、资料是否已审核，以及在线版本是否已更新。"
+          : "配置或在线版本已变化，请核对已保存的草稿后重新预览。");
+        if (zh && payload.code === "WORKSPACE_SETUP_INCOMPLETE") throw new Error("请先完成并保存基础配置。");
         if (zh && payload.code === "skill_delivery_budget_exceeded") throw new Error("当前指令、技能正文或必读资料超出模型可用空间，请精简内容后再发布。");
         if (zh && payload.code === "skill_verification_unavailable") throw new Error("暂时无法确认技能版本的信任状态，请检查技能来源后再发布。");
         if (!response.ok) throw new Error(payload.error || "Failed to publish representative.");
+        if (!confirmation) {
+          if (!payload.review?.previewId || payload.review.mode !== mode) throw new Error(zh ? "请重新预览。" : "Review again.");
+          setReview({ ...payload.review, slug: activeSlug, operationId: crypto.randomUUID() });
+          return;
+        }
+        setReview(undefined);
+        setMessage(zh ? `已发布 v${payload.version?.versionNumber}。` : `Published v${payload.version?.versionNumber}.`);
         const refreshed = await fetch(`/api/dashboard/representatives/${encodeURIComponent(activeSlug)}/versions`);
         const nextSnapshot = (await refreshed.json()) as RepresentativeOperationsSnapshot & { error?: string };
         if (!refreshed.ok) throw new Error(nextSnapshot.error || "Failed to refresh representative.");
         setSnapshot(nextSnapshot);
-        setMessage(zh ? `已发布 v${payload.version?.versionNumber}。` : `Published v${payload.version?.versionNumber}.`);
       } catch (nextError) {
         setError(nextError instanceof Error ? nextError.message : "Failed to publish representative.");
       }
@@ -219,11 +241,37 @@ export function DashboardRepresentativeOperations({
                 {zh ? "发布后可测试" : "Publish before testing"}
               </button>
             )}
-            <button className="dashboard-v2-button-primary" disabled={!readyToPublish || isPending} onClick={publishVersion} type="button">{isPending ? (zh ? "发布中…" : "Publishing…") : (zh ? "发布新版本" : "Publish version")}</button>
+            <button className="dashboard-v2-button-primary" disabled={!readyToPublish || isPending} onClick={() => publishVersion("full")} type="button">{isPending ? (zh ? "发布中…" : "Publishing…") : (zh ? "预览完整发布" : "Review publication")}</button>
+            {!!snapshot.representative.activeVersion && !snapshot.representative.id.startsWith("demo-") &&
+              <button className="dashboard-v2-button-secondary" disabled={isPending} type="button" onClick={() => publishVersion("knowledge")}>
+                {zh ? "只发布公开知识" : "Review knowledge update"}
+              </button>}
           </div>
         </header>
       ) : null}
 
+      {review && review.slug === activeSlug && <section className="workspace-editor representative-config-form">
+        <h3>{review.mode === "knowledge" ? zh ? "仅更新公开知识" : "Update public knowledge only" : zh ? "确认完整发布" : "Review full publication"}</h3>
+        <p>{review.mode === "knowledge" ? zh ? "保留线上指令、技能、补充和权限。其他草稿不生效。" : "Keep live instructions, skills, additions and permissions."
+          : zh ? "将采用以下指令、技能和已保存的发布配置。试用可选。" : "Publish saved settings with these instructions and skills. Trials are optional."}</p>
+        <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{review.text || (zh ? "未启用工作指令" : "No instructions")}</pre>
+        {review.skills.map(skill => <div key={skill.slug}><strong>{skill.slug} · {skill.version}</strong>
+          {skill.additions.map(layer => <p key={layer.scope} style={{ whiteSpace: "pre-wrap" }}>
+            {layer.scope === "owner" ? "Owner" : zh ? "本代表" : "Representative"} · {layer.text}</p>)}</div>)}
+        {review.skipped.map((item, i) => <p key={i}>{zh ? "未加入" : "Skipped"} · {item.displayName} · {item.reason}</p>)}
+        <details open={review.mode === "knowledge"}>
+          <summary>{zh ? "公开问答、资料和资产变更" : "Public FAQs, materials and assets"}</summary>
+          {review.before && <KnowledgeReview data={review.before} label={zh ? "目前线上" : "Current"} zh={zh} />}
+          <KnowledgeReview data={review.after} label={zh ? "发布后" : "After publication"} zh={zh} />
+        </details>
+        <div className="workspace-row">
+          <button className="button-primary" type="button" disabled={isPending} onClick={() => publishVersion(review.mode, review)}>
+            {zh ? "确认发布" : "Confirm publication"}
+          </button>
+          <button className="button-secondary" type="button" disabled={isPending} onClick={() => setReview(undefined)}>
+            {zh ? "取消" : "Cancel"}</button>
+        </div>
+      </section>}
       {sectionNavigation}
 
       <div className="representative-section-panel" hidden={activeSection !== "directory"}>
@@ -419,4 +467,17 @@ function localizeReadinessDetail(id: string, fallback: string, complete: boolean
 
 function buildChannelsHref(representativeSlug: string, locale: Locale) {
   return `/dashboard?rep=${encodeURIComponent(representativeSlug)}&view=channels&lang=${locale}`;
+}
+
+function KnowledgeReview({ data, label, zh }: { data: Review["after"]; label: string; zh: boolean }) {
+  const names = zh ? ["常见问答", "公开资料", "知识资产"] : ["FAQs", "Materials", "Assets"];
+  return <div><strong>{label}</strong>
+    {[data.faq, data.materials, data.knowledgeAssets].map((list, index) => <details key={index}>
+      <summary>{names[index]} · {list.length}</summary>
+      {list.map((item, n) => <div key={n} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+        {typeof item === "object" && item ? Object.entries(item).map(([k, v]) =>
+          <p key={k}>{k} · {typeof v === "string" ? v : JSON.stringify(v)}</p>) : String(item)}
+      </div>)}
+    </details>)}
+  </div>;
 }

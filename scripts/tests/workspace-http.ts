@@ -1,4 +1,3 @@
-import { builtinSpreadsheetAnalysisSkill as spreadsheet } from "../../packages/domain/src/builtin-skills";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -462,15 +461,28 @@ async function main() {
     assert.equal(modelRequests.length, calls);
     if (process.env.DELEGATE_TEST_PLAYWRIGHT_ROOT) {
       const { verifyWorkspaceEditor } = await import("./workspace-browser.mjs");
-      const published = await prisma.representativeVersion.create({ data: { representativeId: stored.id, versionNumber: 1,
-        snapshot: { identity: { displayName: stored.displayName }, agentBehavior: stored.agentBehavior,
-          skills: [{ ...spreadsheet, id: link.skillPackId }] } } });
-      await prisma.$transaction(async tx => {
-        await tx.representative.update({ where: { id: stored.id }, data: { lifecycleState: "PUBLISHED", activeVersionId: published.id } });
-        await createPublishedInstructions(tx, { ownerId: b.id, representativeId: stored.id, versionId: published.id });
-      });
+      const versions = directory + "/" + stored.slug + "/versions";
+      const full = { mode: "full", action: "preview" };
+      const faq = [{ id: "public", title: "Support", kind: "faq", summary: "Published terms" }];
+      await prisma.knowledgePack.upsert({ where: { representativeId: stored.id },
+        create: { representativeId: stored.id, identitySummary: "Example", faq, materials: [], policies: [] }, update: { faq } });
+      await prisma.representative.update({ where: { id: stored.id }, data: { publicMode: true, humanInLoop: false } });
+      assert.equal((await call("other owner preview", cookie(a.id), full, "", versions)).status, 403);
+      for (const old of [{}, { changeSummary: "Legacy" }, { ...full, changeSummary: 123 },
+        { ...full, changeSummary: "x".repeat(1001) }, { ...full, skills: [] }, { action: "confirm", mode: "full" }])
+        assert.equal((await call("invalid publish", session, old, "", versions)).status, 400);
+      const pre = await call("first preview", session, full, "", versions);
+      assert.equal(pre.status, 200);
+      assert.equal(pre.body.review.skills.length, 2);
+      assert.equal(pre.body.review.skipped.length, 1);
+      assert.equal(await prisma.representativeVersion.count({ where: { representativeId: stored.id } }), 0);
       await verifyWorkspaceEditor(origin, stored.slug, session, true);
+      const published = await prisma.representativeVersion.findFirstOrThrow({ where: { representativeId: stored.id } });
       assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: b.id, versionId: published.id } }), 3);
+      const confirm = { action: "confirm", mode: "full", previewId: pre.body.review.previewId, operationId: randomUUID() };
+      assert.equal((await call("expired first preview", session, confirm, "", versions)).status, 409);
+      assert.equal(await prisma.representativeVersion.count({ where: { representativeId: stored.id } }), 1);
+      assert.equal(await prisma.representativeContextSync.count({ where: { requestedVersionId: published.id } }), 1);
       await verifyWorkspaceEditor(origin, slug, cookie(a.id));
       assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 4);
       assert.equal(modelRequests.length, calls + 2);

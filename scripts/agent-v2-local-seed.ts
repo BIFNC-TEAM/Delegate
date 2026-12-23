@@ -1,6 +1,6 @@
 /** Dedicated, fictional acceptance data. Never run against the developer/production DB. */
 import { prisma, createRepresentative, getRepresentativeSetupSnapshot, updateRepresentativeSetup,
-  publishRepresentativeVersion, processRepresentativeOpenVikingSyncJob } from "../packages/web-data/src/index";
+  previewRepresentativeVersion, publishRepresentativeVersion, processRepresentativeOpenVikingSyncJob } from "../packages/web-data/src/index";
 
 const slug = "agent-v2-acceptance";
 const ownerId = "owner_agent_v2_acceptance";
@@ -47,8 +47,10 @@ async function main() {
     allowedToolNames: ["openmeteo_search_locations", "openmeteo_get_forecast"], defaultToolName: "openmeteo_search_locations",
     enabled: true, approvalRequired: false, maxRetries: 0, retryBackoffMs: 0, estimatedTokensPerCall: 1000,
   } });
-  const version = await publishRepresentativeVersion({ representativeSlug: slug, publishedBy: ownerId, ownerId,
-    changeSummary: "Local V2 acceptance: two fictional policies, read-only live weather MCP; no payroll records." });
+  const proposal = { representativeSlug: slug, mode: "full", ownerId,
+    changeSummary: "Local V2 acceptance: two fictional policies, read-only live weather MCP; no payroll records." };
+  const { previewId } = await previewRepresentativeVersion(proposal);
+  const version = await publishRepresentativeVersion({ ...proposal, publishedBy: ownerId, previewId, operationId: crypto.randomUUID() });
   const published = await prisma.representative.findUniqueOrThrow({ where: { slug } });
   if (!published.openvikingLastSyncJobId) throw new Error("Missing publication sync job.");
   process.stdout.write(JSON.stringify({ slug, version: version.id, syncJob: published.openvikingLastSyncJobId }) + "\n");

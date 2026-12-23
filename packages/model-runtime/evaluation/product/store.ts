@@ -39,7 +39,9 @@ export async function openProductStore(env: NodeJS.ProcessEnv = process.env) {
     const brokerDb = (await import("../../../../apps/compute-broker/src/prisma")).prisma;
     try { for (const binding of await prisma.representativeMcpBinding.findMany({ where: { representativeId: rep.id } })) await syncRepresentativeMcpToolDefinitions(binding.id); }
     finally { await brokerDb.$disconnect(); }
-    await data.publishRepresentativeVersion({ representativeSlug: slug, publishedBy: ownerId, ownerId, changeSummary: marker + ": dedicated non-sandbox product acceptance" });
+    const proposal = { representativeSlug: slug, ownerId, mode: "full", changeSummary: marker + ": dedicated non-sandbox product acceptance" };
+    const { previewId } = await data.previewRepresentativeVersion(proposal);
+    await data.publishRepresentativeVersion({ ...proposal, publishedBy: ownerId, previewId, operationId: crypto.randomUUID() });
     const published = await prisma.representative.findUniqueOrThrow({ where: { slug } });
     if (!published.openvikingLastSyncJobId) throw Error("fixture_sync_missing");
     const sync = await data.processRepresentativeOpenVikingSyncJob({ jobId: published.openvikingLastSyncJobId });

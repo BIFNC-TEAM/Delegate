@@ -1,3 +1,4 @@
+import { completeSyntheticSetup, reviewSyntheticPublication } from "./publication-fixture";
 import crypto from "node:crypto";
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -38,11 +39,7 @@ describePostgres("OpenViking durable PostgreSQL operations", () => {
     const fixture = await createFixture();
 
     try {
-      const version = await publishRepresentativeVersion({
-        representativeSlug: fixture.representativeSlug,
-        publishedBy: fixture.ownerId,
-        ownerId: fixture.ownerId,
-      });
+      const version = await publishRepresentativeVersion(await reviewSyntheticPublication(fixture.representativeSlug, fixture.ownerId));
       const [job, representative] = await Promise.all([
         prisma.representativeContextSync.findFirstOrThrow({
           where: {
@@ -84,16 +81,10 @@ describePostgres("OpenViking durable PostgreSQL operations", () => {
     }));
 
     try {
-      const versionOne = await publishRepresentativeVersion({
-        representativeSlug: fixture.representativeSlug,
-        publishedBy: fixture.ownerId,
-        ownerId: fixture.ownerId,
-      });
-      const versionTwo = await publishRepresentativeVersion({
-        representativeSlug: fixture.representativeSlug,
-        publishedBy: fixture.ownerId,
-        ownerId: fixture.ownerId,
-      });
+      const versionOne = await publishRepresentativeVersion(await reviewSyntheticPublication(fixture.representativeSlug, fixture.ownerId));
+      await prisma.knowledgePack.update({ where: { representativeId: fixture.representativeId },
+        data: { identitySummary: "Updated context for the second sync job." } });
+      const versionTwo = await publishRepresentativeVersion(await reviewSyntheticPublication(fixture.representativeSlug, fixture.ownerId));
       const [jobOne, jobTwo] = await Promise.all([
         prisma.representativeContextSync.findFirstOrThrow({
           where: {
@@ -308,6 +299,7 @@ async function createFixture() {
     },
     select: { id: true, slug: true },
   });
+  await completeSyntheticSetup(representative.slug);
   const assetText = "Authoritative PostgreSQL knowledge asset used by the published snapshot.";
   const assetChecksum = crypto.createHash("sha256").update(assetText).digest("hex");
   const knowledgeAsset = await prisma.knowledgeAsset.create({
@@ -367,7 +359,8 @@ async function deleteFixture(
       where: { representativeId: fixture.representativeId },
     }),
   ]);
-  if (immutableReceiptCount > 0 || immutableResourceCount > 0) {
+  if (immutableReceiptCount > 0 || immutableResourceCount > 0 ||
+    await prisma.workspaceRevision.count({ where: { representativeId: fixture.representativeId } })) {
     // Published resource snapshots and projection receipts intentionally
     // outlive mutable sync jobs. This database is disposable, so retain their
     // restricted parent rows instead of weakening the append-only invariant.

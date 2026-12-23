@@ -50,6 +50,33 @@ async function refresh(scope: Scope, pins: ClawHubPin[], published: boolean): Pr
   return checked;
 }
 
+// Preview does not request or consume a registry verdict. The final command
+// must still obtain a fresh verdict before entering the write transaction.
+export async function checkPublicationCapacity(tx: Prisma.TransactionClient, input: Scope & {
+  snapshot: Prisma.InputJsonObject; pinned: boolean; agentsPrompt: string; skillPatches: ReadonlyMap<string, string>;
+}) {
+  const { pins, builtin, incomplete } = indexClawHubPins(input.snapshot);
+  if (incomplete) throw verificationFailed();
+  const platform = readPlatformSystemPrompt(true).content;
+  const budget = resolveV2Budget();
+  if (emptySkillContextBytes(platform + input.agentsPrompt, budget) > budget.contextBytes) throw budgetExceeded();
+  await assertBuiltinPublication(tx, input, builtin);
+  await assertPublicationTools(tx, input, [...builtin, ...pins.values()]);
+  for (const skill of builtin) {
+    if (skill.instructions) assertSkillDeliveryFits(skill, { instructions: skill.instructions, textResources: [],
+      contentIndex: { required: [], scenes: {} } }, input.agentsPrompt, input.skillPatches.get(skill.id) ?? "", platform, budget);
+  }
+  if (pins.size) {
+    const rows = await readAuthorizedClawHubReleases(tx, { ownerId: input.ownerId,
+      representativeId: input.representativeId, published: input.pinned }, [...pins.keys()]);
+    for (const pin of pins.values()) {
+      const row = rows.get(pin.releaseId);
+      if (!row || !matchesClawHubPin(row.release, pin)) throw verificationFailed();
+      assertSkillDeliveryFits(pin, row.content, input.agentsPrompt, input.skillPatches.get(pin.releaseId) ?? "", platform, budget);
+    }
+  }
+}
+
 // First publication and changes to bindings use the draft's installed releases.
 export async function refreshSkillPublication(slug: string, ownerId?: string): Promise<Checked> {
   if (!ownerId) return new Map();

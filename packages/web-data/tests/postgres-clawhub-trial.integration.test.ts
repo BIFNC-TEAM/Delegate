@@ -1,3 +1,5 @@
+import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
+import { completeSyntheticSetup, reviewSyntheticPublication } from "./publication-fixture";
 import { createHash, randomUUID } from "node:crypto";
 
 import * as runtime from "@delegate/model-runtime/v2";
@@ -94,8 +96,9 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
 
     await confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: trial.id, proof: trial.proof });
     const requestsBeforePublish = verdict.request.mock.calls.length;
+    const reviewed = await reviewSyntheticPublication(fixture.rep.slug, fixture.rep.ownerId);
     const commit = vi.spyOn(prisma, "$transaction").mockRejectedValueOnce(publishConflict());
-    const first = await publish(fixture.rep).finally(() => commit.mockRestore());
+    const first = await publishRepresentativeVersion(reviewed).finally(() => commit.mockRestore());
     expect(verdict.request).toHaveBeenCalledTimes(requestsBeforePublish + 1);
     expect(await prisma.representativeVersion.count({ where: { representativeId: fixture.rep.id } })).toBe(1);
     expect(await prisma.representativeContextSync.count({ where: { representativeId: fixture.rep.id } })).toBe(1);
@@ -191,7 +194,10 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     const fixture = await createFixture();
     const verdict = stubVerdict(fixture);
     const stale = await createSuccessfulTrial(fixture, fixture.rep);
-    await prisma.representative.update({ where: { id: fixture.rep.id }, data: { tone: "Edited draft" } });
+    const target = { slug: fixture.rep.slug, ownerId: fixture.rep.ownerId };
+    const draft = await readWorkspaceDraft(target);
+    await saveWorkspaceDraft(target, { action: "save", scope: "representative", selection: draft.selection,
+      operationId: randomUUID(), expectedRevision: draft.representative.revisionId, text: "[开]\n# Tone\nEdited draft" });
     await expect(confirmSkillTrial({ slug: fixture.rep.slug, ownerId: fixture.rep.ownerId, id: stale.id, proof: stale.proof }))
       .rejects.toThrow("Run and confirm a new skill trial");
     const realTransaction = prisma.$transaction.bind(prisma);
@@ -224,12 +230,13 @@ suite("ClawHub trial credentials and publication on PostgreSQL", () => {
     const expiry = start + 2000;
     const verdict = stubVerdict(fixture, expiry);
     const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const approved = await reviewSyntheticPublication(fixture.rep.slug, fixture.rep.ownerId);
     const transaction = vi.spyOn(prisma, "$transaction").mockImplementationOnce(() => {
       clock.mockReturnValue(expiry);
       return Promise.reject(publishConflict());
     });
     try {
-      await expect(publish(fixture.rep)).rejects.toThrow("Skill verification");
+      await expect(publishRepresentativeVersion(approved)).rejects.toThrow("Skill verification");
       expect(transaction.mock.calls.length).toBeGreaterThanOrEqual(2);
       expect(verdict.request).toHaveBeenCalledTimes(1);
       expect((await trialState(trial.id)).consumedAt).toBeNull();
@@ -400,8 +407,8 @@ async function createOwner() {
   return prisma.owner.create({ data: { displayName: "Synthetic skill trial workspace" } });
 }
 
-function createRepresentative(ownerId: string) {
-  return prisma.representative.create({
+async function createRepresentative(ownerId: string) {
+  const rep = await prisma.representative.create({
     data: {
       ownerId, slug: `skill-trial-${randomUUID()}`, displayName: "Trial fixture", roleSummary: "Writing guidance",
       tone: "Neutral", languages: ["en"], freeScope: [], paywalledIntents: [], handoffPrompt: "Synthetic",
@@ -413,6 +420,8 @@ function createRepresentative(ownerId: string) {
       } },
     },
   });
+  await completeSyntheticSetup(rep.slug);
+  return rep;
 }
 
 type Representative = Awaited<ReturnType<typeof createRepresentative>>;
@@ -509,8 +518,8 @@ async function createSuccessfulTrial(fixture: Fixture, rep: Representative) {
   return { id: trial.id, proof };
 }
 
-function publish(rep: Representative, ownerId = rep.ownerId) {
-  return publishRepresentativeVersion({ representativeSlug: rep.slug, ownerId, publishedBy: ownerId });
+async function publish(rep: Representative, ownerId = rep.ownerId) {
+  return publishRepresentativeVersion(await reviewSyntheticPublication(rep.slug, ownerId));
 }
 
 function trialState(id: string) {

@@ -13,7 +13,7 @@ const change = z.strictObject({
   expectedRevision: z.number().int().nonnegative(), operationId: z.string().uuid(),
 });
 const result = z.strictObject({ enabled: z.boolean(), revision: z.number().int().nonnegative() });
-const initialization = z.array(z.object({
+export const initialization = z.array(z.object({
   installId: z.string(), slug: z.string(), displayName: z.string(), origin: z.enum(["platform", "owner"]),
   reason: z.enum(["unavailable", "invalid", "untrusted"]).optional(),
 }));

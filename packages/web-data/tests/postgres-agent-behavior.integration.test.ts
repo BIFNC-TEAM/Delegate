@@ -1,3 +1,4 @@
+import { completeSyntheticSetup, reviewSyntheticPublication } from "./publication-fixture";
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { type AgentBehavior } from "@delegate/domain";
@@ -112,12 +113,14 @@ suite("Agent behavior save/publish/pin against isolated PostgreSQL", () => {
 
 async function createFixture() {
   const owner = await prisma.owner.create({ data: { displayName: "Synthetic behavior owner" } });
-  return prisma.representative.create({ data: { ownerId: owner.id, slug: `behavior-${randomUUID()}`, displayName: "Fixture", roleSummary: "Geography", tone: "neutral",
+  const fixture = await prisma.representative.create({ data: { ownerId: owner.id, slug: `behavior-${randomUUID()}`, displayName: "Fixture", roleSummary: "Geography", tone: "neutral",
     languages: ["zh"], freeScope: [], paywalledIntents: [], handoffPrompt: "Fixture", allowedSkills: [], actionGate: { fixture: "unchanged" },
     humanInLoop: false, publicMode: true, computeEnabled: false,
     knowledgePack: { create: { identitySummary: "Fixture identity", faq: [{ id: "fixture-faq", title: "Synthetic facts", kind: "faq", summary: "Synthetic public fact" }], materials: [], policies: [] } },
   } });
+  await completeSyntheticSetup(fixture.slug);
+  return fixture;
 }
-function publish(fixture: Awaited<ReturnType<typeof createFixture>>) {
-  return publishRepresentativeVersion({ representativeSlug: fixture.slug, ownerId: fixture.ownerId, publishedBy: fixture.ownerId });
+async function publish(fixture: Awaited<ReturnType<typeof createFixture>>) {
+  return publishRepresentativeVersion(await reviewSyntheticPublication(fixture.slug, fixture.ownerId));
 }

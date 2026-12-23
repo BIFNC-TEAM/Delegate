@@ -94,24 +94,45 @@ async function writeSnapshot(tx: Tx, ctx: Context, basisId: string, segments: Ag
   return row.id;
 }
 
-// Internal persistence steps for a publication transaction. No public writer
-// until the capability, skill, budget and queue compatibility gates are wired.
-export async function createPublishedInstructions(tx: Tx, target: VersionScope) {
+export type Composition = { basis: AgentsBasis; segments: AgentsSegment[]; patches: FrozenPatch[] };
+
+// Load the current execution AND the separately confirmed empty choices.
+// Neither the setup draft nor a later parent revision participates.
+export async function publicationBaseline(tx: Tx, target: VersionScope) {
   const ctx = await lock(tx, target);
-  const plan = await planAgents({ mode: "personal", owner: "latest" }, null, ctx.drafts);
-  if (!plan.merged.ok) invalid();
-  const { snapshot } = await tx.representativeVersion.findUniqueOrThrow({
-    where: { id: target.versionId, representativeId: target.representativeId, status: "PUBLISHED" },
-    select: { snapshot: true },
-  });
-  const patches = await collectPublicationPatches(tx, target, snapshot);
-  const basisId = await writeBasis(tx, ctx, plan.basis, patches);
-  const publishedId = await writeSnapshot(tx, ctx, basisId, plan.merged.segments, patches);
+  const state = await tx.workspaceVersion.findUnique({ where: target,
+    select: { currentId: true, confirmation: true, basisId: true, current: { select: { content: true } } } });
+  if (!state || (state.current.content as { format?: unknown })?.format === "legacy") return null;
+  const { basis, choices } = await readBasis(tx, ctx, state.basisId);
+  const active = await readExecution(tx, { ...target, snapshotId: state.currentId });
+  checkActiveSegments(await planAgents({ mode: "online" }, basis, ctx.drafts), active);
+  const composition = { basis, patches: confirmedPatches(active.patches, choices), segments: active.segments };
+  return { composition, currentId: state.currentId, confirmation: state.confirmation, basisId: state.basisId };
+}
+
+export async function createPublishedInstructions(tx: Tx, target: VersionScope, candidate?: Composition,
+  reviewed?: { local: string; owner: string | null }) {
+  const ctx = await lock(tx, target);
+  let content = candidate;
+  if (!content) {
+    const plan = await planAgents({ mode: "personal", owner: "latest" }, null, ctx.drafts);
+    if (!plan.merged.ok) invalid();
+    const { snapshot } = await tx.representativeVersion.findUniqueOrThrow({
+      where: { id: target.versionId, representativeId: target.representativeId, status: "PUBLISHED" },
+      select: { snapshot: true },
+    });
+    content = { basis: plan.basis, segments: plan.merged.segments, patches: await collectPublicationPatches(tx, target, snapshot) };
+  }
+  const basis = reviewed ? await readLinks(tx, ctx, { ...reviewed, format: 1, versionId: target.versionId }) : content.basis;
+  const { patches, segments } = content;
+  checkActiveSegments(await planAgents({ mode: "online" }, basis, ctx.drafts), { segments });
+  const basisId = await writeBasis(tx, ctx, basis, patches);
+  const publishedId = await writeSnapshot(tx, ctx, basisId, segments, patches);
   await tx.workspaceVersion.create({ data: { ...ctx.scope, basisId, publishedId, currentId: publishedId } });
   return publishedId;
 }
 
-function checkActiveSegments(online: Awaited<ReturnType<typeof planAgents>>, active: Awaited<ReturnType<typeof readExecution>>) {
+function checkActiveSegments(online: Awaited<ReturnType<typeof planAgents>>, active: { segments: AgentsSegment[] }) {
   // Snapshots compiled before the language hint retain their original prompt.
   // Compare their exact ordered text and sources without inventing that hint.
   const previous = active.segments.some(s => "languageRule" in s) ? online.merged.segments

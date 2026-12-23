@@ -17,9 +17,34 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       ? route.continue() : route.abort());
     const page = await context.newPage();
     page.setDefaultTimeout(12000);
-    await page.goto(origin + "/dashboard?view=representatives&repSection=setup&setupSection=basics&lang=zh&rep=" + slug,
-      { timeout: 90000, waitUntil: "domcontentloaded" });
+    // Navigation buttons render before React has attached handlers. Observe the
+    // settings mount effect on both cold navigation and subsequent reloads.
+    const mounted = () => page.waitForResponse(r => new URL(r.url()).pathname.endsWith("/workspace/skills") &&
+      r.request().method() === "GET" && r.status() === 200, { timeout: 90000 });
+    await Promise.all([mounted(), page.goto(origin + "/dashboard?view=representatives&repSection=setup&setupSection=basics&lang=zh&rep=" + slug,
+      { timeout: 90000, waitUntil: "domcontentloaded" })]);
     if (patches) {
+      stage = "review first publication";
+      await page.getByRole("button", { name: "发布与运行", exact: true }).click();
+      await page.waitForURL(url => url.searchParams.get("repSection") === "operations");
+      stage = "preview full publication";
+      await page.getByRole("button", { name: "预览完整发布", exact: true }).click();
+      await page.getByText("确认完整发布", { exact: true }).waitFor();
+      await page.getByText(/未加入 · Polish/).waitFor();
+      stage = "retry publication after loss";
+      await page.route("**/versions", async route => {
+        const response = await route.fetch();
+        assert.equal(response.status(), 201);
+        await route.abort();
+      }, { times: 1 });
+      const publish = page.getByRole("button", { name: "确认发布", exact: true });
+      await publish.click();
+      await publish.click();
+      await page.getByText("已发布 v1。", { exact: true }).first().waitFor();
+      stage = "reload published setup";
+      await Promise.all([mounted(), page.reload({ waitUntil: "domcontentloaded" })]);
+      await page.getByRole("button", { name: "代表配置", exact: true }).click();
+      await page.waitForURL(url => url.searchParams.get("repSection") === "setup");
       stage = "open skill settings";
       const panel = page.locator("details").filter({ has: page.locator("summary").filter({ hasText: "高级配置 · 技能与补充" }) }).last();
       await panel.locator("summary").first().click();

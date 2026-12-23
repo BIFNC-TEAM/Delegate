@@ -27,8 +27,12 @@ if [[ "${1:-}" == "--queue" ]]; then
   exit 0
 fi
 export DELEGATE_WORKSPACE_PG_TEST=1 DELEGATE_POSTGRES_E2E=1
-pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/workspace-hierarchy.pg.test.ts tests/workspace-defaults.pg.test.ts tests/workspace-activation.pg.test.ts \
+pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/workspace-hierarchy.pg.test.ts tests/workspace-publication.pg.test.ts tests/workspace-defaults.pg.test.ts tests/workspace-activation.pg.test.ts \
   tests/postgres-agent-behavior.integration.test.ts tests/postgres-owner-policy-preservation.integration.test.ts
+if [[ "${1:-}" == "--publication" ]]; then
+  pnpm --filter @delegate/web-data test:postgres:openviking
+  DELEGATE_SERVICE_REQUEST_E2E=1 pnpm --filter @delegate/web-data exec vitest run tests/postgres-service-requests.integration.test.ts
+fi
 if [[ "${1:-}" == "--skills" ]]; then
   pnpm --filter @delegate/web-data test:postgres:skills
 fi

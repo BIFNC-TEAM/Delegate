@@ -153,9 +153,10 @@ describe("dashboard representative API auth coverage", () => {
 
   it("bounds representative version change summaries before publishing", () => {
     const source = readFileSync(representativeVersionMutationRoutes[0]!, "utf8");
-    expect(source).toContain('typeof body.changeSummary !== "string"');
-    expect(source).toContain("changeSummary.length > 1000");
-    expect(source).toContain("...(changeSummary ? { changeSummary } : {})");
+    expect(source).toContain("reviewBody.or(commitBody).safeParse(body)");
+    const schema = readFileSync(new URL("../../../packages/web-data/src/workspace/publication.ts", import.meta.url), "utf8");
+    expect(schema).toContain('changeSummary: z.string().trim().max(1000).default("")');
+    expect(source).toContain("...requestFields");
   });
 });
 

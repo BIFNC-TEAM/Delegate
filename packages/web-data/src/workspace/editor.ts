@@ -24,7 +24,7 @@ const receipt = z.strictObject({ revisionId: z.string().min(1) });
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 export class WorkspaceEditorError extends Error {
-  constructor(readonly code: "WORKSPACE_SETUP_INCOMPLETE" | "WORKSPACE_INVALID" | "WORKSPACE_CONFLICT") {
+  constructor(readonly code: "WORKSPACE_NO_RELEASE_CHANGE" | "WORKSPACE_SETUP_INCOMPLETE" | "WORKSPACE_INVALID" | "WORKSPACE_CONFLICT") {
     super(code);
   }
 }

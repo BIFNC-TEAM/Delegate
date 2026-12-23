@@ -1,8 +1,12 @@
+import { verificationFailed } from "./skill-publication-bindings";
 import { generationEvent, generationRequests, matchesEnqueueRecord, pinForGeneration, versionMapping } from "./workspace/generation";
 import type { FrozenPatch } from "./workspace/patch-content";
 import { InvalidWorkspacePin, readExecution } from "./workspace/history";
 import { publicSkillSelectionPrefix, stripPublicSkillSelectionPrefix } from "./public-skill-selection";
-import { refreshSkillPublication, validateSkillPublication } from "./skill-trial";
+import { refreshSkillPublication, refreshPinnedSkillPublication, validateSkillPublication, checkPublicationCapacity } from "./skill-publication";
+import { reviewRequest, commitRequest, lockPublication, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication } from "./workspace/publication";
+import { createPublishedInstructions } from "./workspace/activation";
+import { WorkspaceEditorError } from "./workspace/editor";
 import { indexClawHubPins } from "./clawhub-runtime-release";
 import { clawHubSkillMatchingRules, parseClawHubSkillSelection } from "./clawhub-skill-adapter";
 import { readRequestInteraction, requestInteractionDisplayText } from "./conversation-service-request-contract";
@@ -12083,71 +12087,64 @@ async function cancelAudienceHandoffWorkflowsInTransaction(
   }
 }
 
-export async function publishRepresentativeVersion(input: {
-  representativeSlug: string;
-  publishedBy: string;
-  ownerId?: string;
-  changeSummary?: string;
-}) {
-  const checked = await refreshSkillPublication(input.representativeSlug, input.ownerId);
-  // Publication writes several related tables. Leave time for a competing
-  // install or publication to commit before retrying the full transaction.
-  const version = await runWithPrismaWriteConflictRetry(() => prisma.$transaction(async (tx) => {
-    const representative = await tx.representative.findUnique({
-      where: { slug: input.representativeSlug },
-      include: {
-        knowledgePack: true,
-        knowledgeAssetLinks: {
-          where: {
-            enabled: true,
-            reviewStatus: KnowledgeAssetReviewStatus.APPROVED,
-            asset: {
-              status: KnowledgeAssetStatus.READY,
-              archivedAt: null,
-              checksum: { not: null },
-            },
-          },
-          orderBy: { assetId: "asc" },
-          select: {
-            assetId: true,
-            asset: {
-              select: {
-                checksum: true,
-                processingVersion: true,
-              },
+async function prepareRepresentativePublication(tx: Prisma.TransactionClient, input: ReturnType<typeof reviewRequest.parse>,
+  target: Awaited<ReturnType<typeof lockPublication>>) {
+  const representative = await tx.representative.findUnique({
+    where: { slug: input.representativeSlug },
+    include: {
+      knowledgePack: true,
+      knowledgeAssetLinks: {
+        where: { enabled: true },
+        orderBy: { assetId: "asc" },
+        select: {
+          id: true, assetId: true, reviewStatus: true, usageMode: true,
+          asset: {
+            select: {
+              checksum: true, status: true, visibility: true, ownerId: true, archivedAt: true,
+              processingVersion: true,
             },
           },
         },
-        capabilityProfiles: {
-          where: { isDefault: true, isManaged: false },
-          orderBy: { createdAt: "desc" },
-          take: 1,
-          include: { rules: true },
-        },
-        skillPackLinks: {
-          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-          include: {
-            skillPack: true,
-            workspaceInstall: {
-              include: {
-                releases: {
-                  where: { status: WorkspaceSkillReleaseStatus.INSTALLED },
-                  orderBy: { adoptedAt: "desc" },
-                  take: 1,
-                },
-              },
-            },
-            mcpBindings: { select: { enabled: true } },
-          },
-        },
-        mcpBindings: {
-          orderBy: { createdAt: "asc" },
-        },
-        channelBindings: true,
       },
-    });
-    if (!representative || (input.ownerId && representative.ownerId !== input.ownerId)) throw new Error("Representative not found.");
+      capabilityProfiles: {
+        where: { isDefault: true, isManaged: false },
+        orderBy: { createdAt: "desc" },
+        take: 1,
+        include: { rules: true },
+      },
+      skillPackLinks: {
+        where: input.mode === "knowledge" ? { id: { in: [] } } : {},
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        include: {
+          skillPack: true,
+          workspaceInstall: {
+            include: {
+              releases: {
+                where: { status: WorkspaceSkillReleaseStatus.INSTALLED },
+                orderBy: { adoptedAt: "desc" },
+                take: 1,
+              },
+            },
+          },
+          mcpBindings: { select: { enabled: true } },
+        },
+      },
+      mcpBindings: {
+        where: input.mode === "knowledge" ? { id: { in: [] } } : {},
+        orderBy: { createdAt: "asc" },
+      },
+      channelBindings: { orderBy: { id: "asc" } },
+    },
+  });
+  if (!representative || (input.ownerId && representative.ownerId !== input.ownerId)) throw new Error("Representative not found.");
 
+  if (target.id !== representative.id || representative.knowledgeAssetLinks.some(({ asset, reviewStatus }) =>
+    reviewStatus !== KnowledgeAssetReviewStatus.APPROVED || asset.status !== KnowledgeAssetStatus.READY ||
+    asset.ownerId !== input.ownerId || asset.archivedAt || !asset.checksum ||
+    !["SELECTED_REPRESENTATIVES", "PUBLIC_MATERIAL"].includes(asset.visibility))) {
+    throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  }
+  if (input.mode === "full") {
     const readiness = buildRepresentativeReadiness({
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
@@ -12162,6 +12159,7 @@ export async function publishRepresentativeVersion(input: {
       skillIssueCount: countRepresentativeSkillIssues(representative.skillPackLinks.filter((link) => link.enabled)),
     });
     const incomplete = readiness.filter((item) => !item.complete);
+    if (incomplete.some(item => item.id === "skills")) throw verificationFailed();
     if (incomplete.length) {
       throw new Error(`Representative is not publish-ready: ${incomplete.map((item) => item.label).join(", ")}.`);
     }
@@ -12169,14 +12167,60 @@ export async function publishRepresentativeVersion(input: {
       throw new Error("Representative answer policy is not supported by the current V2 runtime.");
     }
 
+  }
+  const draft = input.mode === "knowledge" ? {
+    knowledge: { faq: representative.knowledgePack?.faq ?? [], materials: representative.knowledgePack?.materials ?? [] },
+    knowledgeAssets: representative.knowledgeAssetLinks.map(({ assetId, asset }) => ({
+      assetId, checksum: asset.checksum, processingVersion: asset.processingVersion,
+    })),
+  } : buildRepresentativeSnapshot(representative);
+  const assetGrants = representative.knowledgeAssetLinks.map(({ id, usageMode, asset }) => [id, usageMode, asset.visibility]);
+  const plan = await publicationPlan(tx, input, representative, draft, assetGrants);
+  return { representative, plan };
+}
+
+export async function previewRepresentativeVersion(request: unknown) {
+  const input = reviewRequest.parse(request);
+  return runWithPrismaWriteConflictRetry(() => prisma.$transaction(async tx => {
+    const { plan } = await prepareRepresentativePublication(tx, input, await lockPublication(tx, input));
+    await checkPublicationCapacity(tx, { ...plan.scope, ...plan });
+    return writeReview(tx, plan, input);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), { retryDelayMs: 50 });
+}
+
+export async function publishRepresentativeVersion(request: unknown) {
+  const input = commitRequest.parse(request);
+  if (input.ownerId !== input.publishedBy) throw new WorkspaceEditorError("WORKSPACE_INVALID");
+  const prior = await prisma.workspaceReceipt.findUnique({ where: {
+    ownerId_operationId: { ownerId: input.ownerId, operationId: input.operationId },
+  }, select: { operationId: true } });
+  if (prior) return prisma.$transaction(async tx => {
+    const rep = await lockPublication(tx, input);
+    const replay = await priorPublication(tx, input, rep.id);
+    if (!replay) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+    return replay;
+  });
+  const live = input.mode === "knowledge" ? await prisma.representative.findUnique({
+    where: { slug: input.representativeSlug, ownerId: input.ownerId }, select: { id: true, activeVersion: { select: { snapshot: true } } },
+  }) : null;
+  if (input.mode === "knowledge" && !live?.activeVersion) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  const checked = live?.activeVersion ? await refreshPinnedSkillPublication({
+    representativeId: live.id, ownerId: input.ownerId, snapshot: live.activeVersion.snapshot,
+  }) : await refreshSkillPublication(input.representativeSlug, input.ownerId);
+  const version = await runWithPrismaWriteConflictRetry(() => prisma.$transaction(async (tx) => {
+    const target = await lockPublication(tx, input);
+    const replay = await priorPublication(tx, input, target.id);
+    if (replay) return replay;
+    const { representative, plan } = await prepareRepresentativePublication(tx, input, target);
+    const reviewed = await verifyReview(tx, plan, input);
+    const { snapshot, agentsPrompt, skillPatches, pinned } = plan;
     const lastVersion = await tx.representativeVersion.findFirst({
       where: { representativeId: representative.id },
       orderBy: { versionNumber: "desc" },
       select: { versionNumber: true },
     });
-    const snapshot = buildRepresentativeSnapshot(representative);
     const assertSkillVerdictsStillFresh = await validateSkillPublication(tx, { ...input, checked, snapshot,
-      representativeId: representative.id, activeVersionId: representative.activeVersionId });
+      agentsPrompt, skillPatches, pinned, representativeId: representative.id, activeVersionId: representative.activeVersionId });
     assertSkillVerdictsStillFresh();
     const version = await tx.representativeVersion.create({
       data: {
@@ -12208,13 +12252,17 @@ export async function publishRepresentativeVersion(input: {
       where: { id: representative.id },
       data: {
         activeVersionId: version.id,
+        workspaceSequence: { increment: 1 },
         lifecycleState: RepresentativeLifecycleState.PUBLISHED,
         openvikingLastSyncJobId: syncJob.id,
         openvikingLastSyncStatus: "queued",
         openvikingLastSyncError: null,
       },
     });
-    if (representative.publicMode) {
+    const workspaceSnapshotId = await createPublishedInstructions(tx, { ...plan.scope, versionId: version.id },
+      plan.composition, reviewed);
+    await recordPublication(tx, input, representative.id, version.id, workspaceSnapshotId);
+    if (input.mode === "full" && representative.publicMode && !representative.channelBindings.some(b => b.kind === "WEB")) {
       await tx.representativeChannelBinding.upsert({
         where: {
           representativeId_kind: {
@@ -12234,13 +12282,7 @@ export async function publishRepresentativeVersion(input: {
           displayName: representative.displayName,
           configuration: { publicMode: true, source: "publish" },
         },
-        update: {
-          externalUserId: `/reps/${representative.slug}`,
-          status: "CONNECTED",
-          transport: ChannelTransport.WEB,
-          sourceProvider: ChannelSourceProvider.WEB,
-          displayName: representative.displayName,
-        },
+        update: {},
       });
     }
     await tx.eventAudit.create({
@@ -12253,7 +12295,7 @@ export async function publishRepresentativeVersion(input: {
         payload: {
           versionId: version.id,
           versionNumber: version.versionNumber,
-          publishedBy: input.publishedBy,
+          publishedBy: input.publishedBy, mode: input.mode, workspaceSnapshotId,
           changeSummary: input.changeSummary?.trim() || null,
         },
       },

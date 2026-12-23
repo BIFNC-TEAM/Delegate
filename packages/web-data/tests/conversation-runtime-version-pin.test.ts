@@ -2403,7 +2403,9 @@ describe("conversation runtime version pin", () => {
     const upsertSource = publishSource.slice(upsertStart, upsertEnd);
     const updateSource = upsertSource.slice(upsertSource.lastIndexOf("update: {"));
 
-    expect(updateSource).toContain('status: "CONNECTED"');
+    expect(publishSource).toContain('!representative.channelBindings.some(b => b.kind === "WEB")');
+    expect(upsertSource).toContain('status: "CONNECTED"');
+    expect(updateSource).toContain("update: {}");
     expect(updateSource).not.toContain("desiredState:");
     expect(updateSource).not.toContain("healthStatus:");
     expect(updateSource).not.toContain("lastError:");

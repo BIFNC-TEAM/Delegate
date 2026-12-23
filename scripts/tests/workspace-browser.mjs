@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 
 // Optional smoke test against the disposable workspace-http Dashboard.
 // Set DELEGATE_TEST_PLAYWRIGHT_ROOT to the folder containing node_modules.
-export async function verifyWorkspaceEditor(origin, slug, session, patches = false) {
+export async function verifyWorkspaceEditor(origin, slug, session, patches = false, isolation) {
   assert.equal(new URL(origin).hostname, "127.0.0.1");
   const require = createRequire(resolve(process.env.DELEGATE_TEST_PLAYWRIGHT_ROOT, "package.json"));
   const browser = await require("playwright-core").chromium.launch({ headless: true });
@@ -23,6 +23,43 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       r.request().method() === "GET" && r.status() === 200, { timeout: 90000 });
     await Promise.all([mounted(), page.goto(origin + "/dashboard?view=representatives&repSection=setup&setupSection=basics&lang=zh&rep=" + slug,
       { timeout: 90000, waitUntil: "domcontentloaded" })]);
+    if (isolation) {
+      stage = "publish knowledge for one representative";
+      await page.getByRole("button", { name: "发布与运行", exact: true }).click();
+      await page.waitForURL(url => url.searchParams.get("repSection") === "operations" && url.searchParams.get("rep") === slug);
+      const send = async label => {
+        const [response] = await Promise.all([
+          page.waitForResponse(r => new URL(r.url()).pathname.endsWith("/" + slug + "/versions") && r.request().method() === "POST"),
+          page.getByRole("button", { name: label, exact: true }).click(),
+        ]);
+        assert(response.ok(), label + " HTTP " + response.status());
+      };
+      stage = "request knowledge review";
+      await send("只发布公开知识");
+      stage = "inspect knowledge review";
+      await page.getByRole("heading", { name: "仅更新公开知识" }).waitFor();
+      await page.getByText("公开问答、资料和资产变更", { exact: true }).waitFor();
+      stage = "expand FAQ";
+      await page.locator("summary").filter({ hasText: /^常见问答/ }).last().click();
+      stage = "inspect FAQ";
+      await page.getByText(/SUPPORT_ONLY_AFTER/).first().waitFor();
+      stage = "confirm reviewed knowledge";
+      await send("确认发布");
+      stage = "verify v2";
+      await page.getByText("已发布 v2。", { exact: true }).first().waitFor();
+      const api = origin + "/api/dashboard/representatives/";
+      const sibling = await context.request.get(api + isolation.sibling + "/setup");
+      assert.equal(sibling.status(), 200);
+      const sales = await sibling.json();
+      assert.equal(sales.name, "Sales");
+      assert.deepEqual(sales.knowledgePack.faq, isolation.faq);
+      assert.equal((await context.request.get(api + isolation.other + "/workspace")).status(), 403);
+      assert.equal((await context.request.post(api + isolation.other + "/versions", {
+        data: { mode: "full", action: "preview" },
+      })).status(), 403);
+      console.info("Single representative publication browser passed");
+      return;
+    }
     if (patches) {
       stage = "review first publication";
       await page.getByRole("button", { name: "发布与运行", exact: true }).click();

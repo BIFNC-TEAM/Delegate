@@ -570,10 +570,68 @@ async function main() {
       assert.equal((await call("expired first preview", session, confirm, "", versions)).status, 409);
       assert.equal(await prisma.representativeVersion.count({ where: { representativeId: stored.id } }), 1);
       assert.equal(await prisma.representativeContextSync.count({ where: { requestedVersionId: published.id } }), 1);
+      // A second representative of the same personal Owner goes live independently.
+      const siblingResponse = await create("sibling", session);
+      assert.equal(siblingResponse.status, 201);
+      const sibling = await siblingResponse.json();
+      const saveFaq = async (slug: string, summary: string, name?: string) => {
+        const endpoint = directory + "/" + slug + "/setup";
+        const prior = await call("read setup", session, undefined, "", endpoint);
+        assert.equal(prior.status, 200);
+        const faq = [{ id: "public", title: "Support", kind: "faq", summary }];
+        const saved = await fetch(endpoint, { method: "PATCH", headers: { Cookie: session, "Content-Type": "application/json" },
+          body: JSON.stringify({ ...prior.body, ...(name ? { name, publicMode: true, humanInLoop: false } : {}),
+            operationId: randomUUID(), knowledgePack: { ...prior.body.knowledgePack, faq } }) });
+        assert.equal(saved.status, 200);
+        return faq;
+      };
+      const salesFaq = await saveFaq(sibling.slug, "SALES_ONLY", "Sales");
+      const salesEndpoint = directory + "/" + sibling.slug + "/versions";
+      const review = await call("preview sales", session, full, "", salesEndpoint);
+      assert.equal(review.status, 200);
+      assert.equal((await call("publish sales", session, { mode: "full", action: "confirm",
+        operationId: randomUUID(), previewId: review.body.review.previewId }, "", salesEndpoint)).status, 201);
+      const untouched = async (representativeId: string) => {
+        const where = { representativeId };
+        return Promise.all([
+          prisma.representative.findUniqueOrThrow({ where: { id: representativeId },
+            select: { activeVersionId: true, workspaceSequence: true, publicationSequence: true, workspaceAuthoritySequence: true } }),
+          prisma.workspaceVersion.findMany({ where, orderBy: { versionId: "asc" } }),
+          prisma.representativeVersion.findMany({ where, orderBy: { versionNumber: "asc" } }),
+          prisma.workspaceSnapshot.findMany({ where, orderBy: { id: "asc" } }),
+        ]);
+      };
+      const beforeSales = await untouched(sibling.id);
+      const beforeOther = await untouched(rep.id);
+      assert(beforeSales[0].activeVersionId && beforeOther[0].activeVersionId);
+      const { newChat } = await import("../../packages/web-data/tests/workspace-activation-fixture");
+      const { acceptInboundConversationMessage } = await import("../../packages/web-data/src/conversation-platform");
+      const oldChat = await newChat({ ownerId: b.id, representativeId: stored.id, versionId: published.id, slug: stored.slug });
+      const queue = async (chat: typeof oldChat) => {
+        const { run } = await acceptInboundConversationMessage({ ...chat, clientMessageId: randomUUID() });
+        assert(run?.workspaceSnapshotId);
+        return run;
+      };
+      const queued = await queue(oldChat);
+      assert.equal(queued.representativeVersionId, published.id);
+      await saveFaq(stored.slug, "SUPPORT_ONLY_AFTER");
+      await verifyWorkspaceEditor(origin, stored.slug, session, false, { sibling: sibling.slug, other: slug, faq: salesFaq });
+      assert.deepEqual(await untouched(sibling.id), beforeSales);
+      assert.deepEqual(await untouched(rep.id), beforeOther);
+      const v2 = await prisma.representativeVersion.findFirstOrThrow({ where: { representativeId: stored.id, versionNumber: 2 } });
+      assert.match(JSON.stringify(v2.snapshot), /SUPPORT_ONLY_AFTER/);
+      assert.doesNotMatch(JSON.stringify(v2.snapshot), /SALES_ONLY|RETRIED_DRAFT/);
+      const continued = await queue(oldChat);
+      assert.equal(continued.representativeVersionId, published.id);
+      assert.equal(continued.workspaceSnapshotId, queued.workspaceSnapshotId);
+      const fresh = await queue(await newChat({ ownerId: b.id, representativeId: stored.id, versionId: v2.id, slug: stored.slug }));
+      assert.equal(fresh.representativeVersionId, v2.id);
+      assert.notEqual(fresh.workspaceSnapshotId, queued.workspaceSnapshotId);
+      assert.equal((await prisma.generationRun.findUniqueOrThrow({ where: { id: queued.id } })).workspaceSnapshotId, queued.workspaceSnapshotId);
       const policy = directory + "/" + stored.slug + "/compute/policy-view";
       const active = await call("check live compute", session, undefined, "", policy);
       assert.equal(active.body.runtimeCeiling.enabled, true);
-      const stopCompute = { action: "disable", versionId: published.id, operationId: randomUUID(),
+      const stopCompute = { action: "disable", versionId: v2.id, operationId: randomUUID(),
         authoritySequence: active.body.authoritySequence };
       assert.equal((await call("other owner stop", cookie(a.id), stopCompute, "", policy)).status, 403);
       assert.equal((await call("no direct enable", session, { ...stopCompute, action: "enable" }, "", policy)).status, 409);

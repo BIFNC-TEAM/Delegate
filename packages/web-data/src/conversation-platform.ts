@@ -4283,6 +4283,7 @@ export async function claimNextGenerationWorkItem(
       runStatus: string | null;
       conversationId: string | null;
       outputMessageId: string | null;
+      publishedName: string | null;
     }>>`
       SELECT
         outbox."id",
@@ -4291,10 +4292,15 @@ export async function claimNextGenerationWorkItem(
         outbox."attemptCount",
         run."status" AS "runStatus",
         run."conversationId" AS "conversationId",
-        run."outputMessageId" AS "outputMessageId"
+        run."outputMessageId" AS "outputMessageId",
+        version."snapshot" #>> '{identity,displayName}' AS "publishedName"
       FROM "OutboxEvent" AS outbox
       LEFT JOIN "GenerationRun" AS run
         ON run."id" = outbox."aggregateId"
+      LEFT JOIN "Conversation" AS conversation ON conversation.id = run."conversationId"
+      LEFT JOIN "RepresentativeVersion" AS version
+        ON version.id = run."representativeVersionId" AND version."representativeId" = conversation."representativeId"
+        AND version.status = 'PUBLISHED'
       WHERE outbox."id" = ${selectedCandidate.id}
         AND outbox."eventType" IN ('generation.requested', 'generation.workspace.requested')
         AND outbox."availableAt" <= NOW()
@@ -4476,7 +4482,6 @@ export async function claimNextGenerationWorkItem(
               select: {
                 ownerId: true,
                 slug: true,
-                displayName: true,
                 lifecycleState: true,
                 activeVersionId: true,
                 publicMode: true,
@@ -5104,7 +5109,9 @@ export async function claimNextGenerationWorkItem(
       representativeVersionId: run.representativeVersionId,
       ...(workspaceExecution ? { workspaceExecution } : {}),
       representativeSlug: run.conversation.representative.slug,
-      representativeName: run.conversation.representative.displayName,
+      // A pending draft rename cannot change an existing reply's public signature.
+      // Runtime setup rejects missing published identities before generation.
+      representativeName: candidate.publishedName?.trim() ?? "",
       conversationId: run.conversationId,
       contactId: run.conversation.contactId,
       ...(run.conversation.audienceIdentityId

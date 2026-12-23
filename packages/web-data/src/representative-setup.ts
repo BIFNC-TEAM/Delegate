@@ -829,7 +829,7 @@ export async function getRepresentativeRuntimeSetupSnapshot(
         },
       })
     : representative.activeVersion;
-  if (!version) return null;
+  if (!version || version.status !== "PUBLISHED" || !publishedDisplayName(version.snapshot)) return null;
 
   const permittedClawHubReleases = new Set<string>();
   let clawHubCatalogIncomplete = false;
@@ -1507,6 +1507,10 @@ export function resolveVerifiedSkillInstructions(release: {
   };
 }
 
+function publishedDisplayName(value: unknown) {
+  return readSnapshotString(asJsonRecord(asJsonRecord(value)?.identity)?.displayName);
+}
+
 export function applyRepresentativeVersionSnapshot(
   current: RepresentativeSetupSnapshot,
   value: unknown,
@@ -1514,7 +1518,8 @@ export function applyRepresentativeVersionSnapshot(
 ): RepresentativeSetupSnapshot {
   const snapshot = asJsonRecord(value);
   const { agentBehavior: _draftBehavior, ...currentWithoutBehavior } = current;
-  if (!snapshot) return { ...currentWithoutBehavior, skillPacks: [] };
+  const name = publishedDisplayName(snapshot);
+  if (!snapshot || !name) throw new Error("representative_version_invalid");
 
   const identity = asJsonRecord(snapshot.identity);
   const conversation = asJsonRecord(snapshot.conversation);
@@ -1577,12 +1582,10 @@ export function applyRepresentativeVersionSnapshot(
     ...(matching && typeof matching.version === "number" && typeof matching.digest === "string"
       ? { skillMatchingRules: { version: matching.version, digest: matching.digest } } : {}),
     ...(publishedBehavior ? { agentBehavior: publishedBehavior } : {}),
-    name: readSnapshotString(identity?.displayName) ?? current.name,
-    tagline: readSnapshotString(identity?.roleSummary) ?? current.tagline,
-    tone: readSnapshotString(identity?.tone) ?? current.tone,
-    languages: identity?.languages
-      ? parseStringArray(identity.languages as Prisma.JsonValue, current.languages)
-      : current.languages,
+    name,
+    tagline: readSnapshotString(identity?.roleSummary) ?? "",
+    tone: readSnapshotString(identity?.tone) ?? "",
+    languages: parseStringArray(identity?.languages as Prisma.JsonValue, []),
     groupActivation: parsedGroupActivation.success
       ? parsedGroupActivation.data
       : "mention_only",
@@ -1594,24 +1597,14 @@ export function applyRepresentativeVersionSnapshot(
     handoffAccessMode: current.handoffAccessMode,
     skills: Array.isArray(governance?.allowedSkills) ? parsedSkills : [],
     skillPacks: parsedSkillPacks,
-    knowledgePack: knowledge
-      ? {
-          identitySummary:
-            readSnapshotString(knowledge.identitySummary) ?? current.knowledgePack.identitySummary,
-          faq: parseKnowledgeDocuments(
-            knowledge.faq as Prisma.JsonValue,
-            current.knowledgePack.faq,
-          ),
-          materials: parseKnowledgeDocuments(
-            knowledge.materials as Prisma.JsonValue,
-            current.knowledgePack.materials,
-          ),
-          policies: parseKnowledgeDocuments(
-            knowledge.policies as Prisma.JsonValue,
-            current.knowledgePack.policies,
-          ),
-        }
-      : current.knowledgePack,
+    // Null was the published representation for a representative with no
+    // knowledge pack. A later draft must not populate that historical version.
+    knowledgePack: {
+      identitySummary: readSnapshotString(knowledge?.identitySummary) ?? "",
+      faq: parseKnowledgeDocuments(knowledge?.faq as Prisma.JsonValue, []),
+      materials: parseKnowledgeDocuments(knowledge?.materials as Prisma.JsonValue, []),
+      policies: parseKnowledgeDocuments(knowledge?.policies as Prisma.JsonValue, []),
+    },
     contract: parsedContract.success
       ? {
           ...parsedContract.data,
@@ -1619,7 +1612,7 @@ export function applyRepresentativeVersionSnapshot(
         }
       : current.contract,
     handoffPrompt: normalizeRepresentativeHandoffPrompt(
-      readSnapshotString(conversation?.handoffPrompt) ?? current.handoffPrompt,
+      readSnapshotString(conversation?.handoffPrompt) ?? "",
     ),
     compute: effectiveCompute,
   };

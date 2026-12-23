@@ -1068,8 +1068,24 @@ describe("public FAQ snapshot", () => {
     const draft = currentDraft();
     draft.knowledgePack.faq = demoRepresentative.knowledgePack.faq;
     const legacy = { ...publishedSnapshot(), knowledge: undefined };
-    expect(applyRepresentativeVersionSnapshot(draft, legacy).knowledgePack.faq.length).toBeGreaterThan(0);
+    expect(draft.knowledgePack.faq.length).toBeGreaterThan(0);
+    expect(applyRepresentativeVersionSnapshot(draft, legacy).knowledgePack.faq).toEqual([]);
     expect(readPublishedRepresentativeFaq(legacy)).toEqual([]);
+  });
+
+  it("never borrows missing published knowledge, languages or profile details from editable setup", () => {
+    const draft = currentDraft();
+    const documents = demoRepresentative.knowledgePack.faq;
+    draft.knowledgePack = { identitySummary: "DRAFT_MARKER", faq: documents, materials: documents, policies: documents };
+    for (const knowledge of [null, undefined, {}, { faq: [], materials: [], policies: [] }, { faq: "invalid" }]) {
+      const snapshot = { ...publishedSnapshot(), identity: { displayName: "Original", languages: [] }, knowledge };
+      const runtime = applyRepresentativeVersionSnapshot(draft, snapshot);
+      expect(runtime).toMatchObject({ name: "Original", tagline: "", tone: "", languages: [],
+        knowledgePack: { identitySummary: "", faq: [], materials: [], policies: [] } });
+    }
+    for (const invalid of [null, {}, { ...publishedSnapshot(), identity: {} }]) {
+      expect(() => applyRepresentativeVersionSnapshot(draft, invalid)).toThrow("representative_version_invalid");
+    }
   });
 
   it("preserves the complete published answer across paragraphs", () => {

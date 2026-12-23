@@ -1,4 +1,5 @@
 import { acceptInboundConversationMessage, claimNextGenerationWorkItem, editConversationMessage } from "../src/conversation-platform";
+import { getRepresentativeRuntimeSetupSnapshot, getPublicRepresentativeRuntime } from "../src/representative-setup";
 import { buildRepresentativeKnowledgeDocuments } from "@delegate/openviking";
 import { readPublishedKnowledgeByProjectionInTransaction, readPublishedKnowledgePassagesInTransaction } from "../src/openviking";
 import { createHash, randomUUID } from "node:crypto";
@@ -30,7 +31,11 @@ async function setup(text: string, owner = true, upper = shared, existing?: stri
     actionGate: {}, lifecycleState: "CONFIGURING",
   } });
   const version = await prisma.representativeVersion.create({ data: {
-    representativeId: rep.id, versionNumber: 5, snapshot: { skills: [], knowledge: "unchanged" },
+    representativeId: rep.id, versionNumber: 5, snapshot: {
+      identity: { displayName: "Shop", roleSummary: "Support", tone: "plain", languages: ["en"] },
+      conversation: { freeReplyLimit: 2, handoffWindowHours: 24, handoffPrompt: "Help" },
+      publicMode: true, skills: [], knowledge: null,
+    },
   } });
   const t = { ownerId, representativeId: rep.id, versionId: version.id, slug: rep.slug };
   if (!existing) await edit(t, "owner", upper);
@@ -277,8 +282,25 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     await apply(t, (await preview(t)).previewId!);
     const replay = await acceptInboundConversationMessage(inbound);
     expect(replay).toMatchObject({ replayed: true, run: { id: queued.id, workspaceSnapshotId: queued.workspaceSnapshotId } });
+    await prisma.representative.update({ where: { id: t.representativeId }, data: {
+      displayName: "DRAFT_NAME", roleSummary: "DRAFT_ROLE", publicMode: true, freeReplyLimit: 0, humanInLoop: false,
+      knowledgePack: { create: { identitySummary: "DRAFT_SUMMARY", faq: [{ title: "DRAFT_FAQ", summary: "Do not send" }],
+        materials: [], policies: [] } },
+    } });
+    const channel = await prisma.representativeChannelBinding.create({ data: {
+      representativeId: t.representativeId, kind: "WEB", status: "CONNECTED", healthStatus: "HEALTHY",
+    } });
+    const publicView = () => getPublicRepresentativeRuntime(t.slug, { includePublishedFaq: true });
+    expect(await publicView()).toMatchObject({ status: "available", setup: { name: "Shop" }, publishedFaq: [] });
+    await prisma.representativeChannelBinding.update({ where: { id: channel.id }, data: { desiredState: "PAUSED" } });
+    expect((await publicView()).status).toBe("paused");
+    await prisma.representativeChannelBinding.update({ where: { id: channel.id }, data: { desiredState: "ACTIVE" } });
+    const setupAfterEdit = await getRepresentativeRuntimeSetupSnapshot(t.slug, t.versionId);
+    expect(setupAfterEdit).toMatchObject({ name: "Shop", tagline: "Support", humanInLoop: false, contract: { freeReplyLimit: 0 },
+      knowledgePack: { identitySummary: "", faq: [] } });
+    expect(JSON.stringify(setupAfterEdit)).not.toContain("DRAFT_");
     const claimed = await claimNextGenerationWorkItem();
-    expect(claimed).toMatchObject({ runId: queued.id, workspaceExecution: {
+    expect(claimed).toMatchObject({ runId: queued.id, representativeName: "Shop", workspaceExecution: {
       snapshotId: queued.workspaceSnapshotId, prompt: expect.stringContaining("Middle"),
     } });
     const sent = claimed!.workspaceExecution!.prompt;

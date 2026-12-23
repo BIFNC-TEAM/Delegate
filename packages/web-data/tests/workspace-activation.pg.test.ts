@@ -157,7 +157,9 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     expect(now).toMatchObject({ publishedId: before.publishedId, currentId: before.currentId, confirmation: 1 });
     expect(now.basisId).not.toBe(before.basisId);
     expect(await counters(t)).toEqual(count);
-    await edit(t, "owner", "[开]\n# Shipping\n3 days");
+    const broken = await edit(t, "owner", "[开]\n# Shipping\n3 days");
+    expect(await changeSharedInstructions(t, { action: "impact", revisionId: broken.revisionId }))
+      .toMatchObject({ batchId: null, items: [{ slug: t.slug, status: "blocked" }] });
     expect((await preview(t, "shared")).change).toBe("blocked");
     expect(await apply(t, planned.previewId!, key)).toEqual(receipt);
     await expect(apply(t, planned.previewId!)).rejects.toThrow();

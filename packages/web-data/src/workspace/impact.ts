@@ -4,7 +4,9 @@ import { z } from "zod";
 import { prisma } from "../prisma";
 import { RepresentativeAccessError } from "../owner-access";
 import { AgentsParseCache } from "./agents-merge";
-import { basisLinks, evaluateChange, previewKey, revision } from "./activation";
+import { confirmedPatches, planPatch } from "./patch-change";
+import { patchSource, patchBody } from "./patch-content";
+import { patchReviewDigest, basisLinks, evaluateChange, previewKey, revision } from "./activation";
 import { decodeExecution } from "./history";
 import { localBody, ownerBody, stream, WorkspaceEditorError } from "./editor";
 import { authorizeWorkspaceTarget, changeLiveInstructions, SkillDeliveryBudgetError, SkillVerificationError } from "./live";
@@ -14,7 +16,7 @@ type Tx = Prisma.TransactionClient;
 const id = z.string().min(1).max(191);
 const uuid = z.string().uuid();
 const command = z.discriminatedUnion("action", [
-  z.strictObject({ action: z.literal("impact"), revisionId: id }),
+  z.strictObject({ action: z.literal("impact"), revisionId: id, installId: id.optional() }),
   z.strictObject({ action: z.literal("apply"), batchId: uuid, selection: z.union([
     z.literal("all"), z.strictObject({ slug: id }),
   ]) }),
@@ -31,15 +33,17 @@ type Row = { id: string; slug: string; displayName: string; workspaceSequence: n
 type Summary = { slug: string; displayName: string; versionNumber: number; text: string; currentText: string;
   status: "ready" | "blocked" };
 
-async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsParseCache) {
+async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsParseCache, installId?: string) {
   const { ownerId } = target;
   const anchor = await authorizeWorkspaceTarget(tx, target);
-  const source = stream({ id: anchor, ownerId }, "owner");
+  const source = installId ? patchSource({ ownerId, installId }, anchor, "owner") : stream({ id: anchor, ownerId }, "owner");
   const latest = await tx.workspaceRevision.findFirst({
     where: source, select: { id: true, content: true }, orderBy: { sequence: "desc" },
   });
   if (!latest || latest.id !== revisionId) conflict();
-  const parent = { id: latest.id, ...ownerBody.parse(latest.content) };
+  const shared = installId ? { mode: "sharedPatch" as const, installId, revisionId,
+    releaseId: patchBody.parse(latest.content).releaseId } : null;
+  const parent = shared ? null : { id: latest.id, ...ownerBody.parse(latest.content) };
   // Only confirmed sources count. No mutable local draft joins or reads of
   // knowledge, released packages, public profiles beyond the display name, etc.
   const rows = await tx.$queryRaw<Row[]>`
@@ -52,13 +56,17 @@ async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsP
     JOIN "WorkspaceRevision" b ON b.id = w."basisId" AND b."representativeId" = r.id AND b."ownerId" = w."ownerId"
     JOIN "WorkspaceSnapshot" s ON s.id = w."currentId" AND s."versionId" = w."versionId" AND s."ownerId" = w."ownerId"
     WHERE r."ownerId" = ${ownerId} AND r."lifecycleState" = 'PUBLISHED' AND v.status = 'PUBLISHED'
-      AND s.content->>'format' = '1' AND b.content->>'owner' IS NOT NULL
+      AND s.content->>'format' = '1'
+      AND CASE WHEN ${!!shared} THEN s.content->'patches' @> ${JSON.stringify([{ installId }])}::jsonb
+        ELSE b.content->>'owner' IS NOT NULL END
     ORDER BY r.id
   `;
   const ids = new Set<string>();
   const refs = rows.map(row => {
     const links = revision.safeParse(row.links);
-    if (!links.success || links.data.versionId !== row.versionId || !links.data.owner) return null;
+    if (!links.success || links.data.versionId !== row.versionId) return null;
+    if (shared) return links.data;
+    if (!links.data.owner) return null;
     ids.add(links.data.local);
     if (links.data.owner !== "empty" && links.data.owner !== revisionId) ids.add(links.data.owner);
     return links.data;
@@ -75,7 +83,21 @@ async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsP
     const summary = { slug, displayName, versionNumber };
     try {
       const links = refs[index];
-      if (!links?.owner) conflict();
+      if (!links) conflict();
+      const active = decodeExecution(scope, { id: row.currentId, content: row.content, basisId: row.snapshotBasis });
+      const pins = confirmedPatches(active.patches, links.patchChoices);
+      if (shared) {
+        if (!pins.some(p => p.installId === shared.installId && p.useOwner)) continue;
+        const patch = planPatch(pins, shared, { owner: latest, local: null, useOwner: true, useLocal: null });
+        if (patch.change === "none") continue;
+        const previewId = randomUUID();
+        receipts.push({ ...previewKey(ownerId, previewId), requestDigest: patchReviewDigest(scope, row, row, shared, patch),
+          result: { request: shared, links: { versionId, format: 1, owner: links.owner, local: links.local } } });
+        batch.items.push({ slug, versionId, previewId, operationId: randomUUID() });
+        items.push({ ...summary, status: "ready", currentText: patch.currentText, text: patch.text });
+        continue;
+      }
+      if (!links.owner || !parent) conflict();
       const local = documents.get(links.local);
       if (!local || local.representativeId !== row.id || local.stream !== stream({ ...row, ownerId }, "representative").stream) conflict();
       const old = documents.get(links.owner);
@@ -87,7 +109,7 @@ async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsP
       const { plan, online, digest: requestDigest } = await evaluateChange({
         rep: row, scope, state: row, confirmed, cache, request,
         drafts: { owner: async () => parent, local: async () => conflict() },
-        active: decodeExecution(scope, { id: row.currentId, content: row.content, basisId: row.snapshotBasis }),
+        active,
       });
       if (plan.change === "none") continue;
       if (plan.change !== "runtime") conflict();
@@ -127,7 +149,7 @@ export async function changeSharedInstructions(target: Target, payload: unknown)
   const input = parsed.data;
   const cache = new AgentsParseCache();
   if (input.action === "impact") {
-    return prisma.$transaction(tx => impact(tx, target, input.revisionId, cache), { isolationLevel: "RepeatableRead" });
+    return prisma.$transaction(tx => impact(tx, target, input.revisionId, cache, input.installId), { isolationLevel: "RepeatableRead" });
   }
   const { selection, batchId } = input;
   const entries = await prisma.$transaction(async tx => {

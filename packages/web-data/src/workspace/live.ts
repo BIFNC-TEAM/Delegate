@@ -1,3 +1,4 @@
+import { patchRequest } from "./patch-change";
 import { z } from "zod";
 import type { Prisma } from "@prisma/client";
 import { runWithPrismaWriteConflictRetry } from "../prisma-write-conflict-retry";
@@ -13,6 +14,7 @@ export { SkillVerificationError } from "../skill-publication-bindings";
 
 const id = z.string().min(1).max(191);
 const command = z.union([
+  patchRequest.extend({ action: z.literal("preview") }),
   z.strictObject({ action: z.literal("preview"), mode: z.literal("personal"), revisionId: id, owner: z.literal("latest").optional() }),
   z.strictObject({ action: z.literal("preview"), mode: z.literal("shared"), revisionId: id }),
   z.strictObject({ action: z.literal("confirm"), previewId: z.string().uuid(), operationId: z.string().uuid().toLowerCase(), versionId: id }),
@@ -50,6 +52,11 @@ export async function changeLiveInstructions(target: Target, payload: unknown, c
   if (input.action === "preview") {
     return prisma.$transaction(async tx => {
       const { scope, versionNumber } = await current(tx, target, await authorizeWorkspaceTarget(tx, target));
+      if (input.mode === "patch") {
+        const { action, ...patch } = input;
+        const preview = await previewInstructions(tx, scope, patch);
+        return { ...preview, action, versionNumber, versionId: scope.versionId };
+      }
       const { action, revisionId, ...selection } = input;
       const preview = await previewInstructions(tx, scope, selection, revisionId);
       return { ...preview, action, versionNumber, versionId: scope.versionId };

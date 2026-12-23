@@ -1,3 +1,5 @@
+import { changeLiveInstructions } from "../src/workspace/live";
+import { changeSharedInstructions } from "../src/workspace/impact";
 import { recordRepresentativeSkillDiagnostic } from "../src/representative-skill-diagnostics";
 import { createPublishedInstructions, previewInstructions, confirmInstructions } from "../src/workspace/activation";
 import { currentExecution } from "../src/workspace/history";
@@ -282,6 +284,106 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     await expect(a.adapter.load(input)).rejects.toThrow();
     expect(await b.adapter.authorize(input)).toBe(true);
   });
+
+  it("confirms an empty selection separately, isolates drafts and retries a 20-representative shared patch", async () => {
+    const { id: ownerId } = await fixture();
+    async function publish(index: number) {
+      const rep = await create(ownerId, randomUUID(), "Service " + index);
+      await updateRepresentativeSetup({ representativeSlug: rep.slug, input: rep, syncOpenViking: false });
+      const { installId } = (await getDefaultSkills(ownerId)).items.find(i => i.slug === spreadsheet.slug)!;
+      const target = { ownerId, slug: rep.slug, installId };
+      const release = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId } });
+      if (!index || index >= 20) await setPatchChoice(target, toggle(installId, false));
+      const pack = { ...spreadsheet, id: (await prisma.workspaceSkillInstall.findUniqueOrThrow({ where: { id: installId } })).skillPackId };
+      const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1,
+        snapshot: { skills: [pack], agentBehavior: { ...rep.agentBehavior }, identity: { displayName: rep.name } } } });
+      const scope = { ownerId, representativeId: rep.id, versionId: version.id };
+      await prisma.$transaction(async tx => {
+        await tx.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id, lifecycleState: "PUBLISHED" } });
+        await createPublishedInstructions(tx, scope);
+      });
+      return { target, scope, releaseId: release.id, behavior: rep.agentBehavior };
+    }
+    const { target, scope, releaseId } = await publish(0);
+    const before = await currentExecution(prisma, scope);
+    const { installId } = target;
+    const review = async (choiceRevision: number) => {
+      const plan = await changeLiveInstructions(target, { action: "preview", mode: "patch", installId, releaseId, choiceRevision });
+      if (plan.action !== "preview" || !plan.previewId) throw new Error("Preview required");
+      const payload = { action: "confirm", versionId: scope.versionId, previewId: plan.previewId, operationId: randomUUID() };
+      return { plan, apply: () => changeLiveInstructions(target, payload) };
+    };
+    await setPatchChoice(target, toggle(installId, true, 1));
+    const empty = await review(2);
+    expect(empty.plan.change).toBe("basis");
+    expect(await empty.apply()).toMatchObject({ change: "basis", snapshotId: before.snapshotId });
+    const other = [];
+    for (let i = 1; i <= 21; i++) other.push(await publish(i));
+    await setPatchChoice(other[19]!.target, toggle(installId, true, 1));
+    const written = await savePatch(target, { scope: "owner", releaseId, expectedRevision: null,
+      text: "FIRST_SHARED", operationId: randomUUID() });
+    const impact = async () => {
+      const result = await changeSharedInstructions(target, { action: "impact", installId, revisionId: written.revisionId });
+      if (result.action !== "impact") throw new Error("Expected impact");
+      return result;
+    };
+    const stale = await impact();
+    expect(stale.items).toHaveLength(20);
+    await setPatchChoice(target, toggle(installId, false, 2));
+    expect(await (await review(3)).apply()).toMatchObject({ change: "basis", snapshotId: before.snapshotId });
+    expect(await changeSharedInstructions(target, { action: "apply", batchId: stale.batchId, selection: { slug: target.slug } }))
+      .toMatchObject({ items: [{ slug: target.slug, status: "conflict" }] });
+    expect((await impact()).items).toHaveLength(19);
+    await setPatchChoice(target, toggle(installId, true, 3));
+    expect((await impact()).items).toHaveLength(19);
+    const cleared = await savePatch(target, { scope: "owner", releaseId, expectedRevision: written.revisionId,
+      text: "", operationId: randomUUID() });
+    expect(await (await review(4)).apply()).toMatchObject({ change: "basis", snapshotId: before.snapshotId });
+    const restored = await savePatch(target, { scope: "owner", releaseId, expectedRevision: cleared.revisionId,
+      text: "FIRST_SHARED", operationId: randomUUID() });
+    written.revisionId = restored.revisionId;
+    const first = await impact();
+    expect(first.items).toHaveLength(20);
+    expect(first.items.every(item => item.status === "ready" && item.text.includes("FIRST_SHARED"))).toBe(true);
+    const draft = await savePatch(target, { scope: "representative", releaseId, expectedChoice: 4, expectedRevision: null,
+      text: "DRAFT_ONLY", operationId: randomUUID() });
+    const changed = other[0]!;
+    const otherVersion = await prisma.representativeVersion.create({ data: {
+      representativeId: changed.scope.representativeId, versionNumber: 2, snapshot: { skills: [], agentBehavior: { ...changed.behavior } },
+    } });
+    // Switch away and back: the pointer alone cannot detect a stale preview.
+    for (const activeVersionId of [otherVersion.id, changed.scope.versionId]) {
+      await prisma.representative.update({ where: { id: changed.scope.representativeId }, data: { activeVersionId } });
+    }
+    const all = { action: "apply", batchId: first.batchId, selection: "all" };
+    const applied = await changeSharedInstructions(target, all);
+    expect(applied.items.filter(item => item.status === "applied")).toHaveLength(19);
+    expect(applied.items).toContainEqual({ slug: changed.target.slug, status: "conflict" });
+    expect(await changeSharedInstructions(target, all)).toEqual(applied);
+    const current = await currentExecution(prisma, scope);
+    expect(current.patches[0]?.layers.map(l => l.text)).toEqual(["FIRST_SHARED"]);
+    expect(current.prompt).toBe(before.prompt);
+    expect(current.snapshotId).not.toBe(before.snapshotId);
+    expect(await prisma.workspaceSnapshot.count({ where: scope })).toBe(2);
+    expect(await prisma.workspaceVersion.findUniqueOrThrow({ where: scope })).toMatchObject({
+      publishedId: before.snapshotId, currentId: current.snapshotId, confirmation: 4 });
+    const retry = await impact();
+    expect(retry.items.map(i => i.slug)).toEqual([changed.target.slug]);
+    await changeSharedInstructions(target, { ...all, batchId: retry.batchId, selection: { slug: changed.target.slug } });
+    expect((await impact()).items).toEqual([]);
+    const local = await review(5);
+    expect(local.plan.text).toContain("DRAFT_ONLY");
+    await savePatch(target, { scope: "representative", releaseId, expectedChoice: 5, expectedRevision: draft.revisionId,
+      text: "PERSONAL", operationId: randomUUID() });
+    await expect(local.apply()).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
+    const selected = await review(5);
+    const receipt = await selected.apply();
+    expect(await selected.apply()).toEqual(receipt);
+    expect((await currentExecution(prisma, scope)).patches[0]?.layers.map(l => l.text)).toEqual(["FIRST_SHARED", "PERSONAL"]);
+    expect(await prisma.representativeVersion.count({ where: { representativeId: scope.representativeId } })).toBe(1);
+    await expect(changeLiveInstructions(target, { action: "preview", mode: "patch", installId, releaseId: randomUUID(),
+      choiceRevision: 5 })).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
+  }, 60000);
 
   it("pins only selected additions and keeps both layers out of discovery and independent instruction changes", async () => {
     const { id: ownerId } = await fixture();

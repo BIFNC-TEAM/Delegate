@@ -1,3 +1,4 @@
+import { builtinSpreadsheetAnalysisSkill as spreadsheet } from "../../packages/domain/src/builtin-skills";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -461,6 +462,15 @@ async function main() {
     assert.equal(modelRequests.length, calls);
     if (process.env.DELEGATE_TEST_PLAYWRIGHT_ROOT) {
       const { verifyWorkspaceEditor } = await import("./workspace-browser.mjs");
+      const published = await prisma.representativeVersion.create({ data: { representativeId: stored.id, versionNumber: 1,
+        snapshot: { identity: { displayName: stored.displayName }, agentBehavior: stored.agentBehavior,
+          skills: [{ ...spreadsheet, id: link.skillPackId }] } } });
+      await prisma.$transaction(async tx => {
+        await tx.representative.update({ where: { id: stored.id }, data: { lifecycleState: "PUBLISHED", activeVersionId: published.id } });
+        await createPublishedInstructions(tx, { ownerId: b.id, representativeId: stored.id, versionId: published.id });
+      });
+      await verifyWorkspaceEditor(origin, stored.slug, session, true);
+      assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: b.id, versionId: published.id } }), 3);
       await verifyWorkspaceEditor(origin, slug, cookie(a.id));
       assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 4);
       assert.equal(modelRequests.length, calls + 2);

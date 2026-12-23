@@ -2,13 +2,16 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { PatchDraft } from "@delegate/web-data/workspace-patches";
+import { LiveInstructions } from "./workspace-live";
+import { SharedImpact } from "./workspace-impact";
 import "./workspace-editor.css";
 
 type Tab = "preview" | "owner" | "representative";
 type Props = { slug: string; installId: string; zh: boolean; onSaved?: () => void; onDirty?: (installId: string, dirty: boolean) => void };
 
 export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty }: Props) {
-  const url = "/api/dashboard/representatives/" + encodeURIComponent(slug) + "/workspace/skills/" + encodeURIComponent(installId);
+  const workspace = "/api/dashboard/representatives/" + encodeURIComponent(slug) + "/workspace";
+  const url = workspace + "/skills/" + encodeURIComponent(installId);
   const [tab, setTab] = useState<Tab>("preview");
   const [draft, setDraft] = useState<PatchDraft>();
   const [text, setText] = useState("");
@@ -111,6 +114,8 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty }: Prop
         {!draft.segments.length && <p>{zh ? "没有启用的补充正文。" : "No active additions."}</p>}
         {draft.segments.map(segment => <div key={segment.scope}><strong>{labels[segment.scope]}</strong>
           <p style={{ whiteSpace: "pre-wrap" }}>{segment.text}</p></div>)}
+        {draft.canApply && <LiveInstructions url={workspace} locale={zh ? "zh" : "en"} busy={busy} setBusy={setBusy}
+          patch={{ installId, releaseId: draft.releaseId, choiceRevision: draft.choiceRevision }} />}
       </> : <>
         {!local && <p>{zh ? "编辑共享草稿。只有选用这份补充的代表会在预览里看到变化。" : "Only representatives using this shared draft see the change in their preview."}</p>}
         {current && current.releaseId !== draft.releaseId && <p role="status">{zh ? "补充来自旧版，请复核" : "Review additions from"} v{current.version}</p>}
@@ -123,6 +128,8 @@ export function SkillPatchEditor({ slug, installId, zh, onSaved, onDirty }: Prop
           <button className="button-secondary" type="button" onClick={() => setText("")}>{zh ? "清空本层" : "Clear this layer"}</button>
           <button className="button-primary" type="button" disabled={!dirty} onClick={() => void save()}>{zh ? "保存补充草稿" : "Save draft"}</button>
         </div>
+        {!local && !dirty && current && <SharedImpact key={current.revisionId} url={workspace} revisionId={current.revisionId}
+          installId={installId} zh={zh} busy={busy} setBusy={setBusy} />}
         {draft.items.length > 1 && <details>
           <summary>{zh ? "本层历史" : "Layer history"}</summary>
           {draft.items.slice(1).map(row => <div key={row.revisionId}>

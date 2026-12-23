@@ -69,7 +69,13 @@ export async function readPatch(target: Target, input: unknown) {
       });
       if (revisions.length > 10) before = items.at(-1)!.sequence;
     }
-    return { releaseId: release.id, version: release.version, items, segments, before,
+    const active = request.scope === "preview" && await tx.workspaceVersion.findFirst({
+      where: { ownerId: target.ownerId, representativeId,
+        version: { status: "PUBLISHED", activeForRepresentatives: { some: { id: representativeId } } },
+        current: { content: { path: ["patches"], array_contains: [{ installId: target.installId, releaseId: release.id }] } } },
+      select: { currentId: true },
+    });
+    return { releaseId: release.id, version: release.version, items, segments, before, canApply: !!active,
       useLocal: choice?.useLocal ?? null, choiceRevision: choice?.revision ?? 0 };
   });
 }

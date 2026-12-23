@@ -8,8 +8,11 @@ import { fieldLabel, sourceLabel } from "./workspace-editor-fields";
 type Review = Extract<Awaited<ReturnType<typeof changeLiveInstructions>>, { action: "preview" }>;
 type Request = { action: "confirm"; versionId: string; previewId: string; operationId: string };
 
-export function LiveInstructions({ revisionId, locale, url, busy, setBusy }: {
-  revisionId: string; locale: Locale; url: string; busy: boolean; setBusy: (value: boolean) => void;
+type LiveTarget = { revisionId: string; patch?: never } |
+  { revisionId?: never; patch: { installId: string; releaseId: string; choiceRevision: number } };
+
+export function LiveInstructions({ revisionId, locale, url, busy, setBusy, patch }: LiveTarget & {
+  locale: Locale; url: string; busy: boolean; setBusy: (value: boolean) => void;
 }) {
   const zh = locale === "zh";
   const [review, setReview] = useState<Review>();
@@ -28,7 +31,7 @@ export function LiveInstructions({ revisionId, locale, url, busy, setBusy }: {
       setPending(undefined);
     }
     try {
-      const body = confirm ? pending : {
+      const body = confirm ? pending : patch ? { action: "preview", mode: "patch", ...patch } : {
         action: "preview", mode: "personal", revisionId,
         ...(useLatest ? { owner: "latest" } : {}),
       };
@@ -77,7 +80,8 @@ export function LiveInstructions({ revisionId, locale, url, busy, setBusy }: {
       <button type="button" className="button-secondary" onClick={() => send(false)}>
         {zh ? "预览生效内容" : "Review live changes"}
       </button>
-      <span>{zh ? "只更新工作指令，知识和技能草稿保持不变。" : "Only instructions change. Knowledge and skill drafts stay untouched."}</span>
+      <span>{patch ? zh ? "只采用该技能勾选的两层补充，其他草稿不变。" : "Apply the selected additions for this skill only."
+        : zh ? "只更新工作指令，知识和技能草稿保持不变。" : "Only instructions change. Knowledge and skill drafts stay untouched."}</span>
     </div>
     {review && <>
       <strong>{zh ? "当前正式版本" : "Current release"} v{review.versionNumber}</strong>
@@ -88,17 +92,21 @@ export function LiveInstructions({ revisionId, locale, url, busy, setBusy }: {
           {latest ? zh ? "改用已确认文件" : "Use confirmed file" : zh ? "预览最新整份文件" : "Review latest file"}
         </button>
       </div>}
+      {review.patchSelection && <p>
+        {zh ? "确认后采用的来源" : "Selections after confirmation"} · Owner {review.patchSelection.useOwner ? "✓" : "—"}
+        {" · "}{zh ? "本代表" : "Representative"} {review.patchSelection.useLocal ? "✓" : "—"}
+      </p>}
       <details><summary>{zh ? "目前生效的指令" : "Current instructions"}</summary>
         <pre>{review.currentText || (zh ? "无" : "None")}</pre></details>
       {review.change === "blocked" ? <p role="alert">
         {zh ? "请检查所选文件的格式和继承来源，再重新预览。" : "Check file format and inheritance before previewing again."}
       </p> : <>
         <p>{zh ? "确认后使用的指令" : "Instructions after confirmation"}</p>
-        <pre>{review.text || (zh ? "不加载工作区指令" : "No workspace instructions")}</pre>
-        <details><summary>{zh ? "查看来源" : "View sources"}</summary>
+        <pre>{review.text || (patch ? zh ? "不加载技能补充" : "No additions" : zh ? "不加载工作区指令" : "No workspace instructions")}</pre>
+        {!patch && <details><summary>{zh ? "查看来源" : "View sources"}</summary>
           {review.sources.map((s, i) => <p key={i}>{sourceLabel(s.scope, zh)} · {s.line} · {s.path.join(" / ")}
             {s.key && " · " + fieldLabel(s.key, locale)}</p>)}
-        </details>
+        </details>}
       </>}
       {review.change === "none" && <p role="status">{zh ? "当前代表没有待生效的变化。" : "No changes to apply."}</p>}
       {pending && <button type="button" className="button-primary" onClick={() => send(true)}>

@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 
 // Optional smoke test against the disposable workspace-http Dashboard.
 // Set DELEGATE_TEST_PLAYWRIGHT_ROOT to the folder containing node_modules.
-export async function verifyWorkspaceEditor(origin, slug, session) {
+export async function verifyWorkspaceEditor(origin, slug, session, patches = false) {
   assert.equal(new URL(origin).hostname, "127.0.0.1");
   const require = createRequire(resolve(process.env.DELEGATE_TEST_PLAYWRIGHT_ROOT, "package.json"));
   const browser = await require("playwright-core").chromium.launch({ headless: true });
@@ -19,6 +19,37 @@ export async function verifyWorkspaceEditor(origin, slug, session) {
     page.setDefaultTimeout(12000);
     await page.goto(origin + "/dashboard?view=representatives&repSection=setup&setupSection=basics&lang=zh&rep=" + slug,
       { timeout: 90000, waitUntil: "domcontentloaded" });
+    if (patches) {
+      stage = "open skill settings";
+      const panel = page.locator("details").filter({ has: page.locator("summary").filter({ hasText: "高级配置 · 技能与补充" }) }).last();
+      await panel.locator("summary").first().click();
+      const button = name => panel.getByRole("button", { name, exact: true });
+      for (const [tab, marker] of [["本代表补充", "LOCAL_ONLY"], ["Owner 共享补充", "SHARED_ONLY"]]) {
+        stage = tab;
+        await button(tab).click();
+        const editor = panel.locator("textarea");
+        await editor.fill(marker);
+        await button("保存补充草稿").click();
+        await panel.getByText("已保存到草稿，线上未变。").waitFor();
+        if (tab === "本代表补充") {
+          stage = "apply personal addition";
+          await button("预览生效内容").click();
+          const proposed = panel.locator(".workspace-preview pre").last();
+          await proposed.filter({ hasText: marker }).waitFor();
+          assert.match(await proposed.innerText(), /KEEP_OWNER_AMOUNTS/);
+          await button("保存并生效").click();
+          await panel.getByText(/指令已生效/).waitFor();
+        } else {
+          stage = "apply shared addition";
+          await button(tab).click();
+          await button("查看受影响的代表").click();
+          await panel.getByRole("button", { name: /全部确认/ }).click();
+          await panel.getByText("已生效", { exact: true }).waitFor();
+        }
+      }
+      console.info("Skill patch browser passed");
+      return;
+    }
     const area = page.locator(".workspace-editor");
     const button = name => area.getByRole("button", { name });
     const open = area.locator("summary").first();

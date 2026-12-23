@@ -1,3 +1,4 @@
+import { confirmedPatches, patchRequest, sharedPatchRequest, patchSelections, patchSources, planPatch, selections, type PatchRequest } from "./patch-change";
 import { collectPublicationPatches } from "./patch-snapshot";
 import { patchSuffix, type FrozenPatch } from "./patch-content";
 import { createHash, randomUUID } from "node:crypto";
@@ -11,12 +12,13 @@ import { lockManagedWorkspace } from "./scope";
 
 type Tx = Prisma.TransactionClient;
 const id = z.string().min(1);
-export const revision = z.strictObject({ format: z.literal(1), versionId: id, local: id, owner: id.nullable() });
+export const revision = z.strictObject({ format: z.literal(1), versionId: id, local: id, owner: id.nullable(), patchChoices: patchSelections.optional() });
 const choice = z.discriminatedUnion("mode", [
   z.strictObject({ mode: z.literal("personal"), owner: z.enum(["confirmed", "latest"]).optional() }),
   z.strictObject({ mode: z.literal("shared") }),
 ]);
-const reviewed = z.strictObject({ request: choice, links: revision });
+const requestSchema = z.union([choice, patchRequest, sharedPatchRequest]);
+const reviewed = z.strictObject({ request: requestSchema, links: revision });
 const confirmation = z.strictObject({ previewId: z.string().uuid(), operationId: z.string().uuid().toLowerCase() });
 const receipt = z.strictObject({
   versionId: id, representativeId: id, snapshotId: id, basisId: id,
@@ -45,12 +47,13 @@ async function lock(tx: Tx, target: VersionScope) {
 
 type Context = Awaited<ReturnType<typeof lock>>;
 
-async function readBasis(tx: Tx, ctx: Context, basisId: string): Promise<AgentsBasis> {
+async function readBasis(tx: Tx, ctx: Context, basisId: string) {
   const { rep } = ctx;
   const row = await tx.workspaceRevision.findUniqueOrThrow({
     where: { id: basisId, ownerId: rep.ownerId, representativeId: rep.id, stream: null }, select: { content: true },
   });
-  return readLinks(tx, ctx, revision.parse(row.content));
+  const links = revision.parse(row.content);
+  return { basis: await readLinks(tx, ctx, links), choices: links.patchChoices };
 }
 
 async function readLinks(tx: Tx, ctx: Context, links: z.infer<typeof revision>): Promise<AgentsBasis> {
@@ -73,12 +76,12 @@ export function basisLinks(versionId: string, basis: AgentsBasis) {
   return { format: 1 as const, versionId, local: basis.local.id, owner: basis.owner?.id ?? null };
 }
 
-async function writeBasis(tx: Tx, ctx: Context, basis: AgentsBasis) {
+async function writeBasis(tx: Tx, ctx: Context, basis: AgentsBasis, patches: FrozenPatch[]) {
   const { ownerId, representativeId, versionId } = ctx.scope;
   // A generated preview is not a stored revision. Freeze the setup before publishing.
   if (basis.local.id.startsWith("initial-")) invalid();
   const row = await tx.workspaceRevision.create({
-    data: { ownerId, representativeId, content: basisLinks(versionId, basis) }, select: { id: true },
+    data: { ownerId, representativeId, content: { ...basisLinks(versionId, basis), patchChoices: selections(patches) } }, select: { id: true },
   });
   return row.id;
 }
@@ -97,23 +100,49 @@ export async function createPublishedInstructions(tx: Tx, target: VersionScope) 
   const ctx = await lock(tx, target);
   const plan = await planAgents({ mode: "personal", owner: "latest" }, null, ctx.drafts);
   if (!plan.merged.ok) invalid();
-  const basisId = await writeBasis(tx, ctx, plan.basis);
   const { snapshot } = await tx.representativeVersion.findUniqueOrThrow({
     where: { id: target.versionId, representativeId: target.representativeId, status: "PUBLISHED" },
     select: { snapshot: true },
   });
   const patches = await collectPublicationPatches(tx, target, snapshot);
+  const basisId = await writeBasis(tx, ctx, plan.basis, patches);
   const publishedId = await writeSnapshot(tx, ctx, basisId, plan.merged.segments, patches);
   await tx.workspaceVersion.create({ data: { ...ctx.scope, basisId, publishedId, currentId: publishedId } });
   return publishedId;
 }
 
-async function planChange(tx: Tx, ctx: Context, request: z.infer<typeof choice>, cache = new AgentsParseCache()) {
+function checkActiveSegments(online: Awaited<ReturnType<typeof planAgents>>, active: Awaited<ReturnType<typeof readExecution>>) {
+  // Snapshots compiled before the language hint retain their original prompt.
+  // Compare their exact ordered text and sources without inventing that hint.
+  const previous = active.segments.some(s => "languageRule" in s) ? online.merged.segments
+    : online.merged.segments.map(({ scope, text }) => ({ scope, text }));
+  if (JSON.stringify(previous) !== JSON.stringify(active.segments)) invalid();
+}
+
+async function planChange(tx: Tx, ctx: Context, request: z.infer<typeof requestSchema>, cache = new AgentsParseCache()) {
   const { rep, scope, drafts } = ctx;
   const state = await tx.workspaceVersion.findUniqueOrThrow({ where: scope });
-  const confirmed = await readBasis(tx, ctx, state.basisId);
+  const { basis: confirmed, choices } = await readBasis(tx, ctx, state.basisId);
   const active = await readExecution(tx, { ...scope, snapshotId: state.currentId });
-  return evaluateChange({ rep, scope, drafts, state, confirmed, active, request, cache });
+  active.patches = confirmedPatches(active.patches, choices);
+  if (request.mode === "patch" || request.mode === "sharedPatch") {
+    const patch = planPatch(active.patches, request, await patchSources(tx, scope, request));
+    const online = await planAgents({ mode: "online" }, confirmed, drafts, cache);
+    checkActiveSegments(online, active);
+    const digest = patchReviewDigest(scope, rep, state, request, patch);
+    return { plan: { ...online, change: patch.change }, state, confirmed, online, digest, patches: patch.patches,
+      patch, segments: active.segments };
+  }
+  const result = await evaluateChange({ rep, scope, drafts, state, confirmed, active, request, cache });
+  return { ...result, patch: null, segments: result.plan.merged.segments };
+}
+
+export function patchReviewDigest(scope: VersionScope, rep: { workspaceSequence: number; publicationSequence: number },
+  state: { currentId: string; basisId: string; confirmation: number }, request: PatchRequest,
+  patch: ReturnType<typeof planPatch>) {
+  return hash(["patch", scope.ownerId, scope.representativeId, scope.versionId, state.currentId, state.basisId,
+    state.confirmation, rep.workspaceSequence, rep.publicationSequence, request.mode, request.installId, request.releaseId,
+    request.mode === "sharedPatch" ? request.revisionId : request.choiceRevision, patch.change, patch.pick, patch.digest]);
 }
 
 export async function evaluateChange({ rep, scope, drafts, state, confirmed, active, request, cache }: {
@@ -122,11 +151,7 @@ export async function evaluateChange({ rep, scope, drafts, state, confirmed, act
   confirmed: AgentsBasis; active: Awaited<ReturnType<typeof readExecution>>; request: z.infer<typeof choice>; cache: AgentsParseCache;
 }) {
   const online = await planAgents({ mode: "online" }, confirmed, drafts, cache);
-  // Snapshots compiled before the language hint retain their original prompt.
-  // Compare their exact ordered text and sources without inventing that hint.
-  const previous = active.segments.some(s => "languageRule" in s) ? online.merged.segments
-    : online.merged.segments.map(({ scope, text }) => ({ scope, text }));
-  if (JSON.stringify(previous) !== JSON.stringify(active.segments)) invalid();
+  checkActiveSegments(online, active);
   const operation = request.mode === "shared" ? request : {
     mode: "personal" as const, owner: request.owner ?? (confirmed.owner ? "confirmed" : "latest"),
   };
@@ -142,9 +167,9 @@ export const previewKey = (ownerId: string, previewId: string) =>
   ({ ownerId, operationId: "instructions:preview:" + previewId });
 
 export async function previewInstructions(tx: Tx, target: VersionScope, input: unknown, expectedRevision?: string) {
-  const request = choice.parse(input);
+  const request = requestSchema.parse(input);
   const ctx = await lock(tx, target);
-  const { plan, digest, confirmed, online } = await planChange(tx, ctx, request);
+  const { plan, digest, confirmed, online, patch } = await planChange(tx, ctx, request);
   if (expectedRevision !== undefined) {
     const source = request.mode === "shared" ? await ctx.drafts.owner() : await ctx.drafts.local();
     if (source.id !== expectedRevision) conflict();
@@ -157,8 +182,9 @@ export async function previewInstructions(tx: Tx, target: VersionScope, input: u
     await tx.workspaceReceipt.create({ data: { ...previewKey(target.ownerId, previewId),
       requestDigest: digest, result: { request, links: basisLinks(target.versionId, plan.basis) } } });
   }
-  return { change, previewId, text: merged.text, sources: merged.sources, diagnostics: merged.diagnostics,
-    currentText: online.merged.text, newerOwner, ownerRevisionId: plan.basis.owner?.id ?? null };
+  return { change, previewId, text: patch?.text ?? merged.text, sources: patch ? [] : merged.sources,
+    diagnostics: patch ? [] : merged.diagnostics, ...(patch ? { patchSelection: patch.pick } : {}),
+    currentText: patch?.currentText ?? online.merged.text, newerOwner, ownerRevisionId: plan.basis.owner?.id ?? null };
 }
 
 const confirmationDigest = (scope: VersionScope, previewId: string) => hash([
@@ -194,15 +220,15 @@ export async function confirmInstructions(tx: Tx, target: VersionScope, input: u
   });
   if (!preview) conflict();
   const { request, links } = reviewed.parse(preview.result);
-  const { state, plan, digest, patches } = await planChange(tx, ctx, request, cache);
+  const { state, plan, digest, patches, segments } = await planChange(tx, ctx, request, cache);
   if (digest !== preview.requestDigest || plan.change === "none" || plan.change === "blocked") conflict();
   const additions = new Map(patches.map(p => [p.source === "builtin" ? p.skillPackId : p.releaseId, patchSuffix(p.layers)]));
-  const assertFresh = await verify?.(renderAgentsPrompt(plan.merged.segments), additions);
+  const assertFresh = await verify?.(renderAgentsPrompt(segments), additions);
   // A hidden change can leave the effective candidate identical. Always
   // commit the exact reviewed documents, never the newer unreviewed draft.
-  const basisId = await writeBasis(tx, ctx, await readLinks(tx, ctx, links));
+  const basisId = await writeBasis(tx, ctx, await readLinks(tx, ctx, links), patches);
   const runtime = plan.change === "runtime";
-  const snapshotId = runtime ? await writeSnapshot(tx, ctx, basisId, plan.merged.segments, patches) : state.currentId;
+  const snapshotId = runtime ? await writeSnapshot(tx, ctx, basisId, segments, patches) : state.currentId;
   const moved = await tx.workspaceVersion.updateMany({
     where: { ...scope, currentId: state.currentId, confirmation: state.confirmation, basisId: state.basisId },
     data: { basisId, currentId: snapshotId, confirmation: { increment: 1 } },

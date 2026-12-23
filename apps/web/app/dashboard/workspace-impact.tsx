@@ -14,7 +14,8 @@ const labels = {
   applied: ["已生效", "Applied"],
 };
 
-export function SharedImpact({ url, revisionId, zh, busy, setBusy }: {
+export function SharedImpact({ url, revisionId, zh, busy, setBusy, installId }: {
+  installId?: string;
   url: string; revisionId: string; zh: boolean; busy: boolean; setBusy: (busy: boolean) => void;
 }) {
   const [preview, setPreview] = useState<Preview>();
@@ -29,7 +30,7 @@ export function SharedImpact({ url, revisionId, zh, busy, setBusy }: {
       const response = await fetch(url + "/instructions", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(selection ? { action: "apply", selection, batchId: preview!.batchId }
-          : { action: "impact", revisionId }),
+          : { action: "impact", revisionId, installId }),
       });
       if ([401, 403, 409].includes(response.status)) {
         setPreview(undefined);
@@ -69,7 +70,9 @@ export function SharedImpact({ url, revisionId, zh, busy, setBusy }: {
       {preview?.batchId && remaining > 0 && <button type="button" className="button-primary"
         onClick={() => submit("all")}>{zh ? "全部确认" : "Apply all"} ({remaining})</button>}
     </div>
-    <p>{zh ? "仅更新已采用共享文件且指令有变化的代表。各自的个人草稿保持不变。"
+    <p>{installId ? zh ? "仅更新正在采用该共享补充的代表。各自的补充草稿保持不变。"
+      : "Only update representatives using this shared addition. Personal drafts stay untouched."
+      : zh ? "仅更新已采用共享文件且指令有变化的代表。各自的个人草稿保持不变。"
       : "Only representatives with changed live instructions are listed. Their personal drafts stay untouched."}</p>
     {busy && <p role="status">{zh ? "正在核对…" : "Checking…"}</p>}
     {error && <p role="alert">{error}</p>}

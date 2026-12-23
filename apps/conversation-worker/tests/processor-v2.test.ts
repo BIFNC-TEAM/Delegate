@@ -1,7 +1,10 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AgentContextAuthorizationError, AgentContextTemporaryError } from "@delegate/runtime";
-import { DelegateAgentV2, type V2RunInput } from "@delegate/model-runtime/v2";
+import { AgentContextAuthorizationError, AgentContextTemporaryError, AgentContextUnavailableError } from "@delegate/runtime";
+import { DelegateAgentV2, readPlatformSystemPrompt, V2_SYSTEM_PROMPT, type V2RunInput } from "@delegate/model-runtime/v2";
+import { preparePlatformSystemRelease } from "../../../packages/model-runtime/src/v2/platform-system";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "../../../packages/model-runtime/tests/faux-source-fixture";
 const mocks = vi.hoisted(() => ({ publicRuntime: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
@@ -49,9 +52,80 @@ beforeEach(() => {
     hasHistoricalPublicKnowledge: vi.fn(async () => false) });
   mocks.complete.mockResolvedValue({ message: { id: "reply", text: "answer" } });
   mocks.run.mockResolvedValue({ runtime: "delegate-agent-v2", traceId: "trace", status: "completed", text: "answer", sources: [], artifacts: [], sourceBindings: {},
-    events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
+    events: [], spans: [], calls: [], platformSystemRevisions: ["a".repeat(64)], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
 });
 describe("V2 worker integration", () => {
+  it("reserves the current SYSTEM.md and records actual revisions after an intervening update", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "worker-platform-"));
+    vi.stubEnv("DELEGATE_PLATFORM_SYSTEM_DIR", directory);
+    const release = (id: string, marker: string) => {
+      writeFileSync(join(directory, "staged"), preparePlatformSystemRelease(id, marker + "\n" + V2_SYSTEM_PROMPT));
+      renameSync(join(directory, "staged"), join(directory, "SYSTEM.md"));
+      return readPlatformSystemPrompt(true);
+    };
+    try {
+      const initial = release("1", "SMALL");
+      await processV2ConversationTurn(makeHost() as any);
+      const firstBudget = mocks.safeHistory.mock.calls[0]![0].byteBudget;
+      const reserved = release("2", "LARGE".repeat(200));
+      const revisions: string[] = [];
+      const prompts: string[] = [];
+      const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+      faux.setResponses([ctx => {
+        prompts.push(ctx.systemPrompt!);
+        return fauxAssistantMessage(fauxToolCall("show_faq_link", { intent: "also_answer" }), { stopReason: "toolUse" });
+      }, ctx => {
+        prompts.push(ctx.systemPrompt!);
+        return fauxAssistantMessage("已为你找到常见问题。");
+      }]);
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const runtime = { status: "available", setup: { id: "rep" }, publishedFaq: [{ question: "办理时间", answer: "工作日" }] };
+      mocks.publicRuntime.mockImplementationOnce(async () => {
+        revisions.push(release("4", "AFTER_TOOL").revision);
+        return runtime;
+      }).mockResolvedValue(runtime);
+      mocks.run.mockImplementationOnce((input: V2RunInput) => {
+        revisions.push(release("3", "AT_SEND").revision);
+        return new DelegateAgentV2().run({ ...input, model: {
+          provider: faux.provider.id, modelId: "faux", model: faux.getModel(), streamFn: models.streamSimple.bind(models),
+        } });
+      });
+      await processV2ConversationTurn(makeHost() as any);
+      const secondBudget = mocks.safeHistory.mock.calls[1]![0].byteBudget;
+      expect(firstBudget - secondBudget).toBe(Buffer.byteLength(JSON.stringify(reserved.content)) - Buffer.byteLength(JSON.stringify(initial.content)));
+      expect(prompts).toHaveLength(2);
+      expect(prompts[0]).toContain("AT_SEND");
+      expect(prompts[1]).toContain("AFTER_TOOL");
+      expect(prompts[1]).not.toContain("AT_SEND");
+      const completed = mocks.complete.mock.calls[1]![0];
+      expect(completed.platformSystemRevisions).toEqual(revisions);
+      expect(completed.agentTrace.spans.filter((span: any) => span.module === "model").map((span: any) => span.platformSystemRevision)).toEqual(revisions);
+      expect(JSON.stringify(completed)).not.toMatch(/AT_SEND|AFTER_TOOL|LARGELARGE/);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  it("stops on an unverifiable platform before projecting history or starting a model", async () => {
+    vi.stubEnv("DELEGATE_PLATFORM_SYSTEM_DIR", "");
+    try {
+      await expect(processV2ConversationTurn(makeHost() as any)).rejects.toBeInstanceOf(AgentContextUnavailableError);
+      expect(mocks.safeHistory).not.toHaveBeenCalled();
+      expect(mocks.run).not.toHaveBeenCalled();
+      expect(mocks.complete).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("retains earlier dispatches when a later revision cannot be verified", async () => {
+    const revisions = ["a".repeat(64), "b".repeat(64), "b".repeat(64)];
+    mocks.run.mockResolvedValueOnce({ ...await mocks.run(), status: "failed", error: "context_unavailable", platformSystemRevisions: revisions });
+    const onPlatformSystemRevisions = vi.fn();
+    await expect(processV2ConversationTurn({ ...makeHost(), onPlatformSystemRevisions } as any)).rejects.toBeInstanceOf(AgentContextUnavailableError);
+    expect(onPlatformSystemRevisions).toHaveBeenCalledExactlyOnceWith(revisions);
+    expect(mocks.complete).not.toHaveBeenCalled();
+  });
   it("passes a visible selected version to V2 and removes only its first-line control prefix", async () => {
     const host = makeHost();
     host.item.userText = "$@owner/rewrite 润色周报";

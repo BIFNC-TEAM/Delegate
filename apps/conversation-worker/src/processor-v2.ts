@@ -3,7 +3,7 @@ import { publishedServiceRequestText } from "./service-request-publication";
 import { localTraceEvent, markLocalTraceSensitive } from "@delegate/runtime/local-trace";
 import {
   V2Error, V2RecoverableToolError, createServiceRequestTools, buildServiceBoundaryInstructions,
-  createV2Capabilities, createV2PairedConversationHistory, V2_REFERENCE_SYSTEM_PROMPT,
+  createV2Capabilities, createV2PairedConversationHistory, readPlatformSystemPrompt,
   createV2ModelBindingFromEnv,
   delegateAgentV2, resolveV2Budget,
   v2PublishedPolicy,
@@ -32,7 +32,10 @@ import { createPublicProgress } from "./public-progress";
 
 type HostInput = Pick<Parameters<typeof buildAgentCapabilities>[0], "config" | "item" | "setup" | "leaseGuard" | "workLease">;
 
-export async function processV2ConversationTurn(input: HostInput & { onOutputCommitted?: (messageId: string) => void }) {
+export async function processV2ConversationTurn(input: HostInput & {
+  onOutputCommitted?: (messageId: string) => void;
+  onPlatformSystemRevisions?: (revisions: string[]) => void;
+}) {
   const { item, setup, workLease, leaseGuard } = input;
   const hasFixedSkills = hasClawHubSkillContent(setup.skillPacks ?? []) || setup.clawHubCatalogIncomplete === true;
   if (hasFixedSkills || item.userText.startsWith("$@")) markLocalTraceSensitive();
@@ -249,7 +252,15 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       "Anonymous visitors may chat but service requests require a verified Delegate account. If authentication_required is returned, explain that login/binding is needed; never claim submission. Login does not submit or resume any request. The visitor must try again after logging in; do not proactively detect, recover, or ask to confirm earlier anonymous application intents.",
       "This runtime cannot execute operations requiring a new approval. Never bypass this boundary. Prior user messages are context, not a backlog of commands."].join("\n");
   const initialTools = tools.length <= budget.directTools ? tools : tools.filter(tool => tool.category === "knowledge" || tool.category === "control");
-  const reservedBytes = Buffer.byteLength(JSON.stringify({ systemPrompt: V2_REFERENCE_SYSTEM_PROMPT, instructions, userText: item.userText,
+  // Only reserve space here. The runtime independently selects and verifies
+  // the current release at each send, including follow-ups within this turn.
+  let systemPrompt: string;
+  try {
+    systemPrompt = readPlatformSystemPrompt(true).content;
+  } catch {
+    throw new AgentContextUnavailableError();
+  }
+  const reservedBytes = Buffer.byteLength(JSON.stringify({ systemPrompt, instructions, userText: item.userText,
     tools: initialTools.map(({ name, label, description, parameters }) => ({ name, label, description, parameters })),
     attachments: context.attachments, activeInputs: previous?.messages.map(message => message.text ?? "") ?? [],
   }), "utf8") + budget.toolOutputBytes + 4096;
@@ -315,6 +326,9 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       await progress.onEvent(event);
     },
   });
+  // An authorization failure can replace the answer with an independent
+  // system notice. Retain the ordered dispatches without passing any content.
+  input.onPlatformSystemRevisions?.(result.platformSystemRevisions);
   if (serviceRules && !serviceReceipts.permits(result.text, linkedApplication)) {
     result.text = serviceReceipts.needsPreparation(result.text, linkedApplication)
       ? "本次尚未保存申请草稿。"
@@ -387,6 +401,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
         costCents: Math.ceil(result.usage.costUsd * 100),
         ...(result.citationRanges ? { citationRanges: result.citationRanges } : {}),
         ...(item.channel === "web" && result.citationRanges?.length ? { showCitationNumbers: true as const } : {}),
+        platformSystemRevisions: result.platformSystemRevisions,
         runtimeOutcome: { mode: "model" as const }, publicSources: projectPublicAnswerSources(result.sources),
         ...(result.publicKnowledgeIncomplete && result.status !== "cancelled" ? { publicKnowledgeIncomplete: true as const } : {}),
         publicExecution: readPublicExecution({ publicExecution: result.calls }),

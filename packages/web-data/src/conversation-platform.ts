@@ -259,10 +259,16 @@ export function mergeGenerationCompletionContext(
   input: {
     runtimeOutcome?: GenerationRuntimeOutcome;
     agentTrace?: GenerationAgentTrace;
+    platformSystemRevisions?: string[];
     turnTrace?: ConversationTurnTrace;
     deliveryBillingPending?: boolean;
   },
 ): Prisma.InputJsonObject {
+  const revisions = input.platformSystemRevisions;
+  if (revisions !== undefined && (!Array.isArray(revisions)
+    || revisions.some(value => typeof value !== "string" || !/^[a-f0-9]{64}$/u.test(value)))) {
+    throw new Error("invalid_platform_system_revision");
+  }
   const withRuntime = input.runtimeOutcome
     ? mergeGenerationRuntimeOutcome(snapshot, input.runtimeOutcome)
     : snapshot && typeof snapshot === "object" && !Array.isArray(snapshot)
@@ -270,6 +276,7 @@ export function mergeGenerationCompletionContext(
       : {};
   return {
     ...withRuntime,
+    ...(revisions ? { platformSystemRevisions: revisions } : {}),
     ...(input.agentTrace
       ? { agentTrace: input.agentTrace as unknown as Prisma.InputJsonObject }
       : {}),
@@ -2685,6 +2692,8 @@ export async function completeInlineGenerationRun(input: {
   runtimeOutcome?: GenerationRuntimeOutcome;
   /** Operational Pi lifecycle/timing evidence. It contains no hidden reasoning or raw tool payloads. */
   agentTrace?: GenerationAgentTrace;
+  /** Ordered release digests, also retained for source-independent failure notices. */
+  platformSystemRevisions?: string[];
   publicKnowledgeIncomplete?: true;
   publicSources?: PublicAnswerSource[];
   /** Final LF Markdown ranges; persisted atomically with the output message. */
@@ -3238,13 +3247,14 @@ export async function completeInlineGenerationRun(input: {
         ...(input.inputTokens !== undefined ? { inputTokens: input.inputTokens } : {}),
         ...(input.outputTokens !== undefined ? { outputTokens: input.outputTokens } : {}),
         ...(input.costCents !== undefined ? { costCents: input.costCents } : {}),
-        ...(input.runtimeOutcome || input.agentTrace || resolvedTurnTrace || deferUsageFinalization
+        ...(input.runtimeOutcome || input.agentTrace || input.platformSystemRevisions || resolvedTurnTrace || deferUsageFinalization
           ? {
               contextSnapshot: mergeGenerationCompletionContext(
                 run.contextSnapshot,
                 {
                   ...(input.runtimeOutcome ? { runtimeOutcome: input.runtimeOutcome } : {}),
                   ...(input.agentTrace ? { agentTrace: input.agentTrace } : {}),
+                  ...(input.platformSystemRevisions ? { platformSystemRevisions: input.platformSystemRevisions } : {}),
                   ...(resolvedTurnTrace ? { turnTrace: resolvedTurnTrace } : {}),
                   ...(deferUsageFinalization
                     ? { deliveryBillingPending: true }

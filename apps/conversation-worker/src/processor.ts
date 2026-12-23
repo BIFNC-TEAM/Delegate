@@ -249,6 +249,7 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
   const leaseGuard = startGenerationLeaseHeartbeat(item);
   const workLease = { outboxId: item.outboxId, leaseAttempt: item.leaseAttempt };
   let outputMessageId: string | undefined;
+  let platformSystemRevisions: string[] | undefined;
   const onOutputCommitted = (messageId: string) => { outputMessageId = messageId; };
   try {
     leaseGuard.assertOwned();
@@ -362,6 +363,7 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
     return await processV2ConversationTurn({
       config, item, setup, leaseGuard, workLease,
       onOutputCommitted,
+      onPlatformSystemRevisions: revisions => { platformSystemRevisions = revisions; },
     });
   } catch(failure) {
     const preSendFailure = failure instanceof GenerationProviderPreSendError;
@@ -396,6 +398,7 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
         conversationId: item.conversationId, runId: item.runId, ...workLease,
         replyText: contextFailure.text, senderDisplayName: item.representativeName,
         intent: contextFailure.intent, countUsage: false,
+        ...(platformSystemRevisions ? { platformSystemRevisions } : {}),
         evidenceIndependentSystemFailure: { failureCode: contextFailure.failureCode },
       });
       localTraceEvent("worker.context_blocked_committed", { messageId: completed.message.id, text: completed.message.text });

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { describe, it, expect } from "vitest";
+import { backfillWorkspaceBatch, readWorkspacePin } from "../src/workspace/history";
 import { prisma } from "../src/prisma";
 import { lockManagedWorkspace } from "../src/workspace/scope";
 
@@ -70,6 +71,33 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace owners
     expect(run.workspaceSnapshotId).toBe(s2.id);
     expect(episode.workspaceSnapshotId).toBe(s1.id);
     await expect(prisma.generationRun.update({ where: { id: run.id }, data: { workspaceSnapshotId: s1.id } }))
+      .rejects.toThrow(/immutable/);
+  });
+
+  it("resumes backfill under concurrent writers, with no draft or cross-tenant fallback", async () => {
+    const a = await fixture();
+    const b = await fixture();
+    const before = await prisma.representative.findUniqueOrThrow({ where: { id: a.representativeId } });
+    const chunk = await backfillWorkspaceBatch(prisma, { ownerId: a.ownerId, limit: 1 });
+    expect(chunk.created).toBe(1);
+    const later = await prisma.representativeVersion.create({
+      data: { representativeId: a.representativeId, versionNumber: 2, snapshot: { tone: "later" } },
+    });
+    const again = await Promise.all([1, 2].map(() => backfillWorkspaceBatch(prisma, { ownerId: a.ownerId, limit: 10 })));
+    expect(again[0]!.created + again[1]!.created).toBe(1);
+    expect(await prisma.workspaceVersion.count({ where: { ownerId: a.ownerId } })).toBe(2);
+    expect(await prisma.workspaceSnapshot.count({ where: { ownerId: a.ownerId } })).toBe(2);
+    expect(await prisma.workspaceRevision.count({ where: { ownerId: a.ownerId } })).toBe(2);
+    expect(await prisma.workspaceVersion.count({ where: { ownerId: b.ownerId } })).toBe(0);
+    expect((await backfillWorkspaceBatch(prisma, { ownerId: a.ownerId, limit: 10 })).created).toBe(0);
+    expect(await prisma.representative.findUniqueOrThrow({ where: { id: a.representativeId } })).toEqual(before);
+    const state = await prisma.workspaceVersion.findUniqueOrThrow({ where: { versionId: a.versionId } });
+    const original = await readWorkspacePin(prisma, { ...a, snapshotId: state.publishedId });
+    expect(original.content).toMatchObject({ format: "legacy", versionId: a.versionId, patches: [] });
+    await expect(readWorkspacePin(prisma, { ...b, snapshotId: state.publishedId })).rejects.toThrow();
+    await expect(readWorkspacePin(prisma, { ...a, versionId: later.id, snapshotId: state.publishedId })).rejects.toThrow();
+    await expect(readWorkspacePin(prisma, { ...a, snapshotId: "" })).rejects.toThrow();
+    await expect(prisma.representativeVersion.update({ where: { id: a.versionId }, data: { snapshot: {} } }))
       .rejects.toThrow(/immutable/);
   });
 });

@@ -1,0 +1,64 @@
+import type { Prisma, PrismaClient } from "@prisma/client";
+import { checkWorkspaceChain, resolveWorkspaceChain } from "./scope";
+
+type VersionScope = { ownerId: string; representativeId: string; versionId: string };
+
+export async function readWorkspacePin(tx: Prisma.TransactionClient, input: VersionScope & { snapshotId: string }) {
+  const { ownerId, representativeId, versionId, snapshotId } = input;
+  if (!snapshotId || !ownerId || !representativeId || !versionId) throw new Error("Missing workspace reference");
+  const pin = await tx.workspaceSnapshot.findFirst({
+    where: { id: snapshotId, ownerId, representativeId, versionId },
+    select: { id: true, content: true, basisId: true },
+  });
+  const doc = pin?.content;
+  if (!pin || !doc || typeof doc !== "object" || Array.isArray(doc)
+    || doc.versionId !== versionId || (doc.format !== "legacy" && doc.format !== 1)) {
+    throw new Error("Invalid workspace snapshot");
+  }
+  checkWorkspaceChain(doc.chain, { id: representativeId, ownerId });
+  return pin;
+}
+
+// Freeze a reference to the original version, never materialize today's editable representative
+// or skill installs as a historical prompt. The migration guards mapped version content.
+export async function backfillWorkspaceBatch(
+  db: PrismaClient,
+  input: { ownerId: string; limit: number; after?: string },
+) {
+  if (!input.ownerId || !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 500) {
+    throw new Error("Expected an owner and a bounded batch");
+  }
+  const rows = await db.representativeVersion.findMany({
+    where: {
+      representative: { ownerId: input.ownerId }, workspaceVersion: null,
+      ...(input.after ? { id: { gt: input.after } } : {}),
+    },
+    select: { id: true, representativeId: true }, orderBy: { id: "asc" }, take: input.limit,
+  });
+  let created = 0;
+  for (const row of rows) {
+    const inserted = await db.$transaction(async tx => {
+      const [rep] = await tx.$queryRaw<{ id: string; ownerId: string }[]>`
+        SELECT r.id, r."ownerId" FROM "Representative" r
+        JOIN "RepresentativeVersion" v ON v."representativeId" = r.id
+        WHERE v.id = ${row.id} AND r.id = ${row.representativeId} AND r."ownerId" = ${input.ownerId}
+        FOR UPDATE OF r, v
+      `;
+      if (!rep) throw new Error("Workspace version ownership changed during backfill");
+      if (await tx.workspaceVersion.findUnique({ where: { versionId: row.id }, select: { versionId: true } })) return false;
+      const owner = { ownerId: rep.ownerId, representativeId: rep.id };
+      const content = { chain: resolveWorkspaceChain(rep), format: "legacy", versionId: row.id, patches: [] };
+      const basis = await tx.workspaceRevision.create({ data: { ...owner, content }, select: { id: true } });
+      const version = { ...owner, versionId: row.id, basisId: basis.id };
+      const pin = await tx.workspaceSnapshot.create({ data: { ...version, content }, select: { id: true } });
+      await tx.workspaceVersion.create({ data: { ...version, publishedId: pin.id, currentId: pin.id } });
+      return true;
+    });
+    if (inserted) created++;
+  }
+  // A concurrent insert can sort before the cursor. Re-scan gaps from the start after the last page.
+  const missing = await db.representativeVersion.count({
+    where: { representative: { ownerId: input.ownerId }, workspaceVersion: null },
+  });
+  return { created, missing, next: missing && rows.length === input.limit ? rows.at(-1)!.id : null };
+}

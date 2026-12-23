@@ -1,3 +1,4 @@
+import { generateAgentsMd } from "../src/workspace/agents";
 import { newChat } from "./workspace-activation-fixture";
 import { claw, textInstallFixture } from "./workspace-skill-fixture";
 import { getRepresentativeComputePolicyView, disableRepresentativeCompute } from "../src/compute-policy-view";
@@ -534,7 +535,9 @@ describe.skipIf(!enabled)("published skill choices", () => {
       { text, scope: "owner", releaseId, expectedRevision, operationId: randomUUID() });
     const firstPatch = await patch("FIRST_PATCH", null);
     await edit("[开]\n# Tone\nPARENT_ONLY", "owner");
-    await edit("[开]\n# Tone\nLOCAL_ONLY\n# Legacy\nOLD_ONLY", "representative", true);
+    const base = generateAgentsMd({ name: "TASK_NAME", roleSummary: "TASK_ROLE", tone: "TASK_TONE",
+      languages: ["TASK_LANG"], handoffMessage: "TASK_HANDOFF" });
+    await edit(base + "\n# Tone\nLOCAL_ONLY\n# Legacy\nOLD_ONLY", "representative", true);
     const { id: versionId } = await publish(command((await preview(full)).previewId));
     const scope = { ...where, versionId, ownerId };
     const input = await newChat({ ...scope, slug: rep.slug });
@@ -543,7 +546,10 @@ describe.skipIf(!enabled)("published skill choices", () => {
       workspaceSequence: true, publicationSequence: true, activeVersionId: true,
     } });
     const basis = await counters();
-    const changed = await edit("[开]\n# Tone {继承: Owner}\nNOW_LOCAL\n# Legacy [关]\nOLD_ONLY", "representative", true);
+    const publicSetup = await getRepresentativeRuntimeSetupSnapshot(rep.slug);
+    expect(publicSetup?.name).toBe(rep.name);
+    const changed = await edit(base.replace("# 基础配置", "# 基础配置 [关]")
+      + "\n# Tone {继承: Owner}\nNOW_LOCAL\n# Legacy [关]\nOLD_ONLY", "representative", true);
     await patch("SECOND_PATCH", firstPatch.revisionId);
     const commit = async (candidate: object, sequence: number) => {
       const plan = await changeLiveInstructions(target, { action: "preview", ...candidate });
@@ -568,6 +574,11 @@ describe.skipIf(!enabled)("published skill choices", () => {
     expect(second.representativeVersionId).toBe(versionId);
     const before = await readExecution(db, { ...scope, snapshotId: first.workspaceSnapshotId! });
     const after = await readExecution(db, { ...scope, snapshotId: second.workspaceSnapshotId! });
+    for (const marker of ["TASK_NAME", "TASK_ROLE", "TASK_TONE", "TASK_LANG", "TASK_HANDOFF"]) {
+      expect(before.prompt.split(marker)).toHaveLength(2);
+      expect(after.prompt).not.toContain(marker);
+    }
+    expect(await getRepresentativeRuntimeSetupSnapshot(rep.slug)).toEqual(publicSetup);
     expect(before.prompt).toMatch(/LOCAL_ONLY.*OLD_ONLY/s);
     expect(before.prompt).not.toMatch(/PARENT_ONLY|NOW_LOCAL/);
     expect(after.prompt).toMatch(/PARENT_ONLY.*NOW_LOCAL/s);

@@ -1,3 +1,4 @@
+import { generateAgentsMd, mergeAgentsMd, renderAgentsPrompt } from "../../../packages/web-data/src/workspace/agents";
 import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,6 +117,63 @@ describe("V2 worker integration", () => {
     expect(second.instructions).not.toContain("PINNED_TASK");
     expect(first.scope).not.toBe(second.scope);
     expect((await run("S1", "PINNED_TASK")).scope).toBe(first.scope);
+  });
+
+  it("sends the selected workspace exactly once through tool continuation, shutdown, retry and restoration", async () => {
+    const fields = { name: "BASE_NAME", roleSummary: "BASE_ROLE", tone: "BASE_TONE [关]",
+      languages: ["BASE_LANG"], handoffMessage: "BASE_HANDOFF" };
+    const generated = generateAgentsMd(fields).replace("[开]\n", "[开]\nLEAD [开]\n")
+      + "\n# Greeting [开]\nLOCAL\n## Detail {继承: Owner} [开]\nAPPENDED\n```md\n# CODE [关]\n```"
+      + "\n# Hidden [关]\nNEVER_EXPOSE";
+    const run = async (snapshotId: string, show: boolean, attempt: number, loose = false) => {
+      let text = show ? generated : generated.replace("# 基础配置", "# 基础配置 [关]");
+      if (loose) text += "\n# Loose [关\nMALFORMED_VISIBLE";
+      const result = mergeAgentsMd([
+        { scope: "owner", revisionId: "shared", selected: true, text: "[开]\n# Greeting\nOVERRIDDEN\n## Detail\nINHERITED" },
+        { scope: "representative", revisionId: snapshotId, selected: true, text },
+      ], undefined, loose ? "loose" : "strict");
+      expect(result.ok).toBe(true);
+      const prompt = renderAgentsPrompt(result.segments);
+      const host = makeHost();
+      host.workLease.leaseAttempt = attempt;
+      Object.assign(host.item, { representativeName: fields.name, workspaceExecution: { snapshotId, prompt } });
+      Object.assign(host.setup, { name: fields.name, tagline: fields.roleSummary, languages: fields.languages,
+        tone: fields.tone, handoffPrompt: fields.handoffMessage });
+      const sent: string[] = [];
+      const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+      faux.setResponses([ctx => {
+        sent.push(JSON.stringify(ctx));
+        return fauxAssistantMessage(fauxToolCall("show_faq_link", { intent: "also_answer" }), { stopReason: "toolUse" });
+      }, ctx => {
+        sent.push(JSON.stringify(ctx));
+        return fauxAssistantMessage("可在常见问题中查看。");
+      }]);
+      const models = createModels();
+      models.setProvider(faux.provider);
+      mocks.publicRuntime.mockResolvedValue({ status: "available", setup: { id: "rep" },
+        publishedFaq: [{ question: "办理时间", answer: "工作日" }] });
+      mocks.run.mockImplementationOnce((input: V2RunInput) => new DelegateAgentV2().run({ ...input, model: {
+        provider: faux.provider.id, modelId: "faux", model: faux.getModel(), streamFn: models.streamSimple.bind(models),
+      } }));
+      await processV2ConversationTurn(host as any);
+      expect(sent).toHaveLength(2);
+      for (const body of sent) {
+        for (const marker of ["BASE_NAME", "BASE_ROLE", "BASE_TONE [关]", "BASE_LANG", "BASE_HANDOFF"])
+          expect(body.split(marker)).toHaveLength(show ? 2 : 1);
+        for (const marker of ["LEAD [开]", "LOCAL", "INHERITED", "APPENDED", "# CODE [关]"])
+          expect(body.split(marker)).toHaveLength(2);
+        expect(body).not.toMatch(/NEVER_EXPOSE|OVERRIDDEN|继承: Owner|# Greeting \[开\]|# 基础配置 \[关\]/);
+        expect(body.includes("MALFORMED_VISIBLE")).toBe(loose);
+        expect(body.includes("Loose [关")).toBe(loose);
+      }
+      return mocks.run.mock.calls.at(-1)![0].scope;
+    };
+    const first = await run("S1", true, 1);
+    const second = await run("S2", false, 1);
+    expect(second).not.toBe(first);
+    expect(await run("S2", false, 2)).toBe(second);
+    expect(await run("S1", true, 2)).toBe(first);
+    expect(await run("S3", false, 1, true)).not.toBe(first);
   });
 
   it.each([false, true])("reserves current SYSTEM.md and records dispatch revisions (pinned: %s)", async pinned => {

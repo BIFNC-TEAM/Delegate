@@ -531,6 +531,30 @@ async function main() {
       }
     }
 
+    // Five independent values, including text that looks like a switch.
+    // Trial requests see exactly the selected modules, never display fields.
+    const personal = (await call("read five fields", cookie(a.id))).body;
+    const markers = ["FIELD_NAME", "FIELD_ROLE", "FIELD_TONE", "FIELD_LANGUAGE", "FIELD_HANDOFF"];
+    const generated = generateAgentsMd({ name: markers[0]!, roleSummary: markers[1]!, tone: markers[2] + " [关]",
+      languages: [markers[3]!], handoffMessage: markers[4]! });
+    const enabledFile = generated.replace("[开]\n", "[开]\nPREFACE [开]\n")
+      + "\n# Visible [开]\nKEEP_LITERAL [关]\n```md\n# EXAMPLE [关]\n```\n# Hidden [关]\nHIDDEN_FIELD";
+    assert(checkAgentsMd(enabledFile, "strict", "representative").ok);
+    let expectedRevision = personal.representative.revisionId;
+    for (const show of [true, false]) {
+      const text = show ? enabledFile : enabledFile.replace("# 基础配置", "# 基础配置 [关]");
+      const write = await call("toggle five fields", cookie(a.id), { ...save, expectedRevision, operationId: randomUUID(),
+        selection: { owner: false, representative: true }, text });
+      assert.equal(write.status, 200);
+      expectedRevision = write.body.revisionId;
+      const tried = await run({ ...sample, operationId: randomUUID(), revisionId: expectedRevision });
+      assert.equal(tried.status, 200);
+      const wire = modelRequests.at(-1)!;
+      for (const key of markers) assert.equal(wire.split(key).length - 1, Number(show));
+      for (const literal of ["PREFACE [开]", "KEEP_LITERAL [关]", "# EXAMPLE [关]"]) assert.equal(wire.split(literal).length, 2);
+      assert(!/HIDDEN_FIELD|# Visible \[开\]|# 基础配置 \[关\]/.test(wire));
+      assert.equal(wire.includes("FIELD_TONE [关]"), show);
+    }
     // Explicitly adopting the latest parent is independent of unpublished
     // drafts and of the platform release read just before a provider call.
     await verifySharedChanges();

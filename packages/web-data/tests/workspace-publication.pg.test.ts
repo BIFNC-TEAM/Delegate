@@ -1,3 +1,4 @@
+import { newChat } from "./workspace-activation-fixture";
 import { claw, textInstallFixture } from "./workspace-skill-fixture";
 import { getRepresentativeComputePolicyView, disableRepresentativeCompute } from "../src/compute-policy-view";
 import { acceptInboundConversationMessage } from "../src/conversation-platform";
@@ -11,7 +12,7 @@ import { createRepresentative, getPublicRepresentativeRuntime, updateRepresentat
 import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
 import { changeSharedInstructions } from "../src/workspace/impact";
 import { readPatch, savePatch } from "../src/workspace/patches";
-import { currentExecution } from "../src/workspace/history";
+import { currentExecution, readExecution } from "../src/workspace/history";
 import { getDefaultSkills, readSkillSetup, setPatchChoice } from "../src/workspace/skill-defaults";
 import { setWorkspaceSkillRepresentativeBinding } from "../src/workspace-skills";
 import { changeLiveInstructions } from "../src/workspace/live";
@@ -524,6 +525,61 @@ describe.skipIf(!enabled)("guarded setup writes", () => {
 
 describe.skipIf(!enabled)("published skill choices", () => {
   afterEach(() => vi.unstubAllGlobals());
+  it("pins a complete instruction and skill revision on each independent message in a single episode", async () => {
+    const { rep, full, setup, command, target, ownerId, edit, counts, where } = await fixture();
+    await setup();
+    const { installId } = (await getDefaultSkills(ownerId)).items.find(i => i.slug === "spreadsheet-analysis")!;
+    const { id: releaseId } = await db.workspaceSkillRelease.findFirstOrThrow({ where: { installId, status: "INSTALLED" } });
+    const patch = (text: string, expectedRevision: string | null) => savePatch({ ...target, installId },
+      { text, scope: "owner", releaseId, expectedRevision, operationId: randomUUID() });
+    const firstPatch = await patch("FIRST_PATCH", null);
+    await edit("[开]\n# Tone\nPARENT_ONLY", "owner");
+    await edit("[开]\n# Tone\nLOCAL_ONLY\n# Legacy\nOLD_ONLY", "representative", true);
+    const { id: versionId } = await publish(command((await preview(full)).previewId));
+    const scope = { ...where, versionId, ownerId };
+    const input = await newChat({ ...scope, slug: rep.slug });
+    const first = (await acceptInboundConversationMessage(input)).run!;
+    const counters = () => db.representative.findUniqueOrThrow({ where: { id: rep.id }, select: {
+      workspaceSequence: true, publicationSequence: true, activeVersionId: true,
+    } });
+    const basis = await counters();
+    const changed = await edit("[开]\n# Tone {继承: Owner}\nNOW_LOCAL\n# Legacy [关]\nOLD_ONLY", "representative", true);
+    await patch("SECOND_PATCH", firstPatch.revisionId);
+    const commit = async (candidate: object, sequence: number) => {
+      const plan = await changeLiveInstructions(target, { action: "preview", ...candidate });
+      if (plan.action !== "preview" || !plan.previewId) throw Error("Expected runtime preview");
+      const confirmation = { action: "confirm", operationId: randomUUID(), versionId, previewId: plan.previewId };
+      for (const extra of [{ knowledge: [] }, { installId }, { releaseId }, { tools: [] }]) {
+        await expect(changeLiveInstructions(target, { ...confirmation, ...extra })).rejects.toThrow("WORKSPACE_INVALID");
+      }
+      const result = await changeLiveInstructions(target, confirmation);
+      expect(await changeLiveInstructions(target, confirmation)).toEqual(result);
+      expect(await counters()).toEqual({ ...basis, workspaceSequence: basis.workspaceSequence + sequence });
+      expect(await changeLiveInstructions(target, { action: "preview", ...candidate })).toMatchObject({ change: "none" });
+    };
+    await commit({ mode: "personal", revisionId: changed.revisionId }, 1);
+    expect((await currentExecution(db, scope)).patches[0]!.layers[0]?.text).toBe("FIRST_PATCH");
+    await commit({ mode: "patch", installId, releaseId, choiceRevision: 0 }, 2);
+    const retry = await acceptInboundConversationMessage(input);
+    expect(retry).toMatchObject({ replayed: true, run: { id: first.id, workspaceSnapshotId: first.workspaceSnapshotId } });
+    const second = (await acceptInboundConversationMessage({ ...input, text: "Next", clientMessageId: randomUUID() })).run!;
+    expect(second.episodeId).toEqual(first.episodeId);
+    expect(second.workspaceSnapshotId).not.toBe(first.workspaceSnapshotId);
+    expect(second.representativeVersionId).toBe(versionId);
+    const before = await readExecution(db, { ...scope, snapshotId: first.workspaceSnapshotId! });
+    const after = await readExecution(db, { ...scope, snapshotId: second.workspaceSnapshotId! });
+    expect(before.prompt).toMatch(/LOCAL_ONLY.*OLD_ONLY/s);
+    expect(before.prompt).not.toMatch(/PARENT_ONLY|NOW_LOCAL/);
+    expect(after.prompt).toMatch(/PARENT_ONLY.*NOW_LOCAL/s);
+    expect(after.prompt).not.toMatch(/OLD_ONLY|LOCAL_ONLY|继承|\[关\]|\[开\]/);
+    expect(before.patches[0]?.layers).toMatchObject([{ text: "FIRST_PATCH" }]);
+    expect(after.patches[0]?.layers).toMatchObject([{ text: "SECOND_PATCH" }]);
+    expect(await counts()).toEqual([1, 3, 1, 1, 0]);
+    // Keep the separate worker-claim tests independent in this disposable database.
+    await db.outboxEvent.updateMany({ where: { aggregateId: { in: [first.id, second.id] } },
+      data: { availableAt: new Date(Date.now() + 86_400_000) } });
+  });
+
   it("compares patch sources across releases and binds each review to its exact representative", async () => {
     const { setup, ownerId, target, rep, full, command, counts, execution, where } = await fixture();
     await setup();

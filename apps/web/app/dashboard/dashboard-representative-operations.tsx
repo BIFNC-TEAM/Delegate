@@ -6,6 +6,7 @@ import { useEffect, useState, useTransition } from "react";
 import type {
   previewRepresentativeVersion,
   previewRepresentativeRestore,
+  listRepresentativeRevisions,
   RepresentativeDirectoryItem,
   RepresentativeOperationsSnapshot,
 } from "@delegate/web-data";
@@ -23,7 +24,16 @@ import {
 } from "./representative-section-navigation";
 import { formatVersionDateTime } from "./dashboard-time";
 
-type Revision = { id: string; runs: number; files: number; published: boolean; current: boolean; createdAt: string };
+type RevisionResult = Awaited<ReturnType<typeof listRepresentativeRevisions>>[number];
+type Revision = Omit<RevisionResult, "createdAt"> & { createdAt: string };
+const revisionSources = {
+  full: ["完整发布", "Full release"],
+  knowledge: ["仅发布知识", "Knowledge only"],
+  personal: ["本代表工作指令", "Representative instructions"],
+  shared: ["Owner 共同指令", "Shared Owner instructions"],
+  patch: ["本代表的技能补充设置", "Representative skill additions"],
+  sharedPatch: ["Owner 共同技能补充", "Shared Owner skill addition"],
+} satisfies Record<NonNullable<Revision["source"]>, [string, string]>;
 type RestoreReview = Awaited<ReturnType<typeof previewRepresentativeRestore>> & { operationId: string };
 type History = { slug: string; versionId: string; revisions: Revision[]; review?: RestoreReview };
 type Review = Awaited<ReturnType<typeof previewRepresentativeVersion>> & { operationId: string; slug: string };
@@ -433,6 +443,8 @@ export function DashboardRepresentativeOperations({
                           className={restore?.snapshotId === r.id ? "button-primary" : "button-secondary"}
                           aria-pressed={restore?.snapshotId === r.id} onClick={() => activateVersion(version.id, r.id)}>
                           {r.published ? zh ? "发布时" : "Original" : zh ? `修订 ${i + 1}` : `Revision ${i + 1}`}
+                          {" · "}{r.source ? revisionSources[r.source][zh ? 0 : 1] : zh ? "来源未记录" : "Source unavailable"}
+                          {r.selectionChanged && (zh ? " · 后续更改过来源选择，执行内容未变" : " · Source choices changed without changing execution")}
                           {zh ? ` · ${r.runs} 次生成 · ${r.files} 个文件任务` : ` · ${r.runs} runs · ${r.files} file tasks`}
                           {r.current && (zh ? " · 本版当前" : " · Current for version")} · {formatVersionDateTime(r.createdAt, locale, snapshot.representative.timeZone)}
                         </button>)}

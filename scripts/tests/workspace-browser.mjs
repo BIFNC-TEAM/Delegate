@@ -80,6 +80,9 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       const original = history.getByRole("button", { name: /^发布时/ });
       await history.getByText(/KEEP_OWNER_AMOUNTS/).first().waitFor();
       assert.equal(await original.getAttribute("aria-pressed"), "true");
+      assert.match(await original.innerText(), /完整发布/);
+      assert.match(await history.getByRole("button", { name: /^修订 2/ }).innerText(), /本代表的技能补充设置/);
+      assert.match(await history.getByRole("button", { name: /^修订 3/ }).innerText(), /Owner 共同技能补充/);
       assert.doesNotMatch(await history.innerText(), /LOCAL_ONLY|SHARED_ONLY/);
       await history.getByRole("button", { name: /^修订 3/ }).click();
       await history.getByText(/SHARED_ONLY/).waitFor();

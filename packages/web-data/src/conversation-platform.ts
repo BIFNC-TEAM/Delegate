@@ -12272,7 +12272,7 @@ export async function publishRepresentativeVersion(request: unknown) {
       },
     });
     const workspaceSnapshotId = await createPublishedInstructions(tx, { ...plan.scope, versionId: version.id },
-      plan.composition, reviewed);
+      plan.composition, reviewed, input.mode);
     await recordPublication(tx, input, representative.id, version.id, workspaceSnapshotId);
     if (input.mode === "full") await applyReleasedAccess(tx, representative.id, input.ownerId, snapshot);
     if (input.mode === "full" && snapshot.publicMode === true && !representative.channelBindings.some(b => b.kind === "WEB")) {

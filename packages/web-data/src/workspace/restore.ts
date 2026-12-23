@@ -9,7 +9,7 @@ import { applyReleasedAccess, canRestoreComputeCeiling } from "../representative
 import { checkPublicationCapacity, refreshPinnedSkillPublication, validateSkillPublication } from "../skill-publication";
 import { hasKnowledgeContent } from "./publication";
 import { inheritanceSummary } from "./candidate";
-import { historicalComposition } from "./activation";
+import { historicalComposition, revision } from "./activation";
 import { lockEditor, WorkspaceEditorError } from "./editor";
 import { readWorkspacePin, type VersionScope } from "./history";
 import { patchBody, patchSource, patchSuffix, type FrozenPatch } from "./patch-content";
@@ -57,12 +57,18 @@ export async function listRepresentativeRevisions(request: unknown) {
   const input = target.parse(request);
   return transaction(async tx => {
     const scope = await locked(tx, input);
-    const state = await tx.workspaceVersion.findUnique({ where: scope, select: { publishedId: true, currentId: true } });
+    const state = await tx.workspaceVersion.findUnique({ where: scope, select: { publishedId: true, currentId: true, basisId: true } });
     if (!state) conflict();
     const rows = await tx.workspaceSnapshot.findMany({ where: scope, orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-      select: { id: true, createdAt: true, _count: { select: { runs: true, files: true } } } });
-    return rows.map(({ id, createdAt, _count }) => ({ id, createdAt, runs: _count.runs, files: _count.files,
-      published: id === state.publishedId, current: id === state.currentId }));
+      select: { id: true, createdAt: true, basisId: true, basis: { select: { content: true } },
+        _count: { select: { runs: true, files: true } } } });
+    return rows.map(({ id, createdAt, basis, basisId, _count }) => {
+      const info = revision.safeParse(basis.content);
+      const source = info.success && info.data.versionId === scope.versionId ? info.data.origin ?? null : null;
+      return { id, createdAt, source, runs: _count.runs, files: _count.files,
+        published: id === state.publishedId, current: id === state.currentId,
+        selectionChanged: id === state.currentId && basisId !== state.basisId };
+    });
   });
 }
 

@@ -1,3 +1,4 @@
+import { listRepresentativeRevisions } from "../src/workspace/restore";
 import { acceptInboundConversationMessage, claimNextGenerationWorkItem, editConversationMessage } from "../src/conversation-platform";
 import { getRepresentativeRuntimeSetupSnapshot, getPublicRepresentativeRuntime } from "../src/representative-setup";
 import { buildRepresentativeKnowledgeDocuments } from "@delegate/openviking";
@@ -355,6 +356,10 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     const next = await acceptInboundConversationMessage({ ...inbound, clientMessageId: randomUUID(), text: "Next" });
     expect(next.run!.episodeId).toBe(episodeId);
     expect(next.run!.workspaceSnapshotId).toBe((await currentExecution(prisma, t)).snapshotId);
+    const history = await listRepresentativeRevisions({ ownerId: t.ownerId, representativeSlug: t.slug, versionId: t.versionId });
+    expect(history.find(r => r.id === queued.workspaceSnapshotId)).toMatchObject({ runs: 1, source: "personal", current: false });
+    expect(history.find(r => r.id === next.run!.workspaceSnapshotId)).toMatchObject({ runs: 1, current: true });
+    expect(JSON.stringify(history)).not.toMatch(/Middle|Latest|Earliest/);
     expect((await prisma.conversationEpisode.findUniqueOrThrow({ where: { id: episodeId } })).workspaceSnapshotId).toBe(first.snapshotId);
     expect((await currentExecution(prisma, t)).prompt).toContain("Latest");
     expect((await readExecution(prisma, { ...t, snapshotId: first.snapshotId })).prompt).toContain("Earliest");

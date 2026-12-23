@@ -12,7 +12,10 @@ import { lockManagedWorkspace } from "./scope";
 
 type Tx = Prisma.TransactionClient;
 const id = z.string().min(1);
-export const revision = z.strictObject({ format: z.literal(1), versionId: id, local: id, owner: id.nullable(), patchChoices: patchSelections.optional() });
+// Record how the Owner confirmed a basis without changing the execution format
+// or the model input. Older immutable revisions have no recorded origin.
+const origin = z.enum(["full", "knowledge", "personal", "shared", "patch", "sharedPatch"]);
+export const revision = z.strictObject({ origin: origin.optional(), format: z.literal(1), versionId: id, local: id, owner: id.nullable(), patchChoices: patchSelections.optional() });
 const choice = z.discriminatedUnion("mode", [
   z.strictObject({ mode: z.literal("personal"), owner: z.enum(["confirmed", "latest"]).optional() }),
   z.strictObject({ mode: z.literal("shared") }),
@@ -76,12 +79,12 @@ export function basisLinks(versionId: string, basis: AgentsBasis) {
   return { format: 1 as const, versionId, local: basis.local.id, owner: basis.owner?.id ?? null };
 }
 
-async function writeBasis(tx: Tx, ctx: Context, basis: AgentsBasis, patches: FrozenPatch[]) {
+async function writeBasis(tx: Tx, ctx: Context, basis: AgentsBasis, patches: FrozenPatch[], source: z.infer<typeof origin>) {
   const { ownerId, representativeId, versionId } = ctx.scope;
   // A generated preview is not a stored revision. Freeze the setup before publishing.
   if (basis.local.id.startsWith("initial-")) invalid();
   const row = await tx.workspaceRevision.create({
-    data: { ownerId, representativeId, content: { ...basisLinks(versionId, basis), patchChoices: selections(patches) } }, select: { id: true },
+    data: { ownerId, representativeId, content: { ...basisLinks(versionId, basis), origin: source, patchChoices: selections(patches) } }, select: { id: true },
   });
   return row.id;
 }
@@ -120,7 +123,7 @@ export async function historicalComposition(tx: Tx, scope: VersionScope, snapsho
 }
 
 export async function createPublishedInstructions(tx: Tx, target: VersionScope, candidate?: Composition,
-  reviewed?: { local: string; owner: string | null }) {
+  reviewed?: { local: string; owner: string | null }, mode: "full" | "knowledge" = "full") {
   const ctx = await lock(tx, target);
   let content = candidate;
   if (!content) {
@@ -135,7 +138,7 @@ export async function createPublishedInstructions(tx: Tx, target: VersionScope, 
   const basis = reviewed ? await readLinks(tx, ctx, { ...reviewed, format: 1, versionId: target.versionId }) : content.basis;
   const { patches, segments } = content;
   checkActiveSegments(await planAgents({ mode: "online" }, basis, ctx.drafts), { segments });
-  const basisId = await writeBasis(tx, ctx, basis, patches);
+  const basisId = await writeBasis(tx, ctx, basis, patches, mode);
   const publishedId = await writeSnapshot(tx, ctx, basisId, segments, patches);
   await tx.workspaceVersion.create({ data: { ...ctx.scope, basisId, publishedId, currentId: publishedId } });
   return publishedId;
@@ -256,7 +259,7 @@ export async function confirmInstructions(tx: Tx, target: VersionScope, input: u
   const assertFresh = await verify?.(renderAgentsPrompt(segments), additions);
   // A hidden change can leave the effective candidate identical. Always
   // commit the exact reviewed documents, never the newer unreviewed draft.
-  const basisId = await writeBasis(tx, ctx, await readLinks(tx, ctx, links), patches);
+  const basisId = await writeBasis(tx, ctx, await readLinks(tx, ctx, links), patches, request.mode);
   const runtime = plan.change === "runtime";
   const snapshotId = runtime ? await writeSnapshot(tx, ctx, basisId, segments, patches) : state.currentId;
   const moved = await tx.workspaceVersion.updateMany({

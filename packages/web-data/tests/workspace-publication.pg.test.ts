@@ -212,6 +212,9 @@ describe.skipIf(!enabled)("historical restoration", () => {
     await expect(reviewRestore({ ...select(one.id), ownerId: "wrong" })).rejects.toThrow();
     const choices = await revisions(select(one.id));
     expect(choices).toHaveLength(2);
+    expect(choices.map(r => r.source)).toEqual(["full", "personal"]);
+    expect((await revisions(select(two.id))).map(r => r.source)).toEqual(["knowledge"]);
+    expect(JSON.stringify(choices)).not.toMatch(/PRIVATE_DRAFT|RESTORED_WORDING/);
     expect(choices.find(c => c.published)?.id).toBe(first.snapshotId);
     expect(choices.find(c => c.current)?.id).toBe(second.snapshotId);
     const original = await reviewRestore(select(one.id));

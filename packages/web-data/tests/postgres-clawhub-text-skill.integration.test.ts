@@ -134,6 +134,30 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
     }
   });
 
+  it("requires an authenticated binding actor and retains the first choice after trust cache expiry", async () => {
+    const fixture = await createFixture();
+    const release = textRelease(fixture.reference);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(release.verdictObservedAt);
+    try {
+      const { installId } = await installClawHubSkillForWorkspace(installScope(fixture, release));
+      const binding = { installId, representativeSlug: fixture.representativeSlug, enabled: true };
+      const where = { representativeId: fixture.representativeId, workspaceInstallId: installId };
+      await expect(setWorkspaceSkillRepresentativeBinding(binding)).rejects.toThrow();
+      await expect(setWorkspaceSkillRepresentativeBinding({ ...binding, ownerId: fixture.ownerId, changedBy: fixture.otherOwnerId })).rejects.toThrow();
+      expect(await prisma.representativeSkillPack.count({ where })).toBe(0);
+      clock.mockReturnValue(release.verdictObservedAt + 301000);
+      await setWorkspaceSkillRepresentativeBinding({ ...binding, ownerId: fixture.ownerId });
+      const choice = { representativeId_installId: { representativeId: fixture.representativeId, installId } };
+      expect(await prisma.workspaceSkillPatchChoice.findUnique({ where: choice })).toMatchObject({ useOwner: true });
+      await prisma.workspaceSkillPatchChoice.update({ where: choice, data: { useOwner: false } });
+      for (const enabled of [false, true]) await setWorkspaceSkillRepresentativeBinding({ ...binding, ownerId: fixture.ownerId, enabled });
+      expect(await prisma.workspaceSkillPatchChoice.findUnique({ where: choice })).toMatchObject({ useOwner: false });
+    } finally {
+      clock.mockRestore();
+      await cleanup(fixture);
+    }
+  });
+
   it("refreshes the runtime cache at the earlier official deadline and does not renew a failed refresh", async () => {
     const fixture = await createFixture();
     const release = textRelease(fixture.reference);
@@ -218,7 +242,9 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
         registryTextFetch: async () => {
           fetching();
           await waitForLateRelease;
-          return first;
+          // The provider stamps the result after delayed metadata arrives.
+          // This timestamp is newer than the denial, but the request is older.
+          return { ...first, verdictObservedAt: Date.now() };
         },
       }).then(result => result, (error: unknown) => error);
       await startedFetching;
@@ -234,12 +260,16 @@ suite("ClawHub text skill PostgreSQL workflow", () => {
       expect(await resolveClawHubRuntimeRelease(request)).toBeNull();
       expect(runtimeFetch).not.toHaveBeenCalled();
 
+      clock.mockReturnValue(Date.now() + 1);
       unblock();
       expect(await old).toMatchObject({ code: "clawhub_verdict_expired" });
       expect((await prisma.workspaceSkillRelease.findUniqueOrThrow({ where: { id: v1.id } })).registryTrustEvidence)
         .toMatchObject({ verdictInvalidatedAt: revoked.officialDenial.verdictObservedAt, verdictUnavailable: false });
       expect((await prisma.workspaceSkillRelease.findUniqueOrThrow({ where: { id: v2.id } })).registryTrustEvidence)
         .toMatchObject({ verdictInvalidatedAt: null });
+      expect(await resolveClawHubRuntimeRelease(request)).toBeNull();
+      await checkClawHubSkillUpdateForWorkspace(installScope(fixture, { ...first, verdictObservedAt: Date.now() }));
+      expect(await resolveClawHubRuntimeRelease(request)).not.toBeNull();
     } finally {
       unblock();
       vi.unstubAllGlobals();

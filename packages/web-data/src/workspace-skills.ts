@@ -25,7 +25,8 @@ import {
 } from "@prisma/client";
 
 import { lockManagedWorkspace } from "./workspace/scope";
-import { inspectBuiltin, inspectDefaultInstalls } from "./workspace/default-eligibility";
+import { RepresentativeAccessError } from "./owner-access";
+import { inspectBuiltin } from "./workspace/default-eligibility";
 import {
   asRecord, buildSkillReleaseDigest, normalizeRuntimeRequirements, parseWorkspaceSkillRuntimeRequirements,
   readString, readStringArray,
@@ -35,6 +36,7 @@ import { prisma } from "./prisma";
 import { runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
 import { buildBuiltinWorkspaceSkillReleaseData } from "./builtin-skill-releases";
 import {
+  clawHubRevocationKey,
   clawHubVerdictDeadline,
   mergeClawHubPositiveVerdict,
   recordClawHubWorkspaceVerdictDenial,
@@ -811,6 +813,19 @@ async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInpu
       throw workspaceSkillRejected("The recorded publisher is missing. Preview an exact published version before installing.");
     }
   }
+  // The registry may stamp a response after a concurrent denial. Keep this
+  // fence outside the retry loop, including when discovering an unknown version.
+  const legacySlug = requestedReference.slice(requestedReference.indexOf("/") + 1);
+  const existing = await prisma.workspaceSkillRelease.findMany({
+    where: {
+      ...(input.confirmation ? { version: input.confirmation.version } : {}),
+      install: { ownerId: representative.ownerId, skillPack: { source: SkillPackSource.CLAWHUB, OR: [
+        { slug: requestedReference }, { slug: legacySlug, ownerHandle: readClawHubOwnerHandle(requestedReference) },
+      ] } },
+    },
+    select: { id: true, registryTrustEvidence: true },
+  });
+  const before = new Map(existing.map(row => [row.id, clawHubRevocationKey(row.registryTrustEvidence)]));
   const discovered = await fetchWorkspaceClawHubTextRelease({
     ownerId: representative.ownerId,
     slug: requestedReference,
@@ -865,7 +880,6 @@ async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInpu
 
   const persisted = await runWithPrismaWriteConflictRetry(() => prisma.$transaction(async (tx) => {
     assertClawHubTextVerdictFresh(observedEvidence);
-    const legacySlug = requestedReference.slice(requestedReference.indexOf("/") + 1);
     const existingPack = await tx.skillPack.findFirst({
       where: {
         source: SkillPackSource.CLAWHUB,
@@ -945,6 +959,7 @@ async function syncClawHubSkillForWorkspace(input: WorkspaceClawHubOperationInpu
     const currentVersion = currentRelease?.version ?? null;
     const registryTrustEvidence = reconcileClawHubPositiveVerdict(
       existingDiscoveredRelease?.registryTrustEvidence, observedEvidence,
+      before.get(existingDiscoveredRelease?.id ?? "") ?? clawHubRevocationKey(null),
     );
     assertClawHubTextVerdictFresh(registryTrustEvidence);
     if (input.operation === "complete" || (
@@ -1409,15 +1424,21 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
     return { enabled: input.enabled };
   }
 
+  const ownerId = input.ownerId;
+  if (!ownerId?.trim()) throw new RepresentativeAccessError("Authentication required.", 401);
+  if (input.changedBy !== undefined && input.changedBy !== ownerId) {
+    throw new RepresentativeAccessError("Invalid binding actor.", 403);
+  }
   return runWithPrismaWriteConflictRetry(() => prisma.$transaction(async (tx) => {
     const [install, representative] = await Promise.all([
       tx.workspaceSkillInstall.findFirst({
-        where: { id: input.installId, ...(input.ownerId ? { ownerId: input.ownerId } : {}) },
+        where: { id: input.installId, ownerId },
         include: {
           skillPack: true,
           releases: {
             where: { status: WorkspaceSkillReleaseStatus.INSTALLED },
             select: {
+              instructionsSha256: true,
               executesCode: true,
               registryTrustEligible: true,
               signatureStatus: true,
@@ -1427,7 +1448,7 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
         },
       }),
       tx.representative.findFirst({
-        where: { slug: input.representativeSlug, ...(input.ownerId ? { ownerId: input.ownerId } : {}) },
+        where: { slug: input.representativeSlug, ownerId },
         select: { id: true, ownerId: true },
       }),
     ]);
@@ -1471,7 +1492,7 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
       );
     }
 
-    if (input.ownerId) await lockManagedWorkspace(tx, input.ownerId, representative.id);
+    await lockManagedWorkspace(tx, ownerId, representative.id);
     const previous = await tx.representativeSkillPack.findUnique({
       where: { representativeId_skillPackId: {
         representativeId: representative.id, skillPackId: install.skillPackId,
@@ -1505,14 +1526,13 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
       },
     });
     // A template placeholder is not a prior installation. Never backfill existing bindings.
-    if (input.ownerId && input.enabled && previous?.workspaceInstallId !== install.id) {
-      const current = (await inspectDefaultInstalls(tx, input.ownerId, [install.id])).get(install.id);
-      if (current?.ok && current.hasBody) {
-        await tx.workspaceSkillPatchChoice.createMany({
-          data: [{ ownerId: input.ownerId, representativeId: representative.id, installId: install.id }],
-          skipDuplicates: true,
-        });
-      }
+    // A preference is not an authorization. Record it independently of the
+    // short-lived registry verdict. Publication and execution still verify trust.
+    if (input.enabled && previous?.workspaceInstallId !== install.id && install.releases[0]?.instructionsSha256) {
+      await tx.workspaceSkillPatchChoice.createMany({
+        data: [{ ownerId, representativeId: representative.id, installId: install.id }],
+        skipDuplicates: true,
+      });
     }
     await tx.eventAudit.create({
       data: {
@@ -1524,7 +1544,7 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
           skillPackId: install.skillPackId,
           slug: install.skillPack.slug,
           enabled: input.enabled,
-          changedBy: input.changedBy ?? representative.ownerId,
+          changedBy: ownerId,
         },
       },
     });
@@ -1533,6 +1553,7 @@ export async function setWorkspaceSkillRepresentativeBinding(input: {
 }
 
 type WorkspaceSkillReleaseTrustRefresh = {
+  revocationKey: string;
   releaseUpdatedAt: Date;
   provenanceDigest: string | null;
   contentDigest: string | null;
@@ -1655,6 +1676,7 @@ async function refreshWorkspaceSkillReleaseTrustForReview(input: {
     release.install.skillPack.slug,
     release.ownerHandle ?? release.install.skillPack.ownerHandle,
   );
+  const revocationKey = clawHubRevocationKey(release.registryTrustEvidence);
   let trust: ClawHubRegistryTrust;
   let evidence: Prisma.InputJsonObject;
   if (release.contentDigest) {
@@ -1678,7 +1700,7 @@ async function refreshWorkspaceSkillReleaseTrustForReview(input: {
     }
     trust = refreshedText.registryTrust;
     evidence = reconcileClawHubPositiveVerdict(
-      release.registryTrustEvidence, serializeClawHubTextTrustEvidence(refreshedText),
+      release.registryTrustEvidence, serializeClawHubTextTrustEvidence(refreshedText), revocationKey,
     );
   } else {
     let refreshed: Awaited<
@@ -1739,6 +1761,7 @@ async function refreshWorkspaceSkillReleaseTrustForReview(input: {
 
   return {
     releaseUpdatedAt: release.updatedAt,
+    revocationKey,
     provenanceDigest,
     contentDigest: release.contentDigest,
     approvalDigest,
@@ -2135,7 +2158,7 @@ export async function reviewWorkspaceSkillRelease(input: {
       data: { status: WorkspaceSkillReleaseStatus.SUPERSEDED },
     });
     const registryTrustEvidence = trustRefresh?.contentDigest
-      ? reconcileClawHubPositiveVerdict(release.registryTrustEvidence, trustRefresh.registryTrustEvidence)
+      ? reconcileClawHubPositiveVerdict(release.registryTrustEvidence, trustRefresh.registryTrustEvidence, trustRefresh.revocationKey)
       : trustRefresh?.registryTrustEvidence;
     if (trustRefresh?.contentDigest) assertClawHubTextVerdictFresh(registryTrustEvidence);
     const adopted = await tx.workspaceSkillRelease.updateMany({
@@ -2983,8 +3006,10 @@ async function fetchWorkspaceClawHubTextRelease(input: {
   }
 }
 
-function reconcileClawHubPositiveVerdict(previous: unknown, incoming: Prisma.InputJsonObject): Prisma.InputJsonObject {
-  const merged = mergeClawHubPositiveVerdict(previous, incoming);
+function reconcileClawHubPositiveVerdict(previous: unknown, incoming: Prisma.InputJsonObject,
+  expectedRevocation: string): Prisma.InputJsonObject {
+  const merged = expectedRevocation === clawHubRevocationKey(previous)
+    ? mergeClawHubPositiveVerdict(previous, incoming) : null;
   if (!merged) {
     throw new WorkspaceSkillOperationError({
       code: "clawhub_verdict_expired",

@@ -484,7 +484,7 @@ describe("workspace skill governance", () => {
       "This release changed while its trust was being refreshed",
     );
     const evidenceMerge = source.indexOf(
-      "reconcileClawHubPositiveVerdict(release.registryTrustEvidence, trustRefresh.registryTrustEvidence)",
+      "reconcileClawHubPositiveVerdict(release.registryTrustEvidence, trustRefresh.registryTrustEvidence, trustRefresh.revocationKey)",
       transactionStart,
     );
     const evidenceWrite = source.indexOf(

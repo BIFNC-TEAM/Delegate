@@ -19,3 +19,6 @@ pnpm exec prisma migrate deploy | tail -4
 export DELEGATE_WORKSPACE_PG_TEST=1 DELEGATE_POSTGRES_E2E=1
 pnpm --filter @delegate/web-data exec vitest run --no-file-parallelism tests/workspace-hierarchy.pg.test.ts \
   tests/postgres-agent-behavior.integration.test.ts tests/postgres-owner-policy-preservation.integration.test.ts
+if [[ "${1:-}" == "--http" ]]; then
+  pnpm exec tsx scripts/tests/workspace-http.ts
+fi

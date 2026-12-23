@@ -22,7 +22,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ slu
   } catch (error) {
     const denied = dashboardAuthErrorResponse(error);
     if (denied) return denied;
-    if (error instanceof SkillDeliveryBudgetError) return response({ code: "WORKSPACE_BUDGET" }, 422);
+    if (error instanceof SkillDeliveryBudgetError) return response({ code: "WORKSPACE_BUDGET", source: error.source }, 422);
     if (error instanceof SkillVerificationError) return response({ code: "WORKSPACE_SKILL_UNAVAILABLE" }, 422);
     if (error instanceof WorkspaceEditorError) {
       return response({ code: error.code }, error.code === "WORKSPACE_INVALID" ? 400 : 409);

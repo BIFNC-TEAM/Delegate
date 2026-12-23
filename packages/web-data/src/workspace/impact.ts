@@ -3,10 +3,11 @@ import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../prisma";
 import { RepresentativeAccessError } from "../owner-access";
-import { AgentsParseCache } from "./agents-merge";
+import { instructionCapacity } from "../skill-publication";
+import { AgentsParseCache, renderAgentsPrompt } from "./agents-merge";
 import { confirmedPatches, planPatch } from "./patch-change";
 import { patchSource, patchBody } from "./patch-content";
-import { patchReviewDigest, basisLinks, evaluateChange, previewKey, revision } from "./activation";
+import { patchAdditions, patchReviewDigest, basisLinks, evaluateChange, previewKey, revision } from "./activation";
 import { decodeExecution } from "./history";
 import { localBody, ownerBody, stream, WorkspaceEditorError } from "./editor";
 import { authorizeWorkspaceTarget, changeLiveInstructions, SkillDeliveryBudgetError, SkillVerificationError } from "./live";
@@ -29,10 +30,10 @@ function conflict(): never { throw new WorkspaceEditorError("WORKSPACE_CONFLICT"
 
 type Row = { id: string; slug: string; displayName: string; workspaceSequence: number; publicationSequence: number;
   versionId: string; versionNumber: number; confirmation: number; currentId: string; basisId: string;
-  links: Prisma.JsonValue; content: Prisma.JsonValue; snapshotBasis: string };
+  skills: Prisma.JsonValue; links: Prisma.JsonValue; content: Prisma.JsonValue; snapshotBasis: string };
 type Source = { scope: "owner" | "representative"; revisionId: string };
 type Summary = { slug: string; displayName: string; versionNumber: number; text: string; currentText: string;
-  status: "ready" | "blocked"; sources: Source[]; issue?: { code: string; line: number } };
+  status: "ready" | "blocked"; sources: Source[]; issue?: { code: string; line: number; source?: string } };
 
 async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsParseCache, installId?: string) {
   const { ownerId } = target;
@@ -46,11 +47,11 @@ async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsP
     releaseId: patchBody.parse(latest.content).releaseId } : null;
   const parent = shared ? null : { id: latest.id, ...ownerBody.parse(latest.content) };
   // Only confirmed sources count. No mutable local draft joins or reads of
-  // knowledge, released packages, public profiles beyond the display name, etc.
+  // knowledge or unrelated profile fields. Project only the pinned skill catalog.
   const rows = await tx.$queryRaw<Row[]>`
     SELECT r.id, r.slug, r."displayName", r."workspaceSequence", r."publicationSequence",
            w."versionId", v."versionNumber", w.confirmation, w."currentId", w."basisId",
-           b.content AS links, s.content, s."basisId" AS "snapshotBasis"
+           v.snapshot->'skills' AS skills, b.content AS links, s.content, s."basisId" AS "snapshotBasis"
     FROM "Representative" r
     JOIN "RepresentativeVersion" v ON v.id = r."activeVersionId" AND v."representativeId" = r.id
     JOIN "WorkspaceVersion" w ON w."versionId" = v.id AND w."representativeId" = r.id AND w."ownerId" = r."ownerId"
@@ -75,6 +76,7 @@ async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsP
   const documents = new Map((await tx.workspaceRevision.findMany({
     where: { ownerId, id: { in: [...ids] } }, select: { id: true, stream: true, representativeId: true, content: true },
   })).map(row => [row.id, row]));
+  const capacity = await instructionCapacity(tx, ownerId, rows.map(row => ({ skills: row.skills })));
   const items: Summary[] = [];
   const batch: z.infer<typeof stored> = { anchor, revisionId, items: [] };
   const receipts: Prisma.WorkspaceReceiptCreateManyInput[] = [];
@@ -91,6 +93,7 @@ async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsP
         if (!pins.some(p => p.installId === shared.installId && p.useOwner)) continue;
         const patch = planPatch(pins, shared, { owner: latest, local: null, useOwner: true, useLocal: null });
         if (patch.change === "none") continue;
+        capacity(index, active.prompt, patchAdditions(patch.patches));
         const previewId = randomUUID();
         receipts.push({ ...previewKey(ownerId, previewId), requestDigest: patchReviewDigest(scope, row, row, shared, patch),
           result: { request: shared, links: { versionId, format: 1, owner: links.owner, local: links.local } } });
@@ -122,15 +125,17 @@ async function impact(tx: Tx, target: Target, revisionId: string, cache: AgentsP
         continue;
       }
       if (plan.change !== "runtime") conflict();
+      capacity(index, renderAgentsPrompt(plan.merged.segments), patchAdditions(pins));
       const previewId = randomUUID();
       receipts.push({ ...previewKey(ownerId, previewId), requestDigest, result: { request, links: basisLinks(versionId, plan.basis) } });
       batch.items.push({ slug, versionId, previewId, operationId: randomUUID() });
       items.push({ ...summary, status: "ready", currentText: online.merged.text, text: plan.merged.text,
         sources: plan.merged.sources.map(({ scope, revisionId }) => ({ scope, revisionId })) });
-    } catch {
+    } catch (error) {
       // Isolate an invalid reference without exposing source material or
       // suppressing a database failure (all reads occur outside this loop).
-      items.push({ ...summary, status: "blocked", currentText: "", text: "", sources: [] });
+      items.push({ ...summary, status: "blocked", currentText: "", text: "", sources: [],
+        ...(error instanceof SkillDeliveryBudgetError ? { issue: { code: "budget", line: 0, source: error.source } } : {}) });
     }
   }
   const batchId = batch.items.length ? randomUUID() : null;

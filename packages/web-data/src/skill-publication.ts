@@ -7,7 +7,7 @@ import {
   clawHubRevocationKey, clawHubVerdictDeadline, indexClawHubPins, inspectClawHubBatch,
   matchesClawHubPin, readAuthorizedClawHubReleases, type ClawHubPin,
 } from "./clawhub-runtime-release";
-import { workspaceSkillApprovalDigest } from "./workspace-skill-content";
+import { verifyWorkspaceClawHubTextContent, workspaceSkillApprovalDigest } from "./workspace-skill-content";
 import { assertBuiltinPublication, assertPublicationTools, verificationFailed } from "./skill-publication-bindings";
 
 type Scope = { representativeId: string; ownerId: string };
@@ -19,8 +19,10 @@ type Verified = {
   deadline: number;
 };
 type Checked = Map<string, Verified>;
-export class SkillDeliveryBudgetError extends Error {}
-const budgetExceeded = () => new SkillDeliveryBudgetError("Skill delivery exceeds the model budget. Shorten the instructions or required resources.");
+export class SkillDeliveryBudgetError extends Error {
+  constructor(message: string, readonly source = "AGENTS.md") { super(message); }
+}
+const budgetExceeded = (source?: string) => new SkillDeliveryBudgetError("Skill delivery exceeds the model budget. Shorten the instructions or required resources.", source);
 
 export function assertSkillDeliveryFits(
   skill: Parameters<typeof skillDescriptor>[0], content: Parameters<typeof readOnlySkillPackage>[0],
@@ -30,9 +32,38 @@ export function assertSkillDeliveryFits(
   try {
     planSkillDelivery(view, skillDescriptor(skill), true, budget, platform + agentsPrompt);
   } catch (error) {
-    if (error instanceof Error && error.message === "budget_exhausted") throw budgetExceeded();
+    if (error instanceof Error && error.message === "budget_exhausted") throw budgetExceeded(skill.slug);
     throw verificationFailed();
   }
+}
+
+// A batch may share the same installed package across many representatives.
+// Load immutable content once per release. This predicts size only, never grants
+// access or replaces the trust and authorization checks at confirmation.
+export async function instructionCapacity(tx: Prisma.TransactionClient, ownerId: string, snapshots: readonly unknown[]) {
+  const catalog = snapshots.map(indexClawHubPins);
+  const ids = new Set(catalog.flatMap(({ pins }) => [...pins.keys()]));
+  const rows = ids.size ? await tx.workspaceSkillRelease.findMany({
+    where: { id: { in: [...ids] }, install: { ownerId } },
+    select: { id: true, contentDigest: true, instructions: true, instructionsSha256: true, textResources: true, contentIndex: true },
+  }) : [];
+  const packages = new Map(rows.map(row => [row.id, verifyWorkspaceClawHubTextContent(row)]));
+  const platform = readPlatformSystemPrompt(true).content;
+  const budget = resolveV2Budget();
+  return (index: number, prompt: string, patches: ReadonlyMap<string, string>) => {
+    const entry = catalog[index];
+    if (!entry || entry.incomplete) throw verificationFailed();
+    if (emptySkillContextBytes(platform + prompt, budget) > budget.contextBytes) throw budgetExceeded();
+    for (const skill of entry.builtin) {
+      if (skill.instructions) assertSkillDeliveryFits(skill, { instructions: skill.instructions,
+        textResources: [], contentIndex: { required: [], scenes: {} } }, prompt, patches.get(skill.id) ?? "", platform, budget);
+    }
+    for (const pin of entry.pins.values()) {
+      const content = packages.get(pin.releaseId);
+      if (!content || content.contentDigest !== pin.contentDigest) throw verificationFailed();
+      assertSkillDeliveryFits(pin, content, prompt, patches.get(pin.releaseId) ?? "", platform, budget);
+    }
+  };
 }
 
 async function refresh(scope: Scope, pins: ClawHubPin[], published: boolean): Promise<Checked> {

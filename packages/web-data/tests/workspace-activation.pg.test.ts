@@ -477,10 +477,16 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
       expect(plan.ownerRevisionId).toBe(parent.revisionId);
       return { action: "confirm", versionId: t.versionId, operationId: randomUUID(), previewId: plan.previewId };
     };
-    const large = await review("{继承: 最近上级} [开]");
-    await expect(changeLiveInstructions(t, large)).rejects.toThrow("model budget");
+    const previews = () => prisma.workspaceReceipt.count({ where: {
+      ownerId: t.ownerId, operationId: { startsWith: "instructions:preview:" },
+    } });
+    const original = await previews();
+    await expect(review("{继承: 最近上级} [开]")).rejects.toThrow("model budget");
+    expect(await changeSharedInstructions(t, { action: "impact", revisionId: parent.revisionId })).toMatchObject({
+      batchId: null, items: [{ slug: t.slug, status: "blocked", issue: { code: "budget" } }],
+    });
     expect(await state(t)).toEqual(before);
-    expect(await prisma.workspaceReceipt.count({ where: { operationId: large.operationId } })).toBe(0);
+    expect(await previews()).toBe(original);
     await changeLiveInstructions(t, await review("[开]"));
     expect((await currentExecution(prisma, t)).prompt).not.toContain("文文文");
   });

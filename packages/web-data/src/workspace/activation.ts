@@ -199,10 +199,15 @@ export async function evaluateChange({ rep, scope, drafts, state, confirmed, act
 export const previewKey = (ownerId: string, previewId: string) =>
   ({ ownerId, operationId: "instructions:preview:" + previewId });
 
-export async function previewInstructions(tx: Tx, target: VersionScope, input: unknown, expectedRevision?: string) {
+export function patchAdditions(patches: FrozenPatch[]) {
+  return new Map(patches.map(p => [p.source === "builtin" ? p.skillPackId : p.releaseId, patchSuffix(p.layers)]));
+}
+
+export async function previewInstructions(tx: Tx, target: VersionScope, input: unknown, expectedRevision?: string,
+  checkCapacity?: (prompt: string, additions: ReadonlyMap<string, string>) => void) {
   const request = requestSchema.parse(input);
   const ctx = await lock(tx, target);
-  const { plan, digest, confirmed, online, patch } = await planChange(tx, ctx, request);
+  const { plan, digest, confirmed, online, patch, segments, patches } = await planChange(tx, ctx, request);
   if (expectedRevision !== undefined) {
     const source = request.mode === "shared" ? await ctx.drafts.owner() : await ctx.drafts.local();
     if (source.id !== expectedRevision) conflict();
@@ -212,6 +217,7 @@ export async function previewInstructions(tx: Tx, target: VersionScope, input: u
   const { change, merged } = plan;
   const previewId = change === "runtime" || change === "basis" ? randomUUID() : null;
   if (previewId) {
+    checkCapacity?.(renderAgentsPrompt(segments), patchAdditions(patches));
     await tx.workspaceReceipt.create({ data: { ...previewKey(target.ownerId, previewId),
       requestDigest: digest, result: { request, links: basisLinks(target.versionId, plan.basis) } } });
   }
@@ -255,7 +261,7 @@ export async function confirmInstructions(tx: Tx, target: VersionScope, input: u
   const { request, links } = reviewed.parse(preview.result);
   const { state, plan, digest, patches, segments } = await planChange(tx, ctx, request, cache);
   if (digest !== preview.requestDigest || plan.change === "none" || plan.change === "blocked") conflict();
-  const additions = new Map(patches.map(p => [p.source === "builtin" ? p.skillPackId : p.releaseId, patchSuffix(p.layers)]));
+  const additions = patchAdditions(patches);
   const assertFresh = await verify?.(renderAgentsPrompt(segments), additions);
   // A hidden change can leave the effective candidate identical. Always
   // commit the exact reviewed documents, never the newer unreviewed draft.

@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { Prisma } from "@prisma/client";
 import { runWithPrismaWriteConflictRetry } from "../prisma-write-conflict-retry";
 import { prisma } from "../prisma";
-import { refreshPinnedSkillPublication, validateSkillPublication } from "../skill-publication";
+import { instructionCapacity, refreshPinnedSkillPublication, validateSkillPublication } from "../skill-publication";
 import { lockManagedWorkspace } from "./scope";
 import { confirmInstructions, previewInstructions, previewKey, replayInstructions } from "./activation";
 import type { AgentsParseCache } from "./agents-merge";
@@ -51,14 +51,15 @@ export async function changeLiveInstructions(target: Target, payload: unknown, c
   const input = parsed.data;
   if (input.action === "preview") {
     return prisma.$transaction(async tx => {
-      const { scope, versionNumber } = await current(tx, target, await authorizeWorkspaceTarget(tx, target));
+      const { scope, versionNumber, snapshot } = await current(tx, target, await authorizeWorkspaceTarget(tx, target));
+      const capacity = (await instructionCapacity(tx, target.ownerId, [snapshot])).bind(null, 0);
       if (input.mode === "patch") {
         const { action, ...patch } = input;
-        const preview = await previewInstructions(tx, scope, patch);
+        const preview = await previewInstructions(tx, scope, patch, undefined, capacity);
         return { ...preview, action, versionNumber, versionId: scope.versionId };
       }
       const { action, revisionId, ...selection } = input;
-      const preview = await previewInstructions(tx, scope, selection, revisionId);
+      const preview = await previewInstructions(tx, scope, selection, revisionId, capacity);
       return { ...preview, action, versionNumber, versionId: scope.versionId };
     });
   }

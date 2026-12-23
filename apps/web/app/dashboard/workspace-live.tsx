@@ -47,9 +47,10 @@ export function LiveInstructions({ revisionId, locale, url, busy, setBusy, patch
         return;
       }
       if (response.status === 422) {
-        const { code } = await response.json();
+        const { code, source } = await response.json();
+        setReview(undefined);
         setError(code === "WORKSPACE_BUDGET"
-          ? zh ? "指令和必读内容超出模型容量。请缩短指令后重新预览。" : "Instructions and required material exceed the model limit. Shorten the instructions."
+          ? (source ? source + " · " : "") + (zh ? "指令和必读内容超出模型容量。请精简后重新预览。" : "Instructions and required material exceed the model limit. Shorten them and preview again.")
           : zh ? "无法核验当前版本的技能或工具，请核对权限和安装状态。" : "Check permissions and installation of the live skills and tools.");
         setPending(undefined);
         return;

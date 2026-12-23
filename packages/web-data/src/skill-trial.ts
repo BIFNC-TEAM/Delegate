@@ -46,7 +46,7 @@ export async function loadSkillTrialDraft(slug: string, ownerId: string, tx: Cli
     },
   });
   if (!rep) throw trialRequired();
-  const prompt = await trialAgentsPrompt(tx, rep);
+  const { prompt, instructionSources } = await trialAgentsPrompt(tx, rep);
   const link = releaseId ? rep.skillPackLinks.find(item => item.workspaceInstall?.releases.some(r => r.id === releaseId)) : null;
   const install = link?.workspaceInstall;
   if (releaseId && (!link || !install || install.ownerId !== ownerId || install.skillPackId !== link.skillPackId
@@ -66,7 +66,7 @@ export async function loadSkillTrialDraft(slug: string, ownerId: string, tx: Cli
   ).sort(([a], [b]) => a.localeCompare(b));
   const platformRevision = readPlatformSystemPrompt(true).revision;
   const { displayName, roleSummary, tone, languages, handoffPrompt, ...settings } = rep;
-  return { rep, builtins: builtinTrialPacks(ownerId, rep.skillPackLinks), platformRevision, prompt, patch, patchSources,
+  return { rep, builtins: builtinTrialPacks(ownerId, rep.skillPackLinks), platformRevision, prompt, instructionSources, patch, patchSources,
     fingerprint: digest([settings, prompt, patch, model, clawHubSkillMatchingRules, platformRevision]) };
 }
 
@@ -143,6 +143,7 @@ async function checkRelease(tx: Client, draft: Awaited<ReturnType<typeof loadSki
 }
 
 type Completion = {
+  instructionSources: Awaited<ReturnType<typeof trialAgentsPrompt>>["instructionSources"];
   op: Operation; success: boolean; evidence: string; candidateText: string; baselineText?: string;
   candidateRun?: string; baselineRun?: string; sources: { scope: string; revisionId: string }[];
 };
@@ -172,7 +173,7 @@ export function finishSkillTrial(input: Completion) {
     }) : digest(["incomplete", op.operationId]);
     await tx.workspaceReceipt.create({ data: { ...key, requestDigest: hash, result: {
       status: id ? "completed" : "incomplete", candidateRun: input.candidateRun ?? null,
-      baselineRun: input.baselineRun ?? null, sources: input.sources,
+      baselineRun: input.baselineRun ?? null, sources: input.sources, instructionSources: input.instructionSources,
     } } });
     return id ? { id } : null;
   }, { isolationLevel: "Serializable" });

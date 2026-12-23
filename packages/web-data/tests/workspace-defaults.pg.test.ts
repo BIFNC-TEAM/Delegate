@@ -243,7 +243,7 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     const op = { ...coords, fingerprint, mode: proof.mode, operationId: proof.operationId,
       slug: rep.slug, explicit: true, text: "CSV" };
     expect(await beginSkillTrial(op)).toBeNull();
-    const trial = await finishSkillTrial({ op, candidateText: proof.candidateText, success: true,
+    const trial = await finishSkillTrial({ op, instructionSources: [], candidateText: proof.candidateText, success: true,
       candidateRun: randomUUID(), evidence: "fixture", sources: [] });
     if (!trial) throw new Error("Expected a trial before revocation");
     const active = { ...scope, representativeSlug: rep.slug, activeVersionId: null, checked: new Map(),

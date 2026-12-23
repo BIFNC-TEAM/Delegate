@@ -503,7 +503,7 @@ async function createSuccessfulTrial(fixture: Fixture, rep: Representative) {
     contentDigest: fixture.contentDigest, fingerprint, operationId: proof.operationId, mode: proof.mode,
     explicit: true, text: "Synthetic task" };
   expect(await beginSkillTrial(op)).toBeNull();
-  const trial = await finishSkillTrial({ op, success: true, candidateText: proof.candidateText, sources: [],
+  const trial = await finishSkillTrial({ op, instructionSources: [], success: true, candidateText: proof.candidateText, sources: [],
     candidateRun: randomUUID(), evidence: sha("Synthetic successful delivery evidence for the transaction test") });
   if (!trial) throw new Error("Missing trial");
   return { id: trial.id, proof };

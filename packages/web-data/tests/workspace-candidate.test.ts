@@ -65,6 +65,25 @@ describe("select whole confirmed sources before rendering", () => {
     expect(sameText.change).toBe("runtime");
   });
 
+  it("blocks a malformed first line only for representatives selecting that file", async () => {
+    const closed = { id: "closed", text: "[关]\n# New\nHidden" };
+    const prior = { local, owner: closed };
+    const unselected = { local: { ...local, selection: { ...selection, owner: false } }, owner: null };
+    const start = { mode: "shared" as const };
+    for (const [text, change] of [["[开] extra", "blocked"], ["[开]", "none"],
+      ["[关]\n# New\nChanged", "none"], ["[开]\n# New\nChanged", "runtime"]] as const) {
+      const drafts = { ...load(), owner: vi.fn(async () => ({ id: "next", text })) };
+      const other = await planAgents(start, unselected, drafts);
+      expect(drafts.owner).not.toHaveBeenCalled();
+      expect(other.change).toBe("none");
+      const result = await planAgents(start, prior, drafts);
+      expect(result.change).toBe(change);
+      expect(result.merged.ok).toBe(change !== "blocked");
+      expect(result.merged.text.includes("Changed")).toBe(change === "runtime");
+      expect(drafts.local).not.toHaveBeenCalled();
+    }
+  });
+
   it("shares parsed revisions across a batch, independently of each representative's old revision", async () => {
     const cache = new AgentsParseCache();
     const drafts = load();

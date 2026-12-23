@@ -3,7 +3,8 @@ import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { RepresentativeAccessError } from "../owner-access";
 import { prisma } from "../prisma";
-import { mergeAgentsMd, renderAgentsPrompt } from "./agents-merge";
+import { renderAgentsPrompt } from "./agents-merge";
+import { planAgents } from "./candidate";
 import { agentsFormSchema } from "./agents-form";
 import { generateAgentsMd } from "./agents";
 import { lockManagedWorkspace, workspaceSelection } from "./scope";
@@ -94,15 +95,19 @@ export async function initializeWorkspaceDraft(tx: Tx, before: Rep, after: Rep) 
 // Trial and editor derive the same initial file. Read a shared body only after
 // the local selection authorizes that source.
 export async function trialAgentsPrompt(tx: Tx, rep: Rep) {
-  const local = await localHead(tx, rep);
-  const owner = local.selection.owner ? await head(tx, rep, "owner") : null;
-  const merged = mergeAgentsMd([
-    ...(local.selection.owner ? [{ scope: "owner" as const, selected: true,
-      revisionId: owner?.id ?? "empty", text: owner ? ownerBody.parse(owner.content).text : "[关]" }] : []),
-    { scope: "representative", selected: local.selection.representative, revisionId: local.id, text: local.text },
-  ]);
+  const { merged } = await planAgents({ mode: "personal", owner: "latest" }, null, {
+    local: () => localHead(tx, rep),
+    owner: async () => {
+      const row = await head(tx, rep, "owner");
+      return row ? { id: row.id, text: ownerBody.parse(row.content).text } : { id: "empty", text: "[关]" };
+    },
+  });
   if (!merged.ok) throw new WorkspaceEditorError("WORKSPACE_INVALID");
-  return renderAgentsPrompt(merged.segments);
+  // A title can contain free text. The immutable revision and original line
+  // locate the module without copying any title or body into the receipt.
+  const instructionSources = merged.sources.map(({ scope, revisionId, line, key }) =>
+    ({ scope, revisionId, line, ...(key ? { key } : {}) }));
+  return { prompt: renderAgentsPrompt(merged.segments), instructionSources };
 }
 
 export function readWorkspaceDraft(target: Target) {

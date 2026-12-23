@@ -202,7 +202,8 @@ async function main() {
     const prompt = { action: "save", scope: "representative", operationId: randomUUID(),
       selection: { owner: false, representative: true }, expectedRevision: basis.body.representative.revisionId,
       text: "[开]\n# Instructions\nBOTH_SIDES\n# Hidden [关]\nNEVER_SEND" };
-    assert.equal((await call("trial instructions", session, prompt, "", draftUrl)).status, 200);
+    const instructions = await call("trial instructions", session, prompt, "", draftUrl);
+    assert.equal(instructions.status, 200);
     const trialInput = { operationId: randomUUID(), rep: created.slug, releaseId: sheetRelease.id, action: "try", explicit: true,
       contentDigest: "sha256:" + sheetRelease.instructionsSha256, text: "Analyze the CSV sample" };
     const trial = (input: unknown) => call("skill trial", session, input, "", trials);
@@ -258,7 +259,10 @@ async function main() {
       const receipts = await prisma.workspaceReceipt.findMany({ where: { ownerId: b.id,
         operationId: { in: [input.operationId, "skill-trial:result:" + input.operationId] } } });
       assert.equal(receipts.length, 2);
-      assert(![input.text, local.text, output.candidate.text, "Original answer", confirm.id].some(t => JSON.stringify(receipts).includes(t)));
+      const completed = receipts.find(row => row.operationId.startsWith("skill-trial:result:"))!;
+      assert.deepEqual((completed.result as { instructionSources: unknown }).instructionSources,
+        [{ scope: "representative", revisionId: instructions.body.revisionId, line: 2 }]);
+      assert(![input.text, local.text, "BOTH_SIDES", "Instructions", output.candidate.text, "Original answer", confirm.id].some(t => JSON.stringify(receipts).includes(t)));
     }
     assert.equal(Number(modelRequests.length), 3);
     assert.equal(await prisma.representativeSkillTrial.count({ where: { representativeId: created.id } }), 2);

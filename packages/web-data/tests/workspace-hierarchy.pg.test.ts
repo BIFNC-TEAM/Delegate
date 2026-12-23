@@ -1,3 +1,4 @@
+import { loadSkillTrialDraft } from "../src/skill-trial";
 import { createRepresentative, updateRepresentativeSetup } from "../src/representative-setup";
 import { readWorkspaceDraft, readDraftHistory, saveWorkspaceDraft } from "../src/workspace/editor";
 import { randomUUID } from "node:crypto";
@@ -243,6 +244,52 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace drafts
     expect(await saveWorkspaceDraft(i ? b : a, ops[i])).toEqual({ revisionId: first.revisionId });
     await expect(saveWorkspaceDraft(i ? b : a, { ...ops[i], text: "forged" })).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
     expect(await prisma.workspaceRevision.count({ where: { ownerId: a.ownerId } })).toBe(2);
+  });
+
+  it("applies file selection before parsing and tracks only selected, effective trial sources", async () => {
+    const a = await editor();
+    const b = await editor();
+    await prisma.representative.update({ where: { slug: b.slug }, data: { ownerId: a.ownerId } });
+    b.ownerId = a.ownerId;
+    const inspect = (target: typeof a) => loadSkillTrialDraft(target.slug, target.ownerId);
+    async function write(target: typeof a, owner: boolean, body: string) {
+      const prev = await readWorkspaceDraft(target);
+      return saveWorkspaceDraft(target, { ...save(body, prev.representative.revisionId),
+        scope: "representative", selection: { owner, representative: true } });
+    }
+    const body = "[开]\n# Tone\nLocal";
+    const local = await write(a, true, body);
+    await write(b, false, body);
+    const invalid = await saveWorkspaceDraft(a, save("broken start"));
+    await expect(inspect(a)).rejects.toMatchObject({ code: "WORKSPACE_INVALID" });
+    const unselected = await inspect(b);
+    const closed = await saveWorkspaceDraft(a, save("[关]\n# Refund\nHidden", invalid.revisionId));
+    const before = await inspect(a);
+    expect(before.prompt).not.toContain("Hidden");
+    expect(before.instructionSources).toEqual([{ revisionId: local.revisionId, scope: "representative", line: 2 }]);
+    const shared = "[开]\n# Tone\nOwner tone\n## Greeting\nHello\n# Refund\nKeep dates\n# Other [关]\nSecret";
+    const active = await saveWorkspaceDraft(a, save(shared, closed.revisionId));
+    const enabled = await inspect(a);
+    expect(enabled.prompt).toContain("Keep dates");
+    expect(enabled.prompt).toContain("Hello");
+    expect(enabled.prompt).not.toMatch(/Owner tone|Secret|\[开\]|\[关\]/);
+    expect(enabled.instructionSources).toEqual([
+      { revisionId: local.revisionId, scope: "representative", line: 2 },
+      { revisionId: active.revisionId, scope: "owner", line: 4 },
+      { revisionId: active.revisionId, scope: "owner", line: 6 },
+    ]);
+    expect(enabled.fingerprint).not.toBe(before.fingerprint);
+    const changed = await saveWorkspaceDraft(a, save(shared.replace("Secret", "Hidden").replace("Owner tone", "Another"), active.revisionId));
+    const covered = await inspect(a);
+    expect(covered.fingerprint).toBe(enabled.fingerprint);
+    expect(covered.instructionSources[1]?.revisionId).toBe(changed.revisionId);
+    expect((await inspect(b)).fingerprint).toBe(unselected.fingerprint);
+    await write(a, true, "[开]\n# Tone [关]\nLocal");
+    expect((await inspect(a)).prompt).toContain("Another");
+    await write(a, true, "[开]\n# Refund {继承: Owner}\nKeep amount");
+    expect((await inspect(a)).prompt).toMatch(/Keep dates.*Keep amount/);
+    await saveWorkspaceDraft(a, save("[关]", changed.revisionId));
+    await expect(inspect(a)).rejects.toMatchObject({ code: "WORKSPACE_INVALID" });
   });
 
   it("keeps draft history scoped, newest first, and stable during pagination", async () => {

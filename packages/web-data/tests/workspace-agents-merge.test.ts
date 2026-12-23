@@ -93,6 +93,28 @@ describe("AGENTS.md hierarchy", () => {
 });
 
 describe("AGENTS.md base inheritance", () => {
+  it("resolves all 32 local and inherited combinations with one source per basic field", () => {
+    const shared = { name: "Team", roleSummary: "Returns", tone: "Short", languages: ["fr", "de"], handoffMessage: "Connect" };
+    const upper = { ...owner(""), text: generateAgentsMd(shared) };
+    const keys = Object.keys(form) as (keyof typeof form)[];
+    for (let mask = 0; mask < 32; mask++) {
+      const inherited = keys.filter((_, i) => mask & (1 << i));
+      const child = withForm(Object.fromEntries(inherited.map(k => [k, mask % 2 ? fixed : nearest])));
+      const result = mergeAgentsMd([upper, child]);
+      expect(result.ok).toBe(true);
+      for (const key of keys) {
+        const fromOwner = inherited.includes(key);
+        expect(result.values?.[key]).toEqual((fromOwner ? shared : form)[key]);
+        const sources = result.sources.filter(source => source.key === key);
+        expect(sources).toHaveLength(1);
+        expect(sources[0]).toMatchObject(fromOwner
+          ? { scope: "owner", revisionId: upper.revisionId }
+          : { scope: "representative", revisionId: child.revisionId });
+      }
+      expect(result.text).not.toMatch(/继承|\[开\]|\[关\]/u);
+    }
+  });
+
   it("renders only referenced parent keys, with exact per-key priorities, even for broken base suffixes", () => {
     const parent = owner(base("名称: 隐藏\n语气: 上级语气\n回复语言: [fr]", "基础配置 [关") + "\n## 物流\n发运\n# 基础配置说明\n示例");
     const file = withForm({ tone: fixed, languages: nearest });
@@ -199,5 +221,24 @@ describe("revision and diagnostic boundaries", () => {
   it("adds no empty high-priority segment when a representative only inherits", () => {
     const parent = owner("# 提醒\n发货");
     expect(mergeAgentsMd([parent, rep("# 提醒 {继承: Owner}")]).segments).toEqual(mergeAgentsMd([parent]).segments);
+  });
+});
+
+describe("file controls and preambles", () => {
+  it.each([
+    ["[开]", ""], ["[关]", ""], ["[关]\nnever send", ""],
+    ["[开]\n## Not a module [关]\nintro", "## Not a module [关]\nintro"],
+    ["[开]\n[关]\n```md\n# Demo [关]\n```\n# Live[开] \t\nA\n# Hide[关]\nB",
+      "[关]\n```md\n# Demo [关]\n```\n\n# Live\nA"],
+    ["[开]\n# Live\n## One[关]\n### Hide[开]\nB\n## Two\nC", "# Live\n\n## Two\nC"],
+  ])("keeps strict and loose runtime decisions identical for %j", (text, expected) => {
+    for (const mode of ["strict", "loose"] as const) {
+      const file = { ...owner(""), text };
+      const checked = checkAgentsMd(text, mode, "owner");
+      expect(checked.diagnostics).toEqual([]);
+      const merged = mergeAgentsMd([file], new AgentsParseCache(), mode);
+      expect(merged.ok).toBe(true);
+      expect(merged.text).toBe(expected);
+    }
   });
 });

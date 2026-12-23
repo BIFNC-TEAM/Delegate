@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
-import { getPublicRepresentativeRuntime, listPublicClawHubSkillCatalog } from "@delegate/web-data";
+import { getPublicSkillCatalogAccess, listPublicClawHubSkillCatalog } from "@delegate/web-data";
 import {
   publicAudiencePrincipalErrorStatus,
   resolvePublicAudienceRequestPrincipal,
@@ -15,7 +15,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ slug
     return NextResponse.json({ error: "invalid_skill_offset" }, { ...options, status: 400 });
   }
   try {
-    const runtime = await getPublicRepresentativeRuntime(slug);
+    const runtime = await getPublicSkillCatalogAccess(slug);
     if (runtime.status !== "available") {
       return NextResponse.json({ error: "skill_catalog_unavailable" }, { ...options, status: 404 });
     }

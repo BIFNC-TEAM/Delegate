@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("next/headers", () => ({ cookies: async () => ({}) }));
 vi.mock("@delegate/web-data", () => ({
-  getPublicRepresentativeRuntime: mocks.runtime,
+  getPublicSkillCatalogAccess: mocks.runtime,
   listPublicClawHubSkillCatalog: mocks.list,
 }));
 vi.mock("../app/reps/[slug]/public-principal", () => ({

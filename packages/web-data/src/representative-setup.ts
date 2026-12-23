@@ -1130,6 +1130,61 @@ export function readPublishedRepresentativeFaq(snapshot: unknown): PublishedRepr
  * disconnected Web channels from being served by one route while another
  * route correctly blocks them.
  */
+const publicAvailabilitySelect = {
+  lifecycleState: true,
+  publicMode: true,
+  activeVersionId: true,
+  channelBindings: {
+    where: { kind: RepresentativeChannelKind.WEB },
+    select: { status: true, desiredState: true, healthStatus: true },
+  },
+  runtimePolicyOverlays: {
+    where: { enabled: true },
+    select: {
+      enabled: true,
+      priority: true,
+      startsAt: true,
+      expiresAt: true,
+      payload: true,
+    },
+  },
+} satisfies Prisma.RepresentativeSelect;
+
+function publicAvailability(representative: Prisma.RepresentativeGetPayload<{ select: typeof publicAvailabilitySelect }>) {
+  return resolvePublicRepresentativeAvailability({
+    lifecycleState: representative.lifecycleState,
+    publicMode: representative.publicMode,
+    activeVersionId: representative.activeVersionId,
+    webChannelStatuses: representative.channelBindings.map((binding) => binding.status),
+    webChannelBindings: representative.channelBindings,
+    overlays: representative.runtimePolicyOverlays.map((overlay) => ({
+      ...overlay,
+      payload:
+        overlay.payload && typeof overlay.payload === "object" && !Array.isArray(overlay.payload)
+          ? overlay.payload as Record<string, unknown>
+          : {},
+    })),
+  });
+}
+
+// A picker checks live admission first. Only the episode's catalog loader should
+// fetch and inspect a version snapshot, once, after audience revalidation.
+export async function getPublicSkillCatalogAccess(slug: string) {
+  if (!process.env.DATABASE_URL?.trim()) return { status: "not_found" };
+  const rep = await prisma.representative.findUnique({
+    where: { slug },
+    select: {
+      ...publicAvailabilitySelect, id: true,
+      activeVersion: { select: { representativeId: true, status: true } },
+    },
+  });
+  if (!rep) return { status: "not_found" };
+  if (rep.activeVersion?.representativeId !== rep.id || rep.activeVersion.status !== "PUBLISHED") {
+    return { status: "unpublished" };
+  }
+  return { status: publicAvailability(rep) };
+}
+
 export async function getPublicRepresentativeRuntime(
   representativeSlug: string,
   options?: { includePublishedFaq: boolean },
@@ -1156,9 +1211,7 @@ export async function getPublicRepresentativeRuntime(
     where: { slug: representativeSlug },
     select: {
       accessMode: true,
-      lifecycleState: true,
-      publicMode: true,
-      activeVersionId: true,
+      ...publicAvailabilitySelect,
       ...(options?.includePublishedFaq ? { activeVersion: { select: { status: true, snapshot: true } } } : {}),
       memoryPolicy: {
         select: {
@@ -1176,37 +1229,10 @@ export async function getPublicRepresentativeRuntime(
           revision: true,
         },
       },
-      channelBindings: {
-        where: { kind: RepresentativeChannelKind.WEB },
-        select: { status: true, desiredState: true, healthStatus: true },
-      },
-      runtimePolicyOverlays: {
-        where: { enabled: true },
-        select: {
-          enabled: true,
-          priority: true,
-          startsAt: true,
-          expiresAt: true,
-          payload: true,
-        },
-      },
     },
   });
   if (!representative) return { status: "not_found" };
-  const availability = resolvePublicRepresentativeAvailability({
-    lifecycleState: representative.lifecycleState,
-    publicMode: representative.publicMode,
-    activeVersionId: representative.activeVersionId,
-    webChannelStatuses: representative.channelBindings.map((binding) => binding.status),
-    webChannelBindings: representative.channelBindings,
-    overlays: representative.runtimePolicyOverlays.map((overlay) => ({
-      ...overlay,
-      payload:
-        overlay.payload && typeof overlay.payload === "object" && !Array.isArray(overlay.payload)
-          ? overlay.payload as Record<string, unknown>
-          : {},
-    })),
-  });
+  const availability = publicAvailability(representative);
   if (availability !== "available") return { status: availability };
 
   const setup = await getRepresentativeRuntimeSetupSnapshot(

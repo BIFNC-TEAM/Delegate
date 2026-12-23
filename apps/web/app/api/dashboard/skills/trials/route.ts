@@ -64,7 +64,7 @@ export async function POST(request: Request) {
       return reply({ confirmed: true });
     }
     const choice = { explicit: body.explicit, mode: body.action };
-    const { fingerprint, rep, platformRevision, modelProfile, builtins = [], prompt = "", instructionSources = [],
+    const { fingerprint, rep, platformRevision, modelProfile, workerComparison, builtins = [], prompt = "", instructionSources = [],
       patch = "", patchSources = [] } = await loadSkillTrialDraft(body.rep, ownerId, prisma, body.releaseId, choice);
     const draft = await getRepresentativeSetupSnapshot(body.rep);
     const packs = [...(draft?.skillPacks.filter(p => p.enabled && p.source === "clawhub" && p.releaseId && p.contentDigest) ?? []),
@@ -190,7 +190,7 @@ export async function POST(request: Request) {
       sources: digests.candidate ? patchSources : [],
       instructionSources: digests.candidate || digests.baseline ? instructionSources : [],
     });
-    if (trial) return reply({ candidate: { ...candidate, trialId: trial.id }, baseline });
+    if (trial) return reply({ candidate: { ...candidate, trialId: trial.id, workerComparison }, baseline });
     if (platformChanged) {
       return reply({ candidate: { ...candidate, complete: false, error: "trial_platform_changed" }, baseline });
     }

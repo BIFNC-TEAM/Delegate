@@ -4,7 +4,8 @@ import { builtinTrialPacks, readBuiltinTrialRelease } from "./workspace/builtin-
 import { lockManagedWorkspace } from "./workspace/scope";
 import { inspectDefaultInstalls } from "./workspace/default-eligibility";
 import { createHash, randomUUID } from "node:crypto";
-import type { Prisma } from "@prisma/client";
+import { z } from "zod";
+import { Prisma } from "@prisma/client";
 import { createV2ModelBindingFromEnv, readPlatformSystemPrompt, resolveV2Budget, v2ModelProfile } from "@delegate/model-runtime/v2";
 import { assertOwnerCanManageSkills } from "./owner-access";
 import { prisma } from "./prisma";
@@ -14,6 +15,25 @@ export { refreshSkillPublication, validateSkillPublication } from "./skill-publi
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const trialRequired = () => new Error("Skill or draft changed. Run and confirm a new skill trial.");
 type Client = Prisma.TransactionClient;
+
+// A recorded public dispatch describes one observed Worker, never a guarantee
+// about every running process. Missing evidence is distinct from agreement.
+const safeDigest = z.string().regex(/^[a-f0-9]{64}$/);
+const workerEvidence = z.object({ modelProfile: safeDigest, platformSystemRevisions: z.array(safeDigest).min(1) });
+
+async function latestWorker(tx: Client, ownerId: string, representativeId: string) {
+  const row = await tx.representativeSkillDiagnostic.findFirst({
+    where: { ownerId, representativeId, mode: "public",
+      // A denial before dispatch must not erase the last observed mismatch.
+      AND: ["modelProfile", "platformSystemRevisions"].map(key => ({
+        evidence: { path: [key], not: Prisma.AnyNull },
+      })) },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { evidence: true },
+  });
+  const parsed = workerEvidence.safeParse(row?.evidence);
+  if (!parsed.success) return null;
+  return { modelProfile: parsed.data.modelProfile, platformRevision: parsed.data.platformSystemRevisions.at(-1)! };
+}
 
 export async function loadSkillTrialDraft(slug: string, ownerId: string, tx: Client = prisma, releaseId?: string,
   selection: Pick<Operation, "explicit" | "mode"> = { explicit: true, mode: "try" }) {
@@ -63,15 +83,18 @@ export async function loadSkillTrialDraft(slug: string, ownerId: string, tx: Cli
   // Store only the final hash, never raw provider credentials or request options.
   const modelProfile = trialModelProfile();
   const platformRevision = readPlatformSystemPrompt(true).revision;
+  const worker = await latestWorker(tx, ownerId, rep.id);
+  const differs = worker && (worker.modelProfile !== modelProfile || worker.platformRevision !== platformRevision);
+  const workerComparison = !worker ? "unknown" : differs ? "different" : "matched";
   const { displayName, roleSummary, tone, languages, handoffPrompt, activeVersionId, skillPackLinks, ...settings } = rep;
   // A disabled-skill comparison and automatic discovery both expose alternatives.
   // A pinned single-skill run has no other catalog entries on the wire.
   const catalog = selection.explicit && selection.mode !== "compare" && link ? [link] : skillPackLinks;
   const baseline = selection.mode === "upgrade" ? activeVersionId : null;
-  return { rep, builtins: builtinTrialPacks(ownerId, skillPackLinks), platformRevision, modelProfile,
+  return { rep, builtins: builtinTrialPacks(ownerId, skillPackLinks), platformRevision, modelProfile, workerComparison,
     prompt, instructionSources, patch, patchSources,
     fingerprint: digest([settings, selection.mode, selection.explicit, catalog, baseline, prompt, patch,
-      modelProfile, clawHubSkillMatchingRules, platformRevision]) };
+      modelProfile, clawHubSkillMatchingRules, platformRevision, ...(differs ? [worker] : [])]) };
 }
 
 function trialModelProfile() {

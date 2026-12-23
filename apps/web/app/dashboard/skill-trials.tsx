@@ -8,6 +8,7 @@ type Release = Skill["releases"][number];
 type TrialMode = "try" | "compare" | "upgrade" | "patch";
 type Result = {
   patchScopes?: string[];
+  workerComparison?: "unknown" | "different" | "matched";
   runId?: string; error?: string; trialId?: string; stage?: string; loaded?: string[];
   files?: string[]; required?: string[]; version?: string; disabled?: boolean; complete?: boolean;
   text?: string; durationMs?: number; usage?: { inputTokens: number; outputTokens: number };
@@ -171,6 +172,13 @@ function Trial({ release, rep, zh, published, patchEpoch }: { patchEpoch: number
     {results && <>
       {results.baseline && (!results.candidate.complete || !results.baseline.complete) &&
         <p role="alert">{zh ? "对比不完整，可重新对比或单次试用。" : "Incomplete comparison. Compare again or run a single trial."}</p>}
+      {results.candidate.workerComparison === "unknown" && <p>
+        {zh ? "暂无可核对的公开运行记录。本次结果仅供检查草稿。" : "No comparable public run. This result covers the draft only."}
+      </p>}
+      {results.candidate.workerComparison === "different" && <p role="status">
+        {zh ? "试用的模型设置或平台提示词与最近一次公开运行不同。确认仅针对草稿。"
+          : "Model settings or platform instructions differ from the last public run. Confirmation covers only this draft."}
+      </p>}
       <div className="skills-trial-results" aria-live="polite">
         {results.baseline && <Output result={results.baseline} title={attempt?.mode === "patch" ? (zh ? "原技能" : "Original") : (zh ? "基准" : "Baseline")} zh={zh} />}
         <Output result={results.candidate} title={outdated ? zh ? "历史试用" : "Past trial" : zh ? "当前草稿" : "Draft"} zh={zh} />

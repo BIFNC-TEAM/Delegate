@@ -35,12 +35,13 @@ async function main() {
   const secret = randomBytes(32).toString("hex");
   // Exercise the real V2 provider/streaming path against a loopback-only stub.
   const modelRequests: string[] = [];
+  const workerRequests: string[] = [];
   let onDispatch: (() => void) | undefined;
   const model = createHttpServer(async (request, response) => {
     let raw = "";
     request.setEncoding("utf8");
     for await (const part of request) raw += part;
-    modelRequests.push(raw);
+    (raw.includes("WORKER_PROBE") ? workerRequests : modelRequests).push(raw);
     const hook = onDispatch;
     onDispatch = undefined;
     hook?.();
@@ -265,21 +266,58 @@ async function main() {
     assert.equal(tried.status, 200);
     assert.equal(tried.body.candidate?.complete, true);
     assert(tried.body.candidate?.trialId);
+    assert.equal(tried.body.candidate.workerComparison, "unknown");
     const recorded = await prisma.representativeSkillDiagnostic.findFirstOrThrow({
       where: { representativeId: created.id, runId: tried.body.candidate.runId, mode: "trial" },
     });
     const evidence = recorded.evidence as { modelProfile: string; platformSystemRevisions: string[]; usage: unknown };
-    const { createV2ModelBindingFromEnv } = await import("../../packages/model-runtime/src/v2/provider");
-    const { resolveV2Budget, v2ModelProfile } = await import("../../packages/model-runtime/src/v2/config");
-    const workerProfile = (id: string) => {
-      const binding = createV2ModelBindingFromEnv({ ...process.env,
-        DELEGATE_V2_MODEL_BASE_URL: "http://127.0.0.1:" + mock.port + "/v1",
-        DELEGATE_V2_MODEL_ID: id, DELEGATE_V2_MODEL_API_KEY: randomUUID() });
-      assert(binding.ok);
-      return v2ModelProfile(binding.binding, resolveV2Budget(), process.env.DELEGATE_V2_TIMEZONE ?? "Asia/Shanghai");
-    };
-    assert.equal(evidence.modelProfile, workerProfile("fixture"));
-    assert.notEqual(evidence.modelProfile, workerProfile("another-model"));
+    if (mode === "required") {
+      const dispatch = async (variant: string, overrides: Record<string, string>) => {
+        const runId = randomUUID();
+        const root = "http://127.0.0.1:" + mock.port;
+        const count = workerRequests.length;
+        const worker = spawn("pnpm", ["--filter", "@delegate/conversation-worker", "exec", "vitest", "run",
+          "tests/processor-v2.test.ts", "-t", "captures an isolated worker dispatch"], {
+          stdio: "inherit", timeout: 60000,
+          env: { ...process.env, DELEGATE_WORKSPACE_WORKER_PROBE: root, DELEGATE_PROBE_REP: created.id,
+            DELEGATE_PROBE_RUN: runId, DELEGATE_PLATFORM_SYSTEM_DIR: platformDir,
+            DELEGATE_V2_MODEL_BASE_URL: root + "/v1", DELEGATE_V2_MODEL_ID: "fixture",
+            DELEGATE_V2_MODEL_API_KEY: randomUUID(), ...overrides },
+        });
+        assert.equal((await once(worker, "exit"))[0], 0);
+        assert.equal(workerRequests.length, count + 1);
+        assert.equal(JSON.parse(workerRequests[count]!).model, overrides.DELEGATE_V2_MODEL_ID ?? "fixture");
+        const observed = await prisma.representativeSkillDiagnostic.findFirstOrThrow({
+          where: { representativeId: created.id, runId, mode: "public" },
+        });
+        const actual = observed.evidence as typeof evidence;
+        assert.match(actual.modelProfile, /^[a-f0-9]{64}$/);
+        assert.equal(actual.modelProfile === evidence.modelProfile, variant === "same" || variant === "template");
+        assert.equal(actual.platformSystemRevisions.length, 1);
+        assert.equal(actual.platformSystemRevisions[0] === evidence.platformSystemRevisions[0], variant !== "template");
+        assert.equal(workerRequests[count]!.includes("WORKER_TEMPLATE"), variant === "template");
+        const query = "?" + new URLSearchParams({ rep: created.slug, operationId: trialInput.operationId, verify: "1" });
+        const status = await call("observed worker " + variant, session, undefined, query, trials);
+        assert.equal(status.body.current, variant === "same");
+        if (variant !== "same") {
+          await prisma.representativeSkillDiagnostic.create({ data: { ownerId: observed.ownerId,
+            representativeId: created.id, mode: "public", runId: randomUUID(), evidence: { stage: "denied" } } });
+          assert.equal((await call("denial after mismatch", session, undefined, query, trials)).body.current, false);
+          assert.equal((await trial({ action: "confirm", id: tried.body.candidate.trialId, rep: created.slug,
+            proof: { mode: trialInput.action, operationId: trialInput.operationId, candidateText: tried.body.candidate.text } })).status, 409);
+        }
+      };
+      await dispatch("model", { DELEGATE_V2_MODEL_ID: "other-fixture" });
+      await dispatch("budget", { DELEGATE_V2_OUTPUT_TOKENS: "4096" });
+      const separate = mkdtempSync(join(tmpdir(), "c015-worker-system-"));
+      try {
+        writeFileSync(join(separate, "SYSTEM.md"), preparePlatformSystemRelease("5", V2_SYSTEM_PROMPT + "\nWORKER_TEMPLATE"));
+        await dispatch("template", { DELEGATE_PLATFORM_SYSTEM_DIR: separate });
+      } finally {
+        rmSync(separate, { recursive: true, force: true });
+      }
+      await dispatch("same", {});
+    }
     assert.equal(evidence.platformSystemRevisions.length, 1);
     assert.deepEqual(evidence.usage, { inputTokens: 64, outputTokens: 8 });
     assert.deepEqual(tried.body.candidate.usage, evidence.usage);

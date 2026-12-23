@@ -56,6 +56,49 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
     await Promise.all([mounted(), page.goto(origin + "/dashboard?view=representatives&repSection=setup&setupSection=basics&lang=zh&rep=" + slug,
       { timeout: 90000, waitUntil: "domcontentloaded" })]);
     if (isolation) {
+      stage = "switch representatives while a setup response is pending";
+      const name = page.getByRole("textbox", { name: "代表名称", exact: true });
+      const expected = await name.inputValue();
+      const switchTo = async target => {
+        const menu = page.locator(".dashboard-v2-workspace-switcher");
+        if (!await menu.evaluate(el => el.open)) await menu.locator("summary").click();
+        await menu.locator("a").filter({ has: page.getByText(target, { exact: true }) }).click();
+        await page.waitForURL(url => url.searchParams.get("rep") === target);
+        if (await menu.evaluate(el => el.open)) await menu.locator("summary").click();
+      };
+      // Hold only the parsed response. Both GETs reach the real server;
+      // React receives the first response after rendering the second form.
+      await page.evaluate(sibling => {
+        const original = window.fetch;
+        let release;
+        const pause = new Promise(resolve => { release = resolve; });
+        window.delayedSetup = { release, intercepted: false, delivered: false };
+        window.fetch = async (...args) => {
+          const res = await original(...args);
+          if (!res.url.endsWith("/" + sibling + "/setup")) return res;
+          window.fetch = original;
+          const read = res.json.bind(res);
+          res.json = async () => {
+            const payload = await read();
+            window.delayedSetup.intercepted = payload.slug === sibling;
+            await pause;
+            window.delayedSetup.delivered = true;
+            return payload;
+          };
+          return res;
+        };
+      }, isolation.sibling);
+      await switchTo(isolation.sibling);
+      await page.waitForFunction(() => window.delayedSetup.intercepted);
+      await Promise.all([mounted(), switchTo(slug)]);
+      await page.getByRole("button", { name: "代表配置", exact: true }).click();
+      await name.waitFor();
+      assert.equal(await name.inputValue(), expected);
+      await page.evaluate(() => window.delayedSetup.release());
+      await page.waitForFunction(() => window.delayedSetup.delivered);
+      await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.equal(await name.inputValue(), expected);
+      console.info("Late setup response browser passed");
       stage = "publish knowledge for one representative";
       await page.getByRole("button", { name: "发布与运行", exact: true }).click();
       await page.waitForURL(url => url.searchParams.get("repSection") === "operations" && url.searchParams.get("rep") === slug);

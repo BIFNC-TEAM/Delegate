@@ -12,7 +12,8 @@ const mocks = vi.hoisted(() => ({ publicRuntime: vi.fn(), run: vi.fn(), adapters
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
 vi.mock("@delegate/model-runtime/v2", async original => ({ ...await original<typeof import("@delegate/model-runtime/v2")>(),
-  createV2ModelBindingFromEnv: () => ({ ok: true, binding: { provider: "faux", modelId: "faux", model: { api: "faux" } } }), delegateAgentV2: { run: mocks.run } }));
+  createV2ModelBindingFromEnv: vi.fn(() => ({ ok: true, binding: { provider: "faux", modelId: "faux", model: { api: "faux" } } })),
+  delegateAgentV2: { run: mocks.run } }));
 vi.mock("@delegate/web-data", async () => ({
   serviceRequestMessageBinding: mocks.serviceBinding, prepareInitialRequestTool: mocks.servicePrepare, publishConfirmedInitial: mocks.servicePublish, requestServiceHandoffs: mocks.serviceHandoff,
   suggestedActionsForError: (await import("../../../packages/web-data/src/public-agent-presentation")).suggestedActionsForError,
@@ -56,6 +57,41 @@ beforeEach(() => {
   mocks.run.mockResolvedValue({ runtime: "delegate-agent-v2", traceId: "trace", status: "completed", text: "answer", sources: [], artifacts: [], sourceBindings: {},
     events: [], spans: [], calls: [], platformSystemRevisions: ["a".repeat(64)], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
 });
+// Only the isolated HTTP harness enables this probe. The host, delivery
+// and permission callbacks are fixtures. The V2 transport and evidence are real.
+if (process.env.DELEGATE_WORKSPACE_WORKER_PROBE) {
+  it("captures an isolated worker dispatch", async () => {
+    expect(process.env.DELEGATE_WORKSPACE_PG_TEST).toBe("1");
+    const db = new URL(process.env.DATABASE_URL!);
+    expect([db.hostname, db.pathname]).toEqual(["127.0.0.1", "/workspace_test"]);
+    const actual = await vi.importActual<typeof import("@delegate/model-runtime/v2")>("@delegate/model-runtime/v2");
+    const { createV2ModelBindingFromEnv } = await import("@delegate/model-runtime/v2");
+    const { recordRepresentativeSkillDiagnostic } = await import("@delegate/web-data");
+    const { recordRepresentativeSkillDiagnostic: record } =
+      await import("../../../packages/web-data/src/representative-skill-diagnostics");
+    const binding = actual.createV2ModelBindingFromEnv();
+    if (!binding.ok || !binding.binding.model.baseUrl) throw new Error("worker fixture model unavailable");
+    expect(new URL(binding.binding.model.baseUrl).origin).toBe(process.env.DELEGATE_WORKSPACE_WORKER_PROBE);
+    expect(process.env.DELEGATE_WORKSPACE_WORKER_PROBE).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    vi.mocked(createV2ModelBindingFromEnv).mockReturnValueOnce(binding);
+    vi.mocked(recordRepresentativeSkillDiagnostic).mockImplementationOnce(record);
+    mocks.run.mockImplementationOnce((input: V2RunInput) => new DelegateAgentV2().run(input));
+    const host = makeHost();
+    host.setup.id = process.env.DELEGATE_PROBE_REP!;
+    host.item.runId = process.env.DELEGATE_PROBE_RUN!;
+    host.item.userText = "WORKER_PROBE hello";
+    host.setup.skillPacks = [{
+      id: "probe", slug: "@fixture/rewrite", source: "clawhub", displayName: "Rewrite", summary: "Rewrite",
+      enabled: true, installStatus: "installed", executesCode: false, capabilityTags: [],
+      version: "1.0.0", releaseId: "fixture", contentDigest: "sha256:" + "a".repeat(64),
+    }] as never[];
+    await processV2ConversationTurn(host as any);
+    expect(recordRepresentativeSkillDiagnostic).toHaveBeenCalledWith(expect.objectContaining({
+      mode: "public", result: expect.objectContaining({ modelCalls: 1, status: "completed" }),
+    }));
+  }, 30000);
+}
+
 describe("V2 worker integration", () => {
   it("keeps forged instructions out of authorization, logs and receipts on a no-skill retry", async () => {
     const directory = mkdtempSync(join(tmpdir(), "workspace-worker-"));

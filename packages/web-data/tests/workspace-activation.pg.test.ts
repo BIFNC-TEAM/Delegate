@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
 import { checkAgentsMd, updateAgentsForm } from "../src/workspace/agents";
+import { changeSharedInstructions } from "../src/workspace/impact";
 import { changeLiveInstructions } from "../src/workspace/live";
 import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
 import { createPublishedInstructions, previewInstructions, confirmInstructions } from "../src/workspace/activation";
@@ -19,8 +20,8 @@ async function edit(t: Target, scope: "representative" | "owner", text: string, 
   });
 }
 
-async function setup(text: string, owner = true, upper = shared) {
-  const { id: ownerId } = await prisma.owner.create({ data: { displayName: "Fixture" } });
+async function setup(text: string, owner = true, upper = shared, existing?: string) {
+  const ownerId = existing ?? (await prisma.owner.create({ data: { displayName: "Fixture" } })).id;
   const rep = await prisma.representative.create({ data: {
     ownerId, slug: randomUUID(), displayName: "Shop", roleSummary: "Support", tone: "plain",
     languages: ["en"], handoffPrompt: "Help", freeScope: [], paywalledIntents: [], allowedSkills: [],
@@ -30,7 +31,7 @@ async function setup(text: string, owner = true, upper = shared) {
     representativeId: rep.id, versionNumber: 5, snapshot: { skills: [], knowledge: "unchanged" },
   } });
   const t = { ownerId, representativeId: rep.id, versionId: version.id, slug: rep.slug };
-  await edit(t, "owner", upper);
+  if (!existing) await edit(t, "owner", upper);
   await edit(t, "representative", text, owner);
   await prisma.$transaction(async tx => {
     await tx.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id, lifecycleState: "PUBLISHED" } });
@@ -406,6 +407,103 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     await changeLiveInstructions(t, await review("[开]"));
     expect((await currentExecution(prisma, t)).prompt).not.toContain("文文文");
   });
+
+  it("selects an empty file without changing any execution and only lists confirmed selections when filled", async () => {
+    const a = await setup("[开]", false, "[开]");
+    const b = await setup("[开]", false, "", a.ownerId);
+    const scope = { ownerId: a.ownerId, slug: a.slug };
+    const count = await counters(a);
+    const original = await state(a);
+    const selected = await edit(a, "representative", "[开]", true);
+    const plan = await changeLiveInstructions(scope, { action: "preview", mode: "personal", revisionId: selected.revisionId });
+    if (plan.action !== "preview" || plan.change !== "basis") throw new Error("Expected selection only");
+    const update = { action: "confirm", operationId: randomUUID(), previewId: plan.previewId, versionId: a.versionId };
+    expect(await changeLiveInstructions(scope, update)).toMatchObject({ snapshotId: original.currentId, change: "basis" });
+    expect(await counters(a)).toEqual(count);
+    expect(await prisma.representativeContextSync.count({ where: { representativeId: a.representativeId } })).toBe(0);
+    expect(await prisma.fileTask.count({ where: { representativeId: a.representativeId } })).toBe(0);
+    expect(await prisma.generationRun.count({ where: { representativeVersionId: a.versionId } })).toBe(0);
+    await edit(b, "representative", "[开]", true);
+    const disabled = await edit(a, "owner", "[关]\n# Tone\nFriendly");
+    expect(await changeSharedInstructions(a, { action: "impact", revisionId: disabled.revisionId }))
+      .toMatchObject({ batchId: null, items: [] });
+    const filled = await edit(a, "owner", "[开]\n# Tone\nFriendly");
+    const request = { action: "impact", revisionId: filled.revisionId };
+    const impact = await changeSharedInstructions(a, request);
+    if (impact.action !== "impact") throw new Error("Missing preview");
+    expect(impact.items.map(row => row.slug)).toEqual([a.slug]);
+    expect(impact.items[0]?.text).toContain("Friendly");
+    const applyAll = { action: "apply", selection: "all", batchId: impact.batchId };
+    await expect(changeSharedInstructions(a, { ...applyAll, selection: { slug: b.slug } })).rejects.toThrow();
+    await expect(changeSharedInstructions(a, { ...applyAll, owner: true })).rejects.toThrow();
+    const off = await edit(a, "representative", "[开]", false);
+    const disable = await changeLiveInstructions(scope, { action: "preview", mode: "personal", revisionId: off.revisionId });
+    if (disable.action !== "preview") throw new Error("Missing preview");
+    await changeLiveInstructions(scope, { ...update, previewId: disable.previewId, operationId: randomUUID() });
+    expect(await changeSharedInstructions(a, applyAll)).toMatchObject({ items: [{ slug: a.slug, status: "conflict" }] });
+    expect(await counters(a)).toEqual(count);
+    expect(await changeSharedInstructions(a, request)).toMatchObject({ batchId: null, items: [] });
+    const cleared = await edit(a, "owner", "[开]");
+    await expect(changeSharedInstructions(a, request)).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
+    expect((await readWorkspaceDraft(a)).owner).toEqual({ text: "[开]", revisionId: cleared.revisionId });
+  });
+
+  it("replays a successful confirmation after a switch without switching the live version back", async () => {
+    const a = await setup("[开]");
+    const owner = await edit(a, "owner", latest);
+    const review = await changeSharedInstructions(a, { action: "impact", revisionId: owner.revisionId });
+    if (review.action !== "impact") throw new Error("Missing preview");
+    const input = { action: "apply", selection: "all", batchId: review.batchId };
+    const result = await changeSharedInstructions(a, input);
+    expect(result).toMatchObject({ items: [{ status: "applied" }] });
+    const version = await prisma.representativeVersion.create({ data: {
+      representativeId: a.representativeId, versionNumber: 6, snapshot: { skills: [] },
+    } });
+    await prisma.representative.update({ where: { id: a.representativeId }, data: { activeVersionId: version.id } });
+    const before = await counters(a);
+    expect(await changeSharedInstructions(a, input)).toEqual(result);
+    expect(await counters(a)).toEqual(before);
+  });
+
+  it("batches only effective shared changes and retries one conflict without applying private drafts", async () => {
+    const a = await setup("[开]", true, "[开]");
+    const targets = [a];
+    for (let n = 1; n < 20; n++) targets.push(await setup("[开]", true, "", a.ownerId));
+    await setup("[开]\n# Refund\nLocal", true, "", a.ownerId);
+    const excluded = await setup("[开]", false, "", a.ownerId);
+    await edit(excluded, "representative", "[开]", true);
+    const visitor = await setup("[开]");
+    const { revisionId } = await edit(a, "owner", "[开]\n# Refund\n30 days");
+    const request = { action: "impact", revisionId };
+    const plan = await changeSharedInstructions(a, request);
+    if (plan.action !== "impact" || !plan.batchId) throw new Error("Shared preview required");
+    expect(plan.items.map(row => row.slug).sort()).toEqual(targets.map(t => t.slug).sort());
+    expect(plan.items.every(row => row.text.includes("30 days"))).toBe(true);
+    const confirm = { action: "apply", batchId: plan.batchId, selection: "all" };
+    await expect(changeSharedInstructions(visitor, confirm)).rejects.toThrow();
+    await expect(changeSharedInstructions(a, { ...confirm, targets: [visitor.slug] })).rejects.toThrow();
+    await edit(a, "representative", "[开]\n# Other\nPRIVATE_DRAFT");
+    const late = await setup("[开]", true, "", a.ownerId);
+    const count = await counters(late);
+    const other = targets[1]!;
+    await edit(other, "representative", "[开]\n# Greeting\nHello");
+    await apply(other, (await preview(other)).previewId!);
+    const result = await changeSharedInstructions(a, confirm);
+    if (result.action !== "applied") throw new Error("Shared result required");
+    expect(result.items.filter(item => item.status === "applied")).toHaveLength(19);
+    expect(result.items.find(item => item.slug === other.slug)?.status).toBe("conflict");
+    expect((await currentExecution(prisma, a)).prompt).not.toContain("PRIVATE_DRAFT");
+    expect((await readWorkspaceDraft(a)).representative.text).toContain("PRIVATE_DRAFT");
+    expect(await counters(late)).toEqual(count);
+    expect(await changeSharedInstructions(a, confirm)).toEqual(result);
+    expect(await prisma.workspaceSnapshot.count({ where: { versionId: a.versionId } })).toBe(2);
+    const retry = await changeSharedInstructions(a, request);
+    if (retry.action !== "impact") throw new Error("Missing refreshed preview");
+    expect(retry.items.map(item => item.slug)).toEqual([other.slug]);
+    const single = await changeSharedInstructions(a, { ...confirm, batchId: retry.batchId, selection: { slug: other.slug } });
+    expect(single).toMatchObject({ items: [{ slug: other.slug, status: "applied" }] });
+    expect((await currentExecution(prisma, other)).prompt).toContain("30 days");
+  }, 30000);
 
   it("serializes duplicate operations, rolls back interrupted changes and rejects foreign or revoked replays", async () => {
     const t = await setup("[开]", false, "[开]");

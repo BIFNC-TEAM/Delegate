@@ -6,6 +6,7 @@
   "exports": {
     "./workspace-patches": "./src/workspace/patches.ts",
     "./workspace-skill-defaults": "./src/workspace/skill-defaults.ts",
+    "./workspace-impact": "./src/workspace/impact.ts",
     "./workspace-live": "./src/workspace/live.ts",
     "./workspace-editor": "./src/workspace/editor.ts",
     "./workspace-agents": "./src/workspace/agents.ts",

@@ -19,9 +19,16 @@ const execution = z.strictObject({
 
 export async function readExecution(tx: Prisma.TransactionClient, input: VersionScope & { snapshotId: string }) {
   const pin = await readWorkspacePin(tx, input);
+  return decodeExecution(input, pin);
+}
+
+export function decodeExecution(input: VersionScope, pin: { id: string; basisId: string; content: Prisma.JsonValue }) {
   const parsed = execution.safeParse(pin.content);
   if (!parsed.success) throw new InvalidWorkspacePin();
   const doc = parsed.data;
+  if (doc.versionId !== input.versionId) throw new InvalidWorkspacePin();
+  try { checkWorkspaceChain(doc.chain, { id: input.representativeId, ownerId: input.ownerId }); }
+  catch { throw new InvalidWorkspacePin(); }
   return { snapshotId: pin.id, basisId: pin.basisId, segments: doc.segments, prompt: renderAgentsPrompt(doc.segments) };
 }
 

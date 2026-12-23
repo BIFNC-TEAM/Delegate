@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { changeSharedInstructions } from "@delegate/web-data/workspace-impact";
 import { WorkspaceEditorError } from "@delegate/web-data/workspace-editor";
 import { changeLiveInstructions, SkillDeliveryBudgetError, SkillVerificationError } from "@delegate/web-data/workspace-live";
 import { dashboardAuthErrorResponse, requireDashboardRepresentativeAccess } from "../../../../auth";
@@ -13,7 +14,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ slu
     if (!session?.ownerId) return response({ code: "WORKSPACE_UNAUTHORIZED" }, 401);
     if (new URL(request.url).search) return response({ code: "WORKSPACE_INVALID" }, 400);
     const payload: unknown = await request.json().catch(() => null);
-    return response(await changeLiveInstructions({ slug, ownerId: session.ownerId }, payload));
+    const target = { slug, ownerId: session.ownerId };
+    if (payload && typeof payload === "object" && "action" in payload && (payload.action === "impact" || payload.action === "apply")) {
+      return response(await changeSharedInstructions(target, payload));
+    }
+    return response(await changeLiveInstructions(target, payload));
   } catch (error) {
     const denied = dashboardAuthErrorResponse(error);
     if (denied) return denied;

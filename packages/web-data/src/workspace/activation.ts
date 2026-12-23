@@ -9,7 +9,7 @@ import { lockManagedWorkspace } from "./scope";
 
 type Tx = Prisma.TransactionClient;
 const id = z.string().min(1);
-const revision = z.strictObject({ format: z.literal(1), versionId: id, local: id, owner: id.nullable() });
+export const revision = z.strictObject({ format: z.literal(1), versionId: id, local: id, owner: id.nullable() });
 const choice = z.discriminatedUnion("mode", [
   z.strictObject({ mode: z.literal("personal"), owner: z.enum(["confirmed", "latest"]).optional() }),
   z.strictObject({ mode: z.literal("shared") }),
@@ -67,7 +67,7 @@ async function readLinks(tx: Tx, ctx: Context, links: z.infer<typeof revision>):
   return { local: data, owner: { id: parent.id, ...ownerBody.parse(parent.content) } };
 }
 
-function basisLinks(versionId: string, basis: AgentsBasis) {
+export function basisLinks(versionId: string, basis: AgentsBasis) {
   return { format: 1 as const, versionId, local: basis.local.id, owner: basis.owner?.id ?? null };
 }
 
@@ -101,12 +101,19 @@ export async function createPublishedInstructions(tx: Tx, target: VersionScope) 
   return publishedId;
 }
 
-async function planChange(tx: Tx, ctx: Context, request: z.infer<typeof choice>) {
+async function planChange(tx: Tx, ctx: Context, request: z.infer<typeof choice>, cache = new AgentsParseCache()) {
   const { rep, scope, drafts } = ctx;
   const state = await tx.workspaceVersion.findUniqueOrThrow({ where: scope });
   const confirmed = await readBasis(tx, ctx, state.basisId);
   const active = await readExecution(tx, { ...scope, snapshotId: state.currentId });
-  const cache = new AgentsParseCache();
+  return evaluateChange({ rep, scope, drafts, state, confirmed, active, request, cache });
+}
+
+export async function evaluateChange({ rep, scope, drafts, state, confirmed, active, request, cache }: {
+  rep: Pick<Context["rep"], "id" | "workspaceSequence" | "publicationSequence">; scope: VersionScope;
+  drafts: Parameters<typeof planAgents>[2]; state: { currentId: string; basisId: string; confirmation: number };
+  confirmed: AgentsBasis; active: Awaited<ReturnType<typeof readExecution>>; request: z.infer<typeof choice>; cache: AgentsParseCache;
+}) {
   const online = await planAgents({ mode: "online" }, confirmed, drafts, cache);
   if (JSON.stringify(online.merged.segments) !== JSON.stringify(active.segments)) invalid();
   const operation = request.mode === "shared" ? request : {
@@ -120,7 +127,7 @@ async function planChange(tx: Tx, ctx: Context, request: z.infer<typeof choice>)
   return { plan, state, digest, confirmed, online };
 }
 
-const previewKey = (ownerId: string, previewId: string) =>
+export const previewKey = (ownerId: string, previewId: string) =>
   ({ ownerId, operationId: "instructions:preview:" + previewId });
 
 export async function previewInstructions(tx: Tx, target: VersionScope, input: unknown, expectedRevision?: string) {
@@ -143,25 +150,40 @@ export async function previewInstructions(tx: Tx, target: VersionScope, input: u
     currentText: online.merged.text, newerOwner, ownerRevisionId: plan.basis.owner?.id ?? null };
 }
 
+const confirmationDigest = (scope: VersionScope, previewId: string) => hash([
+  "confirm-instructions", scope.ownerId, scope.representativeId, scope.versionId, previewId,
+]);
+
+// A receipt describes a completed action. Verify the caller's current grant
+// and the original target, but do not require that old release to still be live.
+export async function replayInstructions(tx: Tx, scope: VersionScope, input: z.infer<typeof confirmation>) {
+  const prior = await tx.workspaceReceipt.findUnique({
+    where: { ownerId_operationId: { ownerId: scope.ownerId, operationId: input.operationId } },
+  });
+  if (!prior) return null;
+  await lockManagedWorkspace(tx, scope.ownerId, scope.representativeId);
+  if (prior.requestDigest !== confirmationDigest(scope, input.previewId)) conflict();
+  const result = receipt.parse(prior.result);
+  if (result.versionId !== scope.versionId || result.representativeId !== scope.representativeId) conflict();
+  return result;
+}
+
 export async function confirmInstructions(tx: Tx, target: VersionScope, input: unknown,
-  verify?: (prompt: string) => Promise<() => void>) {
+  verify?: (prompt: string) => Promise<() => void>, cache?: AgentsParseCache) {
   const { operationId, previewId } = confirmation.parse(input);
   const ctx = await lock(tx, target);
   const { rep, scope } = ctx;
   const { ownerId, representativeId, versionId } = scope;
   const key = { ownerId, operationId };
-  const requestDigest = hash(["confirm-instructions", ownerId, representativeId, versionId, previewId]);
-  const prior = await tx.workspaceReceipt.findUnique({ where: { ownerId_operationId: key } });
-  if (prior) {
-    if (prior.requestDigest !== requestDigest) conflict();
-    return receipt.parse(prior.result);
-  }
+  const requestDigest = confirmationDigest(scope, previewId);
+  const prior = await replayInstructions(tx, scope, { operationId, previewId });
+  if (prior) return prior;
   const preview = await tx.workspaceReceipt.findUnique({
     where: { ownerId_operationId: previewKey(ownerId, previewId) },
   });
   if (!preview) conflict();
   const { request, links } = reviewed.parse(preview.result);
-  const { state, plan, digest } = await planChange(tx, ctx, request);
+  const { state, plan, digest } = await planChange(tx, ctx, request, cache);
   if (digest !== preview.requestDigest || plan.change === "none" || plan.change === "blocked") conflict();
   const assertFresh = await verify?.(renderAgentsPrompt(plan.merged.segments));
   // A hidden change can leave the effective candidate identical. Always

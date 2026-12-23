@@ -7,6 +7,7 @@ import { fieldLabel, sourceLabel, WorkspaceFields, WorkspaceOutline } from "./wo
 import {
   applySavedScope, restoreDraftContent, editFields, isChanged, previewWorkspace, scopes, workspaceSave, type WorkspaceSnapshot,
 } from "./workspace-editor-state";
+import { SharedImpact } from "./workspace-impact";
 import { LiveInstructions } from "./workspace-live";
 import "./workspace-editor.css";
 
@@ -359,8 +360,11 @@ export function WorkspaceDraftEditor({ initial, slug, locale, renderActions }: E
         </button>
         {renderActions?.({ scope, draft, disabled: !!invalid || !!conflict || !merged.ok || saving })}
       </div>
-      {saved.live && !changed(scope) && !conflict && saved[scope].revisionId && <LiveInstructions
-        key={JSON.stringify([slug, scope, saved[scope].revisionId])} scope={scope} revisionId={saved[scope].revisionId}
+      {scope === "owner" && !changed(scope) && !conflict && saved.owner.revisionId && <SharedImpact
+        key={JSON.stringify([slug, saved.owner.revisionId])} revisionId={saved.owner.revisionId}
+        zh={zh} url={endpoint(slug)} busy={applying} setBusy={setApplying} />}
+      {scope === "representative" && saved.live && !changed(scope) && !conflict && saved.representative.revisionId && <LiveInstructions
+        key={JSON.stringify([slug, saved.representative.revisionId])} revisionId={saved.representative.revisionId}
         locale={locale} url={endpoint(slug)} busy={applying} setBusy={setApplying} />}
     </fieldset>
     {notice && <div className="representative-config-notification-viewport">

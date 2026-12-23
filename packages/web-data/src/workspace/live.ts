@@ -4,7 +4,8 @@ import { runWithPrismaWriteConflictRetry } from "../prisma-write-conflict-retry"
 import { prisma } from "../prisma";
 import { refreshPinnedSkillPublication, validateSkillPublication } from "../skill-publication";
 import { lockManagedWorkspace } from "./scope";
-import { confirmInstructions, previewInstructions } from "./activation";
+import { confirmInstructions, previewInstructions, previewKey, replayInstructions } from "./activation";
+import type { AgentsParseCache } from "./agents-merge";
 import { WorkspaceEditorError } from "./editor";
 
 export { SkillDeliveryBudgetError } from "../skill-publication";
@@ -20,31 +21,35 @@ const command = z.union([
 type Target = { slug: string; ownerId: string };
 function conflict(): never { throw new WorkspaceEditorError("WORKSPACE_CONFLICT"); }
 
-async function current(tx: Prisma.TransactionClient, { slug, ownerId }: Target) {
+export async function authorizeWorkspaceTarget(tx: Prisma.TransactionClient, { slug, ownerId }: Target) {
   const rep = await tx.representative.findFirst({ where: { slug, ownerId }, select: { id: true } });
   if (!rep) conflict();
   await lockManagedWorkspace(tx, ownerId, rep.id);
+  return rep.id;
+}
+
+async function current(tx: Prisma.TransactionClient, { slug, ownerId }: Target, representativeId: string) {
   const version = await tx.representativeVersion.findFirst({
-    where: { representativeId: rep.id, status: "PUBLISHED",
+    where: { representativeId, status: "PUBLISHED",
       representative: { slug, ownerId, lifecycleState: "PUBLISHED" },
       workspaceVersion: { current: { content: { path: ["format"], equals: 1 } } },
-      activeForRepresentatives: { some: { id: rep.id } } },
+      activeForRepresentatives: { some: { id: representativeId } } },
     select: { id: true, versionNumber: true, snapshot: true },
   });
   if (!version || !version.snapshot || typeof version.snapshot !== "object" || Array.isArray(version.snapshot)) conflict();
-  return { scope: { representativeId: rep.id, ownerId, versionId: version.id },
+  return { scope: { representativeId, ownerId, versionId: version.id },
     snapshot: version.snapshot, versionNumber: version.versionNumber };
 }
 
 // Only a server-issued preview and the authenticated dashboard target authorize
 // this transition. Never assemble a partial release from editable setup rows.
-export async function changeLiveInstructions(target: Target, payload: unknown) {
+export async function changeLiveInstructions(target: Target, payload: unknown, cache?: AgentsParseCache) {
   const parsed = command.safeParse(payload);
   if (!parsed.success) throw new WorkspaceEditorError("WORKSPACE_INVALID");
   const input = parsed.data;
   if (input.action === "preview") {
     return prisma.$transaction(async tx => {
-      const { scope, versionNumber } = await current(tx, target);
+      const { scope, versionNumber } = await current(tx, target, await authorizeWorkspaceTarget(tx, target));
       const { action, revisionId, ...selection } = input;
       const preview = await previewInstructions(tx, scope, selection, revisionId);
       return { ...preview, action, versionNumber, versionId: scope.versionId };
@@ -54,14 +59,13 @@ export async function changeLiveInstructions(target: Target, payload: unknown) {
   const { operationId, previewId, versionId } = input;
   const request = { operationId, previewId };
   const prepared = await prisma.$transaction(async tx => {
-    const online = await current(tx, target);
+    const representativeId = await authorizeWorkspaceTarget(tx, target);
+    const replay = await replayInstructions(tx, { ownerId: target.ownerId, representativeId, versionId }, request);
+    if (replay) return { replay };
+    const online = await current(tx, target, representativeId);
     if (online.scope.versionId !== versionId) conflict();
-    const existing = await tx.workspaceReceipt.findUnique({
-      where: { ownerId_operationId: { ownerId: target.ownerId, operationId } }, select: { operationId: true },
-    });
-    if (existing) return { replay: await confirmInstructions(tx, online.scope, request, async () => conflict()) };
     const preview = await tx.workspaceReceipt.findUnique({
-      where: { ownerId_operationId: { ownerId: target.ownerId, operationId: "instructions:preview:" + previewId } },
+      where: { ownerId_operationId: previewKey(target.ownerId, previewId) },
       select: { result: true },
     });
     const metadata = z.object({ links: z.object({ versionId: id }) }).safeParse(preview?.result);
@@ -74,11 +78,11 @@ export async function changeLiveInstructions(target: Target, payload: unknown) {
   // live grant, package integrity, linked tools and budget are checked again inside it.
   const checked = await refreshPinnedSkillPublication({ ...prepared.scope, snapshot: prepared.snapshot });
   return runWithPrismaWriteConflictRetry(() => prisma.$transaction(async tx => {
-    const online = await current(tx, target);
+    const online = await current(tx, target, prepared.scope.representativeId);
     if (online.scope.versionId !== versionId || online.scope.representativeId !== prepared.scope.representativeId) conflict();
     const receipt = await confirmInstructions(tx, online.scope, request, prompt =>
       validateSkillPublication(tx, { ...online.scope, representativeSlug: target.slug, checked, pinned: true,
-        snapshot: online.snapshot, activeVersionId: versionId, agentsPrompt: prompt }));
+        snapshot: online.snapshot, activeVersionId: versionId, agentsPrompt: prompt }), cache);
     return { action: "confirmed" as const, ...receipt };
   }, { isolationLevel: "Serializable" }));
 }

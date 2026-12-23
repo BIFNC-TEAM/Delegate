@@ -361,6 +361,15 @@ async function main() {
     assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 0);
 
     const liveEndpoint = url + "/instructions";
+    assert.equal((await call("reject platform file", cookie(a.id), { ...save, scope: "platform" })).status, 400);
+    assert.equal((await call("reject platform switch", cookie(a.id), {
+      ...save, selection: { ...save.selection, platform: false },
+    })).status, 400);
+    assert.equal((await call("private impact", cookie(b.id), { action: "impact", revisionId: replay.body.revisionId }, "", liveEndpoint)).status, 403);
+    assert.equal((await call("private batch", cookie(b.id), {
+      action: "apply", batchId: randomUUID(), selection: "all",
+    }, "", liveEndpoint)).status, 403);
+
     const review = { action: "preview", mode: "personal", revisionId: replay.body.revisionId };
     assert.equal((await call("reject pre-release", cookie(a.id), review, "", liveEndpoint)).status, 409);
     // Prepare an already mapped release independently of the Dashboard publisher.
@@ -399,7 +408,7 @@ async function main() {
     if (process.env.DELEGATE_TEST_PLAYWRIGHT_ROOT) {
       const { verifyWorkspaceEditor } = await import("./workspace-browser.mjs");
       await verifyWorkspaceEditor(origin, slug, cookie(a.id));
-      assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 3);
+      assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 4);
       assert.equal(modelRequests.length, calls);
     }
   } finally {

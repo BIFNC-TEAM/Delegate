@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import type { AgentsScope } from "@delegate/web-data/workspace-agents";
 import type { changeLiveInstructions } from "@delegate/web-data/workspace-live";
 import type { Locale } from "@delegate/web-ui";
 import { fieldLabel, sourceLabel } from "./workspace-editor-fields";
@@ -9,8 +8,8 @@ import { fieldLabel, sourceLabel } from "./workspace-editor-fields";
 type Review = Extract<Awaited<ReturnType<typeof changeLiveInstructions>>, { action: "preview" }>;
 type Request = { action: "confirm"; versionId: string; previewId: string; operationId: string };
 
-export function LiveInstructions({ scope, revisionId, locale, url, busy, setBusy }: {
-  scope: AgentsScope; revisionId: string; locale: Locale; url: string; busy: boolean; setBusy: (value: boolean) => void;
+export function LiveInstructions({ revisionId, locale, url, busy, setBusy }: {
+  revisionId: string; locale: Locale; url: string; busy: boolean; setBusy: (value: boolean) => void;
 }) {
   const zh = locale === "zh";
   const [review, setReview] = useState<Review>();
@@ -30,7 +29,7 @@ export function LiveInstructions({ scope, revisionId, locale, url, busy, setBusy
     }
     try {
       const body = confirm ? pending : {
-        action: "preview", mode: scope === "owner" ? "shared" : "personal", revisionId,
+        action: "preview", mode: "personal", revisionId,
         ...(useLatest ? { owner: "latest" } : {}),
       };
       const response = await fetch(url + "/instructions", {
@@ -78,13 +77,11 @@ export function LiveInstructions({ scope, revisionId, locale, url, busy, setBusy
       <button type="button" className="button-secondary" onClick={() => send(false)}>
         {zh ? "预览生效内容" : "Review live changes"}
       </button>
-      <span>{scope === "owner"
-        ? zh ? "仅更新当前代表的共享指令，保留代表自己的草稿。" : "Apply shared instructions to this representative only. Leave personal drafts alone."
-        : zh ? "只更新工作指令，知识和技能草稿保持不变。" : "Only instructions change. Knowledge and skill drafts stay untouched."}</span>
+      <span>{zh ? "只更新工作指令，知识和技能草稿保持不变。" : "Only instructions change. Knowledge and skill drafts stay untouched."}</span>
     </div>
     {review && <>
       <strong>{zh ? "当前正式版本" : "Current release"} v{review.versionNumber}</strong>
-      {scope === "representative" && (review.newerOwner || latest) && <div className="workspace-row">
+      {(review.newerOwner || latest) && <div className="workspace-row">
         <span>{latest ? zh ? "已选择最新整份共享文件" : "Using the entire latest shared file"
           : zh ? "默认沿用已确认的共享文件，另有新版。" : "Using the confirmed shared file. An update is available."}</span>
         <button type="button" className="workspace-link" onClick={() => send(false, !latest)}>

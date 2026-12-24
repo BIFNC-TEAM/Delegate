@@ -3,7 +3,7 @@ import { changeLiveInstructions } from "../src/workspace/live";
 import { changeSharedInstructions } from "../src/workspace/impact";
 import { recordRepresentativeSkillDiagnostic } from "../src/representative-skill-diagnostics";
 import { createPublishedInstructions, previewInstructions, confirmInstructions } from "../src/workspace/activation";
-import { currentExecution } from "../src/workspace/history";
+import { currentExecution, readExecution } from "../src/workspace/history";
 import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
 import { platformDefaultSkills, type SkillPack, builtinSpreadsheetAnalysisSkill as spreadsheet } from "@delegate/domain";
 import { getWorkspaceSkillSnapshot } from "../src/workspace-skills";
@@ -424,6 +424,61 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("new representati
     await expect(changeLiveInstructions(target, { action: "preview", mode: "patch", installId, releaseId: randomUUID(),
       choiceRevision: 5 })).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
   }, 60000);
+
+  it("separates identical standing text across layers in live snapshots, skill loads and trial fingerprints", async () => {
+    const { id: ownerId } = await fixture();
+    const rep = await create(ownerId);
+    await updateRepresentativeSetup({ changedBy: ownerId, operationId: randomUUID(), representativeSlug: rep.slug,
+      input: rep, syncOpenViking: false });
+    const { installId } = (await getDefaultSkills(ownerId)).items.find(i => i.slug === spreadsheet.slug)!;
+    const target = { ownerId, slug: rep.slug, installId };
+    const release = await prisma.workspaceSkillRelease.findFirstOrThrow({ where: { installId } });
+    const rule = '[开]\n# Reply\nOne paragraph. Literal "priority":4 and [关] in the body.';
+    const patch = "Use a list and keep all amounts.";
+    const save = async (scope: "owner" | "representative", text: string) => {
+      const draft = await readWorkspaceDraft(target);
+      await saveWorkspaceDraft(target, { action: "save", scope, operationId: randomUUID(),
+        expectedRevision: draft[scope].revisionId, text,
+        ...(scope === "representative" ? { selection: { owner: true, representative: true } } : {}) });
+    };
+    await save("owner", rule);
+    await save("representative", "[开]");
+    await savePatch(target, { scope: "owner", releaseId: release.id, operationId: randomUUID(), expectedRevision: null, text: patch });
+    const pack = { ...spreadsheet, id: (await prisma.workspaceSkillInstall.findUniqueOrThrow({ where: { id: installId } })).skillPackId };
+    const version = await prisma.representativeVersion.create({ data: {
+      representativeId: rep.id, versionNumber: 1, snapshot: { skills: [pack], agentBehavior: { ...rep.agentBehavior }, identity: { displayName: rep.name } },
+    } });
+    const scope = { ownerId, representativeId: rep.id, versionId: version.id };
+    await prisma.$transaction(async tx => {
+      await tx.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id, lifecycleState: "PUBLISHED" } });
+      await createPublishedInstructions(tx, scope);
+    });
+    const original = await currentExecution(prisma, scope);
+    const trial = () => loadSkillTrialDraft(rep.slug, ownerId, prisma, release.id);
+    const before = await trial();
+    await save("representative", rule);
+    const after = await trial();
+    expect(after.fingerprint).not.toBe(before.fingerprint);
+    expect(after.patch).toBe(before.patch);
+    expect((await currentExecution(prisma, scope)).snapshotId).toBe(original.snapshotId);
+    const plan = await prisma.$transaction(tx => previewInstructions(tx, scope, { mode: "personal" }));
+    expect(plan.change).toBe("runtime");
+    await prisma.$transaction(tx => confirmInstructions(tx, scope, { previewId: plan.previewId, operationId: randomUUID() }));
+    const current = await currentExecution(prisma, scope);
+    expect(current.snapshotId).not.toBe(original.snapshotId);
+    expect(current.patches).toEqual(original.patches);
+    const segments = (prompt: string) => JSON.parse(prompt.split("\n").at(-1)!);
+    for (const [snapshot, priority, draft] of [[current, 3, after], [original, 1, before]] as const) {
+      const workspace = await readExecution(prisma, { ...scope, snapshotId: snapshot.snapshotId });
+      expect(workspace.prompt).toBe(draft.prompt);
+      expect(segments(workspace.prompt)).toEqual([{ priority, text: rule.slice(4) }]);
+      expect(workspace.prompt).not.toContain(patch);
+      const adapter = createClawHubSkillAdapter({ representativeId: rep.id, publishedVersionId: version.id, skillPacks: [pack], workspace });
+      const loaded = await adapter.load({ id: pack.slug, version: release.version, signal: new AbortController().signal });
+      expect(loaded?.instructions).toBe(spreadsheet.instructions + draft.patch);
+      expect(segments(draft.patch)).toEqual([{ priority: 2, text: patch }]);
+    }
+  });
 
   it("pins only selected additions and keeps both layers out of discovery and independent instruction changes", async () => {
     const { id: ownerId } = await fixture();

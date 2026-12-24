@@ -92,6 +92,7 @@ const representativeSetupInclude = {
   owner: {
     select: {
       displayName: true,
+      accountDisplayName: true,
     },
   },
   knowledgePack: true,
@@ -579,6 +580,7 @@ export async function listRepresentativeDirectoryItems(ownerId?: string | null):
         owner: {
           select: {
             displayName: true,
+            accountDisplayName: true,
           },
         },
         activeVersion: true,
@@ -589,7 +591,7 @@ export async function listRepresentativeDirectoryItems(ownerId?: string | null):
     return representatives.map((representative) => ({
       id: representative.id,
       slug: representative.slug,
-      ownerName: representative.owner.displayName,
+      ownerName: representative.owner.accountDisplayName ?? representative.owner.displayName,
       name: representative.displayName,
       avatarUrl: representative.avatarUrl,
       publicMode: representative.publicMode,
@@ -650,13 +652,13 @@ export async function createRepresentative(
         parsed.slug?.trim() || slugify(parsed.representativeName),
       );
       const template = buildRepresentativeTemplate({
-        ownerName: owner.displayName,
+        ownerName: owner.accountDisplayName ?? owner.displayName,
         representativeName: parsed.representativeName,
         ...(parsed.tagline ? { tagline: parsed.tagline } : {}),
       });
 
       if (onboarding) {
-        const basics = generateRepresentativeBasics(onboarding, owner.displayName);
+        const basics = generateRepresentativeBasics(onboarding, owner.accountDisplayName ?? owner.displayName);
         Object.assign(template, { name: basics.name, tagline: basics.tagline, tone: basics.tone, languages: basics.languages });
         template.knowledgePack.identitySummary = basics.identitySummary;
       }
@@ -768,7 +770,7 @@ export async function createRepresentative(
         },
       });
 
-      for (const pack of demoRepresentative.skillPacks) {
+      for (const pack of demoRepresentative.skillPacks.filter(item => item.source === "builtin")) {
         const skillPack = await tx.skillPack.upsert({
           where: {
             source_slug: {
@@ -973,7 +975,7 @@ export async function getRepresentativeRuntimeSetupSnapshot(
   if (!version) return null;
 
   return applyRepresentativeVersionSnapshot(
-    serializeRepresentativeSetup(representative),
+    {...serializeRepresentativeSetup(representative),ownerName:representative.owner.displayName},
     version.snapshot,
   );
 }
@@ -1637,7 +1639,7 @@ function serializeRepresentativeSetup(
     avatarUrl: representative.avatarUrl,
     knowledgePackRevision: representative.knowledgePack?.revision ?? 0,
     ...(representative.knowledgePack?.workbenchSettings ? {knowledgeSettings:knowledgeSettingsSchema.parse(representative.knowledgePack.workbenchSettings)} : {}),
-    ownerName: representative.owner.displayName,
+    ownerName: representative.owner.accountDisplayName ?? representative.owner.displayName,
     name: representative.displayName,
     tagline: representative.roleSummary,
     tone: representative.tone,
@@ -1692,16 +1694,15 @@ function serializeRepresentativeSetup(
     }),
     knowledgePack: {
       identitySummary:
-        representative.knowledgePack?.identitySummary ??
-        demoRepresentative.knowledgePack.identitySummary,
-      faq: parseKnowledgeDocuments(representative.knowledgePack?.faq, demoRepresentative.knowledgePack.faq),
+        representative.knowledgePack?.identitySummary ?? "",
+      faq: parseKnowledgeDocuments(representative.knowledgePack?.faq, []),
       materials: parseKnowledgeDocuments(
         representative.knowledgePack?.materials,
-        demoRepresentative.knowledgePack.materials,
+        [],
       ),
       policies: parseKnowledgeDocuments(
         representative.knowledgePack?.policies,
-        demoRepresentative.knowledgePack.policies,
+        [],
       ),
     },
     contract: {
@@ -1709,7 +1710,7 @@ function serializeRepresentativeSetup(
       handoffWindowHours: representative.handoffWindowHours,
     },
     handoffPrompt: normalizeRepresentativeHandoffPrompt(
-      representative.handoffPrompt || demoRepresentative.handoffPrompt,
+      representative.handoffPrompt || "需要人工协助时，请说明你的需求。",
     ),
     compute: {
       enabled: representative.computeEnabled,
@@ -1794,6 +1795,7 @@ export function applyRepresentativeVersionSnapshot(
     ...currentWithoutBehavior,
     ...(knowledgeSettingsSchema.safeParse(snapshot.knowledgeSettings).success ? {knowledgeSettings:knowledgeSettingsSchema.parse(snapshot.knowledgeSettings)} : {}),
     ...(publishedBehavior ? { agentBehavior: publishedBehavior } : {}),
+    ownerName: readSnapshotString(identity?.ownerName) ?? current.ownerName,
     name: readSnapshotString(identity?.displayName) ?? current.name,
     avatarUrl: readSnapshotString(identity?.avatarUrl) ?? null,
     tagline: readSnapshotString(identity?.roleSummary) ?? current.tagline,

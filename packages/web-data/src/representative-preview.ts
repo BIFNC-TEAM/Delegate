@@ -22,7 +22,7 @@ export async function readPreviewContext(
       ? publishedPreview(version.snapshot) : undefined;
     if (source.type === "published" && !current) return null;
     const ids = source.type === "draft" ? source.fileIds : current?.fileIds ?? [];
-    const profile = current ? previewProfile(current, rep.owner.displayName, question) : undefined;
+    const profile = current ? previewProfile(current, current.ownerName ?? rep.owner.displayName, question) : undefined;
     if (!ids.length) return { profile, documents: [] };
 
     // Select a bounded excerpt in PostgreSQL. A single asset can hold two million characters.

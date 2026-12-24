@@ -27,6 +27,7 @@ import {
 import { DashboardRepresentativeBillingProducts } from "./dashboard-representative-billing-products";
 import { DashboardRepresentativeMemorySettings } from "./dashboard-representative-memory-settings";
 import { saveRepresentativeSetupRequests, withDraftChannels } from "./representative-setup-save";
+import {useAccountNickname} from "./workbench-profile";
 import {RepresentativeAdvanced} from "./representative-advanced";
 import { ComputePolicyStatus } from "./compute-policy-status";
 import { AgentBehaviorFields } from "./agent-behavior-fields";
@@ -358,6 +359,13 @@ export function DashboardRepresentativeSetup({
     search = useSearchParams();
   const [entry, setEntry] = useState<OwnerEntry | null>(null);
   const [ownerPreview, setOwnerPreview] = useState(false);
+  const accountNickname=useAccountNickname();
+  useEffect(()=>{
+    if(!accountNickname)return;
+    const sync=(s:RepresentativeSetupSnapshot|null)=>s && s.ownerName!==accountNickname ? {...s,ownerName:accountNickname} : s;
+    setDraft(sync);
+    setSnapshot(sync);
+  },[accountNickname]);
   const [previewOrigin, setPreviewOrigin] =
     useState<RepresentativeSetupSectionId>("publication");
   const [knowledgeView, setKnowledgeView] = useState({

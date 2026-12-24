@@ -85,3 +85,38 @@ export async function readOwnerAvatarObject(owner: string, id: string) {
     throw error;
   }
 }
+
+// Local workbench only. Never fall back on a COS or Logto error.
+// The private account portrait has its own namespace, separate from published agent avatars.
+export async function localAccountPortrait(ownerId:string, action:"get"|"avatar"|"avatar-upload", bytes?:Buffer) {
+  if(process.env.NODE_ENV!=="development")return null;
+  const c=getKnowledgeObjectStoreConfig();
+  const dashboard=new URL(process.env.NEXT_PUBLIC_DASHBOARD_URL || "https://invalid.invalid");
+  if(!["localhost","127.0.0.1"].includes(dashboard.hostname)
+    || !/^http:\/\/(localhost|127\.0\.0\.1):(9000|19000)\/?$/.test(c.endpoint)
+    || !c.accessKeyId || !c.secretAccessKey)return null;
+  const db=new URL(process.env.DATABASE_URL || "https://invalid.invalid");
+  if(!["127.0.0.1","localhost"].includes(db.hostname)||!["/delegate_local","/delegate_post_test"].includes(db.pathname))return null;
+  const client=new S3Client({endpoint:c.endpoint,region:c.region,forcePathStyle:true,
+    credentials:{accessKeyId:c.accessKeyId,secretAccessKey:c.secretAccessKey},maxAttempts:1,requestChecksumCalculation:"WHEN_REQUIRED"});
+  const key={Bucket:c.bucket,Key:"local-account-portraits/"+ownerSegment(db.pathname+"/"+ownerId)+".jpg"};
+  const signal={abortSignal:AbortSignal.timeout(10000)};
+  const result=(data:Buffer|null)=>({local:true,avatar:data?"data:image/jpeg;base64,"+data.toString("base64"):null});
+  try{
+    if(action==="avatar-upload"&&bytes){
+      const data=await normalizeOwnerAvatar(bytes);
+      await client.send(new PutObjectCommand({...key,Body:data,ContentType:"image/jpeg",ACL:"private"}),signal);
+      return result(data);
+    }
+    if(action==="avatar"){
+      await client.send(new DeleteObjectCommand(key),signal);
+      return result(null);
+    }
+    const object=await client.send(new GetObjectCommand(key),signal);
+    if(!object.Body || !object.ContentLength || object.ContentLength>MAX_STORED_BYTES || object.ContentType!=="image/jpeg")throw new AvatarUploadError(502,"Invalid portrait.");
+    return result(Buffer.from(await object.Body.transformToByteArray()));
+  }catch(e){
+    if(action==="get"&&e instanceof Error&&e.name==="NoSuchKey")return result(null);
+    throw e;
+  }finally{client.destroy()}
+}

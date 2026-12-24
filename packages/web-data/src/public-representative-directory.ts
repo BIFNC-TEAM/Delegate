@@ -107,7 +107,7 @@ export async function listPublicWorkbenchRepresentatives(): Promise<
         slug: rep.slug,
         name: snap.identity.displayName,
         intro: snap.identity.roleSummary,
-        creator: rep.owner.displayName,
+        creator: typeof snap.identity.ownerName === "string" ? snap.identity.ownerName : rep.owner.displayName,
         avatar:
           typeof snap.identity.avatarUrl === "string"
             ? snap.identity.avatarUrl

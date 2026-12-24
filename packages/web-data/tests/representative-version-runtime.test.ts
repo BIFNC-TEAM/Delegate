@@ -29,6 +29,13 @@ it("never leaks draft workbench permissions into a published version",()=>{
  expect(applyRepresentativeVersionSnapshot(draft,{knowledgeSettings:published}).knowledgeSettings).toEqual(published);
 });
 
+it("uses the creator name frozen at publication instead of a later nickname", () => {
+  const draft = { ...currentDraft(), ownerName: "新昵称" };
+  const version = { identity: { ownerName: "发布时昵称" } };
+  expect(applyRepresentativeVersionSnapshot(draft, version).ownerName).toBe("发布时昵称");
+  expect(draft.ownerName).toBe("新昵称");
+});
+
 it("only shows an avatar from the published identity", () => {
   const draft = { ...currentDraft(), avatarUrl: "/draft.png" };
   expect(applyRepresentativeVersionSnapshot(draft, {}).avatarUrl).toBeNull();

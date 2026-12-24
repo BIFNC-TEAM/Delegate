@@ -1,6 +1,6 @@
 "use client";
 import { WorkbenchPanelHeading } from "./representative-workbench";
-import Link from "next/link";
+import {AccountEdit} from "./workbench-profile";
 import { RepresentativeAvatarEditor } from "./representative-avatar-editor";
 
 export type BasicFields = {
@@ -39,13 +39,7 @@ export function RepresentativeBasicFields({
           <div className="d-profile-field">
             <span className="d-label">创建者昵称</span>
             <div>
-              <strong>{draft.ownerName}</strong>
-              <Link
-                className="d-button d-ghost"
-                href="/dashboard?view=settings&settingsSection=profile&lang=zh"
-              >
-                修改
-              </Link>
+              <AccountEdit fallback={draft.ownerName}/>
             </div>
           </div>
           <label className="d-field">

@@ -742,6 +742,7 @@ export type RepresentativeOperationsSnapshot = {
   publishedDraftRevision?: number;
   publicWebAvailable?: boolean;
   publishedPreview?: {
+    ownerName?: string;
     downloadableIds?: string[];
     name: string;
     tagline: string;
@@ -1755,6 +1756,7 @@ export function publishedPreview(snapshot: unknown): RepresentativeOperationsSna
     isJsonRecord(item) && typeof item.title === "string" && typeof item.summary === "string"
       ? [{title:item.title, summary:item.summary, ...(typeof item.url === "string" ? {url:item.url} : {})}] : []) : [];
   return {
+    ...(typeof snapshot.identity.ownerName === "string" ? {ownerName:snapshot.identity.ownerName} : {}),
     name: displayName, tagline: roleSummary, publicMode: snapshot.publicMode,
     tone: typeof tone === "string" ? tone : "", avatarUrl: typeof avatarUrl === "string" ? avatarUrl : null,
     handoffPrompt: typeof conversation.handoffPrompt === "string" ? conversation.handoffPrompt : "",
@@ -12436,6 +12438,7 @@ export async function publishRepresentativeVersion(input: {
     const representative = await tx.representative.findUnique({
       where: { slug: input.representativeSlug },
       include: {
+        owner: {select:{displayName:true,accountDisplayName:true}},
         activeVersion: isWorkbench ? {select:{snapshot:true,versionNumber:true}} : false,
         knowledgePack: true,
         knowledgeAssetLinks: {
@@ -12857,6 +12860,7 @@ export async function activateRepresentativeVersion(input: {
 }
 
 function buildRepresentativeSnapshot(representative: {
+  owner?: {displayName:string;accountDisplayName:string|null};
   displayName: string;
   roleSummary: string;
   tone: string;
@@ -13020,6 +13024,7 @@ function buildRepresentativeSnapshot(representative: {
   return {
     ...(agentBehavior ? { agentBehavior } : {}),
     identity: {
+      ...(representative.owner ? {ownerName: representative.owner.accountDisplayName ?? representative.owner.displayName} : {}),
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
       tone: representative.tone,

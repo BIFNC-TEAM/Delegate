@@ -577,7 +577,7 @@ export function PublicationPreview({
               </summary>
               <div>
                 <strong>{current.name}</strong>
-                <p className="d-public-creator">由 {draft.ownerName} 创建</p>
+                {current.ownerName && <p className="d-public-creator">由 {current.ownerName} 创建</p>}
                 <RepresentativeId
                   slug={draft.slug}
                   name={current.name}

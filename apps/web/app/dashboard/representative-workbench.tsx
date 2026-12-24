@@ -2,12 +2,46 @@
 
 import { useSearchParams } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
+import { AccountButton, WorkbenchProfile } from "./workbench-profile";
 import Link from "next/link";
 import { dashboardNavigation, localize } from "./dashboard-ui-data";
 import type { Locale } from "@delegate/web-ui";
 import "./representative-basic-info.css";
 
-import { Brain, Terminal, Compass, FolderOpen, FileUp, FileText, Files, ShieldCheck, LockKeyhole, Sparkles, Upload, Bot, UserRound, ArrowLeft, Plus, Copy, LayoutDashboard, BookOpen, MessagesSquare, CircleAlert, CircleCheck, CircleDot, Blocks, Wallet, Send, ScrollText, Settings, Settings2, ChartNoAxesCombined, ArrowUpRight, Info, X } from "lucide-react";
+import {
+  Brain,
+  Terminal,
+  Compass,
+  FolderOpen,
+  FileUp,
+  FileText,
+  Files,
+  ShieldCheck,
+  LockKeyhole,
+  Sparkles,
+  Upload,
+  Bot,
+  UserRound,
+  ArrowLeft,
+  Plus,
+  Copy,
+  LayoutDashboard,
+  BookOpen,
+  MessagesSquare,
+  CircleAlert,
+  CircleCheck,
+  CircleDot,
+  Blocks,
+  Wallet,
+  Send,
+  ScrollText,
+  Settings,
+  Settings2,
+  ChartNoAxesCombined,
+  ArrowUpRight,
+  Info,
+  X,
+} from "lucide-react";
 
 const prototypeLabels: Record<string, string> = {
   inbox: "会话与待处理",
@@ -18,7 +52,8 @@ const prototypeLabels: Record<string, string> = {
 };
 
 const icons = {
-  terminal: Terminal, brain: Brain,
+  terminal: Terminal,
+  brain: Brain,
   folder: FolderOpen,
   file: FileText,
   fileUp: FileUp,
@@ -120,6 +155,7 @@ export function RepresentativeWorkbench({
   count,
   activeSlug,
   locale,
+  logoutHref,
   loginHref,
 }: {
   children: ReactNode;
@@ -130,11 +166,13 @@ export function RepresentativeWorkbench({
   count: number;
   activeSlug: string;
   locale: Locale;
+  logoutHref?: string | undefined;
   loginHref?: string | undefined;
 }) {
   const href = (view: string) =>
     `/dashboard?rep=${encodeURIComponent(activeSlug)}&view=${view}&lang=${locale}`;
   const search = useSearchParams();
+  const [menu, setMenu] = useState(false);
   const [notice, setNotice] = useState(0);
   useEffect(() => {
     if (!notice) return;
@@ -142,89 +180,141 @@ export function RepresentativeWorkbench({
     return () => window.clearTimeout(timer);
   }, [notice]);
   const prototypeMenu = workbenchChannels || !activeSlug;
-  const inPublication = workbenchChannels && search.get("repSection") === "setup" && search.get("setupSection") === "publication";
+  const inPublication =
+    workbenchChannels && search.get("repSection") === "setup" && search.get("setupSection") === "publication";
   const inbox = search.get("view") === "inbox";
   const currentItem = inbox ? "inbox" : inPublication ? "channels" : "representatives";
   return (
-    <main
-      className="representative-workbench"
-      lang={locale === "zh" ? "zh-CN" : "en"}
-    >
-      {notice > 0 && !activeSlug && <div key={notice} role="status" className="d-create-toast">
-        {locale === "zh" ? "请先创建一个对外代理" : "Create a representative first."}
-      </div>}
-      <div className="d-shell">
-        <aside className="d-sidebar">
-          <div className="d-brand">
-            <span className="d-logo">D</span>
-            <div>
-              Delegate<small>对外代理工作台</small>
-            </div>
+    <main className="representative-workbench" lang={locale === "zh" ? "zh-CN" : "en"}>
+      <WorkbenchProfile label={accountLabel} logoutHref={logoutHref}>
+        {notice > 0 && !activeSlug && (
+          <div key={notice} role="status" className="d-create-toast">
+            {locale === "zh" ? "请先创建一个对外代理" : "Create a representative first."}
           </div>
-          <div className="d-workspace">
-            <span className="d-muted">当前工作区</span>
-            <strong>Delegate Studio</strong>
-            <span className="d-muted">{count} 个对外代理</span>
-          </div>
-          {dashboardNavigation.map((group, index) => (
-            <div key={group.label.en}>
-              <div className="d-nav-label">{localize(locale, group.label)}</div>
-              {group.items.map((item) => {
-                const memory = item.id === "analytics" && prototypeMenu && (activeSlug ? (
-                  <Link className="d-side-item" href={href("representatives")+"&repSection=setup&setupSection=memory"}><WorkbenchIcon name="brain"/>{locale==="zh"?"记忆管理":"Memory"}</Link>
-                ) : <button type="button" className="d-side-item" onClick={()=>setNotice(n=>n+1)}><WorkbenchIcon name="brain"/>{locale==="zh"?"记忆管理":"Memory"}</button>);
-                const label = prototypeMenu && locale === "zh"
-                  ? prototypeLabels[item.id] ?? localize(locale, item.label)
-                  : localize(locale, item.label);
-                const content = <><WorkbenchIcon name={item.id} />{label}</>;
-                const needsRepresentative = item.id === "inbox" || item.id === "channels";
-                if (!activeSlug && needsRepresentative) {
-                  return <button type="button" key={item.id} className="d-side-item"
-                    onClick={() => setNotice(n => n + 1)}>{content}</button>;
-                }
-                if (prototypeMenu && item.id !== "representatives" && !(workbenchChannels && needsRepresentative)) {
-                  return <div style={{display:"contents"}} key={item.id}>{memory}<button type="button" className="d-side-item" disabled>{content}</button></div>;
-                }
-                const target = workbenchChannels && item.id === "channels"
-                  ? href("representatives") + "&repSection=setup&setupSection=publication"
-                  : href(item.id);
-                return (
-                  <Link
-                    key={item.id}
-                    className={`d-side-item${item.id === currentItem ? " active" : ""}`}
-                    href={target}
-                    aria-current={item.id === currentItem ? "page" : undefined}
-                  >{content}</Link>
-                );
-              })}
-              {index === 0 && <a className="d-side-item" href={representativeBaseUrl+"/plaza"}><Compass size={16} strokeWidth={1.6}/>对外代理广场</a>}
-            </div>
-          ))}
-          <a
-            className="d-owner d-account-owner"
-            href={loginHref || href("settings")}
+        )}
+        <div className="d-shell">
+          <button className="d-button d-menu-open" aria-expanded={menu} onClick={() => setMenu(!menu)}>
+            {menu ? "收起菜单" : "工作台菜单"}
+          </button>
+          <aside
+            className={"d-sidebar" + (menu ? " d-menu-opened" : "")}
+            onClick={(e) => {
+              if (e.target instanceof Element && e.target.closest("a,button:not(:disabled)")) setMenu(false);
+            }}
           >
-            <span className="d-avatar">{Array.from(accountLabel)[0]}</span>
-            <span className="d-account-name">
-              <strong>{accountLabel}</strong>
-              <span className="d-muted">
-                {loginHref ? "登录账户" : "Owner"}
-              </span>
-            </span>
-            <WorkbenchIcon name="settings" />
-          </a>
-        </aside>
-        <section className="d-main">
-          <header className="d-topbar">
-            <WorkbenchIcon />
-            <span>对外代理 / {representativeName}</span>
-            <span className="d-muted">
-              {locale === "zh" ? "简体中文" : "English"}
-            </span>
-          </header>
-          <div className={inbox ? "d-content d-inbox-content" : "d-content"}>{children}</div>
-        </section>
-      </div>
+            <div className="d-brand">
+              <span className="d-logo">D</span>
+              <div>
+                Delegate<small>对外代理工作台</small>
+              </div>
+            </div>
+            <div className="d-workspace">
+              <span className="d-muted">当前工作区</span>
+              <strong>Delegate Studio</strong>
+              <span className="d-muted">{count} 个对外代理</span>
+            </div>
+            {dashboardNavigation.map((group, index) => (
+              <div key={group.label.en}>
+                <div className="d-nav-label">{localize(locale, group.label)}</div>
+                {group.items.map((item) => {
+                  const memory =
+                    item.id === "analytics" &&
+                    prototypeMenu &&
+                    (activeSlug ? (
+                      <Link
+                        className="d-side-item"
+                        onClick={(e) => {
+                          if (
+                            search.get("repSection") === "setup" &&
+                            ["compute", "memory"].includes(search.get("setupSection") ?? "")
+                          ) {
+                            e.preventDefault();
+                            window.dispatchEvent(new Event("delegate:memory-manager"));
+                          }
+                        }}
+                        href={href("representatives") + "&repSection=setup&setupSection=memory"}
+                      >
+                        <WorkbenchIcon name="brain" />
+                        {locale === "zh" ? "记忆管理" : "Memory"}
+                      </Link>
+                    ) : (
+                      <button type="button" className="d-side-item" onClick={() => setNotice((n) => n + 1)}>
+                        <WorkbenchIcon name="brain" />
+                        {locale === "zh" ? "记忆管理" : "Memory"}
+                      </button>
+                    ));
+                  const label =
+                    prototypeMenu && locale === "zh"
+                      ? (prototypeLabels[item.id] ?? localize(locale, item.label))
+                      : localize(locale, item.label);
+                  const content = (
+                    <>
+                      <WorkbenchIcon name={item.id} />
+                      {label}
+                    </>
+                  );
+                  const needsRepresentative = item.id === "inbox" || item.id === "channels";
+                  if (!activeSlug && needsRepresentative) {
+                    return (
+                      <button
+                        type="button"
+                        key={item.id}
+                        className="d-side-item"
+                        onClick={() => setNotice((n) => n + 1)}
+                      >
+                        {content}
+                      </button>
+                    );
+                  }
+                  if (
+                    prototypeMenu &&
+                    item.id !== "representatives" &&
+                    !(workbenchChannels && needsRepresentative)
+                  ) {
+                    return (
+                      <div style={{ display: "contents" }} key={item.id}>
+                        {memory}
+                        <button type="button" className="d-side-item" disabled>
+                          {content}
+                        </button>
+                      </div>
+                    );
+                  }
+                  const target =
+                    workbenchChannels && item.id === "channels"
+                      ? href("representatives") + "&repSection=setup&setupSection=publication"
+                      : href(item.id);
+                  return (
+                    <Link
+                      key={item.id}
+                      className={`d-side-item${item.id === currentItem ? " active" : ""}`}
+                      href={target}
+                      aria-current={item.id === currentItem ? "page" : undefined}
+                    >
+                      {content}
+                    </Link>
+                  );
+                })}
+                {index === 0 && (
+                  <a className="d-side-item" href={representativeBaseUrl + "/plaza"}>
+                    <Compass size={16} strokeWidth={1.6} />
+                    对外代理广场
+                  </a>
+                )}
+              </div>
+            ))}
+            <AccountButton loginHref={loginHref} />
+          </aside>
+          <section className="d-main">
+            <header className="d-topbar">
+              <WorkbenchIcon />
+              <span>对外代理 / {representativeName}</span>
+              <span className="d-muted">{locale === "zh" ? "简体中文" : "English"}</span>
+            </header>
+            <div className={inbox ? "d-content d-inbox-content" : "d-content"}>{children}</div>
+          </section>
+        </div>
+      </WorkbenchProfile>
     </main>
   );
 }

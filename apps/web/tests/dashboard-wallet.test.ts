@@ -38,12 +38,13 @@ describe("Dashboard Wallet & Billing", () => {
     expect(frameworkSource).not.toContain("¥1,240");
     expect(frameworkSource).not.toContain("¥572");
     expect(frameworkSource).toContain("概览暂不加载资金数据");
-    expect(frameworkSource).toContain("示例金额冒充真实余额");
+    expect(frameworkSource).not.toContain("示例金额冒充真实余额");
     expect(dashboardUiDataSource).not.toContain("¥8,420");
     expect(dashboardUiDataSource).not.toContain("¥2,860");
     expect(dashboardUiDataSource).not.toContain("¥1,240");
     expect(dashboardUiDataSource).not.toContain("User recharge");
-    expect(dashboardUiDataSource).toContain("购买服务包");
+    expect(dashboardUiDataSource).not.toContain("购买服务包");
+    expect(walletSource).toContain("服务包收款（兼容事件）");
   });
 
   it("keeps business transactions, settlements, and immutable ledger entries separate", () => {

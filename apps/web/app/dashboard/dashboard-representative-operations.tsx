@@ -89,27 +89,6 @@ export function DashboardRepresentativeOperations({
     if (!snapshot) return;
     setMessage(null);
     setError(null);
-    if (snapshot.representative.id.startsWith("demo-")) {
-      const next = (snapshot.representative.activeVersion || 0) + 1;
-      setSnapshot({
-        ...snapshot,
-        representative: { ...snapshot.representative, lifecycleState: "published", activeVersion: next },
-        versions: [
-          {
-            id: `version-${next}`,
-            versionNumber: next,
-            changeSummary: zh ? "从当前配置发布。" : "Published from current configuration.",
-            publishedBy: "Neo",
-            publishedAt: new Date().toISOString(),
-            active: true,
-          },
-          ...snapshot.versions.map((version) => ({ ...version, active: false })),
-        ],
-      });
-      setMessage(zh ? `已发布 v${next}。` : `Published v${next}.`);
-      return;
-    }
-
     startTransition(async () => {
       try {
         const response = await fetch(`/api/dashboard/representatives/${encodeURIComponent(activeSlug)}/versions`, {
@@ -134,18 +113,6 @@ export function DashboardRepresentativeOperations({
     if (!snapshot) return;
     setMessage(null);
     setError(null);
-    if (snapshot.representative.id.startsWith("demo-")) {
-      const selected = snapshot.versions.find((version) => version.id === versionId);
-      if (!selected) return;
-      setSnapshot({
-        ...snapshot,
-        representative: { ...snapshot.representative, activeVersion: selected.versionNumber },
-        versions: snapshot.versions.map((version) => ({ ...version, active: version.id === versionId })),
-      });
-      setMessage(zh ? `已重新激活 v${selected.versionNumber}。` : `Reactivated v${selected.versionNumber}.`);
-      return;
-    }
-
     startTransition(async () => {
       try {
         const response = await fetch(

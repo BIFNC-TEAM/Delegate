@@ -127,52 +127,6 @@ export function DashboardInbox({
     if (!detail) return;
     setError(null);
 
-    if (detail.id.startsWith("demo-")) {
-      const nextAssigned = action === "assign";
-      if (nextAssigned) {
-        setDetail({
-          ...detail,
-          state: "human_active",
-          ...(detail.episode
-            ? { episode: { ...detail.episode, status: "human_active" } }
-            : {}),
-          assignment: { operatorId: "demo-operator", operatorName: "Neo" },
-        });
-      } else {
-        const { assignment: _assignment, ...detailWithoutAssignment } = detail;
-        setDetail({
-          ...detailWithoutAssignment,
-          state: "active",
-          ...(detail.episode
-            ? { episode: { ...detail.episode, status: "active" } }
-            : {}),
-        });
-      }
-      setSnapshot((current) => ({
-        ...current,
-        conversations: current.conversations.map((conversation) => {
-          if (conversation.id !== detail.id) return conversation;
-          if (nextAssigned) {
-            return {
-              ...conversation,
-              state: "human_active",
-              episodeState: "human_active",
-              needsHuman: true,
-              assignedOperatorName: "Neo",
-            };
-          }
-          const { assignedOperatorName: _operatorName, ...conversationWithoutOperator } = conversation;
-          return {
-            ...conversationWithoutOperator,
-            state: "active",
-            episodeState: "active",
-            needsHuman: false,
-          };
-        }),
-      }));
-      return;
-    }
-
     startTransition(async () => {
       try {
         const response = await fetch(

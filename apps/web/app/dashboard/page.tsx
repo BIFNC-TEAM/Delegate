@@ -16,6 +16,7 @@ import {
 import {
   buildUnavailableOwnerOperationalAlertSummary,
   buildUnavailableOwnerSettingsSnapshot,
+  readWorkspaceCounts,
   getOwnerDashboardPreferences,
   getOwnerOperationalAlertSummary,
   getOwnerSettingsSnapshot,
@@ -159,6 +160,8 @@ export default async function DashboardPage({
   return (
     <DashboardFramework
       ownerId={ownerId ?? "local"}
+      counts={ownerId && (activeView === "overview" || activeView === "analytics")
+        ? await readWorkspaceCounts(ownerId).catch(()=>null) : null}
       accountLabel={accountLabel}
       activeSlug={activeSlug}
       activeView={activeView}

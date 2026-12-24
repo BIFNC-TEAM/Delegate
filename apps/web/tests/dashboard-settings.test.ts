@@ -39,9 +39,8 @@ describe("dashboard owner settings", () => {
     expect(framework).toContain("dashboard-v2-settings-scope");
     expect(framework).toContain('props.activeView !== "settings"');
     expect(framework).not.toContain("LanguageSwitcher");
-    expect(blueprints).toContain(
-      'Exclude<DashboardView, "overview" | "settings">',
-    );
+    expect(blueprints).not.toContain("dashboardSectionBlueprints");
+    expect(blueprints).not.toContain("2,480");
     expect(blueprints).not.toContain("settings: {");
     expect(blueprints).not.toContain("ops@delegate.ai");
     expect(blueprints).not.toContain("finance@delegate.ai");

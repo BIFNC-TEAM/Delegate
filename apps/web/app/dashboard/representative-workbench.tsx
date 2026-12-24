@@ -7,7 +7,7 @@ import { dashboardNavigation, localize } from "./dashboard-ui-data";
 import type { Locale } from "@delegate/web-ui";
 import "./representative-basic-info.css";
 
-import { Compass, FolderOpen, FileUp, FileText, Files, ShieldCheck, LockKeyhole, Sparkles, Upload, Bot, UserRound, ArrowLeft, Plus, Copy, LayoutDashboard, BookOpen, MessagesSquare, CircleAlert, CircleCheck, CircleDot, Blocks, Wallet, Send, ScrollText, Settings, Settings2, ChartNoAxesCombined, ArrowUpRight, Info, X } from "lucide-react";
+import { Brain, Terminal, Compass, FolderOpen, FileUp, FileText, Files, ShieldCheck, LockKeyhole, Sparkles, Upload, Bot, UserRound, ArrowLeft, Plus, Copy, LayoutDashboard, BookOpen, MessagesSquare, CircleAlert, CircleCheck, CircleDot, Blocks, Wallet, Send, ScrollText, Settings, Settings2, ChartNoAxesCombined, ArrowUpRight, Info, X } from "lucide-react";
 
 const prototypeLabels: Record<string, string> = {
   inbox: "会话与待处理",
@@ -18,6 +18,7 @@ const prototypeLabels: Record<string, string> = {
 };
 
 const icons = {
+  terminal: Terminal, brain: Brain,
   folder: FolderOpen,
   file: FileText,
   fileUp: FileUp,
@@ -169,6 +170,9 @@ export function RepresentativeWorkbench({
             <div key={group.label.en}>
               <div className="d-nav-label">{localize(locale, group.label)}</div>
               {group.items.map((item) => {
+                const memory = item.id === "analytics" && prototypeMenu && (activeSlug ? (
+                  <Link className="d-side-item" href={href("representatives")+"&repSection=setup&setupSection=memory"}><WorkbenchIcon name="brain"/>{locale==="zh"?"记忆管理":"Memory"}</Link>
+                ) : <button type="button" className="d-side-item" onClick={()=>setNotice(n=>n+1)}><WorkbenchIcon name="brain"/>{locale==="zh"?"记忆管理":"Memory"}</button>);
                 const label = prototypeMenu && locale === "zh"
                   ? prototypeLabels[item.id] ?? localize(locale, item.label)
                   : localize(locale, item.label);
@@ -179,7 +183,7 @@ export function RepresentativeWorkbench({
                     onClick={() => setNotice(n => n + 1)}>{content}</button>;
                 }
                 if (prototypeMenu && item.id !== "representatives" && !(workbenchChannels && needsRepresentative)) {
-                  return <button type="button" key={item.id} className="d-side-item" disabled>{content}</button>;
+                  return <div style={{display:"contents"}} key={item.id}>{memory}<button type="button" className="d-side-item" disabled>{content}</button></div>;
                 }
                 const target = workbenchChannels && item.id === "channels"
                   ? href("representatives") + "&repSection=setup&setupSection=publication"

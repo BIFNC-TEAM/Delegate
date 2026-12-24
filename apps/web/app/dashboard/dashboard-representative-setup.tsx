@@ -27,6 +27,7 @@ import {
 import { DashboardRepresentativeBillingProducts } from "./dashboard-representative-billing-products";
 import { DashboardRepresentativeMemorySettings } from "./dashboard-representative-memory-settings";
 import { saveRepresentativeSetupRequests, withDraftChannels } from "./representative-setup-save";
+import {RepresentativeAdvanced} from "./representative-advanced";
 import { ComputePolicyStatus } from "./compute-policy-status";
 import { AgentBehaviorFields } from "./agent-behavior-fields";
 import type { AgentBehavior } from "@delegate/domain";
@@ -675,7 +676,8 @@ export function DashboardRepresentativeSetup({
     );
   }
 
-  if ((activeSection === "basics" || activeSection === "knowledge" || activeSection === "pricing" || activeSection === "publication") && draft.id.startsWith("onboarding-")) {
+  if (draft.id.startsWith("onboarding-")) {
+    const advanced = activeSection === "compute" || activeSection === "memory";
     const draftDirty = JSON.stringify(draft) !== JSON.stringify(snapshot);
     return (
       <section className="d-basic-setup">
@@ -698,9 +700,9 @@ export function DashboardRepresentativeSetup({
         />
 
         <header className="d-workflow-header">
-          <div className="d-workflow-toolbar"><Link className="d-back-link" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&lang=${locale}`}><WorkbenchIcon name="back"/>对外代理列表</Link><div className="d-workflow-tools"><button type="button" className="d-button d-ghost" onClick={() => setActiveSection("compute")}><WorkbenchIcon name="advanced"/>高级设置</button><Link className="d-button d-ghost" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&create=1&lang=${locale}`}><WorkbenchIcon name="plus"/>创建对外代理</Link></div></div>
+          <div className="d-workflow-toolbar"><Link className="d-back-link" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&lang=${locale}`}><WorkbenchIcon name="back"/>对外代理列表</Link><div className="d-workflow-tools">{!advanced&&<button type="button" className="d-button d-ghost" onClick={() => navigateSetup("compute")}><WorkbenchIcon name="advanced"/>高级设置</button>}<Link className="d-button d-ghost" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&create=1&lang=${locale}`}><WorkbenchIcon name="plus"/>创建对外代理</Link></div></div>
           <div className="d-agent-heading"><RepresentativeAvatar url={draft.avatarUrl} name={draft.name} className="d-agent-portrait"/><div className="d-agent-heading-body"><div className="d-agent-title-line"><h1>{draft.name}</h1><span className={`d-badge${activeVersion ? " teal" : ""}`}>{activeVersion ? `已发布 v${activeVersion}` : "未发布"}</span></div><RepresentativeId slug={representativeSlug} name={draft.name} result={copiedId?.slug === representativeSlug ? copiedId.ok : null} onCopy={ok => setCopiedId({slug: representativeSlug, ok})}/><p className="d-agent-description">{draft.tagline}</p><div className="d-agent-metadata"><span><WorkbenchIcon name="files"/>知识文件 {draft.knowledgeSettings?.files.length ?? knowledgeAssetIds.length} 份</span>{draft.accessMode && <span><WorkbenchIcon name="wallet"/>{{FREE:"免费使用",TRIAL_THEN_CREDITS:"免费试用后购买额度",CREDITS_ONLY:"购买额度后使用"}[draft.accessMode]}</span>}</div></div><div className="d-agent-heading-action"><button type="button" disabled={basicSaving || avatarBusy} className="d-button d-owner-entry" onClick={()=>setEntry({})}><WorkbenchIcon name="inbox"/> 与我的对外代理对话</button><Link className="d-button" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=setup&setupSection=${activeSection === "publication" ? "basics" : "publication"}&lang=${locale}`}>{activeSection === "publication" ? <><WorkbenchIcon name="back"/> 返回配置</> : <>发布与渠道 <WorkbenchIcon name="external"/></>}</Link></div></div>
-          {activeSection === "publication" ? <div className="d-workflow-location">发布与渠道</div> : <nav className="d-workflow-steps" aria-label="配置步骤">{([{id:"basics",label:"基本信息"},{id:"knowledge",label:"知识与规则"},{id:"pricing",label:"价格"}] as const).map((step,index) => <button className={step.id === activeSection ? "active" : ""} type="button" disabled={basicSaving || avatarBusy} key={step.id} aria-current={step.id === activeSection ? "step" : undefined} onClick={() => setActiveSection(step.id)}><span className="d-workflow-number">0{index+1}</span>{step.label}</button>)}</nav>}
+          {advanced ? <div className="d-workflow-location">高级设置</div> : activeSection === "publication" ? <div className="d-workflow-location">发布与渠道</div> : <nav className="d-workflow-steps" aria-label="配置步骤">{([{id:"basics",label:"基本信息"},{id:"knowledge",label:"知识与规则"},{id:"pricing",label:"价格"}] as const).map((step,index) => <button className={step.id === activeSection ? "active" : ""} type="button" disabled={basicSaving || avatarBusy} key={step.id} aria-current={step.id === activeSection ? "step" : undefined} onClick={() => setActiveSection(step.id)}><span className="d-workflow-number">0{index+1}</span>{step.label}</button>)}</nav>}
         </header>
         {error && <WorkbenchNotice kind="error">{error}</WorkbenchNotice>}
         {message ? <p className="status-banner status-success" role="status">{message}</p> : null}
@@ -738,7 +740,10 @@ export function DashboardRepresentativeSetup({
           })}
           onSave={() => { setBasicSaving(true); void persistRepresentativeSetup().finally(() => setBasicSaving(false)); }}
         />}
-        {activeSection !== "pricing" && activeSection !== "publication" && <form onSubmit={event => {
+        {advanced && <RepresentativeAdvanced key={representativeSlug} slug={representativeSlug} manager={activeSection==="memory"} task={draft.compute} dirty={draftDirty} busy={basicSaving} navigate={navigateSetup}
+          update={compute=>updateDraft(value=>({...value,compute}))}
+          save={()=>{setBasicSaving(true);void persistRepresentativeSetup().finally(()=>setBasicSaving(false))}}/>}
+        {!advanced && activeSection !== "pricing" && activeSection !== "publication" && <form onSubmit={event => {
           event.preventDefault();
           if (basicSaving || avatarBusy) return;
           setBasicSaving(true);

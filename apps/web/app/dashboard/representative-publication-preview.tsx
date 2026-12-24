@@ -19,7 +19,7 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { boundaryPresets, featuredQuestions, previewProfile, visitorGuides } from "@delegate/domain/representative-knowledge-settings";
+import { requestsHumanContact, boundaryPresets, featuredQuestions, previewProfile, visitorGuides } from "@delegate/domain/representative-knowledge-settings";
 import type {
   OwnerBillingCatalog,
   RepresentativeOperationsSnapshot,
@@ -42,17 +42,41 @@ type Turn = {
   question: string;
   answer: string;
   files: Attachment[];
-  handoff: boolean;
+  simulation?: "approve" | "handoff";
   canAdopt: boolean;
   fingerprint?:string;
 };
-const boundaryAnswers = {
-  approve:
-    "这件事需要本人确认。正式对话中，你确认申请内容后才能提交审批。",
-  handoff:
-    "这件事适合由本人和你继续沟通。我可以按当前人工服务条件发起接手申请，请先告诉我需要处理的具体问题。",
-  decline: "抱歉，目前不提供这类服务。我可以继续帮你了解已提供的服务范围。",
-};
+function PreviewRequest({ kind, question, packageRequired }: {
+  kind: "approve" | "handoff";
+  question: string;
+  packageRequired: boolean;
+}) {
+  const [detail, setDetail] = useState(question);
+  const [state, setState] = useState<"draft" | "sent" | "cancelled">("draft");
+  const approval = kind === "approve";
+  return (
+    <div className="d-preview-request">
+      <strong><UserRound size={15} />{approval ? "本人审批" : "人工接待"} · 模拟申请</strong>
+      {state === "draft" ? <>
+        <label>申请内容
+          <textarea rows={2} value={detail} maxLength={2000}
+            placeholder={approval ? "填写时间、主题和需要确认的事项" : "请描述需要本人处理的问题"}
+            onChange={event => setDetail(event.target.value)} />
+        </label>
+        <small>正式申请需登录。{!approval && packageRequired && "本次按有可用人工次数预览，正式转接需要有效套餐权益。"}仅在此页演示，不通知创建者、不扣额度。</small>
+        <div>
+          <button type="button" className="d-button" onClick={() => setState("cancelled")}>取消</button>
+          <button type="button" className="d-button d-primary" disabled={!detail.trim() || detail.length > 2000}
+            onClick={() => setState("sent")}>确认模拟申请</button>
+        </div>
+      </> : <div role="status">{state === "cancelled" ? "已取消模拟申请" : <>
+        <span>{detail.trim()}</span>
+        <b>{approval ? "模拟已提交 · 等待本人审批" : "模拟已提交 · 等待人工接待"}</b>
+        <small>仅供预览，未创建真实申请。</small>
+      </>}</div>}
+    </div>
+  );
+}
 function FileChip({
   file,
   onRemove,
@@ -168,8 +192,8 @@ export function PublicationPreview({
     if (pending && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
   }, [pending]);
   const handoff =
-    settings?.boundaries.find((b) => b.id === "human")?.action !== "decline" &&
-    current.handoffPrompt.trim();
+    (catalog?.representative.humanInLoop ?? draft.humanInLoop) &&
+    settings?.boundaries.find((b) => b.id === "human")?.action !== "decline";
   const last = messages.at(-1);
   const offers = catalog?.products.filter(
     (p) =>
@@ -198,7 +222,7 @@ export function PublicationPreview({
       setUsePublished(next);
     }
   }
-  async function send(value: string, suggested?: string, fromComposer = false) {
+  async function send(value: string, humanButton = false, fromComposer = false) {
     if (active.current) return;
     const question = value.trim();
     const attached = fromComposer ? files : [];
@@ -207,18 +231,26 @@ export function PublicationPreview({
       return;
     }
     setError("");
-    const preset = boundaryPresets.find(p => p.example === question);
-    const rule = settings?.boundaries.find(b =>
-      b.id === preset?.id || (b.request && b.request === question),
-    );
-    const action = rule?.action ?? (!settings && !usePublished ? preset?.action : undefined);
     const known = faq.find(f => f.title.trim() === question);
+    const exact = boundaryPresets.find(p => p.example === question);
+    const intent = humanButton ? "human" : exact?.id ?? (known ? undefined
+      : /(?:开个?会|会议|见面|面谈)/u.test(question) && /想约|申请|预约|约个|安排|改到|下午|上午|晚上|\d+点|[0-9]+:[0-9]+/u.test(question)
+      ? "appointment" : requestsHumanContact(question) ? "human" : undefined);
+    const rule = (!humanButton && settings?.boundaries.find(b => b.request && b.request === question))
+      || settings?.boundaries.find(b => b.id === intent);
+    const action = rule?.action ?? (!settings && !usePublished
+      ? boundaryPresets.find(p => p.id === intent)?.action : undefined);
+    const unavailable = action === "handoff" && !(catalog?.representative.humanInLoop ?? draft.humanInLoop);
+    const simulation = !attached.length && !unavailable && (action === "handoff" || action === "approve")
+      ? action : undefined;
     const fingerprint = JSON.stringify(draft);
     let answer = attached.length
       ? "本条消息包含 " + attached.length + " 个附件。预览不会上传或解析附件。"
-      : action
-        ? (action === "handoff" && current.handoffPrompt.trim()) || boundaryAnswers[action]
-        : known?.summary ?? suggested;
+      : unavailable ? "当前未开放人工接待，可以继续向对外代理提问。"
+      : action === "decline" ? "抱歉，目前不提供这类服务。我可以继续帮你了解已提供的服务范围。"
+      : action === "approve" ? "这件事需要本人确认。请核对申请内容，补充时间或主题后模拟提交。"
+      : action === "handoff" ? "请核对需要本人处理的问题，再模拟提交人工接待申请。"
+      : known?.summary;
     if (!answer) {
       const controller = new AbortController();
       active.current = controller;
@@ -228,7 +260,7 @@ export function PublicationPreview({
           ? { type: "published", version }
           : { type: "draft", profile: previewProfile(draft, draft.ownerName, question),
               fileIds: settings?.files.map(f => f.id) ?? linkedIds };
-        const history = messages.filter(m => !m.files.length).slice(-5).flatMap(m => [
+        const history = messages.filter(m => !m.files.length && !m.simulation).slice(-5).flatMap(m => [
           { owner: true, text: m.question.slice(0, 1500) },
           { owner: false, text: m.answer.slice(0, 1500) },
         ]);
@@ -256,9 +288,9 @@ export function PublicationPreview({
         }
       }
     }
-    const canAdopt = !usePublished && !attached.length && !known && !suggested;
+    const canAdopt = !usePublished && !attached.length && !known && !action;
     const turn: Turn = {
-      question, answer, files: attached, handoff: !attached.length && action === "handoff",
+      question, answer, files: attached, ...(simulation ? {simulation} : {}),
       canAdopt, ...(canAdopt ? { fingerprint } : {}),
     };
     setMessages(previous => [...previous, turn]);
@@ -271,7 +303,7 @@ export function PublicationPreview({
     text: string,
     visitor: boolean,
     attachments: Attachment[] = [],
-    isHandoff = false,
+    turn?: Turn,
     welcome = false,
   ) {
     return (
@@ -290,13 +322,12 @@ export function PublicationPreview({
             {visitor ? "你" : current.name}
           </span>
           <div className="d-public-bubble">
-            {isHandoff && (
-              <span className="d-public-message-label">
-                <UserRound />
-                人工接手说明 · 演示
-              </span>
-            )}
             {text}
+            {turn?.simulation && <PreviewRequest
+              kind={turn.simulation}
+              question={turn.question}
+              packageRequired={(catalog?.representative.handoffAccessMode ?? draft.handoffAccessMode) === "PACKAGE_REQUIRED"}
+            />}
             {attachments.length > 0 && (
               <div className="d-public-message-files">
                 {attachments.map((f) => (
@@ -423,13 +454,13 @@ export function PublicationPreview({
                   "。有什么想了解的，或者需要我帮你做的？直接说就好。",
                 false,
                 [],
-                false,
+                undefined,
                 true,
               )}
               {messages.map((m, i) => (
                 <Fragment key={i}>
                   {bubble(m.question, true, m.files)}
-                  {bubble(m.answer, false, [], m.handoff)}
+                  {bubble(m.answer, false, [], m)}
                 </Fragment>
               ))}
               {pending && <>{bubble(pending, true)}{bubble('正在回复…', false)}</>}
@@ -533,7 +564,7 @@ export function PublicationPreview({
                     <button
                       type="button"
                       className="d-button d-ghost"
-                      disabled={!!pending} onClick={() => send("我想请创建者本人接手。", handoff)}
+                      disabled={!!pending} onClick={() => send(input.trim() || "我想请创建者本人接手。", true, !!input.trim())}
                     >
                       <UserRound />
                       申请人工
@@ -586,7 +617,7 @@ export function PublicationPreview({
                 />
                 <p>{current.tagline}</p>
                 {handoff && (
-                  <p>需要本人接手时，可点击「申请人工」查看接待说明。</p>
+                  <p>需要本人接手时，可点击「申请人工」模拟提交申请。</p>
                 )}
               </div>
             </details>

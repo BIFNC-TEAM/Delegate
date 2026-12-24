@@ -418,19 +418,6 @@
   color: #153675;
   border-radius: 14px 4px 14px 14px;
 }
-.representative-workbench .d-preview-dialog .d-public-message-label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--d-accent);
-  font-size: 11px;
-  margin-bottom: 7px;
-  font-weight: 600;
-}
-.representative-workbench .d-preview-dialog .d-public-message-label svg {
-  width: 13px;
-  height: 13px;
-}
 .representative-workbench .d-preview-dialog .d-public-guides {
   max-width: 370px;
   margin-top: 16px;
@@ -1494,3 +1481,19 @@
 .representative-workbench .d-modal .d-publication-panel {
   padding: 17px;
 }
+
+.representative-workbench .d-preview-dialog .d-preview-request {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 14px;
+  border-radius: 12px;
+  background: white;
+  border: 1px solid var(--d-line);
+  white-space: normal;
+}
+.representative-workbench .d-preview-request strong { display: flex; align-items: center; gap: 6px; color: var(--d-accent); }
+.representative-workbench .d-preview-request textarea { display: block; width: 100%; margin-top: 6px; padding: 10px; border-radius: 8px; resize: vertical; font: inherit; border: 1px solid #dde3ed; box-sizing: border-box; }
+.representative-workbench .d-preview-request small { color: var(--d-muted); line-height: 1.6; }
+.representative-workbench .d-preview-request > div { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.representative-workbench .d-preview-request > div[role=status] { flex-direction: column; }

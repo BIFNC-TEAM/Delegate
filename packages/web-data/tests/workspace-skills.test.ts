@@ -534,7 +534,7 @@ describe("workspace skill governance", () => {
 
   it("creates workspace installations for default skills on representative creation", () => {
     const source = readFileSync(new URL("../src/representative-setup.ts", import.meta.url), "utf8");
-    const creationLoop = source.match(/for \(const pack of demoRepresentative\.skillPacks\)[\s\S]*?const createdRepresentative/)?.[0] ?? "";
+    const creationLoop = source.match(/for \(const pack of demoRepresentative\.skillPacks\.filter\(item => item\.source === "builtin"\)\)[\s\S]*?const createdRepresentative/)?.[0] ?? "";
 
     expect(creationLoop).toContain("workspaceSkillInstall.upsert");
     expect(creationLoop).toContain("workspaceInstallId: workspaceInstall?.id ?? null");

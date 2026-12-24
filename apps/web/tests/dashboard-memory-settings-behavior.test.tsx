@@ -1,3 +1,4 @@
+import {rulesOf,toPolicy} from "../app/dashboard/workbench-memory-policy";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 
@@ -320,3 +321,29 @@ function loadRepresentativeMemorySettingsModule(): typeof import("../app/dashboa
   evaluate(localRequire, evaluatedModule, evaluatedModule.exports);
   return evaluatedModule.exports as typeof import("../app/dashboard/dashboard-representative-memory-settings");
 }
+
+describe("workbench memory controls",()=>{
+ it("preserves per-channel policy and original values on short term edits",()=>{
+   const s=memorySettings({matrixRecallEnabled:false,telegramExtractEnabled:false});
+   const base=policyFromSettings(s);
+   const policy=toPolicy(s,{...rulesOf(s),short:!s.basic.shortTermMemoryEnabled},base);
+   expect(policy.channels).toEqual(base.channels);
+   expect(policy.retention).toEqual(base.retention);
+   expect(policy.basic.shortTermMemoryEnabled).not.toBe(base.basic.shortTermMemoryEnabled);
+ });
+ it("turning off long term recall does not request a retention change",()=>{
+   const s=memorySettings();
+   const next=toPolicy(s,{...rulesOf(s),long:false,days:1,expiry:"DELETE"},policyFromSettings(s));
+   expect(next.retention).toEqual(s.retention);
+   expect(next.basic.autoExtract).toBe(false);
+   for(const channel of Object.values(next.channels))expect(channel).toEqual({recallEnabled:false,extractEnabled:false});
+ });
+ it("does not enable unsupported channels",()=>{
+   const s=memorySettings({contactMemoryCrossChannelSupported:false});
+   s.basic.longTermMemoryEnabled=false;
+   s.channels.telegram.extractSupported=false;
+   const next=toPolicy(s,{...rulesOf(s),long:true},policyFromSettings(s));
+   expect(next.basic.contactMemoryCrossChannelEnabled).toBe(false);
+   expect(next.channels.telegram.extractEnabled).toBe(false);
+ });
+});

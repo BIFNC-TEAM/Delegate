@@ -25,6 +25,17 @@ if (process.env.DELEGATE_POSTGRES_E2E === "1") {
   assertSafePostgresE2eTarget();
 }
 
+// PostgreSQL rounds availableAt to milliseconds. Wait for eligibility on the
+// database clock before starting a claim or a race, never retry the claim.
+async function waitForFirstAttempt(runId: string) {
+  await expect.poll(() => prisma.$queryRaw`
+    SELECT status, "attemptCount", "availableAt" <= CURRENT_TIMESTAMP AS due
+    FROM "MemoryExtractionRun" WHERE id = ${runId}
+  `, { timeout: 1000, interval: 10 }).toEqual([
+    { status: "QUEUED", attemptCount: 0, due: true },
+  ]);
+}
+
 describePostgres("Memory extraction PostgreSQL pipeline", () => {
   afterAll(async () => {
     await prisma.$disconnect();
@@ -51,10 +62,7 @@ describePostgres("Memory extraction PostgreSQL pipeline", () => {
       expect(await prisma.memoryCandidate.count({
         where: { sourceMessageId: source.messageId },
       })).toBe(0);
-      expect(await prisma.memoryExtractionRun.findUniqueOrThrow({
-        where: { id: first.runId },
-        select: { status: true, attemptCount: true },
-      })).toEqual({ status: "QUEUED", attemptCount: 0 });
+      await waitForFirstAttempt(first.runId);
 
       const concurrentClaims = await Promise.all([
         processMemoryExtractionRun({ runId: first.runId }),
@@ -161,6 +169,7 @@ describePostgres("Memory extraction PostgreSQL pipeline", () => {
     );
     if (!queued.enqueued) throw new Error(queued.reasonCode);
 
+    await waitForFirstAttempt(queued.runId);
     const lifecycleTransitionHasLock = deferred<void>();
     const releaseLifecycleTransition = deferred<void>();
     const lifecycleTransition = prisma.$transaction(async (tx) => {
@@ -244,6 +253,7 @@ describePostgres("Memory extraction PostgreSQL pipeline", () => {
     expect(await prisma.memoryCandidate.count({
       where: { sourceMessageId: source.messageId },
     })).toBe(0);
+    await waitForFirstAttempt(run.runId);
     await expect(processMemoryExtractionRun({ runId: run.runId })).resolves
       .toMatchObject({ processed: true, status: "completed" });
     const marker = await prisma.memoryCandidate.findFirstOrThrow({
@@ -289,6 +299,7 @@ describePostgres("Memory extraction PostgreSQL pipeline", () => {
     expect(await prisma.memoryCandidate.count({
       where: { sourceMessageId: firstSource.messageId },
     })).toBe(0);
+    await waitForFirstAttempt(firstResult.runId);
     await expect(processMemoryExtractionRun({ runId: firstResult.runId })).resolves
       .toMatchObject({ processed: true, status: "completed" });
     const firstCandidate = await prisma.memoryCandidate.findFirstOrThrow({
@@ -336,6 +347,7 @@ describePostgres("Memory extraction PostgreSQL pipeline", () => {
       }),
     );
     if (!secondResult.enqueued) throw new Error(secondResult.reasonCode);
+    await waitForFirstAttempt(secondResult.runId);
     await expect(processMemoryExtractionRun({ runId: secondResult.runId })).resolves
       .toMatchObject({ processed: true, status: "completed" });
     const secondCandidate = await prisma.memoryCandidate.findFirstOrThrow({
@@ -412,6 +424,7 @@ describePostgres("Memory extraction PostgreSQL pipeline", () => {
       })
     );
     if (!preferenceRun.enqueued) throw new Error(preferenceRun.reasonCode);
+    await waitForFirstAttempt(preferenceRun.runId);
     await expect(processMemoryExtractionRun({ runId: preferenceRun.runId }))
       .resolves.toMatchObject({ processed: true, status: "completed" });
     const memory = await prisma.governedMemory.findFirstOrThrow({
@@ -443,6 +456,7 @@ describePostgres("Memory extraction PostgreSQL pipeline", () => {
       })
     );
     if (!forgetRun.enqueued) throw new Error(forgetRun.reasonCode);
+    await waitForFirstAttempt(forgetRun.runId);
     await expect(processMemoryExtractionRun({ runId: forgetRun.runId }))
       .resolves.toMatchObject({
         processed: true,
@@ -628,6 +642,7 @@ describePostgres("Memory extraction PostgreSQL pipeline", () => {
       where: { id: laterRun.runId },
       select: { contactChannelMemoryEpoch: true },
     })).resolves.toEqual({ contactChannelMemoryEpoch: 1 });
+    await waitForFirstAttempt(laterRun.runId);
     await expect(processMemoryExtractionRun({ runId: laterRun.runId }))
       .resolves.toMatchObject({ processed: true, status: "completed" });
     await expect(prisma.governedMemory.count({
@@ -667,6 +682,7 @@ describePostgres("Memory extraction PostgreSQL pipeline", () => {
       },
     });
 
+    await waitForFirstAttempt(queued.runId);
     const [, deletion] = await Promise.all([
       processMemoryExtractionRun({ runId: queued.runId }),
       prisma.$transaction((tx) =>

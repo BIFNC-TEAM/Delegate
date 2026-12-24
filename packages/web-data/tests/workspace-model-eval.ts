@@ -78,18 +78,26 @@ async function evaluate(item: Example, mode: "--live" | "--offline" | "--check")
     ...opts,
     onPayload: async (payload, target) => {
       const prepared = await opts?.onPayload?.(payload, target) ?? payload;
-      const text = JSON.stringify(prepared);
-      const count = (marker: string) => text.split(marker).length - 1;
-      // Inspect only the known synthetic segments. The skill may be nested
-      // in a JSON tool result. Never log the raw model request.
-      const wire = text.replaceAll("\\", "");
-      function priority(marker: string) {
+      // Only count instructions injected by the host. A model or user may
+      // quote a segment in history. Keep raw requests out of the report.
+      const messages = (prepared as { messages?: unknown }).messages;
+      assert(Array.isArray(messages), "Expected a chat completion payload");
+      const contents = (roles: string[]) => JSON.stringify(messages
+        .filter(message => roles.includes(message?.role)).map(message => message.content));
+      const system = contents(["system", "developer"]);
+      const tools = contents(["tool"]);
+      const count = (source: string, marker: string) => source.split(marker).length - 1;
+      function priority(source: string, marker: string) {
+        const wire = source.replaceAll("\\", "");
         const matches = [...wire.matchAll(/"priority":(\d+),"text":"([^"]*)"/g)]
           .filter(match => match[2]?.includes(marker));
         return matches.length === 1 ? Number(matches[0]![1]) : null;
       }
-      sends.push({ agent: count(paragraph), patch: count(list), agentPriority: priority(paragraph), patchPriority: priority(list),
-        original: count(method), required: count(guide), switches: count("[开]") + count("[关]") });
+      const injected = system + tools;
+      sends.push({ agent: count(injected, paragraph), patch: count(injected, list),
+        agentPriority: priority(system, paragraph), patchPriority: priority(tools, list),
+        original: count(tools, method), required: count(tools, guide),
+        switches: count(injected, "[开]") + count(injected, "[关]") });
       return prepared;
     },
   });
@@ -128,7 +136,8 @@ async function main() {
       const raw = await new Request(_input, options).text();
       const resourceId = raw.match(/r_[0-9a-f]{12}/)?.[0];
       const read = resourceId && !raw.includes(guide);
-      const delta = read ? { role: "assistant", tool_calls: [{ index: 0, id: "call1", type: "function",
+      // A prior assistant turn can quote an instruction without injecting it a second time.
+      const delta = read ? { role: "assistant", content: paragraph, tool_calls: [{ index: 0, id: "call1", type: "function",
         function: { name: "read_skill_resource", arguments: JSON.stringify({ resourceId }) } }] }
         : { role: "assistant", content: "offline fixture" };
       const event = { id: "fixture", usage: { prompt_tokens: 128, completion_tokens: 12, total_tokens: 140 }, choices: [{ index: 0, delta, finish_reason: read ? "tool_calls" : "stop" }] };

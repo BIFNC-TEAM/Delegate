@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentContextTemporaryError } from "@delegate/runtime";
 import { DelegateAgentV2, type V2RunInput } from "@delegate/model-runtime/v2";
 import { createModels, fauxAssistantMessage, fauxProvider } from "../../../packages/model-runtime/tests/faux-source-fixture";
-const mocks = vi.hoisted(() => ({ binding: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
+const mocks = vi.hoisted(() => ({ recall: vi.fn(), register: vi.fn(), binding: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
 vi.mock("@delegate/model-runtime/v2", async original => ({ ...await original<typeof import("@delegate/model-runtime/v2")>(),
@@ -14,7 +14,7 @@ vi.mock("@delegate/web-data", async () => ({
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
   readPublishedServiceBoundaries: mocks.serviceRules, executeServiceRequestOperation: mocks.serviceExecute, queryServiceRequestOperation: mocks.serviceQuery, readServiceRequestLimit: () => 5,
   buildRepresentativeRuntimeProfile: () => ({ contract: { freeReplyLimit: 2 } }), buildSandboxAttachmentPath: () => "/attachments/a",
-  createAgentContextAuthorization: mocks.contextAuthorization,
+  createAgentContextAuthorization: mocks.contextAuthorization, recallRepresentativeContext: mocks.recall,
   loadSafeCitationHistory: mocks.safeHistory, allocateEpisodeCitationSource: mocks.allocate,
   readInterruptedV2Generation: vi.fn(async () => null),
   authorizeGenerationRunFreeUsage: mocks.authorizeUsage, reserveGenerationConversationWalletUsage: async () => false,
@@ -29,6 +29,7 @@ const makeHost = () => ({ config: {}, item: { runId: "run", conversationId: "con
   setup: { id: "rep", ownerName: "Owner", name: "Test", tagline: "Assistant", tone: "concise", languages: ["zh-CN", "en"], skillPacks: [], knowledgePack: { faq: [], materials: [], policies: [] }, compute: { enabled: true } }, leaseGuard: { confirmOwned: vi.fn(async () => undefined) }, workLease: { outboxId: "outbox", leaseAttempt: 1 } });
 const usage = { modelTurns: 1, toolCalls: 0, attempts: 0, tokens: 10, inputTokens: 8, outputTokens: 2, costUsd: 0, activeMs: 5 };
 beforeEach(() => {
+  mocks.recall.mockResolvedValue({ items: [] });
   mocks.binding.mockReturnValue({ ok: true, binding: { provider: "faux", modelId: "faux", model: { api: "faux" } } });
   vi.mocked(readInterruptedV2Generation).mockResolvedValue(null);
   mocks.serviceBinding.mockResolvedValue(null);
@@ -41,7 +42,7 @@ beforeEach(() => {
   mocks.history.mockResolvedValue([]);
   mocks.safeHistory.mockResolvedValue({ messages: [], proof: { version: 1, byteBudget: 20000, transcriptHash: "a".repeat(64), pairs: [] } });
   mocks.allocate.mockResolvedValue("1");
-  mocks.contextAuthorization.mockResolvedValue({ check: mocks.gate, reviewPublicKnowledgeBatch: vi.fn(async (itemIds: string[]) => itemIds),
+  mocks.contextAuthorization.mockResolvedValue({ check: mocks.gate, registerKnowledge: mocks.register, reviewPublicKnowledgeBatch: vi.fn(async (itemIds: string[]) => itemIds),
     preparePublicKnowledgeDispatch: vi.fn(async (eligible: string[], prepare: (ids: string[]) => { accepted: boolean }) =>
       ({ eligible, prepared: prepare(eligible) })), registerToolResult: vi.fn(), registerDerivedHistory: mocks.registerHistory,
     hasHistoricalPublicKnowledge: vi.fn(async () => false) });
@@ -50,6 +51,33 @@ beforeEach(() => {
     events: [], spans: [], calls: [], modelCalls: 1, toolCalls: 0, totalDurationMs: 5, usage, taskUsage: usage });
 });
 describe("V2 worker integration", () => {
+  it("rejects an invented turnaround when the agent skipped its published guide", async () => {
+    const host = makeHost();
+    Object.assign(host.setup, {id: "onboarding-test"});
+    Object.assign(host.item, {representativeSlug:"1234567", userText:"介绍维修流程"});
+    mocks.adapters.mockReturnValue({knowledge:{retrieve:vi.fn()}});
+    mocks.authority.mockResolvedValue({compute:{enabled:false,capabilityModes:{}},knowledgeResources:[{title:"维修手册"}]});
+    const result = await mocks.run.getMockImplementation()!();
+    mocks.run.mockResolvedValueOnce({...result, text:"检测确认后3个工作日内完成维修。"});
+    await processV2ConversationTurn(host as any);
+    expect(mocks.complete.mock.calls[0]![0].replyText).toContain("暂时无法核实");
+  });
+  it("binds authorized style memory without publishing or citing private sources", async () => {
+    const host = makeHost();
+    Object.assign(host.setup, {id: "onboarding-test"});
+    Object.assign(host.item, {representativeSlug: "1234567"});
+    mocks.recall.mockResolvedValueOnce({ memoryUseRunId: "use", items: [
+      { memoryUseItemId: "private", internalSource: {sourceKind:"CONTACT_MEMORY"}, content:"reply_length=concise", uri: "private-path" },
+      { memoryUseItemId: "bad", internalSource: {sourceKind:"PUBLIC_KNOWLEDGE"}, content:"excluded-public" },
+    ] });
+    await processV2ConversationTurn(host as any);
+    expect(mocks.register).toHaveBeenCalledWith("use", ["private"]);
+    const prompt = mocks.run.mock.calls[0]![0].instructions;
+    expect(prompt).toContain("reply_length=concise");
+    expect(prompt).not.toContain("private-path");
+    expect(prompt).not.toContain("excluded-public");
+    expect(mocks.complete.mock.calls[0]![0].memoryUse).toMatchObject({injectedItemIds:["private"], citedItemIds:[]});
+  });
   it("leaves original file download decisions to the visitor UI even without a model-visible URL", async () => {
     const host = makeHost();
     Object.assign(host.setup, { id: "onboarding-test" });

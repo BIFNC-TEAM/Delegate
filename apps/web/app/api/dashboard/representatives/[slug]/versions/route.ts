@@ -51,6 +51,7 @@ export async function POST(
     const body = (await request.json().catch(() => ({}))) as {
       changeSummary?: unknown;
       expectedRevision?: unknown;
+      expectedOwnerName?: unknown;
       expectedLatestVersion?: unknown;
       expectedActiveVersion?: unknown;
     };
@@ -75,6 +76,7 @@ export async function POST(
     const version = await publishRepresentativeVersion({
       representativeSlug: slug,
       publishedBy: session?.ownerId || "Owner",
+      ...(typeof body.expectedOwnerName === "string" ? {expectedOwnerName: body.expectedOwnerName} : {}),
       ...(Number.isSafeInteger(body.expectedRevision) ? {expectedRevision: Number(body.expectedRevision)} : {}),
       ...(Number.isSafeInteger(body.expectedActiveVersion) ? {expectedActiveVersion:Number(body.expectedActiveVersion)} : {}),
       ...(Number.isSafeInteger(body.expectedLatestVersion) ? {expectedLatestVersion: Number(body.expectedLatestVersion)} : {}),

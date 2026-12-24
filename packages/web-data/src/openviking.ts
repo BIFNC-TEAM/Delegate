@@ -1,3 +1,4 @@
+import { localVersionSyncAllowed, localVersionTrigger } from "./workbench-retrieval";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
@@ -232,7 +233,13 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
   const { job, leaseToken } = claimed;
   const representative = job.representative;
   const env = resolveOpenVikingEnv();
-  const syncDisabledReason = resolveSyncDisabledReason(representative, env);
+  const localRequest = job.trigger === localVersionTrigger;
+  const authorized = localRequest && localVersionSyncAllowed() &&
+    job.requestedByOwnerId === representative.ownerId && representative.id.startsWith("onboarding-") &&
+    representative.lifecycleState === "PUBLISHED" && !!job.requestedVersionId &&
+    job.requestedVersionId === representative.activeVersionId && job.id === representative.openvikingLastSyncJobId;
+  const syncDisabledReason = localRequest && !authorized ? "Local sync authorization expired." :
+    resolveSyncDisabledReason(representative, authorized ? {...env, resourceSyncEnabled: true} : env);
 
   if (syncDisabledReason) {
     const settled = await settleRepresentativeOpenVikingSyncJob({
@@ -971,6 +978,8 @@ async function settleRepresentativeOpenVikingSyncJob(params: {
         ...(params.targetUri ? { openvikingTargetUri: params.targetUri } : {}),
         openvikingLastSyncAt: params.now,
         openvikingLastSyncStatus: aggregateStatus,
+        ...(params.job.trigger === localVersionTrigger && params.status === "succeeded" && params.itemCount > 0
+          ? {openvikingAutoRecall: true} : {}),
         openvikingLastSyncError: params.error,
         openvikingLastSyncItemCount: params.itemCount,
       },
@@ -1157,10 +1166,17 @@ function prepareRecallQuery(rawQueryText: string): RecallQueryClassification {
   if (!queryText) return { kind: "empty" };
   if (recallQueryContainsRestrictedData(queryText)) return { kind: "blocked" };
   // Minimize outbound text; the model owns relevance and sufficiency decisions.
-  const terms = normalizePublicKnowledgeTopicTerms(
-    [...new Intl.Segmenter("zh-CN", { granularity: "word" }).segment(queryText.normalize("NFKC"))]
-      .filter(part => part.isWordLike).map(part => part.segment.toLocaleLowerCase("en-US")),
-  ).slice(0, MAX_PUBLIC_KNOWLEDGE_TOPIC_TERMS);
+  const words: string[] = [];
+  let previousHan = "";
+  for (const token of new Intl.Segmenter("zh-CN", { granularity: "word" }).segment(queryText.normalize("NFKC"))) {
+    // ICU can split a two-character Chinese term into individual characters.
+    // Rejoin only contiguous Han characters, never across punctuation or words.
+    const singleHan = /^\p{Script=Han}$/u.test(token.segment);
+    if (singleHan && previousHan) words.push(previousHan + token.segment);
+    if (token.isWordLike && !singleHan) words.push(token.segment);
+    previousHan = singleHan ? token.segment : "";
+  }
+  const terms = normalizePublicKnowledgeTopicTerms(words).slice(0, MAX_PUBLIC_KNOWLEDGE_TOPIC_TERMS);
   return safeRecallQuery(SAFE_RECALL_QUERIES.general, SAFE_RECALL_QUERIES.general,
     terms.length ? `${PUBLIC_KNOWLEDGE_TOPIC_PREFIX}${terms.join(" ")}` : SAFE_RECALL_QUERIES.general);
 }

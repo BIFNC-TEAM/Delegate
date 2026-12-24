@@ -87,6 +87,7 @@ export * from "./memory-use-execution";
 export * from "./memory-projection-execution";
 export * from "./memory-reconciliation-execution";
 export * from "./openviking";
+export * from "./workbench-retrieval";
 export * from "./public-memory-display";
 export * from "./public-material-delivery";
 export * from "./workbench-download";

@@ -31,6 +31,7 @@ import {
 import { RepresentativeId } from "./representative-id";
 import { DraftStatus, WorkbenchNotice } from "./representative-workbench";
 import { PublicationPreview } from "./representative-publication-preview";
+import { WorkbenchRetrieval } from "./workbench-retrieval";
 import "./representative-publication.css";
 
 type Channels = NonNullable<KnowledgeSettings["channels"]>;
@@ -105,7 +106,7 @@ export function RepresentativePublication(p: Props) {
           setPriceError(localizedError(error, true));
       });
     return () => controller.abort();
-  }, [p.slug, p.saved.id, p.saved.knowledgePackRevision, attempt]);
+  }, [p.slug, p.saved.id, p.saved.knowledgePackRevision, p.saved.ownerName, attempt]);
 
   const channels = p.draft.knowledgeSettings?.channels ?? p.draft;
   const update = (patch: Partial<Channels>) =>
@@ -194,7 +195,7 @@ export function RepresentativePublication(p: Props) {
   const checksPass =
     !!ops && rows.every((row) => row.ok) && !p.dirty && !p.saving;
   const unchanged =
-    ops?.publishedDraftRevision === p.saved.knowledgePackRevision;
+    ops?.publishedDraftRevision === p.saved.knowledgePackRevision && !ops?.creatorChanged;
   async function publish() {
     if (
       submitting.current ||
@@ -216,6 +217,7 @@ export function RepresentativePublication(p: Props) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             expectedRevision: p.saved.knowledgePackRevision,
+            expectedOwnerName: p.saved.ownerName,
             expectedLatestVersion: latestVersion,
           }),
         },
@@ -439,6 +441,8 @@ export function RepresentativePublication(p: Props) {
           {publishError && <WorkbenchNotice kind="error">{publishError}</WorkbenchNotice>}
         </div>
       </section>
+      {version && <WorkbenchRetrieval key={p.slug + "/" + version} slug={p.slug} version={version}
+        refreshVersion={() => setAttempt(n => n + 1)} />}
       <footer className="d-footer">
         <DraftStatus dirty={p.dirty} />
         <div className="d-row">

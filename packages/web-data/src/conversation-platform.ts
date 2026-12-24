@@ -740,6 +740,7 @@ export type ConversationDetailSnapshot = {
 export type RepresentativeOperationsSnapshot = {
   publicationRestriction?: string | null;
   publishedDraftRevision?: number;
+  creatorChanged?: boolean;
   publicWebAvailable?: boolean;
   publishedPreview?: {
     ownerName?: string;
@@ -1745,6 +1746,13 @@ function publishedConfigurationSummary(snapshot: unknown) {
   return { configuration: { name: displayName, description: roleSummary, publicMode: snapshot.publicMode, groupActivation: snapshot.groupActivation } };
 }
 
+export function publishedCreatorMatches(snapshot: unknown, owner: {displayName: string; accountDisplayName: string | null}) {
+  if (!isJsonRecord(snapshot)) return false;
+  const name = isJsonRecord(snapshot.identity) && typeof snapshot.identity.ownerName === "string"
+    ? snapshot.identity.ownerName : owner.displayName;
+  return name === (owner.accountDisplayName ?? owner.displayName);
+}
+
 export function publishedPreview(snapshot: unknown): RepresentativeOperationsSnapshot["publishedPreview"] {
   if (!isJsonRecord(snapshot) || !isJsonRecord(snapshot.identity)) return undefined;
   const {displayName, roleSummary, tone, avatarUrl} = snapshot.identity;
@@ -1811,7 +1819,7 @@ export async function getRepresentativeOperationsSnapshot(
         // Only return the preview profile when explicitly requested below.
         activeVersion: { select: { id: true, versionNumber: true, snapshot: true } },
         runtimePolicyOverlays: { where: { enabled: true }, select: { enabled: true, priority: true, startsAt: true, expiresAt: true, payload: true } },
-        owner: { select: { timezone: true } },
+        owner: { select: { timezone: true, displayName: true, accountDisplayName: true } },
         versions: { orderBy: { versionNumber: "desc" }, take: 20 },
         channelBindings: { orderBy: { kind: "asc" } },
         knowledgeAssetLinks: { where: { enabled: true } },
@@ -1866,7 +1874,10 @@ export async function getRepresentativeOperationsSnapshot(
     return {
       ...(representative.id.startsWith("onboarding-") ? {publicationRestriction: workbenchPublicationRestriction(), publicWebAvailable} : {}),
       ...(isJsonRecord(representative.activeVersion?.snapshot) && typeof representative.activeVersion.snapshot.workbenchDraftRevision === "number" ? {publishedDraftRevision: representative.activeVersion.snapshot.workbenchDraftRevision} : {}),
-      ...(preview ? {publishedPreview: preview} : {}),
+      ...(representative.activeVersion && representative.id.startsWith("onboarding-") ? {
+        creatorChanged: !publishedCreatorMatches(representative.activeVersion.snapshot, representative.owner),
+      } : {}),
+      ...(preview ? {publishedPreview: {ownerName: representative.owner.displayName, ...preview}} : {}),
       representative: {
         id: representative.id,
         slug: representative.slug,
@@ -12428,6 +12439,7 @@ export async function publishRepresentativeVersion(input: {
   expectedRevision?: number;
   expectedLatestVersion?: number;
   expectedActiveVersion?: number;
+  expectedOwnerName?: string;
 }) {
   const version = await prisma.$transaction(async (tx) => {
     const target = await tx.representative.findFirstOrThrow({
@@ -12576,11 +12588,16 @@ export async function publishRepresentativeVersion(input: {
       throw new WorkbenchPublicationConflict(
         "发布记录已更新，请重新检查版本。",
       );
+    if (isWorkbench && input.expectedOwnerName !== undefined &&
+        input.expectedOwnerName !== (representative.owner.accountDisplayName ?? representative.owner.displayName)) {
+      throw new WorkbenchPublicationConflict("创建者昵称已有变动，请刷新并核对后再发布。");
+    }
     if (
       isWorkbench &&
       isJsonRecord(representative.activeVersion?.snapshot) &&
       representative.activeVersion.snapshot.workbenchDraftRevision ===
-        input.expectedRevision
+        input.expectedRevision &&
+      publishedCreatorMatches(representative.activeVersion.snapshot, representative.owner)
     )
       throw new WorkbenchPublicationConflict("当前草稿已经发布。");
     const snapshot = {

@@ -959,6 +959,7 @@ export async function getRepresentativeRuntimeSetupSnapshot(
     where: { slug: representativeSlug },
     include: {
       ...representativeSetupInclude,
+      owner: {select: {displayName: true}},
       activeVersion: true,
     },
   });
@@ -975,7 +976,8 @@ export async function getRepresentativeRuntimeSetupSnapshot(
   if (!version) return null;
 
   return applyRepresentativeVersionSnapshot(
-    {...serializeRepresentativeSetup(representative),ownerName:representative.owner.displayName},
+    // The current account nickname is private until a version is published.
+    serializeRepresentativeSetup({...representative, owner: {...representative.owner, accountDisplayName: null}}),
     version.snapshot,
   );
 }

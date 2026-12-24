@@ -232,7 +232,12 @@ describe("public chat memory disclosure boundary", () => {
     expectNoPostDisclosureSideEffects();
   });
 
-  it.each([false, true])("never rebuilds a workspace from the public profile during a database outage (configured=%s)", async configured => {
+  it.each([
+    { configured: false, modelEnabled: true },
+    { configured: false, modelEnabled: false },
+    { configured: true, modelEnabled: true },
+  ])("never rebuilds a workspace from the public profile during a database outage (configured=$configured, modelEnabled=$modelEnabled)", async ({ configured, modelEnabled }) => {
+    vi.stubEnv("DELEGATE_MODEL_ENABLED", String(modelEnabled));
     vi.stubEnv("DATABASE_URL", configured ? "postgresql://delegate.test/delegate" : "");
     vi.stubEnv("DELEGATE_V2_MODEL_ID", "fixture");
     vi.stubEnv("DELEGATE_V2_MODEL_BASE_URL", "https://fixture.invalid/v1");
@@ -250,6 +255,10 @@ describe("public chat memory disclosure boundary", () => {
         fingerprint: currentDisclosure.fingerprint }), { params: Promise.resolve({ slug: demoRepresentative.slug }) });
       if (configured) {
         expect(res.status).toBeGreaterThanOrEqual(500);
+        expect(mocks.runAgent).not.toHaveBeenCalled();
+      } else if (!modelEnabled) {
+        expect(res.status).toBe(503);
+        expect(await res.json()).toMatchObject({ code: "pi_model_unavailable" });
         expect(mocks.runAgent).not.toHaveBeenCalled();
       } else {
         expect(res.status).toBe(200);

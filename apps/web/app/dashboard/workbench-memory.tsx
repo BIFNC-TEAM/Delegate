@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CalendarClock } from "lucide-react";
 import {
   loadMemorySettings,
@@ -32,11 +32,9 @@ function Summary({ rule: r }: { rule: Rule }) {
 export function WorkbenchMemory({
   slug,
   manager,
-  onPending,
 }: {
   slug: string;
   manager: boolean;
-  onPending: (v: boolean) => void;
 }) {
   const [live, setLive] = useState<MemorySettings>(),
     [draft, setDraft] = useState<Rule>(),
@@ -46,6 +44,8 @@ export function WorkbenchMemory({
     [busy, setBusy] = useState(false),
     [error, fail] = useState(""),
     [message, notify] = useState("");
+  const destination = useRef<HTMLElement | null>(null);
+  const [resume, setResume] = useState(false);
   const active = live && rulesOf(live),
     dirty = JSON.stringify(draft) !== JSON.stringify(active);
   useEffect(() => {
@@ -70,29 +70,40 @@ export function WorkbenchMemory({
     return () => abort.abort();
   }, [slug, retry]);
   useEffect(() => {
-    onPending(dirty || busy);
+    if (resume && !dirty && !busy) {
+      const next = destination.current;
+      destination.current = null;
+      setResume(false);
+      if (next?.isConnected) next.click();
+      return;
+    }
     if (!dirty && !busy) return;
     const block = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = true;
     };
     const guard = (e: MouseEvent) => {
-      if (
-        e.target instanceof Element &&
-        e.target.closest("a[href]") &&
-        (busy || !window.confirm("记忆设置尚未应用，确定放弃修改并离开？"))
-      ) {
-        e.preventDefault();
-        e.stopPropagation();
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !(e.target instanceof Element)) return;
+      const next = e.target.closest<HTMLElement>("a[href], [data-memory-leave]");
+      if (!next) return;
+      if (next instanceof HTMLAnchorElement) {
+        if (next.target === "_blank" || next.hasAttribute("download")) return;
+        const url = new URL(next.href);
+        if (url.searchParams.get("rep") === slug && url.searchParams.get("setupSection") === "memory") return;
       }
+      e.preventDefault();
+      e.stopPropagation();
+      if (busy) return;
+      destination.current = next;
+      show("leave");
     };
     window.addEventListener("beforeunload", block);
-    document.addEventListener("click", guard, true);
+    window.addEventListener("click", guard, true);
     return () => {
       window.removeEventListener("beforeunload", block);
-      document.removeEventListener("click", guard, true);
+      window.removeEventListener("click", guard, true);
     };
-  }, [dirty, busy, onPending]);
+  }, [dirty, busy, resume, slug]);
   if (!active || !live || !draft)
     return (
       <section className="d-panel d-panel-body" role="status">
@@ -110,6 +121,7 @@ export function WorkbenchMemory({
     fail("");
   };
   const close = () => {
+    destination.current = null;
     show("");
     if (modal === "manager") {
       const url = new URL(window.location.href);
@@ -132,7 +144,8 @@ export function WorkbenchMemory({
       setLive(result.settings);
       setDraft(rulesOf(result.settings));
       notify("记忆设置已应用，立即生效。");
-      close();
+      show("");
+      if (destination.current) setResume(true);
     } catch (e) {
       fail(
         e instanceof MemorySettingsRequestError && e.status === 409
@@ -325,6 +338,21 @@ export function WorkbenchMemory({
           </div>
           {!valid && <p role="alert">请输入 1～3650 之间的整数。</p>}
           <p className="d-help">调整后仍需点击“应用记忆设置”，才会更新当前策略。</p>
+        </WorkbenchDialog>
+      )}
+      {modal === "leave" && (
+        <WorkbenchDialog title="记忆设置尚未应用" onClose={close} footer={
+          <>
+            <button className="d-button" onClick={close}>继续编辑</button>
+            <button className="d-button" onClick={() => {
+              change(active);
+              show("");
+              setResume(true);
+            }}>放弃记忆修改并继续</button>
+            <button className="d-button d-primary" onClick={() => show("review")}>应用记忆设置并继续</button>
+          </>
+        }>
+          <p>记忆设置需单独应用，保存代理草稿不会使记忆修改生效。</p>
         </WorkbenchDialog>
       )}
       {modal === "review" && (

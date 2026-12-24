@@ -200,8 +200,7 @@ export function RepresentativeAdvanced({
   navigate: (to: "basics" | "publication") => void;
   manager: boolean;
 }) {
-  const [edit, setEdit] = useState(false),
-    [pending, setPending] = useState(false);
+  const [edit, setEdit] = useState(false);
   const summary = Object.entries(policies)
     .map(([k, v]) => {
       const n = Object.values(task.capabilityModes).filter((m) => m === k).length;
@@ -264,18 +263,18 @@ export function RepresentativeAdvanced({
         </div>
       </section>
       {edit && <Editor task={task} apply={update} close={() => setEdit(false)} />}
-      <WorkbenchMemory slug={slug} manager={manager} onPending={setPending} />
+      <WorkbenchMemory slug={slug} manager={manager} />
       <footer className="d-footer">
         <DraftStatus dirty={dirty} />
         <div className="d-row">
-          <button disabled={busy || pending} className="d-button" onClick={() => navigate("basics")}>
+          <button data-memory-leave disabled={busy} className="d-button" onClick={() => navigate("basics")}>
             返回配置
           </button>
           <button disabled={busy} className="d-button" onClick={save}>
             {busy ? "正在保存…" : "保存草稿"}
           </button>
           <button
-            disabled={busy || pending}
+            data-memory-leave disabled={busy}
             className="d-button d-primary"
             onClick={() => navigate("publication")}
           >

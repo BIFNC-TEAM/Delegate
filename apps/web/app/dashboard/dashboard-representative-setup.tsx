@@ -27,6 +27,7 @@ import {
 import { DashboardRepresentativeBillingProducts } from "./dashboard-representative-billing-products";
 import { DashboardRepresentativeMemorySettings } from "./dashboard-representative-memory-settings";
 import { saveRepresentativeSetupRequests, withDraftChannels } from "./representative-setup-save";
+import { WorkbenchLeave } from "./workbench-leave";
 import {useAccountNickname} from "./workbench-profile";
 import {RepresentativeAdvanced} from "./representative-advanced";
 import { ComputePolicyStatus } from "./compute-policy-status";
@@ -352,6 +353,7 @@ export function DashboardRepresentativeSetup({
   const [activeSection, setActiveSection] =
     useState<RepresentativeSetupSectionId>(initialSection);
   const [isPending, startTransition] = useTransition();
+  const [pricePending, setPricePending] = useState({dirty:false, busy:false});
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [copiedId, setCopiedId] = useState<{ slug: string; ok: boolean } | null>(null);
   const [basicSaving, setBasicSaving] = useState(false);
@@ -689,6 +691,8 @@ export function DashboardRepresentativeSetup({
     const draftDirty = JSON.stringify(draft) !== JSON.stringify(snapshot);
     return (
       <section className="d-basic-setup">
+        <WorkbenchLeave slug={representativeSlug} dirty={draftDirty || !sameStringSet(knowledgeAssetIds, savedKnowledgeAssetIds)}
+          price={pricePending.dirty} busy={pricePending.busy || basicSaving || avatarBusy} />
         <OwnerDialog
           key={draft.id}
           sessions={ownerSessions}
@@ -709,12 +713,12 @@ export function DashboardRepresentativeSetup({
 
         <header className="d-workflow-header">
           <div className="d-workflow-toolbar"><Link className="d-back-link" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&lang=${locale}`}><WorkbenchIcon name="back"/>对外代理列表</Link><div className="d-workflow-tools">{!advanced&&<button type="button" className="d-button d-ghost" onClick={() => navigateSetup("compute")}><WorkbenchIcon name="advanced"/>高级设置</button>}<Link className="d-button d-ghost" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=directory&create=1&lang=${locale}`}><WorkbenchIcon name="plus"/>创建对外代理</Link></div></div>
-          <div className="d-agent-heading"><RepresentativeAvatar url={draft.avatarUrl} name={draft.name} className="d-agent-portrait"/><div className="d-agent-heading-body"><div className="d-agent-title-line"><h1>{draft.name}</h1><span className={`d-badge${activeVersion ? " teal" : ""}`}>{activeVersion ? `已发布 v${activeVersion}` : "未发布"}</span></div><RepresentativeId slug={representativeSlug} name={draft.name} result={copiedId?.slug === representativeSlug ? copiedId.ok : null} onCopy={ok => setCopiedId({slug: representativeSlug, ok})}/><p className="d-agent-description">{draft.tagline}</p><div className="d-agent-metadata"><span><WorkbenchIcon name="files"/>知识文件 {draft.knowledgeSettings?.files.length ?? knowledgeAssetIds.length} 份</span>{draft.accessMode && <span><WorkbenchIcon name="wallet"/>{{FREE:"免费使用",TRIAL_THEN_CREDITS:"免费试用后购买额度",CREDITS_ONLY:"购买额度后使用"}[draft.accessMode]}</span>}</div></div><div className="d-agent-heading-action"><button type="button" disabled={basicSaving || avatarBusy} className="d-button d-owner-entry" onClick={()=>setEntry({})}><WorkbenchIcon name="inbox"/> 与我的对外代理对话</button><Link className="d-button" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=setup&setupSection=${activeSection === "publication" ? "basics" : "publication"}&lang=${locale}`}>{activeSection === "publication" ? <><WorkbenchIcon name="back"/> 返回配置</> : <>发布与渠道 <WorkbenchIcon name="external"/></>}</Link></div></div>
+          <div className="d-agent-heading"><RepresentativeAvatar url={draft.avatarUrl} name={draft.name} className="d-agent-portrait"/><div className="d-agent-heading-body"><div className="d-agent-title-line"><h1>{draft.name}</h1><span className={`d-badge${activeVersion ? " teal" : ""}`}>{activeVersion ? `已发布 v${activeVersion}` : "未发布"}</span></div><RepresentativeId slug={representativeSlug} name={draft.name} result={copiedId?.slug === representativeSlug ? copiedId.ok : null} onCopy={ok => setCopiedId({slug: representativeSlug, ok})}/><p className="d-agent-description">{draft.tagline}</p><div className="d-agent-metadata"><span><WorkbenchIcon name="files"/>知识文件 {draft.knowledgeSettings?.files.length ?? knowledgeAssetIds.length} 份</span>{draft.accessMode && <span><WorkbenchIcon name="wallet"/>{{FREE:"免费使用",TRIAL_THEN_CREDITS:"免费试用后购买额度",CREDITS_ONLY:"购买额度后使用"}[draft.accessMode]}</span>}</div></div><div className="d-agent-heading-action"><button type="button" disabled={basicSaving || avatarBusy} data-memory-leave className="d-button d-owner-entry" onClick={()=>setEntry({})}><WorkbenchIcon name="inbox"/> 与我的对外代理对话</button><Link className="d-button" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=setup&setupSection=${activeSection === "publication" ? "basics" : "publication"}&lang=${locale}`}>{activeSection === "publication" ? <><WorkbenchIcon name="back"/> 返回配置</> : <>发布与渠道 <WorkbenchIcon name="external"/></>}</Link></div></div>
           {advanced ? <div className="d-workflow-location">高级设置</div> : activeSection === "publication" ? <div className="d-workflow-location">发布与渠道</div> : <nav className="d-workflow-steps" aria-label="配置步骤">{([{id:"basics",label:"基本信息"},{id:"knowledge",label:"知识与规则"},{id:"pricing",label:"价格"}] as const).map((step,index) => <button className={step.id === activeSection ? "active" : ""} type="button" disabled={basicSaving || avatarBusy} key={step.id} aria-current={step.id === activeSection ? "step" : undefined} onClick={() => setActiveSection(step.id)}><span className="d-workflow-number">0{index+1}</span>{step.label}</button>)}</nav>}
         </header>
         {error && <WorkbenchNotice kind="error">{error}</WorkbenchNotice>}
         {message ? <p className="status-banner status-success" role="status">{message}</p> : null}
-        <div hidden={activeSection !== "pricing"}><RepresentativePricing visible={activeSection === "pricing"} draftDirty={draftDirty} key={representativeSlug} slug={representativeSlug} locale={locale} onBack={() => setActiveSection("knowledge")} onSaved={settings => {
+        <div hidden={activeSection !== "pricing"}><RepresentativePricing onPending={setPricePending} visible={activeSection === "pricing"} draftDirty={draftDirty} key={representativeSlug} slug={representativeSlug} locale={locale} onBack={() => setActiveSection("knowledge")} onSaved={settings => {
           const sync = (value: RepresentativeSetupSnapshot | null) => value && ({...value, accessMode: settings.accessMode, humanInLoop: settings.humanInLoop, handoffAccessMode: settings.handoffAccessMode, contract: {...value.contract, freeReplyLimit: settings.freeReplyLimit}});
           setDraft(sync);
           setSnapshot(sync);

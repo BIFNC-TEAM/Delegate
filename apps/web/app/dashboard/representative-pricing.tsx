@@ -82,6 +82,7 @@ function Panel({
 export function RepresentativePricing({
   visible,
   draftDirty,
+  onPending,
   slug,
   locale,
   onSaved,
@@ -89,6 +90,7 @@ export function RepresentativePricing({
 }: {
   visible: boolean;
   draftDirty: boolean;
+  onPending: (state: {dirty: boolean; busy: boolean}) => void;
   slug: string;
   locale: Locale;
   onSaved: (s: Settings) => void;
@@ -130,6 +132,8 @@ export function RepresentativePricing({
       });
     return () => abort.abort();
   }, [base, reload]);
+  const dirty = !!settings && !!catalog && Object.keys(commerceSettingsPatch(catalog.representative, settings)).length > 0;
+  useEffect(() => { onPending({dirty, busy}); }, [dirty, busy, onPending]);
   if (!settings || !catalog)
     return error ? (
       <WorkbenchNotice kind="error">
@@ -151,7 +155,7 @@ export function RepresentativePricing({
     (p) => p.kind === "SERVICE_PACKAGE" && p.status === "ARCHIVED",
   );
   const patch = commerceSettingsPatch(catalog.representative, settings);
-  const dirty = Object.keys(patch).length > 0;
+
   const change = (values: Partial<Settings>) =>
     setSettings({ ...settings, ...values });
   const open = (v: View, p: Product | null = null) => {

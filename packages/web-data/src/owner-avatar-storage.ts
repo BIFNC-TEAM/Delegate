@@ -30,11 +30,22 @@ export function managedAvatarObjectKey(url: string, ownerId?: string): string | 
     return avatarObjectKey(match[1]!, match[2]!);
   } catch { return null; }
 }
+function localAvatarDatabase(c: ReturnType<typeof getKnowledgeObjectStoreConfig>) {
+  if (process.env.NODE_ENV !== "development" || !c.accessKeyId || !c.secretAccessKey) return null;
+  if (!/^http:\/\/(localhost|127\.0\.0\.1):(9000|19000)\/?$/.test(c.endpoint)) return null;
+  try {
+    const local = ["localhost", "127.0.0.1"];
+    const db = new URL(process.env.DATABASE_URL || "");
+    if (!local.includes(new URL(dashboardOrigin()).hostname) || !local.includes(db.hostname)) return null;
+    return ["/delegate_local", "/delegate_post_test"].includes(db.pathname) ? db.pathname : null;
+  } catch { return null; }
+}
 function storeClient() {
   const config = getKnowledgeObjectStoreConfig();
   const endpoint = new URL(config.endpoint);
-  if (endpoint.protocol !== "https:" || !/^cos\.[a-z0-9-]+\.myqcloud\.com$/u.test(endpoint.hostname) || !config.accessKeyId || !config.secretAccessKey) throw new AvatarUploadError(503, "Tencent COS is not configured for avatars.");
-  return { bucket: config.bucket, client: new S3Client({ endpoint: config.endpoint, region: config.region, forcePathStyle: config.forcePathStyle,
+  const local = localAvatarDatabase(config);
+  if ((!local && (endpoint.protocol !== "https:" || !/^cos\.[a-z0-9-]+\.myqcloud\.com$/u.test(endpoint.hostname))) || !config.accessKeyId || !config.secretAccessKey) throw new AvatarUploadError(503, "Tencent COS is not configured for avatars.");
+  return { bucket: config.bucket, client: new S3Client({ endpoint: config.endpoint, region: config.region, forcePathStyle: local ? true : config.forcePathStyle,
     credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey }, maxAttempts: 2, requestChecksumCalculation: "WHEN_REQUIRED", responseChecksumValidation: "WHEN_REQUIRED" }) };
 }
 export async function normalizeOwnerAvatar(bytes: Uint8Array): Promise<Buffer> {
@@ -91,15 +102,11 @@ export async function readOwnerAvatarObject(owner: string, id: string) {
 export async function localAccountPortrait(ownerId:string, action:"get"|"avatar"|"avatar-upload", bytes?:Buffer) {
   if(process.env.NODE_ENV!=="development")return null;
   const c=getKnowledgeObjectStoreConfig();
-  const dashboard=new URL(process.env.NEXT_PUBLIC_DASHBOARD_URL || "https://invalid.invalid");
-  if(!["localhost","127.0.0.1"].includes(dashboard.hostname)
-    || !/^http:\/\/(localhost|127\.0\.0\.1):(9000|19000)\/?$/.test(c.endpoint)
-    || !c.accessKeyId || !c.secretAccessKey)return null;
-  const db=new URL(process.env.DATABASE_URL || "https://invalid.invalid");
-  if(!["127.0.0.1","localhost"].includes(db.hostname)||!["/delegate_local","/delegate_post_test"].includes(db.pathname))return null;
+  const database = localAvatarDatabase(c);
+  if (!database || !c.accessKeyId || !c.secretAccessKey) return null;
   const client=new S3Client({endpoint:c.endpoint,region:c.region,forcePathStyle:true,
     credentials:{accessKeyId:c.accessKeyId,secretAccessKey:c.secretAccessKey},maxAttempts:1,requestChecksumCalculation:"WHEN_REQUIRED"});
-  const key={Bucket:c.bucket,Key:"local-account-portraits/"+ownerSegment(db.pathname+"/"+ownerId)+".jpg"};
+  const key={Bucket:c.bucket,Key:"local-account-portraits/"+ownerSegment(database+"/"+ownerId)+".jpg"};
   const signal={abortSignal:AbortSignal.timeout(10000)};
   const result=(data:Buffer|null)=>({local:true,avatar:data?"data:image/jpeg;base64,"+data.toString("base64"):null});
   try{

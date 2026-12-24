@@ -70,6 +70,18 @@ describe("development workbench portrait",()=>{
     expect(await localAccountPortrait("owner","get")).toBeNull();
     expect(mocks.send).not.toHaveBeenCalled();
   });
+  it("uses the loopback store for representative avatars only in local development", async () => {
+    const file = await png();
+    const {url} = await storeOwnerAvatar("owner", file);
+    expect(managedAvatarObjectKey(url, "owner")).toBeTruthy();
+    expect(managedAvatarObjectKey(url, "another")).toBeNull();
+    vi.stubEnv("NODE_ENV", "production");
+    await expect(storeOwnerAvatar("owner", file)).rejects.toMatchObject({status:503});
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("DATABASE_URL", "postgresql://localhost/other");
+    await expect(storeOwnerAvatar("owner", file)).rejects.toMatchObject({status:503});
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+  });
   it("stores a normalized private image with a distinct owner path",async()=>{
     const one=await localAccountPortrait("one","avatar-upload",await png());
     await localAccountPortrait("two","avatar-upload",await png());

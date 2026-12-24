@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   ArrowUpRight,
   Bot,
@@ -228,6 +228,12 @@ export function PublicPlaza({
   const [query, setQuery] = useState(""),
     [task, setTask] = useState(""),
     [submitted, setSubmitted] = useState("");
+  const answerRef = useRef<HTMLDivElement>(null);
+  function recommend(value: string) {
+    setQuery("");
+    setSubmitted(value.trim());
+    requestAnimationFrame(() => answerRef.current?.scrollIntoView({ block: "center" }));
+  }
   const origin = typeof window === "undefined" ? "" : window.location.origin;
   const matches = submitted
     ? matchTask(cards, submitted, origin)
@@ -265,8 +271,7 @@ export function PublicPlaza({
             onSubmit={(e) => {
               e.preventDefault();
               if (task.trim()) {
-                setQuery("");
-                setSubmitted(task.trim());
+                recommend(task);
               }
             }}
           >
@@ -303,8 +308,7 @@ export function PublicPlaza({
                   className="d-button d-ghost"
                   onClick={() => {
                     setTask(q);
-                    setSubmitted(q);
-                    setQuery("");
+                    recommend(q);
                   }}
                 >
                   {q}
@@ -312,7 +316,7 @@ export function PublicPlaza({
               ))}
             </div>
             {submitted && (
-              <div className="d-plaza-bot-answer" role="status">
+              <div ref={answerRef} className="d-plaza-bot-answer" role="status">
                 <Sparkles />
                 <div>
                   <strong>

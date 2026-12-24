@@ -6,6 +6,10 @@ const topics = [
     words: [
       "产品",
       "需求分析",
+      "梳理需求",
+      "需求梳理",
+      "需求清单",
+      "梳理功能",
       "原型",
       "prd",
       "mvp",
@@ -42,6 +46,11 @@ const topics = [
       "api",
       "自动化",
       "技术",
+      "it",
+      "排障",
+      "排查故障",
+      "故障排查",
+      "软件",
       "网站搭建",
     ],
   },
@@ -53,6 +62,9 @@ const topics = [
       "写作",
       "自媒体",
       "文章",
+      "撰写",
+      "润色",
+      "校对",
       "内容创作",
       "脚本",
       "小红书",
@@ -123,14 +135,21 @@ export function matchTask(
   const requested = topics.filter((t) => t.words.some((w) => hasWord(text, w)));
   const budget =
     text.match(
-      /预算\s*(?:不超过|最多|约|为|是|[:：])?\s*[¥￥]?\s*(\d+(?:\.\d{1,2})?)/,
-    ) ?? text.match(/(\d+(?:\.\d{1,2})?)\s*(?:元|块)\s*(?:以内|以下)/);
+      /预算\s*(?:不超过|不高于|最多|上限|大概|约|为|是|[:：])?\s*[¥￥]?\s*(\d+(?:\.\d{1,2})?)/,
+    ) ?? text.match(/(\d+(?:\.\d{1,2})?)\s*(?:元|块)\s*(?:以内|以下|内)/);
   // For services outside the topic dictionary match the visitor's actual phrase.
   // All fragments must occur in public service text, never in private draft data.
   const phrases = requested.length ? [] : (budget ? text.replace(budget[0], "") : text)
-    .replace(/^(?:我想找|我需要|我想要|我想|帮我找|想找|需要|希望)\s*/, "")
+    .replace(/^(?:请|能不能|可以|麻烦|我|帮我|给我|想要|想|需要|希望|找|推荐|一位|一个|个|人帮我|能|\s)+/u, "")
+    .replace(/(?:的)?(?:对外代理|代理|顾问|专家|的人|的助手)(?:吗|吧)?(?=[\s,。!?、;]|$)/gu, "")
     .split(/[\s,。!?、;]+/u)
     .filter(part => /[\p{L}]/u.test(part) && Array.from(part).length >= 2);
+  // Keep all task words, but allow different word order ("维修台灯" / "台灯维修").
+  const words = phrases.length && typeof Intl.Segmenter === "function"
+    ? phrases.flatMap(part => Array.from(new Intl.Segmenter("zh", {granularity: "word"}).segment(part))
+        .filter(token => token.isWordLike).map(token => token.segment))
+    : [];
+  const segmented = words.length > 1 && words.every(word => word.length >= 2);
   return cards
     .flatMap((card) => {
       const service = normalize(
@@ -150,9 +169,10 @@ export function matchTask(
           : Math.min(...card.offers.map((o) => o.amountCents));
       if (budget && (!Number.isFinite(price) || price > Math.round(Number(budget[1]) * 100))) return [];
       const literalMatch = phrases.length > 0 && phrases.every(part => service.includes(part));
-      if (!matches.length && !literalMatch) return [];
-      const reasons = literalMatch
-        ? ["公开资料包含「" + phrases.join("、") + "」"]
+      const taskMatch = segmented && words.every(word => hasWord(service, word));
+      if (!matches.length && !literalMatch && !taskMatch) return [];
+      const reasons = literalMatch || taskMatch
+        ? ["公开资料包含「" + (literalMatch ? phrases : words).join("、") + "」"]
         : matches.map(t => "公开资料包含「" + t.label + "」相关内容");
       if (budget)
         reasons.push(

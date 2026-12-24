@@ -80,3 +80,12 @@ describe("public plaza discovery", () => {
     expect(matchTask(cards, "随便看看", origin)).toEqual([]);
   });
 });
+
+it("understands task descriptions, polite phrasing, and budget ceilings", () => {
+  expect(matchTask(cards, "找人梳理需求，预算上限 20 元", origin)[0]?.card).toBe(consultant);
+  expect(matchTask(cards, "梳理需求，19 元内", origin)).toEqual([]);
+  const repair = { ...designer, name: "灯具顾问", intro: "星桥台灯维修服务" };
+  expect(matchTask([repair], "请帮我推荐一位能维修台灯的代理", origin)[0]?.card).toBe(repair);
+  expect(matchTask([repair], "请帮我推荐一位能维修冰箱的代理", origin)).toEqual([]);
+  expect(matchTask([repair], "请帮我推荐一个台灯维修服务的代理", origin)[0]?.card).toBe(repair);
+});

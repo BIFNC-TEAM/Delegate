@@ -21,6 +21,7 @@ import { PublicChatText } from "./public-chat-text";
 import { ArrowUp, FileText, MessagesSquare, Paperclip, UserRound, X } from "lucide-react";
 import { GuideQuestions, Portrait, PublishedStatus, ServiceHeader, ServiceOffers, type VisitorService } from "./visitor-service";
 import { RepresentativeRequestPrompt, type RequestPromptApi } from "./representative-request-prompt";
+import { requestsHumanContact } from "@delegate/domain/representative-knowledge-settings";
 import { isRequestConfirmationText } from "./request-text-confirmation";
 import type { PublicCitationRange } from "@delegate/web-data";
 import {
@@ -122,6 +123,7 @@ const PROFILE_RAIL_FOCUSABLE_SELECTOR = [
 export function RepresentativeChatPanel(props: {
   representativeSlug: string;
   audienceAuthenticated?: boolean;
+  serviceAccountMissing?: boolean;
   representativeName: string;
   ownerName: string;
   humanInLoop: boolean;
@@ -168,6 +170,12 @@ export function RepresentativeChatPanel(props: {
     props.accessMode === "CREDITS_ONLY",
   );
   const [input, setInput] = useState("");
+  const [loginNotice, setLoginNotice] = useState(0);
+  useEffect(() => {
+    if (!loginNotice) return;
+    const timer = window.setTimeout(() => setLoginNotice(0), 7000);
+    return () => window.clearTimeout(timer);
+  }, [loginNotice]);
   const [pendingAttachments, setPendingAttachments] = useState<File[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [progress, setProgress] = useState<PublicAgentProgress | undefined>();
@@ -688,7 +696,11 @@ export function RepresentativeChatPanel(props: {
       setError(zh ? "单条消息不能超过 2000 字。" : "Use at most 2,000 characters.");
       return;
     }
-    if (props.audienceAuthenticated && isRequestConfirmationText(text)) {
+    if (service && (!props.audienceAuthenticated || props.serviceAccountMissing) && !humanActive && requestsHumanContact(text)) {
+      setLoginNotice(n => n + 1);
+      return;
+    }
+    if (props.audienceAuthenticated && !props.serviceAccountMissing && isRequestConfirmationText(text)) {
       if (!requestPromptRef.current) {
         setError(props.locale === "zh" ? "正在读取当前申请草稿，请稍后再确认。" : "Loading the current request draft. Try confirming again in a moment.");
         return;
@@ -1183,6 +1195,16 @@ export function RepresentativeChatPanel(props: {
   ) : null;
   return (
     <section className={service ? "d-public-layout" : "representative-conversation-shell"} id="chat">
+      {loginNotice > 0 && (!props.audienceAuthenticated || props.serviceAccountMissing) && (
+        <div className="d-login-notice" role="status">
+          <UserRound size={18} />
+          <span>{props.serviceAccountMissing
+            ? (zh ? "当前账号未关联有效身份，请重新登录后再申请。" : "No verified account is linked. Sign in again to request help.")
+            : zh ? "申请人工服务前，请先登录 Delegate。登录后请重新申请。" : "Please sign in to Delegate, then request a human again."}</span>
+          <a href={buildPublicAudienceLoginHref(props.representativeSlug, props.locale)}>{zh ? "去登录" : "Sign in"}</a>
+          <button type="button" aria-label={zh ? "关闭提示" : "Dismiss"} onClick={() => setLoginNotice(0)}>×</button>
+        </div>
+      )}
       <div className={service ? "d-public-column" : `representative-chat-first-grid${profileRailOpen ? " is-profile-open" : " is-profile-collapsed"}${profileRailReady ? "" : " is-profile-pending"}`}>
         <div className={service ? "d-public-chat" : messages.length <= 1 ? "representative-chat-surface is-empty" : "representative-chat-surface"}>
           {service ? <ServiceHeader service={service} status={responder.label}/> :
@@ -1316,7 +1338,9 @@ export function RepresentativeChatPanel(props: {
                           : t.generalModelSourceDisclosure}
                     </small>
                   ) : null}
-                  {message.role === "assistant" && !props.audienceAuthenticated && message.suggestedActions?.some(action => action.type === "login") ? (
+                  {message.role === "assistant" && message.suggestedActions?.some(action => action.type === "login") ? props.audienceAuthenticated ? (
+                    <small>{zh ? "登录不会自动提交申请。请以当前账号的申请状态为准。" : "Signing in does not submit requests. Check your current request status."}</small>
+                  ) : (
                     <a href={buildPublicAudienceLoginHref(props.representativeSlug, props.locale)}>
                       {props.locale === "zh" ? "登录后继续" : "Log in to continue"}
                     </a>
@@ -1419,7 +1443,7 @@ export function RepresentativeChatPanel(props: {
             locale={props.locale}
             key={`${props.representativeSlug}:${Boolean(props.audienceAuthenticated)}`}
             slug={props.representativeSlug}
-            authenticated={Boolean(props.audienceAuthenticated)}
+            authenticated={Boolean(props.audienceAuthenticated && !props.serviceAccountMissing)}
             refreshKey={`${messages.at(-1)?.id ?? ""}:${busy}`}
           />
           <form className={service ? "d-public-compose d-public-form" : "representative-chat-form representative-chat-composer"} onSubmit={handleSubmit}>

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { Prisma, type Message, type ServiceRequestPreparation } from "@prisma/client";
 import { prisma } from "./prisma";
 import { withServiceRequestPartyNames } from "./service-request-visitor-names";
-import { requireRegisteredServiceVisitor } from "./service-visitor-auth";
+import { isRegisteredServiceVisitor, requireRegisteredServiceVisitor } from "./service-visitor-auth";
 import { acceptInboundConversationMessage, ensureConversationLeadAndHandoffInTransaction, GENERATION_WORK_MAX_ATTEMPTS, queueClarificationRetryInTransaction } from "./conversation-platform";
 import { clarificationRetryRunKey, readClarificationRetryBinding } from "./clarification-retry-run";
 import { resolveWebAudienceContact, resolveWebAudienceConversation, buildWebConversationThreadId } from "./web-audience";
@@ -586,4 +586,9 @@ export async function confirmRequestSuccessor(actor: ServiceRequestActor, input:
       payload: json({ ...payload, items: [{ ...item, ruleIds: result.ruleIds, options }] }), result: json(result) } });
     return result;
   });
+}
+
+// Context only. Each service operation still checks registration inside its transaction.
+export function hasRegisteredServiceVisitor(id: string | null) {
+  return isRegisteredServiceVisitor(prisma, id);
 }

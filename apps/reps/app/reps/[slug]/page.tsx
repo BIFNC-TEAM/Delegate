@@ -9,6 +9,7 @@ import {
   getRepresentativePublicDeliverables,
   listWorkbenchDownloads,
   getPublicRepresentativeRuntime,
+  hasRegisteredServiceVisitor,
   listPublicCommerceProducts,
   prisma,
   preflightWeChatPayRuntime,
@@ -147,6 +148,8 @@ export default async function RepresentativePage({
       }
     }
   }
+  const serviceAccountMissing = visitor && !!audienceSession
+    && !await hasRegisteredServiceVisitor(audiencePrincipalIdentityId);
   const audienceLoginHref = buildPublicAudienceLoginHref(
     representative.slug,
     locale,
@@ -288,6 +291,7 @@ export default async function RepresentativePage({
             offers: visibleCommerceProducts.filter(o => o.kind === "SERVICE_PACKAGE"),
           }} : {})}
           audienceAuthenticated={Boolean(audienceSession)}
+          serviceAccountMissing={serviceAccountMissing}
           computeEnabled={representative.compute.enabled}
           accessMode={runtime.accessMode}
           faqQuestions={representative.knowledgeSettings

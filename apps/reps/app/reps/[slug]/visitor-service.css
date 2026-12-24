@@ -1230,3 +1230,27 @@
   display: grid;
   gap: 10px;
 }
+
+#visitor-service .d-login-notice {
+  position: fixed;
+  z-index: 100;
+  top: max(20px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  box-sizing: border-box;
+  padding: 12px 16px;
+  border-radius: 14px;
+  border: 1px solid #e2e7f0;
+  background: white;
+  box-shadow: 0 6px 24px rgb(26 40 71 / 12%);
+  color: #17191e;
+  font-size: 14px;
+  line-height: 1.6;
+}
+#visitor-service .d-login-notice :is(svg, a, button) { flex: none; color: #2563eb; }
+#visitor-service .d-login-notice button { background: none; border: 0; font-size: 20px; cursor: pointer; color: #677288; }

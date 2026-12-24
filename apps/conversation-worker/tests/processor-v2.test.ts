@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentContextTemporaryError } from "@delegate/runtime";
 import { DelegateAgentV2, type V2RunInput } from "@delegate/model-runtime/v2";
 import { createModels, fauxAssistantMessage, fauxProvider } from "../../../packages/model-runtime/tests/faux-source-fixture";
-const mocks = vi.hoisted(() => ({ recall: vi.fn(), register: vi.fn(), binding: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
+const mocks = vi.hoisted(() => ({ registered: vi.fn(), recall: vi.fn(), register: vi.fn(), binding: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
 vi.mock("@delegate/model-runtime/v2", async original => ({ ...await original<typeof import("@delegate/model-runtime/v2")>(),
@@ -12,6 +12,7 @@ vi.mock("@delegate/web-data", async () => ({
   serviceRequestMessageBinding: mocks.serviceBinding, prepareInitialRequestTool: mocks.servicePrepare, publishConfirmedInitial: mocks.servicePublish, requestServiceHandoffs: mocks.serviceHandoff,
   suggestedActionsForError: (await import("../../../packages/web-data/src/public-agent-presentation")).suggestedActionsForError,
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
+  hasRegisteredServiceVisitor: mocks.registered,
   readPublishedServiceBoundaries: mocks.serviceRules, executeServiceRequestOperation: mocks.serviceExecute, queryServiceRequestOperation: mocks.serviceQuery, readServiceRequestLimit: () => 5,
   buildRepresentativeRuntimeProfile: () => ({ contract: { freeReplyLimit: 2 } }), buildSandboxAttachmentPath: () => "/attachments/a",
   createAgentContextAuthorization: mocks.contextAuthorization, recallRepresentativeContext: mocks.recall,
@@ -35,6 +36,7 @@ beforeEach(() => {
   mocks.serviceBinding.mockResolvedValue(null);
   mocks.servicePrepare.mockResolvedValue({ status: "draft" });
   mocks.servicePublish.mockResolvedValue({ results: [] });
+  mocks.registered.mockResolvedValue(false);
   mocks.serviceRules.mockResolvedValue(null);
   mocks.serviceQuery.mockResolvedValue(undefined);
   vi.clearAllMocks(); mocks.adapters.mockReturnValue({}); mocks.prior.mockResolvedValue(null); mocks.authorizeUsage.mockResolvedValue(false);
@@ -951,4 +953,34 @@ describe("trusted confirmations independent of the task's service catalog", () =
     expect(mocks.servicePublish).toHaveBeenCalledTimes(2); expect(mocks.run).not.toHaveBeenCalled();
     expect(mocks.complete.mock.calls.map(call => call[0].replyText)).toEqual([expect.stringContaining("申请编号：formal-request"), expect.stringContaining("申请编号：formal-request")]);
   });
+});
+
+it("rechecks the current web visitor and rejects stale handoff login advice after sign-in", async () => {
+  mocks.registered.mockResolvedValue(true);
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  const result = await mocks.run();
+  mocks.run.mockImplementationOnce(async args => {
+    const text = "需要登录Delegate账户才能提交人工服务请求，请完成身份验证后再次尝试。";
+    expect(args.instructions).toContain("current visitor is signed in");
+    expect(args.finalFeedback(text)).toContain("already signed in");
+    return { ...result, text };
+  });
+  await processV2ConversationTurn(makeHost() as any);
+  expect(mocks.registered).toHaveBeenCalledWith("audience");
+  expect(mocks.complete.mock.calls.at(-1)![0].replyText).toContain("你已登录");
+});
+
+it("uses the entitlement receipt instead of promising automatic handoff", async () => {
+  mocks.registered.mockResolvedValue(true);
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.serviceHandoff.mockResolvedValueOnce({ results: [{ status: "entitlement_required", handoffId: null }] });
+  const result = await mocks.run();
+  mocks.run.mockImplementationOnce(async args => {
+    await args.tools.find((t: {name: string}) => t.name === "request_service_handoff").execute("call", {});
+    return { ...result, text: "系统将自动安排对接。", calls: [{ toolName: "request_service_handoff", status: "ok" }] };
+  });
+  const host = makeHost();
+  host.item.userText = "帮我转人工";
+  await processV2ConversationTurn(host as never);
+  expect(mocks.complete.mock.calls.at(-1)![0].replyText).toContain("本次未转接");
 });

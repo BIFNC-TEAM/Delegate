@@ -157,3 +157,10 @@ export function previewProfile(current: {
     boundaries: (current.knowledgeSettings ?? defaultKnowledgeSettings()).boundaries,
   };
 }
+
+// Detect only explicit requests. Service rules and permissions remain server decisions.
+export function requestsHumanContact(value: string) {
+  const text = value.normalize("NFKC").trim();
+  if (/不要|不用|不需要|不想|取消|怎么|如何|是否|能否介绍|是什么意思|流程|条件|费用|how (?:can|do)|don't|do not/iu.test(text)) return false;
+  return /^(?:人工(?:服务|接待|客服|帮助)?|转人工|找人工)[?!。]*$|(?:转接?|联系|找|申请|请求|接入|需要|安排|叫|想要|我要|请|接通)(?:一下|一位|个|到|下|由)?(?:真人|人工(?!智能|成本|材料|费|工资))(?:服务|接待|客服|帮助|介入|接手)?|(?:想|要|希望|请|让|找|联系|需要|申请|跟|和|向).{0,10}(?:负责人|你本人|创建者|本人).{0,10}(?:接待|接手|沟通|联系|聊|申请|谈|交流|处理)|(?:提交|发起)(?:一个|一份)?(?:人工|服务)请求|(?:connect me|speak|talk|transfer me|request|need).{0,20}(?:human|real person|live agent)/iu.test(text);
+}

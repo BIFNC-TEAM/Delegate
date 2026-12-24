@@ -717,7 +717,7 @@ export function DashboardRepresentativeSetup({
           {advanced ? <div className="d-workflow-location">高级设置</div> : activeSection === "publication" ? <div className="d-workflow-location">发布与渠道</div> : <nav className="d-workflow-steps" aria-label="配置步骤">{([{id:"basics",label:"基本信息"},{id:"knowledge",label:"知识与规则"},{id:"pricing",label:"价格"}] as const).map((step,index) => <button className={step.id === activeSection ? "active" : ""} type="button" disabled={basicSaving || avatarBusy} key={step.id} aria-current={step.id === activeSection ? "step" : undefined} onClick={() => setActiveSection(step.id)}><span className="d-workflow-number">0{index+1}</span>{step.label}</button>)}</nav>}
         </header>
         {error && <WorkbenchNotice kind="error">{error}</WorkbenchNotice>}
-        {message ? <p className="status-banner status-success" role="status">{message}</p> : null}
+        {message ? <div className="d-draft-feedback" role="status"><span aria-hidden="true">✓</span>{message}</div> : null}
         <div hidden={activeSection !== "pricing"}><RepresentativePricing onPending={setPricePending} visible={activeSection === "pricing"} draftDirty={draftDirty} key={representativeSlug} slug={representativeSlug} locale={locale} onBack={() => setActiveSection("knowledge")} onSaved={settings => {
           const sync = (value: RepresentativeSetupSnapshot | null) => value && ({...value, accessMode: settings.accessMode, humanInLoop: settings.humanInLoop, handoffAccessMode: settings.handoffAccessMode, contract: {...value.contract, freeReplyLimit: settings.freeReplyLimit}});
           setDraft(sync);
@@ -762,7 +762,7 @@ export function DashboardRepresentativeSetup({
           void persistRepresentativeSetup().finally(() => setBasicSaving(false));
         }}>
           <fieldset disabled={basicSaving} className="d-basic-fieldset">
-            {activeSection === "knowledge" ? <RepresentativeKnowledgeRules
+            {activeSection === "knowledge" ? <RepresentativeKnowledgeRules hasPublishedVersion={Boolean(activeVersion)}
               initialTab={knowledgeView.tab} key={representativeSlug+":"+knowledgeView.sequence}
               representativeSlug={representativeSlug}
               name={draft.name} description={draft.tagline} initialSetup={!activeVersion && draft.knowledgePackRevision === 0}
@@ -1626,7 +1626,7 @@ export function DashboardRepresentativeSetup({
 
 const setupCopy = {
   zh: {
-    savedMessage: "代表配置已保存为草稿；发布新版本后才会进入公开回答。",
+    savedMessage: "草稿已保存，发布新版本后对访客生效。",
     saveError: "保存代表配置失败。",
     setupConflictMessage:
       "代表配置草稿已被其他操作更新。已加载最新版本，请确认后重新应用并保存你的修改。",

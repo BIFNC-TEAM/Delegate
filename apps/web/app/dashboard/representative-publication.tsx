@@ -31,7 +31,6 @@ import {
 import { RepresentativeId } from "./representative-id";
 import { DraftStatus, WorkbenchNotice } from "./representative-workbench";
 import { PublicationPreview } from "./representative-publication-preview";
-import { WorkbenchRetrieval } from "./workbench-retrieval";
 import "./representative-publication.css";
 
 type Channels = NonNullable<KnowledgeSettings["channels"]>;
@@ -441,8 +440,6 @@ export function RepresentativePublication(p: Props) {
           {publishError && <WorkbenchNotice kind="error">{publishError}</WorkbenchNotice>}
         </div>
       </section>
-      {version && <WorkbenchRetrieval key={p.slug + "/" + version} slug={p.slug} version={version}
-        refreshVersion={() => setAttempt(n => n + 1)} />}
       <footer className="d-footer">
         <DraftStatus dirty={p.dirty} />
         <div className="d-row">

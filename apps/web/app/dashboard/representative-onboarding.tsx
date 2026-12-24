@@ -315,7 +315,7 @@ export function RepresentativeOnboarding({
                   <div className="d-suggestion" role="status">
                     <div className="d-between d-service-label">
                       <strong>为你准备的服务建议</strong>
-                      <button type="button" onClick={() => setSuggestion(null)}>
+                      <button type="button" className="d-button d-ghost" onClick={() => setSuggestion(null)}>
                         收起
                       </button>
                     </div>

@@ -5,9 +5,15 @@ import { Modal } from "./representative-knowledge-rules";
 
 type State = {version: number; busy: boolean; canSync: boolean; indexed: boolean; recall: boolean; status: string | null};
 
-export function WorkbenchRetrieval({slug, version, refreshVersion}: {
-  slug: string; version: number; refreshVersion: () => void;
-}) {
+export function WorkbenchRetrieval({slug}: {slug:string}) {
+  const [expanded, setExpanded] = useState(false);
+  return <details className="d-retrieval-detail" onToggle={e => setExpanded(e.currentTarget.open)}>
+    <summary>已发布资料的检索状态</summary>
+    {expanded && <RetrievalStatus slug={slug} />}
+  </details>;
+}
+
+function RetrievalStatus({slug}: {slug:string}) {
   const url = "/api/dashboard/representatives/" + encodeURIComponent(slug) + "/retrieval";
   const [state, setState] = useState<State>();
   const [confirm, setConfirm] = useState(false);
@@ -25,7 +31,6 @@ export function WorkbenchRetrieval({slug, version, refreshVersion}: {
         if (!response.ok) throw new Error();
         const value: State = await response.json();
         if (controller.signal.aborted) return;
-        if (version !== value.version) return setError("发布版本已变化，请重新读取。");
         setState(value);
         setError("");
         if (value.busy && retries++ < 15) timer = setTimeout(load, 4000);
@@ -35,14 +40,14 @@ export function WorkbenchRetrieval({slug, version, refreshVersion}: {
     }
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [attempt, url, version]);
+  }, [attempt, url]);
   async function sync() {
     if (submitting.current || !state?.canSync) return;
     submitting.current = true;
     setSaving(true);
     try {
       const result = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({version, confirm: true})});
+        body: JSON.stringify({version:state.version, confirm: true})});
       if (!result.ok) throw new Error();
       setState(await result.json());
       reload(n => n + 1);
@@ -54,12 +59,11 @@ export function WorkbenchRetrieval({slug, version, refreshVersion}: {
     : state.status === "failed" ? "同步失败，请检查检索服务后重试。"
     : state.status === "blocked_missing_credentials" ? "缺少检索模型配置。"
     : "本版本未完成索引，不能保证访客回答能引用知识文件。";
-  return <section className="d-panel d-panel-body" aria-label="知识检索">
-    <strong>知识检索 · V{version}</strong>
-    <p role="status">{error || status}</p>
+  return <div>
+    <p role="status">{state && !error ? "已发布版本 v" + state.version + " · " : ""}{error || status}</p>
     <div className="d-row">
-      <button type="button" className="d-button" disabled={saving}
-        onClick={() => error ? refreshVersion() : reload(n => n+1)}>刷新状态</button>
+      <button type="button" className="d-button d-ghost" disabled={saving}
+        onClick={() => reload(n => n+1)}>刷新状态</button>
       {!error && state?.canSync && <button type="button" className="d-button" disabled={saving}
         onClick={() => setConfirm(true)}>同步当前版本</button>}
     </div>
@@ -68,7 +72,7 @@ export function WorkbenchRetrieval({slug, version, refreshVersion}: {
         <button className="d-button" disabled={saving} onClick={() => setConfirm(false)}>取消</button>
         <button className="d-button d-primary" disabled={saving} onClick={sync}>{saving ? "正在提交…" : "确认同步"}</button>
       </>}>
-      仅同步此代理已发布的 V{version}，包括代理介绍和允许用于回答的资料。建立索引会调用外部模型，可能产生费用。请确认资料已获授权。成功后将为此代理开启自动检索，新版本需重新核对同步状态。
+      仅同步此代理已发布的 V{state?.version}，包括代理介绍和允许用于回答的资料。建立索引会调用外部模型，可能产生费用。请确认资料已获授权。成功后将为此代理开启自动检索，新版本需重新核对同步状态。
     </Modal>}
-  </section>;
+  </div>;
 }

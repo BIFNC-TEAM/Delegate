@@ -1,5 +1,6 @@
 "use client";
 
+import { WorkbenchRetrieval } from "./workbench-retrieval";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   boundaryLabels,
@@ -48,7 +49,9 @@ type Asset = {
   sizeBytes?: number | null;
 };
 type Candidate = Faq & { selected: boolean; source: string };
+
 type Props = {
+  hasPublishedVersion?: boolean;
   initialTab?:"files"|"faq"|"boundaries";
   representativeSlug: string;
   name: string;
@@ -706,6 +709,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                 </div>
               </>
             )}
+            {p.hasPublishedVersion && <WorkbenchRetrieval key={p.representativeSlug} slug={p.representativeSlug} />}
           </Panel>
         )}
         {tab === "faq" && (

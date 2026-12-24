@@ -1591,3 +1591,19 @@
   flex-basis: 100%;
   color: #9a5a25;
 }
+
+.representative-workbench .d-create-toast {
+  position: fixed;
+  z-index: 500;
+  top: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 90vw;
+  width: max-content;
+  padding: 10px 18px;
+  border-radius: 10px;
+  color: var(--d-panel);
+  background: var(--d-primary);
+  box-shadow: 0 6px 20px #15171c24;
+  pointer-events: none;
+}

@@ -1,7 +1,7 @@
 "use client";
 
 import { useSearchParams } from "next/navigation";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { dashboardNavigation, localize } from "./dashboard-ui-data";
 import type { Locale } from "@delegate/web-ui";
@@ -134,6 +134,12 @@ export function RepresentativeWorkbench({
   const href = (view: string) =>
     `/dashboard?rep=${encodeURIComponent(activeSlug)}&view=${view}&lang=${locale}`;
   const search = useSearchParams();
+  const [notice, setNotice] = useState(0);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(0), 3000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
   const prototypeMenu = workbenchChannels || !activeSlug;
   const inPublication = workbenchChannels && search.get("repSection") === "setup" && search.get("setupSection") === "publication";
   const inbox = search.get("view") === "inbox";
@@ -143,6 +149,9 @@ export function RepresentativeWorkbench({
       className="representative-workbench"
       lang={locale === "zh" ? "zh-CN" : "en"}
     >
+      {notice > 0 && !activeSlug && <div key={notice} role="status" className="d-create-toast">
+        {locale === "zh" ? "请先创建一个对外代理" : "Create a representative first."}
+      </div>}
       <div className="d-shell">
         <aside className="d-sidebar">
           <div className="d-brand">
@@ -165,6 +174,10 @@ export function RepresentativeWorkbench({
                   : localize(locale, item.label);
                 const content = <><WorkbenchIcon name={item.id} />{label}</>;
                 const needsRepresentative = item.id === "inbox" || item.id === "channels";
+                if (!activeSlug && needsRepresentative) {
+                  return <button type="button" key={item.id} className="d-side-item"
+                    onClick={() => setNotice(n => n + 1)}>{content}</button>;
+                }
                 if (prototypeMenu && item.id !== "representatives" && !(workbenchChannels && needsRepresentative)) {
                   return <button type="button" key={item.id} className="d-side-item" disabled>{content}</button>;
                 }

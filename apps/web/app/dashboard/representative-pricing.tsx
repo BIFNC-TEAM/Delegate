@@ -103,6 +103,8 @@ export function RepresentativePricing({
   const [catalog, setCatalog] = useState<OwnerBillingCatalog | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [view, setView] = useState<View>(null);
+  const [staged, setStaged] = useState<Extract<ProductEditor,{mode:"create"}>[]>([]);
+  const pendingSave = useRef<{key:string; body:string} | null>(null);
   const [editor, setEditor] = useState<ProductEditor | null>(null);
   const [item, setItem] = useState<Product | null>(null);
   const [error, setError] = useState("");
@@ -132,7 +134,7 @@ export function RepresentativePricing({
       });
     return () => abort.abort();
   }, [base, reload]);
-  const dirty = !!settings && !!catalog && Object.keys(commerceSettingsPatch(catalog.representative, settings)).length > 0;
+  const dirty = staged.length > 0 || (!!settings && !!catalog && Object.keys(commerceSettingsPatch(catalog.representative, settings)).length > 0);
   useEffect(() => { onPending({dirty, busy}); }, [dirty, busy, onPending]);
   if (!settings || !catalog)
     return error ? (
@@ -226,12 +228,26 @@ export function RepresentativePricing({
       return;
     }
     void run(async () => {
-      const data = await request<{ representative: Settings }>(
-        "",
-        "PATCH",
-        patch,
-        crypto.randomUUID(),
-      );
+      if (staged.length && !settings.tipsEnabled) {
+        setError("还有待保存的打赏档位，请开启允许访客打赏，或移除待保存档位。");
+        return;
+      }
+      const payload = staged.length ? {...patch, pendingTips: staged.map((t,index) => ({
+        kind: "TIP", name:t.name.trim(), description:null, sortOrder:t.sortOrder + index,
+        isRecommended:false, price:pricePayload("TIP", t.price),
+      }))} : patch;
+      const body = JSON.stringify(payload);
+      if (pendingSave.current?.body !== body) pendingSave.current = {body, key:crypto.randomUUID()};
+      const data = await request<{ representative: Settings }>("", "PATCH", payload, pendingSave.current.key);
+      pendingSave.current = null;
+      if (staged.length) {
+        setStaged([]);
+        onSaved(data.representative);
+        setSettings(data.representative);
+        setCatalog(null);
+        setReload(n => n+1);
+        return;
+      }
       setCatalog({ ...catalog, representative: data.representative });
       setSettings(data.representative);
       onSaved(data.representative);
@@ -286,6 +302,14 @@ export function RepresentativePricing({
   }
   function commit() {
     if (!editor || !catalog) return;
+    if (editor.mode === "create" && editor.productKind === "TIP" && !catalog.representative.tipsEnabled) {
+      if (!settings?.tipsEnabled) return setError("请先开启允许访客打赏。");
+      if (staged.some(t => t.name.trim() === editor.name.trim())) return setError("已有同名待保存档位。");
+      if (staged.length >= 20) return setError("一次最多保存 20 个档位，请先保存当前设置。");
+      setStaged(list => [...list, editor]);
+      open("tips");
+      return;
+    }
     const metadata =
       editor.mode === "price"
         ? {}
@@ -309,17 +333,12 @@ export function RepresentativePricing({
               expectedActivePriceVersionId: editor.expectedActivePriceVersionId,
               price: pricePayload(editor.productKind, editor.price),
             };
-    const suffix =
-      editor.mode === "create"
-        ? ""
-        : "/" +
-          editor.productId +
-          (editor.mode === "price" ? "/price-versions" : "");
+    const suffix = editor.mode === "metadata" ? "/" + editor.productId : "";
     void run(async () => {
       const result = await request<{ product: Product }>(
         suffix,
-        editor.mode === "metadata" ? "PATCH" : "POST",
-        data,
+        editor.mode === "price" ? "PUT" : editor.mode === "metadata" ? "PATCH" : "POST",
+        editor.mode === "price" ? {productId:editor.productId,priceVersion:data} : data,
         editor.idempotencyKey,
       );
       merge(result.product);
@@ -389,6 +408,7 @@ export function RepresentativePricing({
   const oldPrice = item?.activePriceVersion;
   const name = editor?.mode === "price" ? editor.productName : editor?.name;
   const isTip = editor?.productKind === "TIP";
+  const stageTip = isTip && editor?.mode === "create" && !catalog.representative.tipsEnabled;
   const title =
     view === "tips"
       ? "管理打赏档位"
@@ -404,7 +424,7 @@ export function RepresentativePricing({
                 item?.name
               : view === "confirm"
                 ? isTip
-                  ? "确认发布打赏档位"
+                  ? stageTip ? "确认添加打赏档位" : "确认发布打赏档位"
                   : editor?.mode === "create"
                     ? "发布套餐 · " + name
                     : "发布新的价格版本"
@@ -484,6 +504,7 @@ export function RepresentativePricing({
                   .map((t) => money(t.activePriceVersion!.amountMinor))
                   .join(" / ") || "暂无在售档位"}
               </small>
+              {staged.length > 0 && <span className="d-badge">{staged.length} 个档位待保存</span>}
               {link("管理打赏档位", () => open("tips"))}
             </div>
           </div>
@@ -507,11 +528,12 @@ export function RepresentativePricing({
               "取消修改",
               () => {
                 setSettings(catalog.representative);
+                setStaged([]);
                 setError("");
               },
               !dirty,
             )}
-            {btn("保存并立即生效", saveSettings, !dirty, true)}
+            {btn(busy && !view ? "正在保存…" : "保存并立即生效", saveSettings, !dirty, true)}
           </div>
         </div>
       </Panel>
@@ -621,7 +643,7 @@ export function RepresentativePricing({
                 btn(
                   "添加打赏档位",
                   () => edit("create", "TIP"),
-                  false,
+                  !settings.tipsEnabled,
                   true,
                 )}
               {view === "edit" &&
@@ -641,7 +663,7 @@ export function RepresentativePricing({
                 <>
                   {btn("返回修改", () => setView("edit"))}
                   {btn(
-                    isTip
+                    busy ? (stageTip ? "正在添加…" : "正在发布…") : stageTip ? "添加至待保存档位" : isTip
                       ? "确认发布"
                       : editor?.mode === "create"
                         ? "确认添加并发布"
@@ -661,7 +683,16 @@ export function RepresentativePricing({
           {(view === "tips" || view === "archived") && (
             <div className="d-price-list">
               {view === "tips" && <WorkbenchNotice>打赏档位独立于服务套餐。调价生成新的价格版本，关闭打赏前需先归档全部在售档位。</WorkbenchNotice>}
-              {(view === "tips" ? tips : archived).length === 0 && (
+              {view === "tips" && !settings.tipsEnabled && <WorkbenchNotice>请先打开“允许访客打赏”，即可添加档位。</WorkbenchNotice>}
+              {view === "tips" && staged.map(t => (
+                <div className="d-inset d-row d-between" key={t.idempotencyKey}>
+                  <strong>{t.name.trim()} · {money(t.price.amountMinor)}</strong>
+                  <span className="d-badge">待保存</span>
+                  {link("移除", () => setStaged(list => list.filter(x => x !== t)))}
+                </div>
+              ))}
+              {view === "tips" && staged.length > 0 && <WorkbenchNotice>关闭此窗口后，点击“保存并立即生效”，开关与新增档位将一起生效。</WorkbenchNotice>}
+              {(view === "tips" ? tips.length + staged.length : archived.length) === 0 && (
                 <WorkbenchNotice>暂无{view === "tips" ? "打赏档位" : "已归档套餐"}。</WorkbenchNotice>
               )}
               {(view === "tips" ? tips : archived).map((product) => {
@@ -841,7 +872,7 @@ export function RepresentativePricing({
                     {money(editor.price.amountMinor)}
                   </p>
                 )}
-                <WorkbenchNotice>确认后为该档位发布新的价格快照。</WorkbenchNotice>
+                <WorkbenchNotice>{stageTip ? "先加入待保存档位，保存价格设置后与打赏开关一起生效。" : "确认后为该档位发布新的价格快照。"}</WorkbenchNotice>
               </div>
             ) : (
               <>

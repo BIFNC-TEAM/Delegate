@@ -111,6 +111,7 @@ const commerceSettingsInputSchema = z
     accessMode: z.enum(["FREE", "TRIAL_THEN_CREDITS", "CREDITS_ONLY"]).optional(),
     handoffAccessMode: z.enum(["FREE", "PACKAGE_REQUIRED"]).optional(),
     tipsEnabled: z.boolean().optional(),
+    pendingTips: z.array(createProductInputSchema.refine(product => product.kind === "TIP")).min(1).max(20).optional(),
     freeReplyLimit: z.number().int().min(0).max(1_000_000).optional(),
     humanInLoop: z.boolean().optional(),
   })
@@ -374,79 +375,86 @@ export async function createAndPublishOwnerBillingProduct(
         );
       }
 
-      const representative = await findScopedRepresentative(tx, metadata);
-      await validateWorkbenchProductDetails(tx, representative.id, product.kind, product);
-      const commercialTerms = commercialPriceData(
-        product.kind,
-        product.price,
-        resolveRepresentativeRevenueShareBps(representative),
-      );
-      assertProductCanBePublished(
-        representative,
-        product.kind,
-        commercialTerms.handoffAllowance,
-      );
-      const now = new Date();
-      const createdProduct = await tx.billingProduct.create({
-        data: {
-          representativeId: representative.id,
-          code: `${product.kind === "TIP" ? "tip" : "service-package"}-${randomUUID()}`,
-          name: product.name,
-          description: product.description,
-          kind: product.kind,
-          sortOrder: product.sortOrder,
-          isRecommended: product.isRecommended,
-          status: BillingProductStatus.DRAFT,
-          revision: 0,
-        },
-        select: { id: true },
-      });
-      const createdPrice = await tx.billingPriceVersion.create({
-        data: {
-          billingProductId: createdProduct.id,
-          version: 1,
-          status: BillingPriceVersionStatus.DRAFT,
-          ...commercialTerms,
-        },
-        select: { id: true },
-      });
-
-      await tx.billingProduct.update({
-        where: { id: createdProduct.id },
-        data: {
-          status: BillingProductStatus.ACTIVE,
-          revision: { increment: 1 },
-        },
-      });
-      await tx.billingPriceVersion.update({
-        where: { id: createdPrice.id },
-        data: {
-          status: BillingPriceVersionStatus.ACTIVE,
-          publishedAt: now,
-        },
-      });
-      await createBillingAudit(tx, {
-        metadata,
-        representativeId: representative.id,
-        type: EventType.BILLING_PRODUCT_CREATED,
-        requestHash,
-        payload: {
-          operation: "create_and_publish",
-          productId: createdProduct.id,
-          productKind: product.kind,
-          priceVersionId: createdPrice.id,
-          version: 1,
-          status: "ACTIVE",
-          resultingRevision: 1,
-        },
-      });
-      return loadScopedBillingProduct(
-        tx,
-        representative.id,
-        createdProduct.id,
-      );
+      return publishNewProduct(tx, metadata, product, requestHash);
     },
   });
+}
+
+async function publishNewProduct(
+  tx: Prisma.TransactionClient, metadata: OwnerBillingMutationMetadata,
+  product: z.output<typeof createProductInputSchema>, requestHash: string,
+) {
+  const representative = await findScopedRepresentative(tx, metadata);
+  await validateWorkbenchProductDetails(tx, representative.id, product.kind, product);
+  const commercialTerms = commercialPriceData(
+    product.kind,
+    product.price,
+    resolveRepresentativeRevenueShareBps(representative),
+  );
+  assertProductCanBePublished(
+    representative,
+    product.kind,
+    commercialTerms.handoffAllowance,
+  );
+  const now = new Date();
+  const createdProduct = await tx.billingProduct.create({
+    data: {
+      representativeId: representative.id,
+      code: `${product.kind === "TIP" ? "tip" : "service-package"}-${randomUUID()}`,
+      name: product.name,
+      description: product.description,
+      kind: product.kind,
+      sortOrder: product.sortOrder,
+      isRecommended: product.isRecommended,
+      status: BillingProductStatus.DRAFT,
+      revision: 0,
+    },
+    select: { id: true },
+  });
+  const createdPrice = await tx.billingPriceVersion.create({
+    data: {
+      billingProductId: createdProduct.id,
+      version: 1,
+      status: BillingPriceVersionStatus.DRAFT,
+      ...commercialTerms,
+    },
+    select: { id: true },
+  });
+
+  await tx.billingProduct.update({
+    where: { id: createdProduct.id },
+    data: {
+      status: BillingProductStatus.ACTIVE,
+      revision: { increment: 1 },
+    },
+  });
+  await tx.billingPriceVersion.update({
+    where: { id: createdPrice.id },
+    data: {
+      status: BillingPriceVersionStatus.ACTIVE,
+      publishedAt: now,
+    },
+  });
+  await createBillingAudit(tx, {
+    metadata,
+    representativeId: representative.id,
+    type: EventType.BILLING_PRODUCT_CREATED,
+    requestHash,
+    payload: {
+      operation: "create_and_publish",
+      productId: createdProduct.id,
+      productKind: product.kind,
+      priceVersionId: createdPrice.id,
+      version: 1,
+      status: "ACTIVE",
+      resultingRevision: 1,
+    },
+  });
+  return loadScopedBillingProduct(
+    tx,
+    representative.id,
+    createdProduct.id,
+  );
 }
 
 export async function updateOwnerBillingProduct(
@@ -934,6 +942,9 @@ export async function updateOwnerRepresentativeCommerceSettings(
     await lockScopedRepresentative(tx, representative.id);
     const current = await findScopedRepresentative(tx, metadata);
     const nextAccessMode = settings.accessMode ?? current.accessMode;
+    if (settings.pendingTips && (settings.tipsEnabled !== true || current.tipsEnabled || !current.id.startsWith("onboarding-"))) {
+      throw billingProductConflict("打赏设置已变化，请刷新并重新核对档位。");
+    }
     const nextTipsEnabled = settings.tipsEnabled ?? current.tipsEnabled;
     const nextSettings = {
       accessMode: nextAccessMode,
@@ -1048,6 +1059,12 @@ export async function updateOwnerRepresentativeCommerceSettings(
         where: { id: current.id },
         data: nextSettings,
       });
+    }
+    // Publish the pending tiers under the same lock and transaction as the switch.
+    for (const [index, product] of (settings.pendingTips ?? []).entries()) {
+      const idempotencyKey = createHash("sha256").update(JSON.stringify(["tip", metadata.idempotencyKey, index])).digest("hex");
+      await publishNewProduct(tx, {...metadata, idempotencyKey}, product,
+        hashBillingRequest("create_and_publish", {representativeSlug: metadata.representativeSlug, product}));
     }
     await createBillingAudit(tx, {
       metadata,

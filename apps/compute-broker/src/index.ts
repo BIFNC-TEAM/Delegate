@@ -247,9 +247,11 @@ const pythonRecoveryTimer = setInterval(() => {
 }, 30000);
 pythonRecoveryTimer.unref();
 const stopApprovedExecutionLoop = startApprovedExecutionLoop();
-const stopMcpCatalogRefreshLoop = startMcpCatalogRefreshLoop({
-  intervalMs: computeBrokerConfig.mcpCatalogRefreshIntervalMs,
-});
+// A local restore can contain bindings owned by real external services.
+const stopMcpCatalogRefreshLoop =
+  process.env.NODE_ENV === "development" && process.env.LOCAL_DISABLE_MCP_REFRESH === "1"
+    ? () => {}
+    : startMcpCatalogRefreshLoop({ intervalMs: computeBrokerConfig.mcpCatalogRefreshIntervalMs });
 let backgroundLoopsStopped = false;
 
 export function stopComputeBrokerBackgroundLoops() {

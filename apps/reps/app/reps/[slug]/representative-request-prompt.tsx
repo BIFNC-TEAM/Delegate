@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { ChevronDown, ChevronUp, MessageCircleQuestion, ClipboardList } from "lucide-react";
 import { PreparationEditor, RequestDetail, requestOptionLabel, requestConversationDisplay, requestOperationKey, acknowledgeOperationKeys, type Preparation, type RequestRow, type Perform } from "@delegate/web-ui/service-request-controls";
 import "./representative-request-prompt.css";
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
@@ -286,14 +287,38 @@ export function RepresentativeRequestPrompt({ slug, authenticated, refreshKey, a
   if (!target && !error && !loginRequired) return null;
   const returnTo = buildLocalizedHref(`/reps/${encodeURIComponent(slug)}`, locale);
   const loginHref = buildLocalizedHref(`/reps/${encodeURIComponent(slug)}/auth/login?returnTo=${encodeURIComponent(returnTo)}`, locale);
+  const index = targets.findIndex(item => item.key === target?.key);
+  const showPicker = targets.length > 1 || Boolean(selected && selected !== target?.key && target);
+  const Icon = target?.request || target?.preparation?.status === "clarifying" ? MessageCircleQuestion : ClipboardList;
   return <>
-    {!open && target && <div className="representative-request-compact"><button className="representative-request-resume" type="button" onClick={() => setExpandedVersion(target.versionKey)}>{target.label}{targets.length > 1 ? t.itemCount(targets.length) : ""}</button>{error && <p role="alert" className="representative-request-error">{error}</p>}</div>}
+    {!open && target && <div className="representative-request-compact"><button className="representative-request-resume" type="button" onClick={() => setExpandedVersion(target.versionKey)}><Icon size={16}/>{target.label}{targets.length > 1 ? t.itemCount(targets.length) : ""}<ChevronUp size={15}/></button>{error && <p role="alert" className="representative-request-error">{error}</p>}</div>}
     <section hidden={!open && Boolean(target)} ref={panel} tabIndex={-1} className="representative-request-prompt" role="region" aria-labelledby="representative-request-prompt-title">
     <header className="representative-request-prompt-header">
-      <strong id="representative-request-prompt-title">{target?.label ?? t.panelTitle}</strong>
-      {target && <button type="button" disabled={busy} onClick={() => { setExpandedVersion(null); setCollapsedVersions(current => new Set([...current, target.versionKey])); }}>{t.collapse}</button>}
+      <span className="request-mark"><Icon size={17}/></span>
+      <strong className="request-title" id="representative-request-prompt-title">{target?.label ?? t.panelTitle}</strong>
+      {target?.request && <time dateTime={target.request.createdAt}>
+        {new Date(target.request.createdAt).toLocaleString(locale === "zh" ? "zh-CN" : "en-US",
+          {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"})}
+      </time>}
+      {showPicker && <label className="representative-request-target">
+        <span aria-hidden="true">{index + 1} / {targets.length} <ChevronDown size={14}/></span>
+        <select aria-label={t.pendingItems} title={t.pendingItems}
+          value={targets.some(t => t.key === selected) ? selected! : ""} disabled={busy}
+          onChange={e => {
+            setSelected(e.target.value);
+            setExpandedVersion(targets.find(t => t.key === e.target.value)?.versionKey ?? null);
+          }}>
+          <option value="" disabled>{t.chooseItem}</option>
+          {targets.map((t, i) => <option key={t.key} value={t.key}>
+            {i + 1}. {t.label} · {(t.preparation?.payload.question ?? t.preparation?.payload.items[0]?.content ?? t.request?.content ?? "").slice(0, 50)}
+          </option>)}
+        </select>
+      </label>}
+      {target && <button className="request-collapse" type="button" disabled={busy}
+        onClick={() => { setExpandedVersion(null); setCollapsedVersions(current => new Set([...current, target.versionKey])); }}>
+        {t.collapse}<ChevronDown size={14}/>
+      </button>}
     </header>
-    {(targets.length > 1 || Boolean(selected && selected !== target?.key)) && <label className="representative-request-target">{t.pendingItems}<select value={targets.some(t => t.key === selected) ? selected! : ""} disabled={busy} onChange={e => { setSelected(e.target.value); setExpandedVersion(targets.find(t => t.key === e.target.value)?.versionKey ?? null); }}><option value="" disabled>{t.chooseItem}</option>{targets.map((t, i) => <option key={t.key} value={t.key}>{i + 1}. {t.label} · {(t.preparation?.payload.question ?? t.preparation?.payload.items[0]?.content ?? t.request?.content ?? "").slice(0, 50)}</option>)}</select></label>}
     {error && <p role="alert" className="representative-request-error">{error}</p>}
     {loginRequired ? <a href={loginHref}>{t.signIn}</a> : target && <RequestPromptCard key={`${target.key}:${target.preparation?.status ?? "question"}`} target={target} busy={busy} perform={perform} onEditingChange={onEditingChange} locale={locale} />}
   </section></>;
@@ -303,7 +328,7 @@ export function RequestPromptCard({ target, busy, perform, onEditingChange, loca
   const t = copy[locale];
   const [editing, setEditing] = useState(false);
   useEffect(() => () => onEditingChange?.(false), [onEditingChange]);
-  if (target.request) return <RequestDetail row={target.request} canAct={target.request.status === "pending"} role="visitor" busy={busy} perform={perform} rows={[]} select={() => undefined} locale={locale} embedded />;
+  if (target.request) return <RequestDetail compact row={target.request} canAct={target.request.status === "pending"} role="visitor" busy={busy} perform={perform} rows={[]} select={() => undefined} locale={locale} embedded />;
   const p = target.preparation;
   if (!["draft", "clarifying"].includes(p.status)) return <p>{t.handled}</p>;
   if (p.publicationState === "failed") return <div><p role="alert">{t.failedNotice}</p><p>{p.payload.items.map(i => requestConversationDisplay(i.content, "visitor", p)).join("\n")}</p><div className="sr-actions"><button type="button" disabled={busy} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: p.payload.items.map(item => ({ content: item.content, options: item.options.map(({ id, label }) => ({ id, label })) })) })}>{t.reviewAgain}</button><button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelDraft}</button></div></div>;

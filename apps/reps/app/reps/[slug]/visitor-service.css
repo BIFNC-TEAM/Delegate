@@ -248,7 +248,7 @@
   font-size: 12px;
 }
 #visitor-service .representative-request-prompt {
-  max-height: min(36dvh, 350px);
+  max-height: min(46dvh, 420px);
 }
 #visitor-service .d-public-services .d-public-offer-rights {
   list-style: none;

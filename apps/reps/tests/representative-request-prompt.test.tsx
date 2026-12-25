@@ -13,6 +13,15 @@ const question: Snapshot["requests"]["items"][number] = {
 };
 const perform = async () => undefined;
 describe("original chat composer request prompt", () => {
+  it("keeps the question and choices without duplicate headings or inert chain buttons", () => {
+    const target = requestPromptTargets({ preparations: [], requests: { items: [question] } })[0]!;
+    const html = renderToStaticMarkup(<RequestPromptCard target={target} busy={false} perform={perform} />);
+    expect(html).toContain("是否接受九折？");
+    expect(html).toContain("接受九折");
+    expect(html).toContain('aria-label="回答创建者的问题"');
+    expect(html).not.toContain("上一条申请");
+    expect(html).not.toContain("<h3");
+  });
   it.each(["failed", "pending", "held"] as const)("offers only safe recovery actions for %s clarification", state => {
     const target = requestPromptTargets({ preparations: [{ ...draft, status: "clarifying", clarificationState: state, payload: { ...draft.payload, awaitingAgent: true } }], requests: { items: [] } })[0]!;
     const html = renderToStaticMarkup(<RequestPromptCard target={target} busy={false} perform={perform} />);

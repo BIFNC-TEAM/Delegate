@@ -4,7 +4,7 @@ import { serviceRequestBusinessText } from "@delegate/domain/service-request-con
 import { boundaryPresets } from "@delegate/domain/representative-knowledge-settings";
 import { readRequestOptions, type RequestOption } from "./conversation-service-request-contract";
 import { isDeepStrictEqual } from "node:util";
-import { recordCommercialLead, feedbackFields, feedbackRecord, visibilityFields, readableMessage } from "./workbench-inbox-actions";
+import { InboxActionError, requireDeliveredInboxReply, recordCommercialLead, feedbackFields, feedbackRecord, visibilityFields, readableMessage } from "./workbench-inbox-actions";
 import { defaultKnowledgeSettings, knowledgeSettingsSchema, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import { readRequestInteraction, requestInteractionDisplayText } from "./conversation-service-request-contract";
 import { clarificationRetryRunKey, readClarificationRetryBinding, type ClarificationRetryBinding } from "./clarification-retry-run";
@@ -11311,13 +11311,14 @@ export async function completeInboxHandoff(slug: string, conversationId: string,
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${conversationId}))`;
     const item = await tx.handoffRequest.findFirst({
       where: { id, conversationId, representative: { slug, ownerId: operatorId } },
-      select: { status: true, inboxCompleted: true, conversation: { select: { assignedOperatorId: true } } },
+      select: { status: true, inboxCompleted: true, createdAt: true, conversation: { select: { assignedOperatorId: true } } },
     });
     if (item?.inboxCompleted) return;
     if (!item || item.conversation?.assignedOperatorId !== operatorId ||
         (item.status !== HandoffStatus.ACCEPTED && item.inboxCompleted !== false)) {
-      throw new Error("请先接管此事项所在的会话，再标记已处理。");
+      throw new InboxActionError("请先接管此事项所在的会话，再标记已处理。");
     }
+    await requireDeliveredInboxReply(tx, conversationId, operatorId, item.createdAt);
     await tx.handoffRequest.update({ where: { id }, data: { inboxCompleted: true, inboxCompletedAt:new Date() } });
   });
 }
@@ -11464,7 +11465,11 @@ export async function sendOperatorConversationMessage(input: {
     if (!episode) throw new Error("Conversation has no active episode.");
 
     const now = new Date();
-    const message = await writeInboxOutbound(tx, conversation, episode.id, { ...input, text }, now);
+    // Older clients can omit the id. Keep manual sends distinguishable from
+    // decision replies and feedback notices, which have no client message id.
+    const message = await writeInboxOutbound(tx, conversation, episode.id, {
+      ...input, text, clientMessageId: input.clientMessageId || randomUUID(),
+    }, now);
     await tx.conversation.update({
       where: { id: conversation.id },
       data: { state: "HUMAN_ACTIVE", lastMessageAt: now },

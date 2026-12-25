@@ -14,7 +14,7 @@ import { currentWorkbenchRetrieval, workbenchRetrieval } from "../src/workbench-
 import { processRepresentativeOpenVikingSyncJob, readPublishedKnowledgeByProjectionInTransaction } from "../src/openviking";
 import { createRepresentative, getPublicRepresentativeRuntime, getRepresentativeRuntimeSetupSnapshot, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
 import {
-  assignConversationOperator, returnConversationToAi, completeInboxHandoff,
+  assignConversationOperator, returnConversationToAi, completeInboxHandoff, sendOperatorConversationMessage,
   markConversationRead, findConversationsContainingMessage,
   acceptInboundConversationMessage, activateRepresentativeVersion, publishRepresentativeVersion, inboxListRevision,
   getConversationDetailSnapshot,
@@ -348,12 +348,34 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     expect(await prisma.conversationStateTransition.count({ where: { conversationId, reason: "operator_returned_to_ai" } })).toBe(1);
     expect((await snapshot())?.pending).toHaveLength(1);
     await take();
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    expect((await snapshot())?.pending).toHaveLength(1);
+    const stale = await prisma.message.create({ data: {
+      conversationId, senderType: "OPERATOR", senderId: owner.id, text: "上一事项已回复。",
+      clientMessageId: randomUUID(), deliveryStatus: "SENT", createdAt: new Date(receipt.createdAt.getTime() - 1000),
+    } });
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    const waiting = await prisma.message.create({ data: {
+      conversationId, senderType: "OPERATOR", senderId: owner.id, text: "正在确认。",
+      clientMessageId: randomUUID(), deliveryStatus: "QUEUED",
+    } });
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    await prisma.message.update({ where: { id: waiting.id }, data: { deliveryStatus: "FAILED" } });
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    await prisma.message.update({ where: { id: waiting.id }, data: { deliveryStatus: "SENT", senderId: randomUUID() } });
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    await prisma.message.update({ where: { id: waiting.id }, data: { senderId: owner.id, redactedAt: new Date() } });
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    expect(stale.createdAt < receipt.createdAt).toBe(true);
+    const reply = await sendOperatorConversationMessage({ ...input, text: "收到，已安排人工协助。" });
+    expect(reply.deliveryStatus).toBe("SENT");
     await Promise.all([complete(), complete()]);
     expect((await snapshot())?.pending).toHaveLength(0);
     expect((await snapshot())?.handled).toHaveLength(1);
     expect(await prisma.conversation.findUniqueOrThrow({ where: { id: conversationId } }))
       .toMatchObject({ state: "HUMAN_ACTIVE", assignedOperatorId: owner.id });
     await release();
+    await complete(); // An already-completed retry stays idempotent after handback.
     expect((await snapshot())?.pending).toHaveLength(0);
   });
 
@@ -613,5 +635,21 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     expect(
       await prisma.conversation.findUniqueOrThrow({ where: { id: chat.id } }),
     ).toMatchObject({ state: chat.state });
+
+    const operator = { representativeSlug: rep.slug, conversationId: chat.id, operatorId: owner.id, operatorName: owner.displayName };
+    const finish = () => act({ action: "finish_lead", taskId: snap!.pending[0]!.id });
+    await expect(finish()).rejects.toThrow("请先接管");
+    await prisma.representative.update({ where: { id: rep.id }, data: { handoffAccessMode: "FREE" } });
+    await assignConversationOperator(operator);
+    // Earlier approvals were sent as OPERATOR but do not constitute a conversation reply.
+    await expect(finish()).rejects.toThrow("请先回复访客");
+    const manual = { ...operator, clientMessageId: randomUUID(), text: "培训报价已确认。" };
+    const delivered = await sendOperatorConversationMessage(manual);
+    expect((await sendOperatorConversationMessage(manual)).id).toBe(delivered.id);
+    await Promise.all([finish(), finish()]);
+    expect((await inbox())?.pending).toHaveLength(0);
+    expect((await inbox())?.handled).toHaveLength(3);
+    await returnConversationToAi(operator);
+    await finish();
   });
 });

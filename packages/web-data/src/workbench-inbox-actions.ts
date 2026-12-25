@@ -38,6 +38,26 @@ export class InboxActionError extends Error {
     super(message);
   }
 }
+/** The caller holds the conversation lock. Only operator replies carry a
+ * client message id. Approval decisions and external correction notices can
+ * also be OPERATOR messages, but are never evidence of a manual reply. */
+export async function requireDeliveredInboxReply(
+  tx: Prisma.TransactionClient,
+  conversationId: string,
+  operatorId: string,
+  openedAt: Date,
+) {
+  const reply = await tx.message.findFirst({
+    where: {
+      conversationId, senderType: "OPERATOR", senderId: operatorId,
+      clientMessageId: { not: null }, deliveryStatus: { in: ["SENT", "EDITED"] },
+      createdAt: { gt: openedAt }, redactedAt: null, text: { not: "" },
+    },
+    select: { id: true },
+  });
+  if (!reply) throw new InboxActionError("请先回复访客，消息送达后再标记此事项已处理。");
+}
+
 export const feedbackFields = {
   kind: true,
   sequence: true,
@@ -346,6 +366,7 @@ export async function performInboxAction(
         const task = await tx.inboxTask.create({
           data: {
             conversationId,
+            createdAt: now,
             sourceKey: "lead:" + lead.id,
             leadId: lead.id,
             messageId: lead.evidenceMessageId,
@@ -396,8 +417,11 @@ export async function performInboxAction(
         { operatorId: ownerId, operatorName: "委托人", text: action.text },
         now,
       );
-    } else if (conversation.assignments[0]?.operatorId !== ownerId)
-      throw new InboxActionError("请先接管会话。");
+    } else {
+      if (conversation.assignments[0]?.operatorId !== ownerId)
+        throw new InboxActionError("请先接管会话。");
+      await requireDeliveredInboxReply(tx, conversationId, ownerId, task.createdAt);
+    }
     await tx.inboxTask.update({
       where: { id: task.id },
       data: {

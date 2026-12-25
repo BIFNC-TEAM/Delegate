@@ -708,7 +708,7 @@ export function InboxThread({
                           )}
                           <span className="d-small">
                             {mine
-                              ? "沟通完成后再结束此事项。"
+                              ? "回复访客并确认消息送达后，再标记已处理。"
                               : "接管后，对外代理暂停自动回复。"}
                           </span>
                         </div>

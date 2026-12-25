@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import {
   addConversationInternalNote,
   completeInboxHandoff,
+  InboxActionError,
   assignConversationOperator,
   getConversationDetailSnapshot,
   markConversationRead,
@@ -118,6 +119,8 @@ export async function PATCH(
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
+    if (error instanceof InboxActionError)
+      return NextResponse.json({ error: error.message }, { status: error.status });
     if (
       error
       && typeof error === "object"

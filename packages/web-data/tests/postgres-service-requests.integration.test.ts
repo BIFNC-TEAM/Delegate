@@ -12,7 +12,7 @@ import { createServiceRequestBatch, createServiceRequest, createServiceRequestSu
 import { serviceRequestPostgresEnabled } from "./c008-postgres-fixture";
 
 const enabled = serviceRequestPostgresEnabled();
-async function fixture(actions: Record<string, string> = {}) {
+async function fixture(actions: Record<string, string> = {}, publishedConversation?: { handoffPrompt: string; handoffWindowHours: number }) {
   const owner = await prisma.owner.create({ data: { displayName: "Synthetic c007 owner" } });
   const rep = await prisma.representative.create({ data: { ownerId: owner.id, slug: `c007-${randomUUID()}`, displayName: "Synthetic", roleSummary: "Assistant", tone: "neutral", languages: ["zh"], publicMode: true, lifecycleState: "PUBLISHED", freeScope: [], paywalledIntents: [], handoffPrompt: "Help", allowedSkills: [], actionGate: {} } });
   const account = await prisma.account.create({ data: { authIdentities: { create: { provider: "LOGTO", issuer: "https://synthetic.invalid", subject: randomUUID(), verifiedAt: new Date(), lastAuthenticatedAt: new Date() } } } });
@@ -20,7 +20,10 @@ async function fixture(actions: Record<string, string> = {}) {
   const contact = await prisma.contact.create({ data: { audienceIdentityId: audience.id, representativeId: rep.id, sourceChannel: "telegram" } });
   const conversation = await prisma.conversation.create({ data: { audienceIdentityId: audience.id, representativeId: rep.id, contactId: contact.id, channel: "PRIVATE_CHAT", sourceChannel: "telegram" } });
   const rules = ["appointment", "discount", "scope", "dispute", "human"].map(id => ({ id, request: "", action: actions[id] ?? "approve" }));
-  const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1, status: "PUBLISHED", snapshot: { knowledge: { serviceBoundaries: { version: 1, boundaries: rules } } } } });
+  const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1, status: "PUBLISHED", snapshot: {
+    ...(publishedConversation ? { conversation: publishedConversation } : {}),
+    knowledge: { serviceBoundaries: { version: 1, boundaries: rules } },
+  } } });
   await prisma.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id } });
   const episode = await prisma.conversationEpisode.create({ data: { conversationId: conversation.id, representativeVersionId: version.id, sequence: 1 } });
   await prisma.conversation.update({ where: { id: conversation.id }, data: { activeEpisodeId: episode.id } });
@@ -206,6 +209,26 @@ describe.skipIf(!enabled)("PostgreSQL service requests", () => {
     expect((await listServiceRequests(f.visitor, { kind: "discount", status: "pending" })).items).toHaveLength(2);
     expect((await listServiceRequests(f.visitor, { from: new Date(Date.now() + 1000), to: new Date(Date.now() + 2000) })).items).toHaveLength(0);
   });
+  it.each([true, false])("uses only the episode's published review notice once, configured = %s", async configured => {
+    const f = await fixture({ human: "handoff" }, configured
+      ? { handoffPrompt: "海岬 307，请准备登记编号。", handoffWindowHours: 7 } : undefined);
+    const conversationId = f.input.conversationId;
+    await prisma.representative.update({ where: { id: f.visitor.representativeId }, data: {
+      humanInLoop: true, handoffAccessMode: "FREE", handoffPrompt: "未发布的说明", handoffWindowHours: 13,
+    } });
+    const submit = async () => {
+      const message = await prisma.message.create({ data: { conversationId, senderType: "AUDIENCE", text: "找本人" } });
+      return requestServiceHandoffs({ actor: f.visitor, conversationId, representativeVersionId: f.version.id }, message.id,
+        { overflow: false, items: [{ itemId: "1", content: "找本人", summary: "本人接待", ruleIds: ["human"] }] });
+    };
+    expect((await submit()).results[0]?.status).toBe("created");
+    expect((await submit()).results[0]?.status).toBe("reused");
+    const receipts = await prisma.message.findMany({ where: { conversationId, senderType: "SYSTEM", clientMessageId: { startsWith: "service-handoff:" } } });
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]?.text).toBe("已登记人工接待，请等待委托人回复。" + (configured
+      ? "\n海岬 307，请准备登记编号。\n人工评估时窗为 7 小时，实际接待时间以对方确认为准。" : ""));
+    expect(await prisma.handoffRequest.count({ where: { conversationId } })).toBe(1);
+  });
   it("does not bypass disabled handoff or paid entitlement requirements", async () => {
     for (const disabled of [true, false]) {
       const f = await fixture({ human: "handoff" });
@@ -213,6 +236,7 @@ describe.skipIf(!enabled)("PostgreSQL service requests", () => {
       const message = await prisma.message.create({ data: { conversationId: f.input.conversationId, senderType: "AUDIENCE", text: "找本人" } });
       const result = await requestServiceHandoffs({ actor: f.visitor, conversationId: f.input.conversationId, representativeVersionId: f.version.id }, message.id, { overflow: false, items: [{ itemId: "1", content: "找本人", summary: "本人接待", ruleIds: ["human"] }] });
       expect(result.results[0]!.status).toBe(disabled ? "handoff_disabled" : "entitlement_required");
+      expect(await prisma.message.count({ where: { conversationId: f.input.conversationId, senderType: "SYSTEM" } })).toBe(0);
       expect(await prisma.handoffRequest.count({ where: { conversationId: f.input.conversationId } })).toBe(0);
     }
   });

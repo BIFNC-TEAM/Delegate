@@ -1,5 +1,6 @@
 import { runServiceRequestTransaction } from "./service-request-transaction";
 import { createHash } from "node:crypto";
+import { normalizeRepresentativeHandoffPrompt } from "@delegate/domain";
 import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
 import { z } from "zod";
 import { Prisma, type Message, type ServiceRequestPreparation } from "@prisma/client";
@@ -328,6 +329,23 @@ export async function prepareInitialRequestTool(context: PreparationContext, sou
     ...(parsed.data.question ? { question: parsed.data.question } : {}), ...(parsed.data.choices ? { choices: parsed.data.choices } : {}),
   } });
 }
+// Only describe the version pinned to the visitor's episode. The owner's
+// editable representative may already contain the next unpublished draft.
+function handoffReceipt(snapshot: unknown) {
+  const settings = z.object({
+    conversation: z.object({
+      handoffPrompt: z.string().optional().catch(undefined),
+      handoffWindowHours: z.number().int().positive().optional().catch(undefined),
+    }),
+  }).safeParse(snapshot);
+  const { handoffPrompt, handoffWindowHours } = settings.data?.conversation ?? {};
+  return [
+    "已登记人工接待，请等待委托人回复。",
+    handoffPrompt?.trim() && normalizeRepresentativeHandoffPrompt(handoffPrompt),
+    handoffWindowHours && `人工评估时窗为 ${handoffWindowHours} 小时，实际接待时间以对方确认为准。`,
+  ].filter(Boolean).join("\n");
+}
+
 export async function requestServiceHandoffs(context: PreparationContext, sourceMessageId: string, value: unknown) {
   const parsed = z.object({ items: z.array(serviceRequestItemSchema).min(1).max(100), overflow: z.boolean() }).strict().safeParse(value);
   if (!parsed.success) throw new ServiceRequestError("invalid_batch", 400);
@@ -346,8 +364,11 @@ export async function requestServiceHandoffs(context: PreparationContext, source
         reason: item.ruleIds.join(","), summary: item.summary, priority: 0, source: "service_boundary" });
       results.push({ itemId: item.itemId, status: outcome.handoffOutcome ?? outcome.skipped ?? "handoff_unavailable", handoffId: outcome.handoff?.id ?? null });
     }
-    if (results.some(result => result.handoffId)) await writeInteractionMessage(tx, conversation.id,
-      "已登记人工接待，请等待委托人回复。", { version: 1, type: "reply" }, "SYSTEM", `service-handoff:${sourceMessageId}`);
+    // A follow-up on the same open request must not restart its review window.
+    if (results.some(result => result.status === "created" && result.handoffId)) {
+      await writeInteractionMessage(tx, conversation.id, handoffReceipt(version.snapshot),
+        { version: 1, type: "reply" }, "SYSTEM", `service-handoff:${sourceMessageId}`);
+    }
     return { results };
   });
 }

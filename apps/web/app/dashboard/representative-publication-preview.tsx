@@ -46,10 +46,12 @@ type Turn = {
   canAdopt: boolean;
   fingerprint?:string;
 };
-function PreviewRequest({ kind, question, packageRequired }: {
+function PreviewRequest({ kind, question, packageRequired, prompt, reviewHours }: {
   kind: "approve" | "handoff";
   question: string;
   packageRequired: boolean;
+  prompt: string | undefined;
+  reviewHours: number | undefined;
 }) {
   const [detail, setDetail] = useState(question);
   const [state, setState] = useState<"draft" | "sent" | "cancelled">("draft");
@@ -72,6 +74,10 @@ function PreviewRequest({ kind, question, packageRequired }: {
       </> : <div role="status">{state === "cancelled" ? "已取消模拟申请" : <>
         <span>{detail.trim()}</span>
         <b>{approval ? "模拟已提交 · 等待本人审批" : "模拟已提交 · 等待人工接待"}</b>
+        {!approval && prompt?.trim() && <span>{prompt.trim()}</span>}
+        {!approval && reviewHours !== undefined && reviewHours > 0 && (
+          <small>人工评估时窗为 {reviewHours} 小时，实际接待时间以对方确认为准。</small>
+        )}
         <small>仅供预览，未创建真实申请。</small>
       </>}</div>}
     </div>
@@ -326,6 +332,8 @@ export function PublicationPreview({
             {turn?.simulation && <PreviewRequest
               kind={turn.simulation}
               question={turn.question}
+              prompt={current.handoffPrompt}
+              reviewHours={"contract" in current ? current.contract.handoffWindowHours : current.handoffWindowHours}
               packageRequired={(catalog?.representative.handoffAccessMode ?? draft.handoffAccessMode) === "PACKAGE_REQUIRED"}
             />}
             {attachments.length > 0 && (

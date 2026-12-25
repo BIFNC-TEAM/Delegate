@@ -1174,7 +1174,9 @@ async function createPartialReconciliationIssue(
       idempotencyKey: `reconcile-${randomUUID()}`,
     },
   });
-  const startedAt = new Date();
+  // PostgreSQL and the local runner may differ by a millisecond. A seeded
+  // RUNNING row must obey the same chronology as the real database worker.
+  const startedAt = new Date(Math.max(Date.now(), reconciliation.createdAt.getTime()));
   const runLeaseToken = randomUUID();
   await prisma.memoryReconciliationRun.update({
     where: { id: reconciliation.id },
@@ -1287,7 +1289,7 @@ async function createPartialReconciliationIssue(
       issueCount: 1,
       leaseToken: null,
       leaseExpiresAt: null,
-      finishedAt: new Date(),
+      finishedAt: new Date(Math.max(Date.now(), startedAt.getTime())),
       errorCode: "openviking_inventory_no_snapshot_cursor",
     },
   });

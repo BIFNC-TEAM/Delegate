@@ -299,6 +299,31 @@ describe("public chat memory disclosure boundary", () => {
     expect(mocks.deleteArtifactObject).not.toHaveBeenCalled();
   });
 
+  it("cleans only the retry upload when replaying an accepted message", async () => {
+    vi.stubEnv("DATABASE_URL", "postgresql://delegate.test/delegate");
+    const send = () => {
+      const form = new FormData();
+      form.set("message", "请查看附件");
+      form.set("clientMessageId", "retry-with-file");
+      form.set("memoryDisclosure", JSON.stringify({
+        policyRevision: currentDisclosure.policyRevision, fingerprint: currentDisclosure.fingerprint,
+      }));
+      form.append("attachments", new File(["same file"], "notes.txt", { type: "text/plain" }));
+      return postPublicChat(new Request("http://localhost/reps/delegate/chat", {
+        method: "POST", body: form,
+      }), { params: Promise.resolve({ slug: "delegate" }) });
+    };
+    expect((await send()).status).toBe(202);
+    mocks.acceptInboundConversationMessage.mockResolvedValueOnce({
+      heldForOperator: false, run: { id: "run-1" }, message: { id: "message-1" }, replayed: true,
+    });
+    expect((await send()).status).toBe(202);
+    const first = mocks.writeArtifactObject.mock.calls[0]![0].objectKey;
+    const second = mocks.writeArtifactObject.mock.calls[1]![0].objectKey;
+    expect(second).not.toBe(first);
+    expect(mocks.deleteArtifactObject).toHaveBeenCalledExactlyOnceWith(second);
+  });
+
   it("rejects a network burst before minting an anonymous principal", async () => {
     vi.stubEnv("DATABASE_URL", "postgresql://delegate.test/delegate");
     mocks.enforcePublicChatNetworkAdmission.mockRejectedValue(

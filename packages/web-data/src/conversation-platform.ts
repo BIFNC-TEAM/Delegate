@@ -1992,6 +1992,8 @@ async function acceptConversationInput(
           },
         },
         episodes: { orderBy: { sequence: "desc" }, take: 1 },
+        messages: { where: { clientMessageId: input.clientMessageId }, take: 1,
+          include: { attachments: { orderBy: { objectKey: "asc" } } } },
         channelBindings: {
           include: {
             representativeBinding: {
@@ -2134,12 +2136,37 @@ async function acceptConversationInput(
       where: { idempotencyKey: runKey },
       include: { inputMessage: true },
     });
-    const originalMessage = reusedAnswer?.message ?? existingRun?.inputMessage;
+    // During takeover there is a durable inbound message but no generation.
+    // A provider retry after handback must not turn that old message into a
+    // new command. The conversation lock covers both the lookup and insert.
+    const received = !reusedAnswer ? conversation.messages?.[0] : undefined;
+    const originalMessage = reusedAnswer?.message ?? existingRun?.inputMessage ?? received;
     if (originalMessage && (
       originalMessage.sourceIdentityLinkId !== (ingressIdentityProvenance?.sourceIdentityLinkId ?? null)
       || originalMessage.sourceIdentityConnectionProofId !== (ingressIdentityProvenance?.sourceIdentityConnectionProofId ?? null)
     )) {
       throw new ChannelUnavailableError("identity_provenance_invalid");
+    }
+    if (received) {
+      const fileIdentity = (file: {
+        fileName: string; sizeBytes?: number | null; checksum?: string | null; mimeType?: string | null;
+        objectKey?: string | null; externalUrl?: string | null;
+      }) => JSON.stringify([file.fileName, file.mimeType, file.sizeBytes, file.checksum || file.objectKey, file.externalUrl]);
+      // Web retries upload into a fresh temporary namespace. Match file
+      // contents and labels, not the temporary storage key. Provider edits
+      // have their own watermark; replaying the original must not undo one.
+      const webConflict = normalizedChannel === "web" && (received.text !== text
+        || JSON.stringify(received.attachments.map(fileIdentity)) !== JSON.stringify(attachments.map(fileIdentity)));
+      if (webConflict || received.senderType !== MessageSenderType.AUDIENCE || received.redactedAt
+        || received.senderId !== (input.senderId ?? null)
+        || received.externalMessageId !== (input.externalMessageId ?? null)
+        || received.channelBindingId !== (binding?.id ?? null)
+        || (existingRun && received.id !== existingRun.inputMessageId)) {
+        throw new ConversationIngressValidationError("消息编号已使用，请先刷新并确认原消息，再重新发送。", 409);
+      }
+      if (!existingRun) {
+        return { message: received, run: null, heldForOperator: true, walletReservation: null, replayed: true };
+      }
     }
     if (existingRun) {
       return {

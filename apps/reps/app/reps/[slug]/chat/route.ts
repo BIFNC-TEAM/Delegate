@@ -1,7 +1,7 @@
 import { resolvePublicChatClientAddress } from "../public-client-address";
 import { publicDraftScope } from "../public-checkout-scope";
 import { withLocalTrace, localTraceEvent, localTraceEventLazy } from "@delegate/runtime/local-trace";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
@@ -252,6 +252,7 @@ async function postChat(
             idempotencyKey: `public_chat:${conversation.id}:${clientMessageId}:reserve`,
           },
         });
+        if (accepted.replayed) await cleanupPublicChatAttachments(uploadedAttachments);
       } catch (acceptError) {
         await cleanupPublicChatAttachments(uploadedAttachments);
         if (acceptError instanceof ServiceCreditRequiredError) {
@@ -438,7 +439,10 @@ async function uploadPublicChatAttachments(input: {
     sizeBytes: file.size,
     body: Buffer.from(await file.arrayBuffer()),
   })));
+  // Give each attempt its own keys: cleanup of a retry or a conflicting
+  // payload must never delete an attachment of the committed message.
   const scopeHash = createHash("sha256")
+    .update(randomUUID())
     .update(`${input.representativeId}:${input.audienceIdentityId}:${input.clientMessageId}`)
     .digest("hex");
   const validated = validateInboundConversationPayload({

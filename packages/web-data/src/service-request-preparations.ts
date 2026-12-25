@@ -1,6 +1,10 @@
 import { runServiceRequestTransaction } from "./service-request-transaction";
 import { createHash } from "node:crypto";
 import { normalizeRepresentativeHandoffPrompt } from "@delegate/domain";
+import {
+  getWorkflowEngineConfig, handoffFollowUpDedupeKey, resolveWorkflowDispatchTarget,
+  scheduleHandoffFollowUp, shouldDispatchWorkflowViaTemporalOutbox,
+} from "@delegate/workflows";
 import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
 import { z } from "zod";
 import { Prisma, type Message, type ServiceRequestPreparation } from "@prisma/client";
@@ -331,7 +335,7 @@ export async function prepareInitialRequestTool(context: PreparationContext, sou
 }
 // Only describe the version pinned to the visitor's episode. The owner's
 // editable representative may already contain the next unpublished draft.
-function handoffReceipt(snapshot: unknown) {
+function publishedHandoffReview(snapshot: unknown) {
   const settings = z.object({
     conversation: z.object({
       handoffPrompt: z.string().optional().catch(undefined),
@@ -339,11 +343,59 @@ function handoffReceipt(snapshot: unknown) {
     }),
   }).safeParse(snapshot);
   const { handoffPrompt, handoffWindowHours } = settings.data?.conversation ?? {};
-  return [
+  const receipt = [
     "已登记人工接待，请等待委托人回复。",
     handoffPrompt?.trim() && normalizeRepresentativeHandoffPrompt(handoffPrompt),
     handoffWindowHours && `人工评估时窗为 ${handoffWindowHours} 小时，实际接待时间以对方确认为准。`,
   ].filter(Boolean).join("\n");
+  return { receipt, handoffWindowHours };
+}
+
+// Use the same follow-up as the existing bot. Its only due action for an
+// open request is an internal owner audit. It does not accept or expire it.
+async function scheduleWebReview(
+  tx: Tx,
+  conversation: { id: string; contactId: string; representativeId: string; representative: { slug: string } },
+  request: { id: string; createdAt: Date },
+  handoffWindowHours: number,
+) {
+  const scheduledAt = scheduleHandoffFollowUp(request.createdAt, handoffWindowHours);
+  const target = resolveWorkflowDispatchTarget({
+    config: getWorkflowEngineConfig(process.env), kind: "handoff_follow_up",
+    representativeKey: conversation.representative.slug, subjectId: request.id,
+  });
+  const temporal = shouldDispatchWorkflowViaTemporalOutbox(target);
+  const scope = {
+    representativeId: conversation.representativeId,
+    contactId: conversation.contactId,
+    conversationId: conversation.id,
+  };
+  const workflow = await tx.workflowRun.create({
+    data: {
+      ...scope, handoffRequestId: request.id, kind: "HANDOFF_FOLLOW_UP",
+      status: "QUEUED", engine: temporal ? "TEMPORAL" : "LOCAL_RUNNER",
+      dedupeKey: handoffFollowUpDedupeKey(request.id), scheduledAt,
+      queueName: target.queueName, externalWorkflowId: target.externalWorkflowId,
+      input: { handoffId: request.id, handoffWindowHours },
+      ...(temporal ? {
+        enginePhase: "DISPATCH_PENDING", nextWakeAt: scheduledAt,
+        commandOutbox: { create: {
+          commandType: "START",
+          payload: { source: "handoff_follow_up_enqueue", scheduledAt: scheduledAt.toISOString() },
+        } },
+      } : {}),
+    },
+    select: { id: true },
+  });
+  await tx.eventAudit.create({ data: {
+    ...scope, type: "WORKFLOW_ENQUEUED",
+    payload: {
+      workflowRunId: workflow.id, workflowKind: "handoff_follow_up", handoffId: request.id,
+      representativeSlug: conversation.representative.slug, scheduledAt: scheduledAt.toISOString(),
+      configuredEngine: target.configuredEngine, effectiveEngine: target.effectiveEngine,
+      queueName: target.queueName, externalWorkflowId: target.externalWorkflowId,
+    },
+  } });
 }
 
 export async function requestServiceHandoffs(context: PreparationContext, sourceMessageId: string, value: unknown) {
@@ -358,15 +410,20 @@ export async function requestServiceHandoffs(context: PreparationContext, source
     const version = await tx.representativeVersion.findUniqueOrThrow({ where: { id: context.representativeVersionId } });
     const rules = publishedServiceBoundariesSchema.parse((version.snapshot as { knowledge?: { serviceBoundaries?: unknown } }).knowledge?.serviceBoundaries);
     for (const item of parsed.data.items) if (resolveServiceBoundaryAction(rules, item.ruleIds) !== "handoff") throw new ServiceRequestError("handoff_not_permitted", 403);
+    const review = publishedHandoffReview(version.snapshot);
     const results = [];
     for (const item of parsed.data.items) {
       const outcome = await ensureConversationLeadAndHandoffInTransaction(tx, { conversationId: conversation.id,
         reason: item.ruleIds.join(","), summary: item.summary, priority: 0, source: "service_boundary" });
+      if (conversation.sourceChannel === "web" && outcome.handoffOutcome === "created"
+        && outcome.handoff && review.handoffWindowHours) {
+        await scheduleWebReview(tx, conversation, outcome.handoff, review.handoffWindowHours);
+      }
       results.push({ itemId: item.itemId, status: outcome.handoffOutcome ?? outcome.skipped ?? "handoff_unavailable", handoffId: outcome.handoff?.id ?? null });
     }
     // A follow-up on the same open request must not restart its review window.
     if (results.some(result => result.status === "created" && result.handoffId)) {
-      await writeInteractionMessage(tx, conversation.id, handoffReceipt(version.snapshot),
+      await writeInteractionMessage(tx, conversation.id, review.receipt,
         { version: 1, type: "reply" }, "SYSTEM", `service-handoff:${sourceMessageId}`);
     }
     return { results };

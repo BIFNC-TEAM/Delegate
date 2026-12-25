@@ -1,6 +1,6 @@
 import { requestServiceHandoffs } from "../src/service-request-preparations";
 import { randomUUID } from "node:crypto";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { fixture as historyFixture, nextRun } from "./citation-postgres-fixture";
 import { createAgentContextAuthorization } from "../src/agent-context-authorization";
 import { loadSafeCitationHistory } from "../src/citation-history";
@@ -213,6 +213,7 @@ describe.skipIf(!enabled)("PostgreSQL service requests", () => {
     const f = await fixture({ human: "handoff" }, configured
       ? { handoffPrompt: "海岬 307，请准备登记编号。", handoffWindowHours: 7 } : undefined);
     const conversationId = f.input.conversationId;
+    await prisma.conversation.update({ where: { id: conversationId }, data: { sourceChannel: "web" } });
     await prisma.representative.update({ where: { id: f.visitor.representativeId }, data: {
       humanInLoop: true, handoffAccessMode: "FREE", handoffPrompt: "未发布的说明", handoffWindowHours: 13,
     } });
@@ -228,6 +229,52 @@ describe.skipIf(!enabled)("PostgreSQL service requests", () => {
     expect(receipts[0]?.text).toBe("已登记人工接待，请等待委托人回复。" + (configured
       ? "\n海岬 307，请准备登记编号。\n人工评估时窗为 7 小时，实际接待时间以对方确认为准。" : ""));
     expect(await prisma.handoffRequest.count({ where: { conversationId } })).toBe(1);
+    const request = await prisma.handoffRequest.findFirstOrThrow({ where: { conversationId } });
+    const jobs = await prisma.workflowRun.findMany({
+      where: { handoffRequestId: request.id, kind: "HANDOFF_FOLLOW_UP" },
+    });
+    expect(jobs).toHaveLength(configured ? 1 : 0);
+    if (configured) {
+      expect(jobs[0]).toMatchObject({
+        conversationId, status: "QUEUED", representativeId: f.visitor.representativeId,
+        dedupeKey: "handoff_follow_up:" + request.id,
+        input: { handoffId: request.id, handoffWindowHours: 7 },
+      });
+      expect(jobs[0]!.scheduledAt.getTime() - request.createdAt.getTime()).toBe(7 * 60 * 60 * 1000);
+      expect(await prisma.eventAudit.count({ where: {
+        conversationId, type: "WORKFLOW_ENQUEUED",
+        payload: { path: ["workflowRunId"], equals: jobs[0]!.id },
+      } })).toBe(1);
+    }
+  });
+  it("does not leave a reservation or receipt behind on dispatch failure and queues one Temporal start on retry", async () => {
+    const f = await fixture({ human: "handoff" }, { handoffPrompt: "接待说明", handoffWindowHours: 7 });
+    const conversationId = f.input.conversationId;
+    await prisma.conversation.update({ where: { id: conversationId }, data: { sourceChannel: "web" } });
+    await prisma.representative.update({ where: { id: f.visitor.representativeId }, data: {
+      humanInLoop: true, handoffAccessMode: "FREE",
+    } });
+    const message = await prisma.message.create({ data: { conversationId, senderType: "AUDIENCE", text: "请转人工" } });
+    const submit = () => requestServiceHandoffs({ actor: f.visitor, conversationId, representativeVersionId: f.version.id },
+      message.id, { overflow: false, items: [{ itemId: "1", content: "找本人", summary: "请转人工", ruleIds: ["human"] }] });
+    try {
+      vi.stubEnv("WORKFLOW_ENGINE", "temporal");
+      vi.stubEnv("WORKFLOW_TEMPORAL_ADDRESS", "");
+      await expect(submit()).rejects.toThrow("temporal_not_fully_configured");
+      expect(await prisma.handoffRequest.count({ where: { conversationId } })).toBe(0);
+      expect(await prisma.message.count({ where: { conversationId, senderType: "SYSTEM" } })).toBe(0);
+      vi.stubEnv("WORKFLOW_TEMPORAL_ADDRESS", "localhost:7233");
+      vi.stubEnv("WORKFLOW_TEMPORAL_NAMESPACE", "synthetic");
+      vi.stubEnv("WORKFLOW_TEMPORAL_TASK_QUEUE", "synthetic");
+      expect((await submit()).results[0]?.status).toBe("created");
+      expect((await submit()).results[0]?.status).toBe("reused");
+      const jobs = await prisma.workflowRun.findMany({ where: { conversationId }, include: { commandOutbox: true } });
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]).toMatchObject({ engine: "TEMPORAL", enginePhase: "DISPATCH_PENDING",
+        nextWakeAt: jobs[0]!.scheduledAt, commandOutbox: [{ commandType: "START" }] });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
   it("does not bypass disabled handoff or paid entitlement requirements", async () => {
     for (const disabled of [true, false]) {
@@ -238,6 +285,7 @@ describe.skipIf(!enabled)("PostgreSQL service requests", () => {
       expect(result.results[0]!.status).toBe(disabled ? "handoff_disabled" : "entitlement_required");
       expect(await prisma.message.count({ where: { conversationId: f.input.conversationId, senderType: "SYSTEM" } })).toBe(0);
       expect(await prisma.handoffRequest.count({ where: { conversationId: f.input.conversationId } })).toBe(0);
+      expect(await prisma.workflowRun.count({ where: { conversationId: f.input.conversationId, kind: "HANDOFF_FOLLOW_UP" } })).toBe(0);
     }
   });
   it("prepares Telegram and Matrix notifications in the existing channel outbox", async () => {

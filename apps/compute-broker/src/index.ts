@@ -10,6 +10,7 @@ import {
   terminateComputeSessionRequestSchema,
   mcpOutcomeQuerySchema,
 } from "@delegate/compute-protocol";
+import { evaluatePythonExecutionPreflight } from "./code-preflight";
 import { computeBrokerConfig } from "./config";
 import { startApprovedExecutionLoop } from "./approved-execution-loop";
 import { startMcpCatalogRefreshLoop } from "./mcp-catalog-refresh";
@@ -68,7 +69,8 @@ const server = createServer(async (request, response) => {
     }
 
     if (method === "GET" && url.pathname === "/internal/compute/features") {
-      return sendJson(response, 200, { rejectApprovalWait: 1 });
+      return sendJson(response, 200, { rejectApprovalWait: 1, v2Approval: 1,
+        pythonConfigured: evaluatePythonExecutionPreflight({ networkMode: "no_network", filesystemMode: "ephemeral_full" }).available });
     }
 
     if (

@@ -53,6 +53,7 @@ export * from "./channel-availability";
 export * from "./channel-management";
 export * from "./contact-memory-sharing";
 export * from "./compute";
+export * from "./technical-approvals";
 export * from "./compute-approval-domain";
 export * from "./compute-client";
 export * from "./compute-conversation-results";

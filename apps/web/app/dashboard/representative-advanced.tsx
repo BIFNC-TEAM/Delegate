@@ -4,6 +4,7 @@ import { Clock3, FolderLock, Wifi, FileClock } from "lucide-react";
 import type { RepresentativeSetupSnapshot } from "./dashboard-representative-setup";
 import { WorkbenchDialog } from "./workbench-dialog";
 import { WorkbenchPanelHeading, DraftStatus } from "./representative-workbench";
+import { TechnicalApprovals } from "./technical-approvals";
 import { WorkbenchMemory } from "./workbench-memory";
 type Task = RepresentativeSetupSnapshot["compute"];
 const ops = {
@@ -112,6 +113,13 @@ function Editor({ task, apply, close }: { task: Task; apply: (t: Task) => void; 
           ))}
         </div>
       </section>
+      <div className="d-exec-constraints">
+        <div>
+          <p>网页对话仅支持受限 Python 单次计算，需选择完整临时环境。暂不支持通用命令和持续任务。</p>
+          <p>读取需审批时，附件只能随计算任务一并审批。结果文件的写入权限也会单独核对。</p>
+          <p>浏览网页需允许联网。外部工具仅能调用已绑定且通过安全分类的操作。</p>
+        </div>
+      </div>
       <section className="d-exec-setting-section">
         <h3>文件与网络</h3>
         <div className="d-grid2">
@@ -256,6 +264,7 @@ export function RepresentativeAdvanced({
           ) : (
             <p className="d-exec-off-note">日常接待无需开启；需要执行命令或运行工具时再配置。</p>
           )}
+          <TechnicalApprovals key={slug} slug={slug} />
           <div className="d-exec-card-meta">
             <FileClock />
             保存草稿，放宽权限需发布，收紧权限保存后立即生效。实际执行受平台限制。

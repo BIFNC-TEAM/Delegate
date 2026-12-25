@@ -71,6 +71,8 @@ export async function recoverInterruptedApprovedExecutions() {
       },
       data: {
         status: "FAILED",
+        transportOutcome: "outcome_unknown",
+        semanticOutcome: "unknown",
         finishedAt: now,
         executionLeaseToken: null,
       },

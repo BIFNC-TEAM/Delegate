@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentContextTemporaryError } from "@delegate/runtime";
 import { DelegateAgentV2, type V2RunInput } from "@delegate/model-runtime/v2";
-import { createModels, fauxAssistantMessage, fauxProvider } from "../../../packages/model-runtime/tests/faux-source-fixture";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "../../../packages/model-runtime/tests/faux-source-fixture";
 const mocks = vi.hoisted(() => ({ registered: vi.fn(), recall: vi.fn(), register: vi.fn(), binding: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
@@ -421,6 +421,51 @@ describe("V2 worker integration", () => {
     await expect(authorize("tool", { name: "execute_in_sandbox", effect: "write" })).rejects.toThrow("permission_denied");
     await expect(authorize("tool", { name: "browse_in_sandbox", effect: "read" })).resolves.toBeUndefined();
     expect(mocks.gate).toHaveBeenCalledWith("tool");
+  });
+  it("stops the live V2 loop after one persisted technical approval, without posting a model reply", async () => {
+    const host = makeHost() as any;
+    host.setup.id = "onboarding-test";
+    host.item.representativeSlug = "7654321";
+    host.item.userText = "请用沙盒 Python 计算 104、218、690 的总和并输出为 result.csv";
+    const capabilityModes = { exec: "ask", write: "ask", browser: "ask", mcp: "ask", read: "allow" };
+    host.setup.compute.capabilityModes = capabilityModes;
+    mocks.authority.mockResolvedValue({ representativeVersionId: "version", compute: { enabled: true, capabilityModes } });
+    const executed = vi.fn(async () => {
+      const options = mocks.adapters.mock.calls[0]![0];
+      expect(options.v2Approval).toBe(true);
+      options.onPendingApproval("server-action");
+      return { status: "pending_approval", text: "waiting" };
+    });
+    mocks.adapters.mockReturnValue({ sandbox: { execute: executed, browse: vi.fn() } });
+    const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+    const args = { language: "python", code: "print(1012)", attachmentIds: [], expectedOutputs: ["result.csv"] };
+    faux.setResponses([fauxAssistantMessage([fauxToolCall("execute_in_sandbox", args),
+      fauxToolCall("execute_in_sandbox", { ...args, code: "print(123)" })], { stopReason: "toolUse" })]);
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const stream = vi.fn(models.streamSimple.bind(models));
+    const model = { provider: faux.provider.id, modelId: "faux", model: { ...faux.getModel(), maxTokens: 280 }, streamFn: stream };
+    mocks.run.mockImplementationOnce((input: V2RunInput) => new DelegateAgentV2().run({ ...input, model }));
+    await expect(processV2ConversationTurn(host)).resolves.toMatchObject({ status: "waiting_approval" });
+    expect(executed).toHaveBeenCalledOnce();
+    expect(stream).toHaveBeenCalledOnce();
+    expect(mocks.complete).not.toHaveBeenCalled();
+    expect(mocks.deliver).not.toHaveBeenCalled();
+  });
+  it.each(["exec", "write", "read"])("keeps %s denial in force when the V2 approval bridge is available", async blocked => {
+    const host = makeHost() as any;
+    host.setup.id = "onboarding-test";
+    host.item.representativeSlug = "7654321";
+    host.item.inputAttachments = [{ id: "test", fileName: "input.csv", mimeType: "text/csv", sizeBytes: 3 }];
+    const capabilityModes = { exec: "ask", write: "ask", read: "ask", browser: "ask", mcp: "ask", [blocked]: "deny" };
+    host.setup.compute.capabilityModes = capabilityModes;
+    mocks.authority.mockResolvedValue({ representativeVersionId: "version", compute: { enabled: true, capabilityModes } });
+    mocks.adapters.mockReturnValue({ sandbox: { execute: vi.fn(), browse: vi.fn() } });
+    await processV2ConversationTurn(host);
+    const { tools, authorize } = mocks.run.mock.calls[0]![0];
+    expect(tools.map((tool: any) => tool.name)).not.toContain("execute_in_sandbox");
+    expect(tools.find((tool: any) => tool.name === "browse_in_sandbox")).toMatchObject({ effect: "read", replay: "never", executionMode: "sequential" });
+    await expect(authorize("tool", { name: "execute_in_sandbox", effect: "write" })).rejects.toThrow("permission_denied");
   });
   const modes = ["allow", "ask", "deny"] as const;
   it.each(modes.flatMap(exec => modes.flatMap(write => modes.map(browser => ({ exec, write, browser })))))

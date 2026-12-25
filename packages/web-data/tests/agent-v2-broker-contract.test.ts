@@ -10,6 +10,13 @@ describe("V2 broker feature contract", () => {
     await expect(executeAudienceTool("session", request)).rejects.toThrow("does not support");
     expect(fetch).toHaveBeenCalledOnce(); expect(fetch.mock.calls[0]![0]).toContain("/features");
   });
+  it("requires a durable bridge before a pausable web action", async () => {
+    vi.stubEnv("COMPUTE_BROKER_INTERNAL_TOKEN", "test-only");
+    const fetch = vi.fn().mockResolvedValueOnce(new Response('{"rejectApprovalWait":1}', { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    await expect(executeAudienceTool("session", { ...request, rejectApprovalWait: false, v2Approval: "required" })).rejects.toThrow("does not support");
+    expect(fetch).toHaveBeenCalledOnce();
+  });
   it("sends the monotonic restriction only after feature confirmation", async () => {
     vi.stubEnv("COMPUTE_BROKER_INTERNAL_TOKEN", "local-test-token");
     const fetch = vi.fn().mockResolvedValueOnce(new Response('{"rejectApprovalWait":1}', { status: 200 })).mockResolvedValueOnce(new Response('{"outcome":"failed"}', { status: 200 }));

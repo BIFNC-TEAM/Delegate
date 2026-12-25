@@ -233,8 +233,8 @@ export class DelegateAgentV2 {
     }
     const wrap = (tool: V2Tool): AgentTool<any> => ({
       name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters,
-      executionMode: tool.effect === "read" ? "parallel" : "sequential",
-      replay: tool.effect === "read" ? "safe" : "never",
+      executionMode: tool.effect === "read" && tool.executionMode !== "sequential" ? "parallel" : "sequential",
+      replay: tool.effect === "read" && tool.replay !== "never" ? "safe" : "never",
       execute: async (callId, args) => semaphore.run(signal, async () => {
         if (clarification || stopped || citationRecoveryUsed) throw new V2Error(stopped === "permission_denied" ? "permission_denied" : "budget_exhausted");
         if (tool.effect === "unknown") throw new V2Error("permission_denied");
@@ -294,7 +294,7 @@ export class DelegateAgentV2 {
                 if (error instanceof V2RecoverableToolError && error.disposition !== "read_failed") writes.delete(key);
                 else stopped = "unknown_effect";
               }
-              if (tool.effect !== "read" || !(error instanceof V2Error) || error.code !== "transient" || attempt >= budget.readRetries) throw error;
+              if (tool.effect !== "read" || tool.replay === "never" || !(error instanceof V2Error) || error.code !== "transient" || attempt >= budget.readRetries) throw error;
               // Retry only a host-classified transient failure. All attempts share the deadline/budget.
             }
           }

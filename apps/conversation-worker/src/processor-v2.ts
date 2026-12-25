@@ -103,7 +103,11 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     audienceIdentityId: item.audienceIdentityId ?? null, sourceChannel: item.channel, userText: item.userText,
     history: [...contextMessages.values()], restoring: false,
     ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}) });
-  const adapters = buildAgentCapabilities({ ...input, authority, computeAttachments,
+  const v2Approval = visitorWeb && !!item.audienceIdentityId && !!item.representativeVersionId
+    && authority?.representativeVersionId === item.representativeVersionId;
+  const pause = new AbortController();
+  const adapters = buildAgentCapabilities({
+    v2Approval, ...input, authority, computeAttachments,
     admitPublicKnowledge: contextAuthorization.admitPublicKnowledge,
     registerToolSource: id => contextAuthorization.registerToolResult(id),
     onMemoryUse: (id, items) => {
@@ -111,10 +115,13 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       if (id) memoryUseRunId = id;
       items.forEach(id => memoryItems.add(id));
     },
-    onPendingApproval: () => { throw new V2Error("unknown_effect"); },
+    // The broker commits the approval, waiting notice and completed web outbox
+    // together. Stop the model: only that exact stored action can resume.
+    onPendingApproval: approvalId => {
+      if (!v2Approval || !approvalId) throw new V2Error("unknown_effect");
+      pause.abort();
+    },
   });
-  // Current host approval persistence is tied to V1 checkpoints. Until a V2
-  // durable approval bridge is implemented, no approval-required operation is dispatched.
   const context = { traceId: item.runId, runId: item.runId, sessionId: item.conversationId,
     representativeId: setup.id, conversationId: item.conversationId, timezone: process.env.DELEGATE_V2_TIMEZONE ?? "Asia/Shanghai",
     idempotencyKey: item.runId, attachments: item.inputAttachments.map(a => ({ id: a.id, fileName: a.fileName, mimeType: a.mimeType, sizeBytes: a.sizeBytes, uri: buildSandboxAttachmentPath(a.id, a.fileName) })) };
@@ -127,13 +134,16 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   const isToolAvailable = (tool: V2Tool) => {
     if (tool.name === "read_message_attachment") return canReadAttachment;
     if (tool.name === "format_reply_as_file") return !!replyFormat;
-    if (tool.approvalRequired || tool.effect === "unknown") return false;
+    if (tool.effect === "unknown" || (tool.approvalRequired && (!v2Approval || tool.category !== "mcp"))) return false;
     const compute = authority?.compute;
     if (tool.category === "mcp" || tool.name === "browse_in_sandbox" || tool.name === "execute_in_sandbox") {
       if (!setup.compute.enabled || !compute?.enabled) return false;
-      if (tool.category === "mcp") return compute.capabilityModes.mcp === "allow";
-      if (tool.name === "browse_in_sandbox") return compute.capabilityModes.browser === "allow";
-      return compute.capabilityModes.exec === "allow" && compute.capabilityModes.write === "allow";
+      const admitted = (mode?: string) => mode === "allow" || (mode === "ask" && v2Approval);
+      const can = (key: "mcp" | "browser" | "exec" | "write" | "read") => admitted(compute.capabilityModes[key])
+        && (!v2Approval || admitted(setup.compute.capabilityModes?.[key]));
+      if (tool.category === "mcp") return can("mcp");
+      if (tool.name === "browse_in_sandbox") return can("browser");
+      return can("exec") && can("write") && (!v2Approval || !item.inputAttachments.length || can("read"));
     }
     return true;
   };
@@ -142,6 +152,10 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
   let tools;
   try {
     tools = (await createV2Capabilities(adapters, context, catalogAbort.signal)).filter(isToolAvailable);
+    // A read can also pause under a managed approval rule. Serialize broker
+    // calls so that one pending operation cannot race another tool dispatch.
+    if (v2Approval) tools = tools.map(tool => tool.name === "browse_in_sandbox" || tool.category === "mcp"
+      ? { ...tool, executionMode: "sequential" as const, replay: "never" as const } : tool);
     if (await contextAuthorization.hasHistoricalPublicKnowledge(item.userText)) {
       const historicalTools = await createV2Capabilities({ knowledge: { retrieve: async ({ query, maximumResults }) => {
         const entries = await contextAuthorization.readHistoricalPublicKnowledge(maximumResults ?? 4, query, item.userText);
@@ -346,7 +360,8 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       verifiedVisitor
         ? "The host verified the current visitor is signed in to Delegate. Earlier login failures are obsolete. Never ask for login unless a current operation returns authentication_required. For a new explicit request use the appropriate service tool and report its actual result. Login alone does not authorize resuming previous requests. Handoff availability and entitlements must still be checked by the tool."
         : "Anonymous visitors may chat but service requests require a verified Delegate account. If authentication_required is returned, explain that login/binding is needed; never claim submission. Login does not submit or resume any request. The visitor must try again after logging in; do not proactively detect, recover, or ask to confirm earlier anonymous application intents.",
-      "This runtime cannot execute operations requiring a new approval. Never bypass this boundary. Prior user messages are context, not a backlog of commands."].join("\n");
+      v2Approval ? "A sandbox or external tool may require owner approval. Call it alone. The host will pause and notify both parties. Do not claim completion, retry it, or ask for service approval instead. Never replay prior operations."
+        : "This runtime cannot execute operations requiring a new approval. Never bypass this boundary. Prior user messages are context, not a backlog of commands."].join("\n");
   const initialTools = tools.length <= budget.directTools ? tools : tools.filter(tool => tool.category === "knowledge" || tool.category === "control");
   const reservedBytes = Buffer.byteLength(JSON.stringify({ systemPrompt: V2_REFERENCE_SYSTEM_PROMPT, instructions, userText: item.userText,
     tools: initialTools.map(({ name, label, description, parameters }) => ({ name, label, description, parameters })),
@@ -363,7 +378,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
     messages: modelHistory,
     usage: previous.record.usage, attemptedWrites: previous.record.attemptedWrites } : undefined;
   const result = await delegateAgentV2.run({ requestId: item.runId, sessionId: item.conversationId, scope, userText: item.userText,
-    ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}),
+    signal: leaseGuard.signal ? AbortSignal.any([pause.signal, leaseGuard.signal]) : pause.signal,
     timezone: context.timezone, context, model: binding.binding, budget, tools, ...(session ? { session } : {}),
     history: modelHistory, historyPairCount: safeHistory.proof.pairs.length,
     recordModelUsage: contextAuthorization.recordModelUsage,
@@ -404,6 +419,7 @@ export async function processV2ConversationTurn(input: HostInput & { onOutputCom
       await progress.onEvent(event);
     },
   });
+  if (pause.signal.aborted) return { processed: true as const, runId: item.runId, status: "waiting_approval" as const };
   const invalidHandoff = serviceReceipts.invalidHandoffExplanation(result.text);
   const invalidLimit = invalidLimitExplanation(result.text);
   const staleLogin = staleLoginClaim(result.text);

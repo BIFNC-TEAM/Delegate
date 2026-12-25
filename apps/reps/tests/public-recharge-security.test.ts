@@ -147,6 +147,8 @@ import {
 } from "../app/reps/[slug]/recharge/route";
 import { POST as completeRecharge } from "../app/reps/[slug]/recharge/[id]/mock-success/route";
 import { POST as reverseRechargePurchase } from "../app/reps/[slug]/recharge/[id]/mock-reversal/route";
+import { publicCheckoutScope } from "../app/reps/[slug]/public-checkout-scope";
+import { publicCheckoutTerms } from "../app/reps/[slug]/public-wallet-client";
 
 const originalNodeEnv = process.env["NODE_ENV"];
 
@@ -440,6 +442,54 @@ describe("public commerce security", () => {
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(mocks.getPublicRepresentativeRuntime).not.toHaveBeenCalled();
     expect(mocks.completeMockRechargeAndPurchaseAgentTokens).not.toHaveBeenCalled();
+  });
+
+  it("does not restore or create an order on another tab's newly signed-in account", async () => {
+    enableWeChatPay();
+    const headers = { "X-Delegate-Checkout-Scope": publicCheckoutScope("delegate", "previous-identity") };
+    const url = "http://localhost/reps/delegate/recharge";
+    const context = { params: Promise.resolve({ slug: "delegate" }) };
+    const read = await readWalletState(new Request(url, { headers }), context);
+    const write = await createRecharge(new Request(url, {
+      headers, method: "POST", body: JSON.stringify({ billingPriceVersionId: "price-1" }),
+    }), context);
+    for (const response of [read, write]) {
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "checkout_account_changed" });
+    }
+    expect(mocks.getPublicAgentWalletState).not.toHaveBeenCalled();
+    expect(mocks.claimPaymentProviderOperation).not.toHaveBeenCalled();
+    expect(mocks.createRechargeOrder).not.toHaveBeenCalled();
+  });
+
+  it.each(["amount", "allowance", "access"])("rechecks %s under the owner's pricing lock before writing a new order", async change => {
+    enableWeChatPay();
+    const settings = { accessMode: "CREDITS_ONLY", handoffAccessMode: "PACKAGE_REQUIRED", humanInLoop: true, tipsEnabled: false } as const;
+    const product = await mocks.resolvePublicServicePackage();
+    mocks.resolvePublicServicePackage.mockResolvedValueOnce(product).mockResolvedValueOnce({
+      ...product,
+      ...(change === "amount" ? { amountCents: product.amountCents + 1 } : {}),
+      ...(change === "allowance" ? { handoffAllowance: "UNLIMITED" } : {}),
+    });
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([change === "access" ? { ...settings, handoffAccessMode: "FREE" } : settings]),
+    };
+    mocks.createRechargeOrder.mockImplementationOnce(async input => {
+      await input.creationFence.lockBeforeLocalCreate(tx);
+      throw new Error("unreachable provider create");
+    });
+    const response = await createRecharge(new Request("http://localhost/reps/delegate/recharge", {
+      headers: { "X-Delegate-Checkout-Scope": publicCheckoutScope("delegate", "identity-1") },
+      method: "POST", body: JSON.stringify({
+        billingPriceVersionId: product.priceVersionId,
+        checkoutTerms: publicCheckoutTerms(product, settings),
+      }),
+    }), { params: Promise.resolve({ slug: "delegate" }) });
+    expect(tx.$queryRaw).toHaveBeenCalledOnce();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "checkout_terms_changed" });
+    expect(mocks.renewPaymentProviderOperationLease).not.toHaveBeenCalled();
+    expect(mocks.releasePaymentProviderOperation).toHaveBeenCalledOnce();
   });
 
   it("restores only the active principal's representative and currency state", async () => {
@@ -1220,7 +1270,7 @@ describe("public commerce security", () => {
   it("renews the exact owner immediately before provider creation and refuses a stale token", async () => {
     restoreEnv("NODE_ENV", "production");
     enableWeChatPay();
-    const transactionClient = { marker: "transaction-client" };
+    const transactionClient = { marker: "transaction-client", $queryRaw: vi.fn().mockResolvedValue([{}]) };
     mocks.renewPaymentProviderOperationLease.mockResolvedValue(null);
     mocks.createRechargeOrder.mockImplementationOnce(
       async (input: {

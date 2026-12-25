@@ -1,4 +1,5 @@
 import { resolvePublicChatClientAddress } from "../public-client-address";
+import { publicDraftScope } from "../public-checkout-scope";
 import { withLocalTrace, localTraceEvent, localTraceEventLazy } from "@delegate/runtime/local-trace";
 import { createHash } from "node:crypto";
 
@@ -88,6 +89,7 @@ export async function GET(
       }),
     });
     response.headers.set("Cache-Control", "private, no-store");
+    response.headers.set("X-Delegate-Draft-Scope", publicDraftScope(slug, sessionState.audienceId));
     setPublicAudienceSessionCookie(response, request, slug, sessionState);
     return response;
   } catch (error) {

@@ -74,6 +74,8 @@ import {
   resolveHandoffRequestInTransaction,
 } from "../src/handoff-entitlements";
 import { prisma } from "../src/prisma";
+import { DEFAULT_CREATOR_REVENUE_SHARE_BPS } from "../src/agent-wallet-revenue-policy";
+import { createWeChatRefundIntent } from "../src/agent-wallet-wechat-refund-submission";
 import { AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE } from "../src/service-entitlements";
 import { mergeAudienceIdentity } from "../src/web-audience";
 import type { NormalizedWeChatPayRefundResult } from "../src/wechat-pay-api-v3";
@@ -102,6 +104,110 @@ describePostgres("representative commerce PostgreSQL closure", () => {
 
   afterAll(async () => {
     await prisma.$disconnect();
+  });
+
+  it.each([
+    ["default", DEFAULT_CREATOR_REVENUE_SHARE_BPS, 2_000, 8_000],
+    ["historical", 3_333, 3_333, 6_667],
+  ] as const)("WeChat frozen terms %s: CNY 100 consumed vs unused refund", async (label, bps, creator, platform) => {
+    const fixture = await createCommerceFixture(`wechat-${label}`);
+    const product = await createCommercialProduct(fixture, {
+      kind: BillingProductKind.SERVICE_PACKAGE,
+      amountMinor: 10_000, creatorRevenueShareBps: bps, entitlementUnits: 100,
+      handoffAllowance: BillingHandoffAllowance.UNLIMITED, handoffUnits: null,
+      handoffServiceLevel: BillingHandoffServiceLevel.STANDARD, handoffValidityDays: 30,
+    });
+    const pay = async (suffix: string) => {
+      const order = await createRechargeOrder(
+        commercialRechargeInput(fixture, product, suffix), localWeChatAdapter,
+      );
+      const providerTransactionId = randomUUID().replaceAll("-", "");
+      const paid = verifiedPaidEvent({
+        orderId: order.id, amountCents: 10_000, providerTransactionId,
+        providerEventId: `${fixture.suffix}:${suffix}:paid`,
+      });
+      await expect(completeRechargeAndPurchaseAgentTokensFromVerifiedProviderEvent({
+        ...paid, amountCents: 9_999,
+      })).rejects.toThrow();
+      const where = { rechargeOrderId: order.id };
+      expect(await prisma.agentTokenPurchase.count({ where })).toBe(0);
+      expect(await prisma.handoffEntitlementGrant.count({ where })).toBe(0);
+      await completeRechargeAndPurchaseAgentTokensFromVerifiedProviderEvent(paid);
+      await completeRechargeAndPurchaseAgentTokensFromVerifiedProviderEvent(paid);
+      expect(await prisma.agentTokenPurchase.findMany({ where })).toMatchObject([{
+        amountCents: 10_000, remainingTokenAmount: 100,
+        creatorRevenueShareBps: bps, creatorPendingCents: creator,
+      }]);
+      expect(await prisma.handoffEntitlementGrant.findMany({ where })).toMatchObject([{
+        allowance: "UNLIMITED", remainingUses: null, status: "ACTIVE",
+      }]);
+      return { orderId: order.id, providerTransactionId };
+    };
+    const spent = await pay("consumed");
+    const generationRunId = await createGenerationRun(fixture, "usage");
+    const reserved = await reserveConversationWalletUsage({
+      externalUserId: fixture.externalUserId, audienceIdentityId: fixture.audienceIdentityId,
+      representativeId: fixture.representativeId, conversationId: fixture.conversationId,
+      generationRunId, tokenAmount: 100, idempotencyKey: fixture.suffix + ":reserve",
+    });
+    const attemptRefund = () => createWeChatRefundIntent({
+      rechargeOrderId: spent.orderId, requestedByOwnerId: fixture.ownerId,
+      requestIdempotencyKey: fixture.suffix + ":refund", reason: "fixture",
+      refundNotifyUrl: "https://delegate.example/api/payments/wechat/refund-notify",
+    });
+    await expect(attemptRefund()).rejects.toThrow(/consumed, reserved/);
+    const settled = await settleConversationWalletUsage({
+      usageChargeId: reserved.usageCharge.id, expectedGenerationRunId: generationRunId,
+      settledTokenAmount: 100, providerCostCents: 0, provider: "local-test",
+      idempotencyKey: fixture.suffix + ":settle",
+    });
+    expect(settled.usageCharge).toMatchObject({
+      tokenValueCents: 10_000, creatorWithdrawableCents: creator, platformRevenueCents: platform,
+    });
+    await expect(attemptRefund()).rejects.toThrow(/consumed, reserved/);
+    expect(await prisma.rechargeRefund.count({ where: { rechargeOrderId: spent.orderId } })).toBe(0);
+
+    const unused = await pay("unused");
+    const result = verifiedRefundResult({ ...unused, suffix: fixture.suffix, amountCents: 10_000 });
+    await persistVerifiedWeChatPayRefund(result);
+    await persistVerifiedWeChatPayRefund(result);
+    const where = { rechargeOrderId: unused.orderId };
+    const [refund] = await prisma.rechargeRefund.findMany({ where });
+    expect(await prisma.rechargeRefund.count({ where })).toBe(1);
+    expect(await applyVerifiedWeChatPayRefund(refund!.id)).toMatchObject({ reversalStatus: "applied" });
+    expect(await applyVerifiedWeChatPayRefund(refund!.id)).toMatchObject({ reversalStatus: "applied" });
+    expect(await prisma.rechargeOrder.findUnique({ where: { id: spent.orderId } })).toMatchObject({ status: "PAID" });
+    expect(await prisma.rechargeOrder.findUnique({ where: { id: unused.orderId } })).toMatchObject({ status: "REFUNDED" });
+    expect(await prisma.agentTokenPurchase.findFirst({ where })).toMatchObject({ remainingTokenAmount: 0 });
+    expect(await prisma.handoffEntitlementGrant.findFirst({ where })).toMatchObject({ status: "REFUNDED" });
+    const ledger = await prisma.walletLedgerEntry.findMany({
+      where: { eventGroupId: `recharge_refund:${unused.orderId}` },
+    });
+    expect(ledger.map(row => row.amountCents).sort((a, b) => a - b)).toEqual([-10_000, 10_000]);
+  });
+
+  it("WeChat frozen terms: tips give no rights and cannot be actively refunded", async () => {
+    const { fixture, order, providerTransactionId, contribution } = await createPaidWeChatTip("tip-policy");
+    const where = { rechargeOrderId: order.id };
+    expect(contribution).toMatchObject({ amountMinor: 13, creatorAmountMinor: 4, platformAmountMinor: 9 });
+    expect(await prisma.agentTokenPurchase.count({ where })).toBe(0);
+    expect(await prisma.handoffEntitlementGrant.count({ where })).toBe(0);
+    await expect(createWeChatRefundIntent({
+      ...where, requestedByOwnerId: fixture.ownerId, requestIdempotencyKey: fixture.suffix + ":refund",
+      reason: "fixture", refundNotifyUrl: "https://delegate.example/api/payments/wechat/refund-notify",
+    })).rejects.toThrow(/non-refundable/);
+    expect(await prisma.rechargeRefund.count({ where })).toBe(0);
+    // A provider-forced reversal is separate from voluntary refund eligibility.
+    await persistVerifiedWeChatPayRefund(verifiedRefundResult({
+      suffix: fixture.suffix, orderId: order.id, providerTransactionId, amountCents: 13,
+    }));
+    const refund = await prisma.rechargeRefund.findFirstOrThrow({ where });
+    await applyVerifiedWeChatPayRefund(refund.id);
+    await applyVerifiedWeChatPayRefund(refund.id);
+    const ledger = await prisma.walletLedgerEntry.findMany({
+      where: { eventGroupId: `tip_refund:${contribution.id}:${refund.id}` },
+    });
+    expect(ledger.map(row => row.amountCents).sort((a, b) => a - b)).toEqual([-9, -4, 13]);
   });
 
   it("fulfills one paid service package with credits and one handoff grant under replay", async () => {
@@ -2179,6 +2285,7 @@ async function createCommerceFixture(label: string): Promise<CommerceFixture> {
 async function createCommercialProduct(
   fixture: CommerceFixture,
   input: {
+    creatorRevenueShareBps?: number;
     kind: BillingProductKind;
     amountMinor: number;
     entitlementUnits: number;
@@ -2212,8 +2319,8 @@ async function createCommercialProduct(
       amountMinor: input.amountMinor,
       unitName: input.kind === BillingProductKind.TIP ? "tip" : "credit",
       entitlementUnits: input.entitlementUnits,
-      creatorRevenueShareBps: 3_333,
-      platformRevenueShareBps: 6_667,
+      creatorRevenueShareBps: input.creatorRevenueShareBps ?? 3_333,
+      platformRevenueShareBps: 10_000 - (input.creatorRevenueShareBps ?? 3_333),
       refundPolicy,
       expiryPolicy: BillingEntitlementExpiryPolicy.NEVER_EXPIRES,
       entitlementValidityDays: null,

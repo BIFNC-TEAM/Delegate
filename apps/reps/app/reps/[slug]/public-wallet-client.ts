@@ -142,6 +142,22 @@ export type CurrentPublicWalletActivity = {
   refund: PublicWalletStateSnapshot["refunds"][number] | null;
 };
 
+// A comparison aid only. The server obtains financial values independently.
+export function publicCheckoutTerms(
+  product: PublicCommerceProduct,
+  settings: PublicWalletStateSnapshot["commerceSettings"],
+) {
+  return JSON.stringify([
+    product.kind, product.productId, product.priceVersionId, product.name,
+    product.currency, product.amountCents, product.entitlementUnits, product.unitName,
+    product.handoffAllowance, product.handoffUnits, product.handoffValidityDays,
+    product.handoffServiceLevel, product.expiryPolicy, product.refundPolicy,
+    ...(product.kind === "TIP"
+      ? [settings.tipsEnabled]
+      : [settings.accessMode, settings.humanInLoop, settings.handoffAccessMode]),
+  ]);
+}
+
 const rechargeStatusCopy = {
   zh: {
     created: "正在创建",
@@ -262,9 +278,12 @@ export function selectCurrentPublicWalletActivity(
   // Public commerce no longer exposes simulated checkout. Keep this client
   // boundary defensive so a stale response containing a historical MOCK row
   // cannot be mistaken for an active WeChat Pay order.
-  const order = snapshot.orders.find(
+  const orders = snapshot.orders.filter(
     (candidate) => candidate.provider.toLowerCase() === "wechat_pay",
-  ) ?? null;
+  );
+  const order = orders.find(
+    candidate => candidate.status === "created" || candidate.status === "requires_payment",
+  ) ?? orders[0] ?? null;
   if (!order) {
     return { order: null, purchase: null, refund: null };
   }

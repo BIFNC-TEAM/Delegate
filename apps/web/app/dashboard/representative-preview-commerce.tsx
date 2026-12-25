@@ -3,7 +3,6 @@ import { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   Bot,
-  Circle,
   CircleCheck,
   Clock3,
   Info,
@@ -95,8 +94,7 @@ export function PreviewCheckout({
   onChat: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  const [method, setMethod] = useState("微信支付"),
-    [done, setDone] = useState(false);
+  const [done, setDone] = useState(false);
   useEffect(() => {
     const el = ref.current;
     el?.showModal();
@@ -135,7 +133,7 @@ export function PreviewCheckout({
             <CircleCheck />
             <strong>¥{amount}</strong>
             <p>
-              {method} · {product.name}
+              微信支付 · {product.name}
             </p>
           </div>
         ) : (
@@ -147,29 +145,15 @@ export function PreviewCheckout({
             <div
               className="d-payment-methods"
               role="group"
-              aria-label="选择支付方式"
+              aria-label="演示支付方式"
             >
-              {["微信支付", "支付宝"].map((v, i) => (
-                <button
-                  key={v}
-                  className={
-                    "d-payment-method" + (v === method ? " is-selected" : "")
-                  }
-                  aria-pressed={v === method}
-                  onClick={() => setMethod(v)}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={
-                      "d-payment-method-icon " + (i ? "is-alipay" : "is-wechat")
-                    }
-                  >
-                    {i ? "支" : <MessagesSquare />}
-                  </span>
-                  {v}
-                  {v === method ? <CircleCheck /> : <Circle />}
-                </button>
-              ))}
+              <div className="d-payment-method is-selected" style={{ gridColumn: "1 / -1" }}>
+                <span aria-hidden="true" className="d-payment-method-icon is-wechat">
+                  <MessagesSquare />
+                </span>
+                微信支付
+                <CircleCheck aria-hidden="true" />
+              </div>
             </div>
           </>
         )}

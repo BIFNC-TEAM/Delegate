@@ -37,7 +37,9 @@ import { RepresentativeRechargePanel } from "./representative-recharge-panel";
 import {
   buildPublicAudienceLoginHref,
   buildPublicAudienceLogoutHref,
+  validCheckoutOffer,
 } from "./public-auth";
+import { publicCheckoutScope } from "./public-checkout-scope";
 import { getGovernedContextDisclosure } from "./governed-context-disclosure";
 import { resolvePublicAudienceVerifiedAuthContext } from "./public-principal";
 
@@ -66,7 +68,7 @@ export default async function RepresentativePage({
   searchParams,
 }: {
   params: Promise<{ slug: string }>;
-  searchParams?: Promise<{ lang?: string; source?: string; offer?: string }>;
+  searchParams?: Promise<{ lang?: string; source?: string; offer?: string; section?: string }>;
 }) {
   const { slug } = await params;
   const query = searchParams ? await searchParams : undefined;
@@ -167,10 +169,18 @@ export default async function RepresentativePage({
   const collectionEnabled = paymentAvailability === "ready";
   const visibleCommerceProducts = commercePresentation.products.filter(product =>
     !visitor || runtime.accessMode !== "FREE" || product.kind !== "SERVICE_PACKAGE");
-  const plazaOffer = query?.source === "plaza" ? visibleCommerceProducts.find(product =>
-    product.kind === "SERVICE_PACKAGE" && product.priceVersionId === query.offer) : undefined;
-  const staleOffer = visitor && query?.source === "plaza" && Boolean(query.offer) && !plazaOffer;
-  const openServices = telegramRechargeSource || (query?.source === "plaza" && !staleOffer);
+  const isCheckout = telegramRechargeSource || query?.source === "plaza" || query?.source === "checkout";
+  const tipReturn = isCheckout && query?.section === "tips";
+  const requestedOffer = isCheckout && query?.offer !== undefined
+    ? validCheckoutOffer(query.offer) ? query.offer : ""
+    : undefined;
+  const selectedOffer = visibleCommerceProducts.find(product =>
+    product.priceVersionId === requestedOffer
+    && product.kind === (tipReturn ? "TIP" : "SERVICE_PACKAGE"));
+  const staleOffer = requestedOffer !== undefined && !selectedOffer;
+  const checkoutScope = audiencePrincipalIdentityId
+    ? publicCheckoutScope(representative.slug, audiencePrincipalIdentityId)
+    : null;
   const visibleTipProducts = visibleCommerceProducts.filter(
     (product) => product.kind === "TIP",
   );
@@ -188,6 +198,17 @@ export default async function RepresentativePage({
       : false;
   const hasPublicCommerce =
     visibleCommerceProducts.length > 0 || hasRestorableCommerceActivity;
+  const initialSection = !isCheckout || !hasPublicCommerce
+    ? undefined
+    : tipReturn && hasPublicTips ? "tips" as const : "services" as const;
+  const checkoutProps = {
+    checkoutScope,
+    representativeName: representative.name,
+    fromPlaza: query?.source === "plaza",
+    ...(requestedOffer !== undefined
+      ? { requestedOffer: selectedOffer?.priceVersionId ?? "" }
+      : {}),
+  };
   const profileResources = [
     ...workbenchDownloads.map(item=>({id:item.id,title:item.title,kind:"material" as const,href:item.url})),
     ...representative.knowledgePack.materials.map((item) => ({
@@ -282,8 +303,9 @@ export default async function RepresentativePage({
         className={visitor ? "d-public-workspace" : "representative-profile-workspace"}
         role="region"
       >
-        {staleOffer && <p role="alert" className="d-public-input-error">{zh ? "所选套餐已变更，请重新选择。" : "This offer changed. Please select a current plan."}</p>}
+        {staleOffer && !hasPublicCommerce && <p role="alert" className="d-public-input-error">{zh ? "所选套餐或打赏档位已下架，暂无在售选项。" : "This offer is no longer available."}</p>}
         <RepresentativeChatPanel
+          key={`${slug}:${checkoutScope ?? "guest"}`}
           {...(visitor ? { service: {
             zh, slug, name: representative.name, owner: representative.ownerName,
             intro: representative.tagline, avatar: representative.avatarUrl ?? null,
@@ -303,9 +325,7 @@ export default async function RepresentativePage({
           hasPublicCommerce={hasPublicCommerce}
           hasServicePackages={hasServicePackages}
           humanInLoop={representative.humanInLoop}
-          {...(openServices
-            ? { initialProfileSection: "services" as const }
-            : {})}
+          {...(initialSection ? { initialProfileSection: initialSection } : {})}
           locale={locale}
           ownerName={representative.ownerName}
           representativeName={representative.name}
@@ -313,7 +333,7 @@ export default async function RepresentativePage({
           serviceCreditPurchaseEnabled={hasServicePackages && collectionEnabled}
           profilePanel={(
             <RepresentativeProfileInspector
-              key={visitor ? plazaOffer?.priceVersionId : undefined}
+              key={JSON.stringify([initialSection, requestedOffer])}
               visitor={visitor}
               audienceAuthenticated={Boolean(audienceSession)}
               bindingManagement={audienceSession ? (
@@ -330,6 +350,7 @@ export default async function RepresentativePage({
               ) : undefined}
               commerceManagement={hasPublicCommerce ? (
                 <RepresentativeRechargePanel
+                  {...checkoutProps}
                   audienceAuthenticated={Boolean(audienceSession)}
                   collectionEnabled={collectionEnabled}
                   {...(telegramRechargeSource
@@ -338,12 +359,13 @@ export default async function RepresentativePage({
                   locale={locale}
                   loginHref={audienceLoginHref}
                   paymentAvailability={paymentAvailability}
-                  initialCommerceProducts={plazaOffer ? [plazaOffer] : visibleCommerceProducts}
+                  initialCommerceProducts={visibleCommerceProducts}
                   representativeSlug={representative.slug}
                 />
               ) : undefined}
               tipManagement={hasPublicTips ? (
                 <RepresentativeRechargePanel
+                  {...checkoutProps}
                   audienceAuthenticated={Boolean(audienceSession)}
                   collectionEnabled={collectionEnabled}
                   locale={locale}
@@ -354,9 +376,7 @@ export default async function RepresentativePage({
                   representativeSlug={representative.slug}
                 />
               ) : undefined}
-              {...(openServices
-                ? { initialSection: "services" as const }
-                : {})}
+              {...(initialSection ? { initialSection } : {})}
               locale={locale}
               loginHref={audienceLoginHref}
               memoryDisclosure={governedContextDisclosure}
@@ -416,6 +436,7 @@ async function hasRestorablePublicCommerceActivity(input: {
     const order = await prisma.rechargeOrder.findFirst({
       where: {
         representativeId: input.representativeId,
+        provider: "WECHAT_PAY",
         productCode: {
           in: [
             AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE,

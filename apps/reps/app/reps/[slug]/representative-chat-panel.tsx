@@ -20,6 +20,7 @@ import type { PublicSuggestedAction } from "@delegate/web-data";
 import { PublicChatText } from "./public-chat-text";
 import { ArrowUp, FileText, MessagesSquare, Paperclip, UserRound, X } from "lucide-react";
 import { GuideQuestions, Portrait, PublishedStatus, ServiceHeader, ServiceOffers, type VisitorService } from "./visitor-service";
+import { saveCheckoutDraft, takeCheckoutDraft } from "./public-checkout-draft";
 import { RepresentativeRequestPrompt, type RequestPromptApi } from "./representative-request-prompt";
 import { requestsHumanContact } from "@delegate/domain/representative-knowledge-settings";
 import { isRequestConfirmationText } from "./request-text-confirmation";
@@ -170,6 +171,19 @@ export function RepresentativeChatPanel(props: {
     props.accessMode === "CREDITS_ONLY",
   );
   const [input, setInput] = useState("");
+  const draftScope = useRef("");
+  useEffect(() => {
+    const remember = () => {
+      if (!document.querySelector("[data-public-checkout]")) return;
+      try {
+        saveCheckoutDraft(window.sessionStorage, props.representativeSlug, draftScope.current, input);
+      } catch {
+        // The browser may have disabled session storage.
+      }
+    };
+    window.addEventListener("pagehide", remember);
+    return () => window.removeEventListener("pagehide", remember);
+  }, [input, props.representativeSlug]);
   const [loginNotice, setLoginNotice] = useState(0);
   useEffect(() => {
     if (!loginNotice) return;
@@ -349,11 +363,19 @@ export function RepresentativeChatPanel(props: {
 
   useEffect(() => {
     let cancelled = false;
+    draftScope.current = "";
     fetch(`/reps/${props.representativeSlug}/chat`)
       .then(async (response) => {
         const payload = (await response.json()) as PublicChatHistory & { error?: string };
         if (!response.ok) throw new Error(payload.error || t.errorGeneric);
         if (cancelled) return;
+        draftScope.current = response.headers.get("X-Delegate-Draft-Scope") ?? "";
+        try {
+          const draft = takeCheckoutDraft(window.sessionStorage, props.representativeSlug, draftScope.current);
+          if (draft) setInput(current => current || draft);
+        } catch {
+          // Conversation history remains usable even without browser storage.
+        }
         if (payload.messages.length) {
           setMessages(payload.messages.map((message) => ({
             id: message.id,

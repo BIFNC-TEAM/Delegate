@@ -550,15 +550,22 @@ export async function POST(
         ...(createGateLease
           ? {
               creationFence: createWeChatRechargeCreationFence(createGateLease, async client => {
-                // The owner price writer locks the representative before publishing.
-                // Re-read under the same lock, before inserting the frozen snapshot.
-                // The provider call remains outside the local transaction.
+                // Settings writers lock the representative, whereas a price change
+                // locks the product. Match their lock order before re-reading terms.
+                // Both locks are released before contacting the provider.
                 const tx = client as typeof prisma;
                 const [settings] = await tx.$queryRaw<PublicWalletStateSnapshot["commerceSettings"][]>`
                   SELECT "accessMode", "tipsEnabled", "humanInLoop", "handoffAccessMode"
                   FROM "Representative" WHERE "id" = ${representative.id} FOR SHARE
                 `;
                 if (!settings) throw new CheckoutTermsChanged();
+                const [lockedProduct] = await tx.$queryRaw<Array<{ id: string }>>`
+                  SELECT "id" FROM "BillingProduct"
+                  WHERE "id" = ${commerceProduct.productId}
+                    AND "representativeId" = ${representative.id}
+                  FOR SHARE
+                `;
+                if (!lockedProduct) throw new CheckoutTermsChanged();
                 const latest = await resolvePublicCommerceProduct({
                   representativeId: representative.id, billingPriceVersionId, currency: "CNY",
                 }, tx as unknown as Parameters<typeof resolvePublicCommerceProduct>[1]);

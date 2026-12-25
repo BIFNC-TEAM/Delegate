@@ -462,17 +462,20 @@ describe("public commerce security", () => {
     expect(mocks.createRechargeOrder).not.toHaveBeenCalled();
   });
 
-  it.each(["amount", "allowance", "access"])("rechecks %s under the owner's pricing lock before writing a new order", async change => {
+  it.each(["amount", "allowance", "access", "missing product"])("rechecks %s under both owner locks before writing a new order", async change => {
     enableWeChatPay();
     const settings = { accessMode: "CREDITS_ONLY", handoffAccessMode: "PACKAGE_REQUIRED", humanInLoop: true, tipsEnabled: false } as const;
     const product = await mocks.resolvePublicServicePackage();
-    mocks.resolvePublicServicePackage.mockResolvedValueOnce(product).mockResolvedValueOnce({
+    // Exclude the fixture factory call from the route's lookup count.
+    mocks.resolvePublicServicePackage.mockClear().mockResolvedValueOnce(product).mockResolvedValueOnce({
       ...product,
       ...(change === "amount" ? { amountCents: product.amountCents + 1 } : {}),
       ...(change === "allowance" ? { handoffAllowance: "UNLIMITED" } : {}),
     });
     const tx = {
-      $queryRaw: vi.fn().mockResolvedValue([change === "access" ? { ...settings, handoffAccessMode: "FREE" } : settings]),
+      $queryRaw: vi.fn()
+        .mockResolvedValueOnce([change === "access" ? { ...settings, handoffAccessMode: "FREE" } : settings])
+        .mockResolvedValueOnce(change === "missing product" ? [] : [{ id: product.productId }]),
     };
     mocks.createRechargeOrder.mockImplementationOnce(async input => {
       await input.creationFence.lockBeforeLocalCreate(tx);
@@ -485,7 +488,14 @@ describe("public commerce security", () => {
         checkoutTerms: publicCheckoutTerms(product, settings),
       }),
     }), { params: Promise.resolve({ slug: "delegate" }) });
-    expect(tx.$queryRaw).toHaveBeenCalledOnce();
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+    const [settingsLock, productLock] = tx.$queryRaw.mock.calls;
+    expect(settingsLock![0].join("?")).toMatch(/FROM "Representative".*FOR SHARE/);
+    expect(productLock![0].join("?").replace(/\s+/g, " ")).toContain(
+      'FROM "BillingProduct" WHERE "id" = ? AND "representativeId" = ? FOR SHARE',
+    );
+    expect(productLock!.slice(1)).toEqual([product.productId, settingsLock![1]]);
+    expect(mocks.resolvePublicServicePackage).toHaveBeenCalledTimes(change === "missing product" ? 1 : 2);
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ code: "checkout_terms_changed" });
     expect(mocks.renewPaymentProviderOperationLease).not.toHaveBeenCalled();

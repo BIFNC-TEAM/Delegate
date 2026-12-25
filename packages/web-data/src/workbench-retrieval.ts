@@ -1,9 +1,46 @@
 import { resolveOpenVikingEnv } from "@delegate/openviking";
+import { Prisma } from "@prisma/client";
 import { prisma } from "./prisma";
 
 // The local launcher may enable one explicitly confirmed release. This never
 // enables the automatic publish/backfill queue or a remote database.
 export const localVersionTrigger = "local_owner_version";
+// Separate explicit release consent from the legacy publish/backfill triggers.
+// A local exception must never authorize a job in a different environment.
+export const ownerVersionTrigger = "owner_published_version";
+
+// Used at recall, model admission and delivery. Check the exact latest job,
+// not just an earlier success for this version. A NOWAIT lock at admission
+// makes admission retry on conflict rather than mix two version states.
+export async function currentWorkbenchRetrieval(
+  db: Pick<Prisma.TransactionClient, "$queryRaw">,
+  representativeId: string,
+  versionId: string,
+  lock = false,
+) {
+  const rows = await db.$queryRaw<Array<{ id:string }>>(Prisma.sql`
+    SELECT rep."id"
+      FROM "Representative" rep
+      JOIN "RepresentativeContextSync" job ON job."id" = rep."openvikingLastSyncJobId"
+     WHERE rep."id" = ${representativeId} AND rep."activeVersionId" = ${versionId}
+       AND rep."lifecycleState" = 'PUBLISHED'
+       AND rep."openvikingEnabled" AND rep."openvikingAutoRecall"
+       AND rep."openvikingLastSyncStatus" = 'succeeded'
+       AND job."representativeId" = rep."id" AND job."requestedByOwnerId" = rep."ownerId"
+       AND job."requestedVersionId" = rep."activeVersionId" AND job."status" = 'succeeded'
+       AND job."trigger" IN (${localVersionTrigger}, ${ownerVersionTrigger})
+       ${lock ? Prisma.sql`FOR SHARE OF rep NOWAIT` : Prisma.empty}
+  `);
+  return rows.length === 1;
+}
+
+export function publishedVersionSyncAllowed() {
+  try {
+    const ov = resolveOpenVikingEnv();
+    return ov.enabled && ov.resourceSyncEnabled && ov.hasModelCredentials;
+  } catch { return false; }
+}
+
 export function localVersionSyncAllowed() {
   if (process.env.NODE_ENV !== "development" || process.env.LOCAL_WORKBENCH_VERSION_SYNC !== "1") return false;
   try {
@@ -28,11 +65,23 @@ export async function workbenchRetrieval(slug: string, ownerId: string, expected
     const version = rep.activeVersion.versionNumber;
     const status = rep.openvikingLastSyncStatus;
     const busy = inProgress.includes(status ?? "");
-    const indexed = status === "succeeded" && (rep.openvikingLastSyncItemCount ?? 0) > 0;
-    const canSync = rep.openvikingEnabled && localVersionSyncAllowed() && !busy && !indexed;
+    // A legacy generic sync may have reported success. Don't advertise that
+    // as a usable release, or lock the owner out of explicitly authorizing it.
+    const indexed = status === "succeeded" && (rep.openvikingLastSyncItemCount ?? 0) > 0 &&
+      !!rep.openvikingLastSyncJobId && !!await tx.representativeContextSync.findFirst({
+        where: {
+          id: rep.openvikingLastSyncJobId, representativeId: rep.id,
+          requestedVersionId: rep.activeVersion.id, requestedByOwnerId: ownerId,
+          trigger: { in: [localVersionTrigger, ownerVersionTrigger] }, status: "succeeded",
+        },
+        select: { id: true },
+      });
+    const trigger = publishedVersionSyncAllowed() ? ownerVersionTrigger
+      : localVersionSyncAllowed() ? localVersionTrigger : null;
+    const canSync = rep.openvikingEnabled && !!trigger && !busy && !indexed;
     if (expectedVersion === undefined) return {version, busy, canSync, indexed,
       recall: rep.openvikingEnabled && rep.openvikingAutoRecall, status};
-    if (!canSync || expectedVersion !== version) return null;
+    if (!canSync || !trigger || expectedVersion !== version) return null;
     // Lock this release before issuing a job. Concurrent submissions and
     // publications must still match both the version and the previous job.
     const lock = await tx.representative.updateMany({
@@ -44,7 +93,7 @@ export async function workbenchRetrieval(slug: string, ownerId: string, expected
     if (!lock.count) return null;
     const job = await tx.representativeContextSync.create({data: {
       representativeId: rep.id, requestedVersionId: rep.activeVersion.id,
-      trigger: localVersionTrigger, requestedByOwnerId: ownerId, status: "queued",
+      trigger, requestedByOwnerId: ownerId, status: "queued",
       itemCount: 0, attemptCount: 0, availableAt: new Date(), startedAt: new Date(),
     }});
     await tx.representative.update({where: {id: rep.id}, data: {openvikingLastSyncJobId: job.id}});

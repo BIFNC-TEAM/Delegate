@@ -54,7 +54,16 @@ export async function POST(
       expectedOwnerName?: unknown;
       expectedLatestVersion?: unknown;
       expectedActiveVersion?: unknown;
+      authorizeKnowledgeSync?: unknown;
     };
+    if (!body || typeof body !== "object" || Array.isArray(body) ||
+        (body.authorizeKnowledgeSync !== undefined && typeof body.authorizeKnowledgeSync !== "boolean")) {
+      return NextResponse.json({ error: "请重新核对本次发布设置。" }, {status: 400});
+    }
+    if (body.authorizeKnowledgeSync === true &&
+      (!session?.ownerId || request.headers.get("origin") !== new URL(process.env.NEXT_PUBLIC_DASHBOARD_URL || request.url).origin)) {
+      return NextResponse.json({ error: "请在工作台重新确认知识检索授权。" }, {status: 403});
+    }
     if (
       body.changeSummary !== undefined
       && body.changeSummary !== null
@@ -76,6 +85,7 @@ export async function POST(
     const version = await publishRepresentativeVersion({
       representativeSlug: slug,
       publishedBy: session?.ownerId || "Owner",
+      ...(body.authorizeKnowledgeSync === true ? { authorizeKnowledgeSync: true } : {}),
       ...(typeof body.expectedOwnerName === "string" ? {expectedOwnerName: body.expectedOwnerName} : {}),
       ...(Number.isSafeInteger(body.expectedRevision) ? {expectedRevision: Number(body.expectedRevision)} : {}),
       ...(Number.isSafeInteger(body.expectedActiveVersion) ? {expectedActiveVersion:Number(body.expectedActiveVersion)} : {}),

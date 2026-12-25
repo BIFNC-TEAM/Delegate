@@ -479,6 +479,7 @@ export function OwnerDialog({
             <div className="d-od-change">
               <strong>确认发布新版本？</strong>
               <p>发布后，新请求将使用「{proposal.title}」的修改。</p>
+              <p className="d-help">本次发布不自动开启知识检索。如需开启，请在「知识与规则」中确认同步新版本。</p>
             </div>
             <div className="d-od-actions">
               <button

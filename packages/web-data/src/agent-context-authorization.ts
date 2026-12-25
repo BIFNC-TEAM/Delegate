@@ -491,10 +491,10 @@ export async function createAgentContextAuthorization(input: {
       if (!version) return [];
       const ordinal = historicalCitationOrdinal(requestText) ?? historicalCitationOrdinal(query, true);
       const ids = await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope, ordinal);
-      const entries = await readPublishedKnowledgeByProjectionInTransaction(tx, latest.scope.representativeId, version, ids);
       const normalized = query.normalize("NFKC").toLowerCase();
       const segments = new Intl.Segmenter(undefined, { granularity: "word" }).segment(normalized);
       const words = [...new Set([...segments].filter(segment => segment.isWordLike && segment.segment.length > 1).map(segment => segment.segment))];
+      const entries = await readPublishedKnowledgeByProjectionInTransaction(tx, latest.scope.representativeId, version, ids, words);
       return entries.map(entry => {
         const title = entry.title.normalize("NFKC").toLowerCase();
         const body = entry.text.normalize("NFKC").toLowerCase();

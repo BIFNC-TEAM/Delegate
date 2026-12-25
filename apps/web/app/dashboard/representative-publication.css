@@ -1410,15 +1410,31 @@
   height: 13px;
   color: #98a6ba;
 }
+.representative-workbench .d-publication-summary {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 13px 0;
+  font-size: 12px;
+}
 .representative-workbench .d-publication-summary > div {
   display: flex;
   justify-content: space-between;
-  gap: 18px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--d-line);
+  gap: 14px;
 }
 .representative-workbench .d-publication-summary dt {
   color: var(--d-muted);
+  flex: 0 0 auto;
+}
+.representative-workbench .d-publication-summary dd {
+  margin: 0;
+  min-width: 0;
+  font-weight: 700;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.representative-workbench .d-publication-summary + .d-help + .d-switch {
+  margin-top: 12px;
 }
 
 .representative-workbench .d-publication-panel {

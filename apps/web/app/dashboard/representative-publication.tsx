@@ -66,6 +66,7 @@ export function RepresentativePublication(p: Props) {
   const [ops, setOps] = useState<RepresentativeOperationsSnapshot | null>(null);
   const [price, setPrice] = useState<OwnerBillingCatalog | null>(null);
   const [publishing, setPublishing] = useState(false);
+  const [authorizeSync, setAuthorizeSync] = useState(false);
   const submitting = useRef(false);
   const [publishError, setPublishError] = useState("");
   const [idCopied, setIdCopied] = useState<boolean | null>(null);
@@ -218,6 +219,7 @@ export function RepresentativePublication(p: Props) {
             expectedRevision: p.saved.knowledgePackRevision,
             expectedOwnerName: p.saved.ownerName,
             expectedLatestVersion: latestVersion,
+            ...(authorizeSync && ops.canAuthorizeKnowledgeSync ? { authorizeKnowledgeSync: true } : {}),
           }),
         },
       ).then(readResponse<{ version: { versionNumber: number } }>);
@@ -348,7 +350,7 @@ export function RepresentativePublication(p: Props) {
                   </option>
                 ))}
               </select>
-              <span className="d-help">用于已接入的群聊渠道。</span>
+              <span className="d-help">Telegram 群内触发后仅提示转到私聊。Matrix 目前仅支持私聊。</span>
             </label>
           </fieldset>
           <hr />
@@ -425,6 +427,7 @@ export function RepresentativePublication(p: Props) {
               disabled={!checksPass || unchanged || publishing}
               onClick={() => {
                 setPublishError("");
+                setAuthorizeSync(false);
                 setModal("confirm");
               }}
             >
@@ -508,6 +511,17 @@ export function RepresentativePublication(p: Props) {
           <p className="d-help">
             {ops?.publicationRestriction || "发布后，新的对话将使用这份配置。"}
           </p>
+          {ops?.canAuthorizeKnowledgeSync && (ids.length > 0 || faqCount > 0) && <>
+            <label className="d-switch">
+              <input type="checkbox" role="switch" checked={authorizeSync} disabled={publishing}
+                aria-describedby="publication-knowledge-scope"
+                onChange={(event) => setAuthorizeSync(event.target.checked)} />
+              <span>为本版本开启知识检索</span>
+            </label>
+            <p className="d-help" id="publication-knowledge-scope">
+              开启后，外部模型会为本版代理介绍、能力与接待设置、问答和关联资料建立索引，供访客问答使用，可能产生费用。也可稍后在「知识与规则」中开启。
+            </p>
+          </>}
         </Modal>
       )}
       {modal === "success" && (

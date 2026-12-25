@@ -1,4 +1,5 @@
 import { refreshKnowledgeBindings } from "./knowledge-library";
+import { ownerVersionTrigger, publishedVersionSyncAllowed } from "./workbench-retrieval";
 import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
 import { boundaryPresets } from "@delegate/domain/representative-knowledge-settings";
 import { readRequestOptions, type RequestOption } from "./conversation-service-request-contract";
@@ -740,6 +741,7 @@ export type ConversationDetailSnapshot = {
 
 export type RepresentativeOperationsSnapshot = {
   publicationRestriction?: string | null;
+  canAuthorizeKnowledgeSync?: boolean;
   publishedDraftRevision?: number;
   creatorChanged?: boolean;
   publicWebAvailable?: boolean;
@@ -1873,7 +1875,10 @@ export async function getRepresentativeOperationsSnapshot(
     }).available;
     const preview = input.includePublicationPreview && publishedPreview(representative.activeVersion?.snapshot);
     return {
-      ...(representative.id.startsWith("onboarding-") ? {publicationRestriction: workbenchPublicationRestriction(), publicWebAvailable} : {}),
+      ...(representative.id.startsWith("onboarding-") ? {
+        publicationRestriction: workbenchPublicationRestriction(), publicWebAvailable,
+        canAuthorizeKnowledgeSync: !!ownerId && representative.openvikingEnabled && publishedVersionSyncAllowed(),
+      } : {}),
       ...(isJsonRecord(representative.activeVersion?.snapshot) && typeof representative.activeVersion.snapshot.workbenchDraftRevision === "number" ? {publishedDraftRevision: representative.activeVersion.snapshot.workbenchDraftRevision} : {}),
       ...(representative.activeVersion && representative.id.startsWith("onboarding-") ? {
         creatorChanged: !publishedCreatorMatches(representative.activeVersion.snapshot, representative.owner),
@@ -12441,6 +12446,7 @@ export async function publishRepresentativeVersion(input: {
   expectedLatestVersion?: number;
   expectedActiveVersion?: number;
   expectedOwnerName?: string;
+  authorizeKnowledgeSync?: boolean;
 }) {
   const version = await prisma.$transaction(async (tx) => {
     const target = await tx.representative.findFirstOrThrow({
@@ -12503,6 +12509,11 @@ export async function publishRepresentativeVersion(input: {
       },
     });
     if (!representative) throw new Error("Representative not found.");
+    const authorizedSync = isWorkbench && input.authorizeKnowledgeSync === true;
+    if (authorizedSync && (input.ownerId !== representative.ownerId ||
+        !representative.openvikingEnabled || !publishedVersionSyncAllowed())) {
+      throw new WorkbenchPublicationConflict("当前无法开启知识检索，请刷新重试，或取消勾选后发布。");
+    }
     const hasWorkbenchSettings =
       !!representative.knowledgePack?.workbenchSettings || isWorkbench;
     if (hasWorkbenchSettings) {
@@ -12638,11 +12649,13 @@ export async function publishRepresentativeVersion(input: {
     // changes status to PROCESSING, so enqueue it only after snapshot creation.
     await refreshKnowledgeBindings(tx, representative.ownerId, changedBindings);
     const syncRequestedAt = new Date();
-    const syncJob = await tx.representativeContextSync.create({
+    // Each workbench version needs its own consent. No permission is inherited
+    // from the previous version, a saved draft, or an environment switch.
+    const syncJob = isWorkbench && !authorizedSync ? null : await tx.representativeContextSync.create({
       data: {
         representativeId: representative.id,
         requestedVersionId: version.id,
-        trigger: "publish",
+        ...(authorizedSync ? { trigger: ownerVersionTrigger } : { trigger: "publish" }),
         requestedByOwnerId:
           input.ownerId === representative.ownerId
             ? representative.ownerId
@@ -12660,8 +12673,14 @@ export async function publishRepresentativeVersion(input: {
         ...(workbench ? {publicMode, groupActivation} : {}),
         activeVersionId: version.id,
         lifecycleState: RepresentativeLifecycleState.PUBLISHED,
-        openvikingLastSyncJobId: syncJob.id,
-        openvikingLastSyncStatus: "queued",
+        ...(syncJob ? {
+          openvikingLastSyncJobId: syncJob.id,
+          openvikingLastSyncStatus: "queued",
+        } : {
+          openvikingLastSyncJobId: null,
+          openvikingLastSyncStatus: "disabled",
+        }),
+        openvikingLastSyncItemCount: 0,
         openvikingLastSyncError: null,
       },
     });
@@ -12679,6 +12698,7 @@ export async function publishRepresentativeVersion(input: {
           versionId: version.id,
           versionNumber: version.versionNumber,
           publishedBy: input.publishedBy,
+          ...(isWorkbench ? { knowledgeSyncAuthorized: authorizedSync } : {}),
           changeSummary: input.changeSummary?.trim() || null,
         },
       },

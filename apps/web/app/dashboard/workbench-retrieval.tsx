@@ -72,7 +72,7 @@ function RetrievalStatus({slug}: {slug:string}) {
         <button className="d-button" disabled={saving} onClick={() => setConfirm(false)}>取消</button>
         <button className="d-button d-primary" disabled={saving} onClick={sync}>{saving ? "正在提交…" : "确认同步"}</button>
       </>}>
-      仅同步此代理已发布的 V{state?.version}，包括代理介绍和允许用于回答的资料。建立索引会调用外部模型，可能产生费用。请确认资料已获授权。成功后将为此代理开启自动检索，新版本需重新核对同步状态。
+      仅同步已发布的 v{state?.version}。请确认本版代理介绍、能力与接待设置、问答和关联资料已获授权。外部模型会建立索引，可能产生费用。完成后将开启自动检索，新版本需重新授权。
     </Modal>}
   </div>;
 }

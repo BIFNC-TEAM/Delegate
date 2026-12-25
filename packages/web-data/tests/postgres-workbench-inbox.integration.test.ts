@@ -1,4 +1,6 @@
 import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
+import { splitKnowledgeVolumes } from "@delegate/domain/knowledge-limits";
+import { extractKnowledgeFile } from "../src/knowledge-library";
 import { randomUUID, createHash } from "node:crypto";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { readPublishedServiceBoundaries, setServiceBoundaryDraft } from "../src/service-requests";
@@ -8,7 +10,8 @@ import { executeConversationRequestOperation } from "../src/conversation-service
 import { registeredRequestVisitor } from "./c008-postgres-fixture";
 import { prisma } from "../src/prisma";
 import { WorkbenchPublicationConflict } from "../src/workbench-publication";
-import { processRepresentativeOpenVikingSyncJob } from "../src/openviking";
+import { currentWorkbenchRetrieval, workbenchRetrieval } from "../src/workbench-retrieval";
+import { processRepresentativeOpenVikingSyncJob, readPublishedKnowledgeByProjectionInTransaction } from "../src/openviking";
 import { createRepresentative, getPublicRepresentativeRuntime, getRepresentativeRuntimeSetupSnapshot, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
 import {
   assignConversationOperator, returnConversationToAi, completeInboxHandoff,
@@ -47,7 +50,13 @@ it("keeps general and explicitly declined inquiries out of the commercial queue"
 });
 describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
   afterAll(() => prisma.$disconnect());
-  async function publish(withFile = false) {
+  function enableTestIndex() {
+    vi.stubEnv("OPENVIKING_ENABLED", "true");
+    vi.stubEnv("OPENVIKING_RESOURCE_SYNC_ENABLED", "true");
+    vi.stubEnv("OPENVIKING_PROVIDER", "openai");
+    vi.stubEnv("OPENAI_API_KEY", "test-model-key");
+  }
+  async function publish(withFile = false, authorizeKnowledgeSync = false, volumes?: string[]) {
     const owner = await prisma.owner.create({
       data: { displayName: "测试委托人" },
     });
@@ -70,24 +79,28 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
       { ownerId: owner.id },
     );
     const text = "Published test document with a reproducible checksum.";
-    const asset = withFile ? await prisma.knowledgeAsset.create({ data: {
-      ownerId: owner.id, status: "READY", title: "测试文档", kind: "TEXT", extractedText: text,
-      checksum: createHash("sha256").update(text).digest("hex"), processingVersion: 3,
-    } }) : null;
+    const files = withFile ? volumes ?? [text] : [];
+    const assets = await Promise.all(files.map((content, i) => prisma.knowledgeAsset.create({ data: {
+      ownerId: owner.id, status: "READY", title: "测试文档 " + (i+1), kind: "TEXT", extractedText: content,
+      checksum: createHash("sha256").update(content).digest("hex"), processingVersion: 3,
+    } })));
+    const asset = assets[0] ?? null;
     const staged = asset ? await updateRepresentativeSetup({ representativeSlug: rep.slug,
-      input: { ...rep, knowledgeSettings: defaultKnowledgeSettings([asset.id]) }, syncOpenViking: false }) : rep;
+      input: { ...rep, knowledgeSettings: defaultKnowledgeSettings(assets.map(file => file.id)) }, syncOpenViking: false }) : rep;
     const draft = await saveRepresentativeChannelDraft(rep.slug, staged.knowledgePackRevision,
       { publicMode: true, groupActivation: "always" });
     const actor = { role: "owner" as const, ownerId: owner.id, representativeId: rep.id };
     const rules = { version: 1, boundaries: draft.knowledgeSettings!.boundaries };
     await setServiceBoundaryDraft(actor, rules);
     vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    if (withFile) enableTestIndex();
     const version = await publishRepresentativeVersion({
       ownerId: owner.id, representativeSlug: rep.slug, publishedBy: owner.id,
       expectedRevision: draft.knowledgePackRevision + 1, expectedLatestVersion: 0,
+      authorizeKnowledgeSync,
     }).finally(() => vi.unstubAllEnvs());
     expect(await readPublishedServiceBoundaries(rep.id, version.id)).toEqual(rules);
-    return { owner, rep, actor, version, rules, asset };
+    return { owner, rep, actor, version, rules, asset, assets };
   }
   it("isolates draft channel rules, disables public access and restores the pinned rules", async () => {
     const { owner, rep, version } = await publish();
@@ -152,8 +165,41 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
       vi.unstubAllEnvs();
     }
   });
-  it("pins approved document bytes before starting a binding-only index refresh", async () => {
+  it("pins the five service defaults and changes custom rules only on the next publication", async () => {
+    const {rep, owner, actor, version, rules} = await publish();
+    const baseline = (await readPublishedServiceBoundaries(rep.id, version.id))!;
+    expect(baseline.boundaries.map(rule => [rule.id,resolveServiceBoundaryAction(baseline,[rule.id])])).toEqual([
+      ["appointment","approve"],["discount","approve"],["scope","approve"],["dispute","handoff"],["human","handoff"],
+    ]);
+    const custom = {id:"late-repair",request:"要求延长海棠灯保修期",action:"decline"};
+    await setServiceBoundaryDraft(actor,{...rules,boundaries:[...rules.boundaries,custom]});
+    expect(await readPublishedServiceBoundaries(rep.id, version.id)).toEqual(baseline);
+    const pack = await prisma.knowledgePack.findUniqueOrThrow({where:{representativeId:rep.id}});
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION","true");
+    const next = await publishRepresentativeVersion({
+      representativeSlug:rep.slug, ownerId:owner.id,publishedBy:owner.id,
+      expectedRevision:pack.revision,expectedLatestVersion:1,
+    }).finally(() => vi.unstubAllEnvs());
+    const current = (await readPublishedServiceBoundaries(rep.id, next.id))!;
+    expect(current.boundaries.at(-1)).toEqual(custom);
+    expect(resolveServiceBoundaryAction(current,["appointment","human",custom.id])).toBe("decline");
+    await setServiceBoundaryDraft(actor,rules);
+    expect(await readPublishedServiceBoundaries(rep.id,next.id)).toEqual(current);
+  });
+  it("publishes without an external release sync when the owner omitted consent", async () => {
     const { rep, version, asset } = await publish(true);
+    expect(await prisma.representative.findUnique({ where:{ id:rep.id } })).toMatchObject({
+      activeVersionId:version.id, openvikingLastSyncJobId:null, openvikingLastSyncStatus:"disabled",
+    });
+    expect(await prisma.representativeContextSync.count({where:{
+      representativeId:rep.id, requestedVersionId:version.id,
+    }})).toBe(0);
+    expect(await prisma.representativeVersionResource.findFirst({where:{
+      publishedVersionId:version.id, knowledgeAssetId:asset!.id,
+    }})).toMatchObject({contentHash:asset!.checksum});
+  });
+  it("pins approved document bytes before starting a binding-only index refresh", async () => {
+    const { rep, version, asset, owner } = await publish(true, true);
     const assetId = asset!.id;
     expect(await prisma.knowledgeAssetRepresentative.findFirst({ where: { representativeId: rep.id, assetId } }))
       .toMatchObject({ enabled: true, reviewStatus: "APPROVED", usageMode: "QA_SOURCE" });
@@ -169,10 +215,8 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     const job = await prisma.representativeContextSync.findFirstOrThrow({
       where: { representativeId: rep.id, requestedVersionId: version.id },
     });
-    vi.stubEnv("OPENVIKING_ENABLED", "true");
-    vi.stubEnv("OPENVIKING_RESOURCE_SYNC_ENABLED", "true");
-    vi.stubEnv("OPENVIKING_PROVIDER", "openai");
-    vi.stubEnv("OPENAI_API_KEY", "test-model-key");
+    expect(job).toMatchObject({trigger:"owner_published_version",requestedByOwnerId:owner.id,status:"queued"});
+    enableTestIndex();
     const result = await processRepresentativeOpenVikingSyncJob({
       jobId: job.id,
       syncDocument: async ({ document }) => ({
@@ -181,10 +225,93 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
       }),
     }).finally(() => vi.unstubAllEnvs());
     expect(result).toEqual({ processed: true, status: "succeeded" });
-    expect(await prisma.publicKnowledgeProjectionItem.findFirst({
+    const projection = await prisma.publicKnowledgeProjectionItem.findFirstOrThrow({
       where: { publishedVersionId: version.id, knowledgeAssetId: assetId },
-    })).toMatchObject({ contentHash: asset!.checksum });
+    });
+    expect(projection).toMatchObject({ contentHash: asset!.checksum });
+    const read = () => prisma.$transaction(tx =>
+      readPublishedKnowledgeByProjectionInTransaction(tx, rep.id, version.id, [projection.id]));
+    expect(await read()).toMatchObject([{projectionId:projection.id, text:asset!.extractedText}]);
+    await prisma.knowledgeAssetRepresentative.updateMany({
+      where:{representativeId:rep.id,assetId},data:{enabled:false},
+    });
+    expect(await read()).toEqual([]);
   });
+  it("keeps partial results private, retries the same job, and never inherits consent on republish", async () => {
+    const {rep,owner,version,asset} = await publish(true,true);
+    const job = await prisma.representativeContextSync.findFirstOrThrow({
+      where:{representativeId:rep.id, requestedVersionId:version.id},
+    });
+    const current = () => prisma.$transaction(tx => currentWorkbenchRetrieval(tx, rep.id, version.id, true));
+    enableTestIndex();
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION","true");
+    try {
+      let calls = 0;
+      const upload = (now:Date) => processRepresentativeOpenVikingSyncJob({jobId:job.id,now,
+        syncDocument: async ({document}) => {
+          if (++calls === 2) throw new Error("temporary test outage");
+          return {remoteUri:document.uri,contentHash:createHash("sha256").update(document.content).digest("hex")};
+        }});
+      expect(await upload(new Date())).toMatchObject({status:"retry_wait"});
+      expect(await current()).toBe(false);
+      const retry = await prisma.representativeContextSync.findUniqueOrThrow({where:{id:job.id}});
+      expect(retry).toMatchObject({itemCount:1,attemptCount:1});
+      expect(await workbenchRetrieval(rep.slug,owner.id,1)).toBeNull();
+      expect(await upload(retry.availableAt)).toMatchObject({status:"succeeded"});
+      expect(await current()).toBe(true);
+      expect(await workbenchRetrieval(rep.slug,owner.id)).toMatchObject({indexed:true,canSync:false});
+      expect(await upload(retry.availableAt)).toMatchObject({processed:false});
+      expect(await prisma.publicKnowledgeProjectionItem.count({where:{publishedVersionId:version.id}})).toBe(5);
+      await prisma.knowledgeAsset.update({where:{id:asset!.id},data:{status:"READY"}});
+      const pack = await prisma.knowledgePack.findUniqueOrThrow({where:{representativeId:rep.id}});
+      const draft = await saveRepresentativeChannelDraft(rep.slug,pack.revision,{publicMode:true,groupActivation:"mention_only"});
+      expect(await current()).toBe(true);
+      const next = {ownerId:owner.id,representativeSlug:rep.slug,publishedBy:owner.id,
+        expectedRevision:draft.knowledgePackRevision,expectedLatestVersion:1};
+      const second = await publishRepresentativeVersion(next);
+      await expect(publishRepresentativeVersion(next)).rejects.toThrow(WorkbenchPublicationConflict);
+      expect(await current()).toBe(false);
+      expect(await workbenchRetrieval(rep.slug,owner.id,1)).toBeNull();
+      expect(await workbenchRetrieval(rep.slug,owner.id)).toMatchObject({version:2,indexed:false,canSync:true});
+      expect(await prisma.representativeContextSync.count({where:{requestedVersionId:second.id}})).toBe(0);
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it("publishes two split volumes and reads the matching tail only from its exact citation", async () => {
+    const tail = "海棠灯寄修编号 HTR-354，时限 12 天，运费 19 元。";
+    const raw = "甲".repeat(1_000_000) + "\n" + "乙".repeat(1_000_000-tail.length) + tail;
+    const parts = splitKnowledgeVolumes(raw);
+    expect(parts).toHaveLength(2);
+    expect(parts.join("") === raw).toBe(true);
+    const volumes = await Promise.all(parts.map(async part =>
+      (await extractKnowledgeFile({bytes:new TextEncoder().encode(part),fileName:"手册.md"})).text));
+    const {rep, version, assets} = await publish(true,true,volumes);
+    const job = await prisma.representativeContextSync.findFirstOrThrow({
+      where:{representativeId:rep.id, requestedVersionId:version.id},
+    });
+    enableTestIndex();
+    const result = await processRepresentativeOpenVikingSyncJob({
+      jobId:job.id,
+      syncDocument: async ({document}) => ({
+        remoteUri:document.uri, contentHash:createHash("sha256").update(document.content).digest("hex"),
+      }),
+    }).finally(() => vi.unstubAllEnvs());
+    expect(result).toMatchObject({status:"succeeded"});
+    const projections = await prisma.publicKnowledgeProjectionItem.findMany({
+      where:{publishedVersionId:version.id,knowledgeAssetId:{in:assets.map(asset => asset.id)}},
+    });
+    expect(projections).toHaveLength(2);
+    const read = (representativeId:string) => prisma.$transaction(tx =>
+      readPublishedKnowledgeByProjectionInTransaction(tx,representativeId,version.id,
+        projections.map(row => row.id),["海棠灯","寄修","时限"]));
+    const replies = await read(rep.id);
+    expect(replies).toHaveLength(2);
+    const found = replies.filter(reply => reply.text.includes("HTR-354"));
+    expect(found).toHaveLength(1);
+    expect(found[0]!.text).toContain(tail);
+    expect(found[0]!.projectionId).toBe(projections.find(item => item.knowledgeAssetId === assets[1]!.id)?.id);
+    expect(await read("onboarding-other")).toEqual([]);
+  }, 40_000);
+
   it("only shows a handoff with a real receipt and keeps repeated requests in one thread", async () => {
     const { owner, rep } = await publish();
     const { context, source, item } = await registeredRequestVisitor(rep);

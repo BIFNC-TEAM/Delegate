@@ -44,7 +44,24 @@ describePostgres("owner settings PostgreSQL concurrency", () => {
       const run = (args: string[]) => promisify(execFile)(process.execPath, ["--import", "tsx", cli, ...args], { env: process.env });
       await run(["preview", targetPath, planPath]);
       const planText = await readFile(planPath, "utf8");
-      expect((await stat(planPath)).mode & 0o777).toBe(0o600);
+      if (process.platform === "win32") {
+        const acl = await promisify(execFile)(
+          join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+          ["-NoProfile", "-NonInteractive", "-Command", `
+            $ErrorActionPreference = "Stop"
+            $acl = [IO.File]::GetAccessControl($env:CHECK_PLAN_PATH)
+            $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or
+                $rules[0].IdentityReference.Value -ne $sid.Value -or
+                $rules[0].AccessControlType -ne "Allow" -or
+                $rules[0].FileSystemRights -ne "FullControl") { throw "Unexpected access" }
+            Write-Output "private"
+          `], { env: { ...process.env, CHECK_PLAN_PATH: planPath }, windowsHide: true });
+        expect(acl.stdout.trim()).toBe("private");
+      } else {
+        expect((await stat(planPath)).mode & 0o777).toBe(0o600);
+      }
       expect((await prisma.owner.findUniqueOrThrow({ where: { id: owner.id } })).displayName).toBe(owner.displayName);
       await expect(run(["preview", targetPath, planPath])).rejects.toMatchObject({ code: 1 });
       expect(await readFile(planPath, "utf8")).toBe(planText);

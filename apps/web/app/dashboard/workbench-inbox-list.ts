@@ -1,3 +1,5 @@
+import type { Locale } from "@delegate/web-ui";
+import { inboxPreviewText } from "./inbox-system-text";
 import type { ConversationInboxSnapshot as Inbox } from "@delegate/web-data";
 
 export type InboxTab = "all" | "pending" | "leads" | "handled";
@@ -22,6 +24,7 @@ export function inboxRows(
   leadFilter: LeadFilter,
   search: string,
   matchingMessages: Set<string>,
+  locale: Locale = "zh",
 ) {
   const contacts = new Map(data.conversations.map((c) => [c.id, c]));
   const suggested = new Set(
@@ -85,7 +88,7 @@ export function inboxRows(
       id: c.id,
       contact: c,
       name: c.contactName,
-      summary: c.lastMessage,
+      summary: inboxPreviewText(c, locale),
       time: c.lastMessageAt,
     }));
   }
@@ -114,7 +117,7 @@ export function inboxRows(
         name,
         summary,
         c?.contactHandle,
-        c?.lastMessage,
+        c ? inboxPreviewText(c, locale) : undefined,
         request?.reason,
         lead?.summary,
         lead?.kind,

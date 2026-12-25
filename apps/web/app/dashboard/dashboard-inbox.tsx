@@ -8,6 +8,7 @@ import type {
 } from "@delegate/web-data";
 import type { Locale } from "@delegate/web-ui";
 
+import { inboxPreviewText, inboxSystemText } from "./inbox-system-text";
 import { formatGenerationRunPresentation } from "./dashboard-inbox-run-status";
 import { formatMessageTime, formatRelativeTime } from "./dashboard-time";
 
@@ -42,11 +43,11 @@ export function DashboardInbox({
       if (filter === "needs_human" && conversation.episodeState !== "needs_human") return false;
       if (filter === "human_active" && conversation.episodeState !== "human_active") return false;
       if (!normalized) return true;
-      return `${conversation.contactName} ${conversation.contactHandle || ""} ${conversation.lastMessage}`
+      return `${conversation.contactName} ${conversation.contactHandle || ""} ${inboxPreviewText(conversation, locale)}`
         .toLowerCase()
         .includes(normalized);
     });
-  }, [filter, query, snapshot.conversations]);
+  }, [filter, query, snapshot.conversations, locale]);
 
   useEffect(() => {
     const source = new EventSource(
@@ -272,7 +273,7 @@ export function DashboardInbox({
                     <strong>{conversation.contactName}</strong>
                     <time>{formatRelativeTime(conversation.lastMessageAt, locale, timeZone)}</time>
                   </span>
-                  <small>{conversation.lastMessage}</small>
+                  <small>{inboxPreviewText(conversation, locale)}</small>
                   <span className="inbox-conversation-meta">
                     <em className={`is-${conversation.channel}`}>{conversation.channel}</em>
                     <em className={`is-${conversation.episodeState}`}>{formatEpisodeState(conversation.episodeState, locale)}</em>
@@ -339,7 +340,7 @@ export function DashboardInbox({
                       <span>{senderLabel(message.senderType, message.senderDisplayName, locale)}</span>
                       <time>{formatMessageTime(message.createdAt, locale, timeZone)}</time>
                     </div>
-                    <p>{message.text}</p>
+                    <p>{message.senderType === "system" ? inboxSystemText(message.text, locale) : message.text}</p>
                     {message.attachments.length ? (
                       <div className="inbox-message-attachments">
                         <small>{zh ? "访客附件" : "Attachments"}</small>

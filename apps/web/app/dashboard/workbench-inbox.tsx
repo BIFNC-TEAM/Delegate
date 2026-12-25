@@ -133,8 +133,9 @@ export function WorkbenchInbox({
         leadFilter,
         query,
         new Set(matches.query === query.trim() ? matches.ids : []),
+        locale,
       ),
-    [data, tab, filter, leadFilter, query, matches],
+    [data, tab, filter, leadFilter, query, matches, locale],
   );
   const selected =
     results.rows.find((r) => r.id === chosen) ??

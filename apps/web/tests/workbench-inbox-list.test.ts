@@ -106,3 +106,16 @@ describe("会话与待处理", () => {
     ).toBe("4");
   });
 });
+
+
+it("仅按系统身份本地化列表摘要，搜索使用展示文本，其他人的相同正文保留原文", () => {
+  const source = "The human operator returned this conversation to the digital representative.";
+  const expected = "真人已结束接待，对外代理将继续回复。";
+  const sample = { ...inbox, conversations: (["system","representative","audience","operator","tool"] as const)
+    .map((sender) => ({ ...contact(sender, 0), lastMessage: source, lastSenderType: sender })) };
+  const rows = (query: string, locale: "zh" | "en") =>
+    inboxRows(sample, "all", "all", "active", query, new Set(), locale).rows;
+  expect(rows("", "zh").map(row => row.summary)).toEqual([expected,source,source,source,source]);
+  expect(rows("真人已结束", "zh").map(row => row.id)).toEqual(["system"]);
+  expect(rows("", "en").every(row => row.summary === source)).toBe(true);
+});

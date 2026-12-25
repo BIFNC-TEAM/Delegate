@@ -842,6 +842,7 @@ export function InboxThread({
       </div>
       {view && (
         <FeedbackDialog
+          locale={locale}
           view={view}
           messages={messages}
           name={contact.contactName}

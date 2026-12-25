@@ -9,6 +9,8 @@ import {
   X,
 } from "lucide-react";
 import type { ConversationDetailSnapshot } from "@delegate/web-data";
+import type { Locale } from "@delegate/web-ui";
+import { inboxSystemText } from "./inbox-system-text";
 import { inboxRequest } from "./workbench-inbox-list";
 
 type Message = ConversationDetailSnapshot["messages"][number];
@@ -93,6 +95,7 @@ export function FeedbackNotice({
   );
 }
 export function FeedbackDialog({
+  locale,
   view,
   messages,
   name,
@@ -102,6 +105,7 @@ export function FeedbackDialog({
   saved,
   time,
 }: {
+  locale: Locale;
   view: FeedbackView;
   messages: Message[];
   name: string;
@@ -290,7 +294,7 @@ export function FeedbackDialog({
                               : "系统"}{" "}
                         · {time(m.createdAt)}
                       </small>
-                      <p>{m.publicText}</p>
+                      <p>{m.senderType === "system" && m.publicText ? inboxSystemText(m.publicText, locale, "visitor") : m.publicText}</p>
                       {m.attachments.map((f) => (
                         <small key={f.id}>{f.fileName}</small>
                       ))}

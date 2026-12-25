@@ -47,7 +47,7 @@ describePostgres("Memory use PostgreSQL execution", () => {
     const check = () => prisma.$transaction(tx => revalidateMemoryUseContextSourcesInTransaction(tx, {
       generationRunId: fixture.generationRunId, conversationId: fixture.conversationAId, useRunId: started.run.id, itemIds: hits.eligibleItems.map(item => item.memoryUseItemId),
     }));
-    await expect(check()).resolves.toBeUndefined();
+    await expect(check()).resolves.toEqual([hits.eligibleItems[0]!.memoryUseItemId]);
     expect(await prisma.memoryUseItem.findUniqueOrThrow({ where: { id: hits.eligibleItems[0]!.memoryUseItemId } })).toMatchObject({ injectedAt: null });
     await prisma.$transaction(async tx => {
       const text = "删除我的记忆";

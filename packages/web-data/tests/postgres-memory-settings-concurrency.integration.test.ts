@@ -98,7 +98,9 @@ describePostgres("representative memory settings PostgreSQL concurrency", () => 
     })).toEqual({
       revision: 1,
       shortTermMemoryEnabled: true,
-      contactMemoryCrossChannelEnabled: false,
+      // Owner policy can offer sharing. Actual use requires the visitor's
+      // independently verified sharing grant and the exact message identity.
+      contactMemoryCrossChannelEnabled: true,
     });
     expect(await prisma.eventAudit.count({
       where: { ownerId: owner.id, idempotencyKey: request.idempotencyKey },

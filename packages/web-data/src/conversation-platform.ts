@@ -698,6 +698,7 @@ export type ConversationDetailSnapshot = {
     publicText?: string;
     canGiveFeedback?: boolean;
     notice?: ReturnType<typeof feedbackRecord>;
+    serviceRequest?: ReturnType<typeof readRequestInteraction>;
     editedAt?: string;
     redactedAt?: string;
     createdAt: string;

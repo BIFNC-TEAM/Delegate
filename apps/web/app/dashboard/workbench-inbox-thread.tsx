@@ -25,6 +25,7 @@ import type {
 import type { Locale } from "@delegate/web-ui";
 import { formatMessageTime } from "./dashboard-time";
 import { inboxSystemText } from "./inbox-system-text";
+import { inboxTimeline } from "./workbench-inbox-timeline";
 import { inboxRequest } from "./workbench-inbox-list";
 import {
   FeedbackDialog,
@@ -165,6 +166,44 @@ export function InboxThread({
       [...older, ...(detail?.messages ?? [])].map((m) => [m.id, m]),
     ).values(),
   ];
+  const timeline = inboxTimeline(messages, pending, handled);
+  const scroll = useRef<HTMLDivElement>(null);
+  const lastJump = useRef("");
+  const showingLead = Boolean(lead);
+  const taskKey = selectedTask ?? (showingLead ? "lead" : "chat");
+  const ready = !!detail;
+  const positioned = useRef("");
+  function jumpToTask(id: string) {
+    const box = scroll.current;
+    const card = document.getElementById("inbox-task-" + id);
+    if (!box || !card || !box.contains(card)) return;
+    box.scrollTop += card.getBoundingClientRect().top - box.getBoundingClientRect().top - 20;
+    card.focus({preventScroll: true});
+    lastJump.current = id;
+  }
+  useEffect(() => {
+    const narrow = window.matchMedia("(max-width:700px)").matches;
+    if (narrow && !mobileOpen) {
+      positioned.current = "";
+      return;
+    }
+    if (!ready || positioned.current === taskKey || !scroll.current) return;
+    const box = scroll.current;
+    const frame = requestAnimationFrame(() => {
+      if (narrow) box.closest(".d-inbox-detail")?.scrollIntoView({ block: "start" });
+      if (selectedTask) jumpToTask(selectedTask);
+      else box.scrollTop = showingLead ? 0 : box.scrollHeight;
+      positioned.current = taskKey;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [ready, taskKey, selectedTask, showingLead, mobileOpen]);
+  function nextTask() {
+    const ids = timeline.flatMap(row => row.kind === "pending" ? [row.task.id] : []);
+    const id = ids[(ids.indexOf(lastJump.current) + 1) % ids.length];
+    if (!id) return;
+    expand(old => old.includes(id) ? old : [...old, id]);
+    requestAnimationFrame(() => jumpToTask(id));
+  }
   async function loadEarlier() {
     if (pageLock.current || !messages[0]) return;
     pageLock.current = true;
@@ -386,6 +425,12 @@ export function InboxThread({
           </p>
         </div>
         <div className="d-inbox-thread-actions">
+          {pending.length > 0 && (
+            <button type="button" className="d-button d-inbox-jump" onClick={nextTask}
+              title={pending.length > 1 ? "依次定位待处理事项" : "定位待处理事项"}>
+              <ShieldCheck />待处理 {pending.length}
+            </button>
+          )}
           {!lead && (
             <button
               className="d-button d-ghost"
@@ -429,7 +474,7 @@ export function InboxThread({
           </span>
         </div>
       )}
-      <div className="d-inbox-thread-scroll">
+      <div className="d-inbox-thread-scroll" ref={scroll}>
         {lead && (
           <section className="d-lead-card">
             <header className="d-lead-card-head">
@@ -477,207 +522,6 @@ export function InboxThread({
             )}
           </section>
         )}
-        {pending.map((r) => (
-          <section className="d-inbox-request" key={r.id}>
-            <button
-              className="d-inbox-request-toggle"
-              aria-expanded={expanded.includes(r.id)}
-              onClick={() =>
-                expand((old) =>
-                  old.includes(r.id)
-                    ? old.filter((id) => id !== r.id)
-                    : [...old, r.id],
-                )
-              }
-            >
-              {r.kind === "approval" ? <ShieldCheck /> : <UserRound />}
-              <span>
-                <small>
-                  {r.kind === "approval" ? "需要你确认" : "需要你接手"}
-                </small>
-                <strong>{r.title || r.summary || r.reason}</strong>
-              </span>
-              {expanded.includes(r.id) ? <ChevronUp /> : <ChevronDown />}
-            </button>
-            {expanded.includes(r.id) && (
-              <div className="d-inbox-request-body">
-                {r.title && r.title !== r.summary && <p>{r.summary}</p>}
-                <dl className="d-inbox-request-grid">
-                  {r.reason !== r.boundary && (
-                    <div>
-                      <dt>触发原因</dt>
-                      <dd>{r.reason}</dd>
-                    </div>
-                  )}
-                  <div>
-                    <dt>申请时间</dt>
-                    <dd>{messageTime(r.createdAt)}</dd>
-                  </div>
-                  {r.files && r.files.length > 0 && (
-                    <div>
-                      <dt>相关材料</dt>
-                      <dd>{r.files.join("、")}</dd>
-                    </div>
-                  )}
-                  {r.sourceMessageId && (
-                    <div>
-                      <dt>来源消息</dt>
-                      <dd>
-                        <button
-                          className="d-button d-ghost"
-                          onClick={() => void locate(r.sourceMessageId!)}
-                        >
-                          定位这条消息 <ArrowDown />
-                        </button>
-                      </dd>
-                    </div>
-                  )}
-                </dl>
-                {(r.kind === "lead" || r.boundary) && (
-                  <div className="d-inbox-boundary">
-                    <Shield />
-                    {r.kind === "lead"
-                      ? "来源：商业线索 · 由你加入待处理"
-                      : "触发服务边界：" + r.boundary}
-                  </div>
-                )}
-                {r.kind === "approval" ? (
-                  decision?.task === r.id ? (
-                    <div className="d-inbox-decision">
-                      <label className="d-field">
-                        <span className="d-label">
-                          {decision.outcome === "follow_up" ? "请访客补充的信息" : decision.outcome === "accept"
-                            ? "确认后发送给用户"
-                            : "向用户说明原因"}
-                        </span>
-                        <textarea
-                          rows={3}
-                          maxLength={1200}
-                          readOnly={!!decision.preview || busy}
-                          value={decision.text}
-                          onChange={(e) =>
-                            setDecision({ ...decision, key: crypto.randomUUID(), text: e.target.value })
-                          }
-                        />
-                      </label>
-                      {decision.preview && <p>访客可选项 · {decision.preview.payload.items[0]?.options.map(o => o.label).join("、")}</p>}
-                      <div className="d-row">
-                        <button
-                          className="d-button"
-                          onClick={() => decision.preview ? void sendDecision(r, true) : setDecision(null)}
-                          disabled={busy}
-                        >
-                          返回
-                        </button>
-                        <button
-                          className="d-button d-primary"
-                          disabled={busy || !decision.text.trim()}
-                          onClick={() => void sendDecision(r)}
-                        >
-                          {decision.outcome === "follow_up" ? (decision.preview ? "确认发送" : "预览补问")
-                            : decision.outcome === "accept" ? "确认并回复" : "拒绝并回复"}
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="d-row">
-                      {(r.serviceRequest?.options ?? [
-                        { id: "accept", label: "同意", action: "accept" },
-                        { id: "reject", label: "拒绝", action: "reject" },
-                      ]).map(option => {
-                        const decline = option.action === "reject";
-                        const ask = option.action === "other";
-                        const accept = option.label === "同意";
-                        return (
-                          <button
-                            key={option.id}
-                            className={decline || ask ? "d-button" : "d-button d-primary"}
-                            disabled={busy}
-                            onClick={() => setDecision({
-                              task: r.id, optionId: option.id, key: crypto.randomUUID(),
-                              outcome: ask ? "follow_up" : decline ? "decline" : "accept",
-                              text: ask ? "" : decline ? "暂时无法接受这项申请。" : accept ? "已同意你的申请。" : option.label,
-                            })}
-                          >
-                            {ask ? "请访客补充" : decline ? "暂不接受" : accept ? "同意申请" : option.label}
-                          </button>
-                        );
-                      })}
-                      {!human && (
-                        <button
-                          className="d-button d-ghost"
-                          disabled={busy}
-                          onClick={() => act("assign")}
-                        >
-                          先接管沟通
-                        </button>
-                      )}
-                    </div>
-                  )
-                ) : (
-                  <div className="d-row">
-                    {mine ? (
-                      <button
-                        className="d-button d-primary"
-                        disabled={
-                          busy ||
-                          (r.kind !== "lead" &&
-                            r.status !== "accepted" &&
-                            r.status !== "closed")
-                        }
-                        onClick={() =>
-                          r.kind === "lead"
-                            ? void inboxAction({
-                                action: "finish_lead",
-                                taskId: r.id,
-                              })
-                            : void act("complete_handoff", r.id)
-                        }
-                      >
-                        标记已处理
-                      </button>
-                    ) : (
-                      <button
-                        className="d-button d-primary"
-                        disabled={busy || human || !detail}
-                        onClick={() => act("assign")}
-                      >
-                        <UserRound /> 接管会话
-                      </button>
-                    )}
-                    <span className="d-small">
-                      {mine
-                        ? "沟通完成后再结束此事项。"
-                        : "接管后，对外代理暂停自动回复。"}
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-          </section>
-        ))}
-        {handled.map((r) => (
-          <div className="d-inbox-resolved" key={r.id}>
-            <CircleCheck />
-            <span>
-              <strong>
-                {r.status === "withdrawn" ? "已撤回"
-                  : r.status === "superseded" ? "已替换"
-                  : r.status === "follow_up" ? "已补问"
-                  : r.status === "accept"
-                  ? "已同意"
-                  : r.status === "decline"
-                    ? "已拒绝"
-                    : "已处理"}
-              </strong>{" "}
-              · {r.title || r.summary || r.reason}
-              {r.reply && <p>回复访客 · {r.reply}</p>}
-              {r.decidedAt && (
-                <small>委托人 · {messageTime(r.decidedAt)}</small>
-              )}
-            </span>
-          </div>
-        ))}
         <div className="d-inbox-messages" role="log" aria-label="会话消息">
           {hasEarlier && detail?.messages.length === 200 && (
             <button
@@ -688,7 +532,220 @@ export function InboxThread({
               查看更早的消息
             </button>
           )}
-          {messages.map((m) => {
+          {timeline.map(entry => {
+            if (entry.kind === "pending") {
+              const r = entry.task;
+              return (
+                <section className="d-inbox-request" key={r.id} id={"inbox-task-" + r.id} tabIndex={-1}>
+                  <button
+                    className="d-inbox-request-toggle"
+                    aria-expanded={expanded.includes(r.id)}
+                    onClick={() =>
+                      expand((old) =>
+                        old.includes(r.id)
+                          ? old.filter((id) => id !== r.id)
+                          : [...old, r.id],
+                      )
+                    }
+                  >
+                    {r.kind === "approval" ? <ShieldCheck /> : <UserRound />}
+                    <span>
+                      <small>
+                        {r.kind === "approval" ? "待审批" : r.kind === "lead" ? "待跟进" : "待接待"} · {messageTime(r.createdAt)}
+                      </small>
+                      <strong>{r.title || r.summary || r.reason}</strong>
+                    </span>
+                    {expanded.includes(r.id) ? <ChevronUp /> : <ChevronDown />}
+                  </button>
+                  {expanded.includes(r.id) && (
+                    <div className="d-inbox-request-body">
+                      {r.title && r.title !== r.summary && <p>{r.summary}</p>}
+                      <dl className="d-inbox-request-grid">
+                        {r.reason && r.reason !== r.boundary && r.reason !== r.summary && (
+                          <div>
+                            <dt>触发原因</dt>
+                            <dd>{r.reason}</dd>
+                          </div>
+                        )}
+                        {r.files && r.files.length > 0 && (
+                          <div>
+                            <dt>相关材料</dt>
+                            <dd>{r.files.join("、")}</dd>
+                          </div>
+                        )}
+                        {r.sourceMessageId && (
+                          <div>
+                            <dt>来源消息</dt>
+                            <dd>
+                              <button
+                                className="d-button d-ghost"
+                                onClick={() => void locate(r.sourceMessageId!)}
+                              >
+                                定位这条消息 <ArrowDown />
+                              </button>
+                            </dd>
+                          </div>
+                        )}
+                      </dl>
+                      {(r.kind === "lead" || r.boundary) && (
+                        <div className="d-inbox-boundary">
+                          <Shield />
+                          {r.kind === "lead"
+                            ? "来源：商业线索 · 由你加入待处理"
+                            : "触发服务边界：" + r.boundary}
+                        </div>
+                      )}
+                      {r.kind === "approval" ? (
+                        decision?.task === r.id ? (
+                          <div className="d-inbox-decision">
+                            <label className="d-field">
+                              <span className="d-label">
+                                {decision.outcome === "follow_up" ? "请访客补充的信息" : decision.outcome === "accept"
+                                  ? "确认后发送给用户"
+                                  : "向用户说明原因"}
+                              </span>
+                              <textarea
+                                rows={3}
+                                maxLength={1200}
+                                readOnly={!!decision.preview || busy}
+                                value={decision.text}
+                                onChange={(e) =>
+                                  setDecision({ ...decision, key: crypto.randomUUID(), text: e.target.value })
+                                }
+                              />
+                            </label>
+                            {decision.preview && (
+                              <div className="d-inbox-answer-options">
+                                <span>访客可选项</span>
+                                {decision.preview.payload.items[0]?.options.map((option, i) =>
+                                  <span key={i}>{option.label}</span>
+                                )}
+                              </div>
+                            )}
+                            <div className="d-row">
+                              <button
+                                className="d-button"
+                                onClick={() => decision.preview ? void sendDecision(r, true) : setDecision(null)}
+                                disabled={busy}
+                              >
+                                返回
+                              </button>
+                              <button
+                                className="d-button d-primary"
+                                disabled={busy || !decision.text.trim()}
+                                onClick={() => void sendDecision(r)}
+                              >
+                                {busy ? "处理中…" : decision.outcome === "follow_up" ? (decision.preview ? "确认发送" : "预览补问")
+                                  : decision.outcome === "accept" ? "确认并回复" : "拒绝并回复"}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="d-row">
+                            {(r.serviceRequest?.options ?? [
+                              { id: "accept", label: "同意", action: "accept" },
+                              { id: "reject", label: "拒绝", action: "reject" },
+                            ]).map(option => {
+                              const decline = option.action === "reject";
+                              const ask = option.action === "other";
+                              const accept = option.label === "同意";
+                              return (
+                                <button
+                                  key={option.id}
+                                  className={decline || ask ? "d-button" : "d-button d-primary"}
+                                  disabled={busy}
+                                  onClick={() => setDecision({
+                                    task: r.id, optionId: option.id, key: crypto.randomUUID(),
+                                    outcome: ask ? "follow_up" : decline ? "decline" : "accept",
+                                    text: ask ? "" : decline ? "暂时无法接受这项申请。" : accept ? "已同意你的申请。" : option.label,
+                                  })}
+                                >
+                                  {ask ? "请访客补充" : decline ? "暂不接受" : accept ? "同意申请" : option.label}
+                                </button>
+                              );
+                            })}
+                            {!human && (
+                              <button
+                                className="d-button d-ghost"
+                                disabled={busy}
+                                onClick={() => act("assign")}
+                              >
+                                先接管沟通
+                              </button>
+                            )}
+                          </div>
+                        )
+                      ) : (
+                        <div className="d-row">
+                          {mine ? (
+                            <button
+                              className="d-button d-primary"
+                              disabled={
+                                busy ||
+                                (r.kind !== "lead" &&
+                                  r.status !== "accepted" &&
+                                  r.status !== "closed")
+                              }
+                              onClick={() =>
+                                r.kind === "lead"
+                                  ? void inboxAction({
+                                      action: "finish_lead",
+                                      taskId: r.id,
+                                    })
+                                  : void act("complete_handoff", r.id)
+                              }
+                            >
+                              标记已处理
+                            </button>
+                          ) : (
+                            <button
+                              className="d-button d-primary"
+                              disabled={busy || human || !detail}
+                              onClick={() => act("assign")}
+                            >
+                              <UserRound /> 接管会话
+                            </button>
+                          )}
+                          <span className="d-small">
+                            {mine
+                              ? "沟通完成后再结束此事项。"
+                              : "接管后，对外代理暂停自动回复。"}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              );
+            }
+            if (entry.kind === "handled") {
+              const r = entry.task;
+              return (
+                <div className="d-inbox-resolved" data-status={r.status} key={r.id} id={"inbox-task-" + r.id} tabIndex={-1}>
+                  {r.status === "decline" || r.status === "withdrawn" || r.status === "superseded"
+                    ? <Info /> : <CircleCheck />}
+                  <span>
+                    <strong>
+                      {r.status === "withdrawn" ? "已撤回"
+                        : r.status === "superseded" ? "已替换"
+                        : r.status === "follow_up" ? "已补问"
+                        : r.status === "accept"
+                        ? "已同意"
+                        : r.status === "decline"
+                          ? "已拒绝"
+                          : "已处理"}
+                    </strong>{" "}
+                    · {r.title || r.summary || r.reason}
+                    {r.reply && !entry.hasReply && <p>回复访客 · {r.reply}</p>}
+                    <small>
+                      {r.kind === "lead" ? "加入待办" : "申请"}于 {messageTime(r.createdAt)}
+                      {r.decidedAt && " · 处理于 " + messageTime(r.decidedAt)}
+                    </small>
+                  </span>
+                </div>
+              );
+            }
+            const m = entry.message;
             const role = (
               {
                 representative: "ai",
@@ -709,7 +766,7 @@ export function InboxThread({
               );
             if (role === "system")
               return (
-                <div key={m.id} className="d-inbox-message system">
+                <div key={m.id} className="d-inbox-message system" data-request-event={m.serviceRequest?.type}>
                   <time>{messageTime(m.createdAt)}</time>
                   {m.senderType === "system" ? inboxSystemText(m.text, locale) : m.text}
                 </div>

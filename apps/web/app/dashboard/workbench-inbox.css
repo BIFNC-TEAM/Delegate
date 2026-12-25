@@ -566,3 +566,88 @@
   .representative-workbench .d-inbox-correction-notice>.d-button {min-height:40px}
   .representative-workbench textarea.d-feedback-text {font-size:16px}
 }
+
+/* Tasks share the transcript's spacing and scroll position. */
+.representative-workbench .d-inbox-messages > :is(.d-inbox-request, .d-inbox-resolved) {
+  margin:0;
+  border-radius:12px;
+  overflow-wrap:anywhere;
+  scroll-margin-block:20px;
+}
+.representative-workbench .d-inbox-messages > :is(.d-inbox-request, .d-inbox-resolved):focus-visible {
+  outline:2px solid var(--d-accent);
+  outline-offset:3px;
+}
+.representative-workbench .d-inbox-thread-actions .d-inbox-jump {
+  background:var(--d-soft);
+  color:var(--d-accent);
+  border-color:transparent;
+  white-space:nowrap;
+}
+.representative-workbench .d-inbox-thread-actions .d-inbox-jump:hover { border-color:var(--d-accent-line) }
+.representative-workbench .d-inbox-messages .d-inbox-request-toggle {
+  align-items:center;
+  padding:12px 16px;
+  min-height:60px;
+  gap:10px;
+  border-radius:12px;
+}
+.representative-workbench .d-inbox-messages .d-inbox-request-toggle > svg:first-child { margin-top:2px }
+.representative-workbench .d-inbox-messages .d-inbox-request-toggle small { font-size:11px; color:#906124 }
+.representative-workbench .d-inbox-messages .d-inbox-request-toggle strong { font-size:13px; font-weight:500; color:var(--d-text) }
+.representative-workbench .d-inbox-messages .d-inbox-request-body > p { font-size:12px; color:#594c3b; margin:0 0 12px; white-space:pre-wrap }
+.representative-workbench .d-inbox-messages .d-inbox-request-grid:empty { display:none }
+.representative-workbench .d-inbox-messages .d-inbox-boundary { margin:0 0 12px; color:#855c26; font-size:11px; line-height:1.6 }
+.representative-workbench .d-inbox-messages .d-inbox-request-body .d-row { flex-wrap:wrap; gap:8px }
+.representative-workbench .d-inbox-messages .d-inbox-request-body .d-row .d-button {
+  min-height:34px;
+  max-width:100%;
+  padding:7px 12px;
+  font-size:12px;
+  border-radius:9px;
+  white-space:normal;
+}
+.representative-workbench .d-inbox-messages .d-inbox-decision textarea { font-size:13px; padding:10px 12px }
+.representative-workbench .d-inbox-messages .d-inbox-resolved { font-size:12px; line-height:1.65; padding:12px 14px }
+.representative-workbench .d-inbox-messages .d-inbox-resolved small { display:block; color:var(--d-muted); margin-top:4px }
+.representative-workbench .d-inbox-messages .d-inbox-resolved svg { flex:none }
+@media(max-width:1200px) {
+  .representative-workbench .d-inbox-thread-head:has(.d-inbox-jump) { flex-wrap:wrap; gap:10px }
+  .representative-workbench .d-inbox-thread-actions:has(.d-inbox-jump) { flex:1 0 100%; flex-wrap:wrap; margin:0; justify-content:flex-end }
+  .representative-workbench .d-inbox-thread-actions .d-inbox-jump { margin-right:auto }
+}
+
+.representative-workbench .d-inbox-messages .d-inbox-resolved:is([data-status=decline],[data-status=withdrawn],[data-status=superseded]) {
+  background:var(--d-bg);
+  color:var(--d-text);
+}
+@media(max-width:700px) {
+  .representative-workbench .d-inbox-detail { scroll-margin-top:122px }
+}
+
+.representative-workbench .d-inbox-answer-options {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:6px;
+  margin:10px 0 14px;
+  color:#855c26;
+  font-size:11px;
+}
+.representative-workbench .d-inbox-answer-options span:not(:first-child) {
+  padding:3px 8px;
+  background:var(--d-panel);
+  border:1px solid #eddfc5;
+  border-radius:8px;
+  color:var(--d-text);
+}
+.representative-workbench .d-inbox-message.system:is([data-request-event=request],[data-request-event=reply]) {
+  font-size:12px;
+  padding:9px 14px;
+  border-radius:10px;
+  background:var(--d-bg);
+  color:var(--d-text);
+  text-align:left;
+  overflow-wrap:anywhere;
+}
+.representative-workbench .d-inbox-message.system[data-request-event] time { font-size:10px; color:var(--d-muted) }

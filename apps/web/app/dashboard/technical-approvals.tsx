@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ShieldCheck } from "lucide-react";
+import { CircleAlert, ShieldCheck } from "lucide-react";
 import type { getTechnicalApprovals } from "@delegate/web-data";
 import { WorkbenchDialog } from "./workbench-dialog";
 
@@ -9,7 +9,7 @@ type Snapshot = Awaited<ReturnType<typeof getTechnicalApprovals>>;
 const labels: Record<string, string> = {
   PENDING: "待审批", REJECTED: "已拒绝", EXPIRED: "已过期", WITHDRAWN: "已撤回",
   QUEUED: "等待执行", RUNNING: "执行中", FAILED: "执行失败", CANCELED: "已停止",
-  SUCCEEDED: "执行完成", UNKNOWN: "结果待核实",
+  SUCCEEDED: "执行完成", UNKNOWN: "结果待核实", BLOCKED: "已阻止",
 };
 const time = (date: string) => new Date(date).toLocaleString("zh-CN", {
   month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
@@ -23,8 +23,10 @@ export function TechnicalApprovals({ slug }: { slug: string }) {
   const [notice, inform] = useState("");
   const [busy, lock] = useState(false);
   const [loading, wait] = useState(false);
+  const deciding = useRef(false);
   const pending = snapshot?.items.filter(item => item.status === "PENDING").length ?? 0;
   const item = snapshot?.items.find(row => row.id === selected);
+  const canDecide = !!snapshot?.available && !busy && !loading && item?.status === "PENDING";
   const base = "/api/dashboard/representatives/" + encodeURIComponent(slug) + "/compute";
   const active = useRef<AbortController | null>(null);
   const reload = useCallback(async () => {
@@ -52,7 +54,8 @@ export function TechnicalApprovals({ slug }: { slug: string }) {
     return () => active.current?.abort();
   }, [reload]);
   async function resolve(resolution: "approved" | "rejected") {
-    if (!item || busy || loading || item.status !== "PENDING") return;
+    if (!item || !canDecide || deciding.current) return;
+    deciding.current = true;
     lock(true);
     inform("");
     try {
@@ -68,6 +71,7 @@ export function TechnicalApprovals({ slug }: { slug: string }) {
       choose("");
       await reload();
       lock(false);
+      deciding.current = false;
     }
   }
   const open = () => { show(true); choose(""); inform(""); void reload(); };
@@ -86,21 +90,29 @@ export function TechnicalApprovals({ slug }: { slug: string }) {
     {opened && <WorkbenchDialog drawer title={item ? "核对本次操作" : "技术操作审批"} onClose={back} busy={busy}
       footer={item ? <>
         <button className="d-button" disabled={busy} onClick={back}>返回</button>
-        <button className="d-button" disabled={busy || loading || !snapshot?.available} onClick={() => void resolve("rejected")}>拒绝</button>
-        <button className="d-button d-primary" disabled={busy || loading || !snapshot?.available}
+        <button className="d-button" disabled={!canDecide} onClick={() => void resolve("rejected")}>拒绝</button>
+        <button className="d-button d-primary" disabled={!canDecide}
           onClick={() => void resolve("approved")}>{busy ? "处理中…" : "仅批准本次"}</button>
       </> : <>
         <button className="d-button" disabled={busy || loading} onClick={() => void reload()}>刷新记录</button>
         <button className="d-button d-primary" disabled={busy} onClick={back}>完成</button>
       </>}>
-      {error && <p role="alert">{error}</p>}
+      {!item && <p className="d-exec-intro">这里处理网页访客发起的技术操作。业务申请请前往「会话与待处理」。</p>}
       {notice && <p role="status" className="d-exec-intro">{notice}</p>}
       {loading && <p role="status" className="d-help">正在核对最新状态…</p>}
-      {snapshot && !snapshot.available && <p role="alert">执行服务未就绪，恢复后请刷新记录。</p>}
-      {!item && <p className="d-exec-intro">这里处理网页访客发起的技术操作。业务申请请前往「会话与待处理」。</p>}
-      {!loading && !error && !snapshot?.items.length && <p className="d-help">暂无技术操作审批记录。</p>}
+      {!loading && (error || (snapshot && !snapshot.available)) && (
+        <div className="d-technical-state" role="alert">
+          <CircleAlert size={18} aria-hidden />
+          <span>{error || "执行服务暂不可用。恢复后，请点击「刷新记录」再处理。"}</span>
+        </div>
+      )}
+      {!loading && !error && snapshot?.available && !snapshot.items.length && (
+        <div className="d-technical-state" role="status">
+          <ShieldCheck size={18} aria-hidden />暂无技术操作审批记录
+        </div>
+      )}
       {(item ? [item] : snapshot?.items ?? []).map(row => (
-        <section key={row.id} className="d-exec-setting-section" style={{ overflowWrap: "anywhere" }}>
+        <section key={row.id} className="d-exec-setting-section d-technical-item">
           <div className="d-row">
             <h3>{row.title}</h3>
             <span className="d-help">{labels[row.status] ?? "请刷新确认状态"}</span>

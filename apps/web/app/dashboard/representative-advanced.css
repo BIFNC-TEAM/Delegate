@@ -200,6 +200,39 @@
   font-size: 12px;
   margin-bottom: 22px;
 }
+.representative-workbench .d-technical-state {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  border-radius: 12px;
+  background: var(--d-bg);
+  color: var(--d-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.representative-workbench .d-technical-state svg {
+  flex: none;
+  margin-top: 1px;
+}
+.representative-workbench .d-technical-item {
+  display: grid;
+  gap: 10px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.representative-workbench .d-technical-item .d-row {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.representative-workbench .d-technical-item .d-row h3 {
+  margin: 0;
+}
+.representative-workbench .d-technical-item .d-button {
+  justify-self: start;
+}
 .representative-workbench .d-exec-setting-section + .d-exec-setting-section {
   border-top: 1px solid var(--d-line);
   padding-top: 20px;

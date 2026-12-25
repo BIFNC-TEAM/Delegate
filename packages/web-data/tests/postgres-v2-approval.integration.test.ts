@@ -126,7 +126,11 @@ const bridge = createServer(async (incoming, outgoing) => {
       expect(result.outcome).toBe("cancel_requested");
       expect(await prisma.generationRun.findUnique({ where: { id: f.runId } })).toMatchObject({ status: "CANCELED" });
     }
-    if (scenario === "expired") await prisma.approvalRequest.update({ where: { id: f.id }, data: { expiresAt: new Date(0) } });
+    if (scenario === "expired") {
+      await prisma.approvalRequest.update({ where: { id: f.id }, data: { expiresAt: new Date(0) } });
+      const history = await getTechnicalApprovals(f.slug, f.actor);
+      expect(history.items).toMatchObject([{ id: f.id, status: "EXPIRED" }]);
+    }
     if (scenario === "tamper") await prisma.toolExecution.update({ where: { id: f.executionId }, data: { requestPayload: "{}" } });
     // Freeze the action first, then change authority or lose the transport receipt.
     if (scenario === "revoked" || scenario === "unknown") {

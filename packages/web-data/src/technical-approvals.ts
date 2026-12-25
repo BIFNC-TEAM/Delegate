@@ -34,13 +34,18 @@ export async function getTechnicalApprovals(slug: string, ownerId: string) {
   const select = { id: true, status: true, toolExecutionId: true, requestedAt: true, expiresAt: true,
     resolvedBy: true, requestPayloadHash: true, conversationId: true, generationRunId: true, sessionId: true,
     contact: { select: { displayName: true } } } as const;
+  // Delayed expiry jobs must not fill the pending page with expired requests.
+  const now = new Date();
   const [pending, recent, host] = await Promise.all([
-    prisma.approvalRequest.findMany({ where: { ...where, status: "PENDING" }, select, orderBy: { requestedAt: "asc" }, take: 50 }),
-    prisma.approvalRequest.findMany({ where: { ...where, status: { not: "PENDING" } }, select, orderBy: { requestedAt: "desc" }, take: 10 }),
+    prisma.approvalRequest.findMany({ where: { ...where, status: "PENDING", expiresAt: { gt: now } },
+      select, orderBy: { requestedAt: "asc" }, take: 50 }),
+    prisma.approvalRequest.findMany({ where: { ...where, OR: [
+      { status: { not: "PENDING" } }, { expiresAt: null }, { expiresAt: { lte: now } },
+    ] }, select, orderBy: { requestedAt: "desc" }, take: 10 }),
     callComputeBroker<{ v2Approval?: number; pythonConfigured?: boolean }>("/internal/compute/features",
       { method: "GET", signal: AbortSignal.timeout(3000) }).catch(() => null),
   ]);
-  const rows = [...pending, ...recent];
+  const rows = [...new Map([...pending, ...recent].map(row => [row.id, row])).values()];
   const actions = rows.length ? await prisma.toolExecution.findMany({
     where: { id: { in: rows.flatMap(row => row.toolExecutionId ?? []) }, session: { representativeId: rep.id } },
     select: { id: true, status: true, transportOutcome: true, semanticOutcome: true, requestPayload: true,

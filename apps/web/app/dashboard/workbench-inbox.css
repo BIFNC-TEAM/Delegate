@@ -607,7 +607,15 @@
   border-radius:9px;
   white-space:normal;
 }
-.representative-workbench .d-inbox-messages .d-inbox-decision textarea { font-size:13px; padding:10px 12px }
+.representative-workbench .d-inbox-messages .d-inbox-decision .d-label { font-size:13px }
+.representative-workbench .d-inbox-messages .d-inbox-decision textarea {
+  font-size:14px; padding:10px 12px; line-height:1.65; border-radius:10px;
+  field-sizing:content; min-height:90px; max-height:200px; resize:vertical;
+}
+.representative-workbench .d-inbox-messages .d-inbox-decision textarea:read-only {
+  background:var(--d-panel); color:var(--d-text); border-color:var(--d-line);
+}
+.representative-workbench .d-inbox-messages .d-inbox-decision .d-row { margin-top:12px }
 .representative-workbench .d-inbox-messages .d-inbox-resolved { font-size:12px; line-height:1.65; padding:12px 14px }
 .representative-workbench .d-inbox-messages .d-inbox-resolved small { display:block; color:var(--d-muted); margin-top:4px }
 .representative-workbench .d-inbox-messages .d-inbox-resolved svg { flex:none }
@@ -632,7 +640,8 @@
   gap:6px;
   margin:10px 0 14px;
   color:#855c26;
-  font-size:11px;
+  font-size:12px;
+  overflow-wrap:anywhere;
 }
 .representative-workbench .d-inbox-answer-options span:not(:first-child) {
   padding:3px 8px;

@@ -248,7 +248,37 @@
   font-size: 12px;
 }
 #visitor-service .representative-request-prompt {
-  max-height: min(46dvh, 420px);
+  max-height: min(58dvh, 540px, var(--request-room, 46dvh));
+}
+#visitor-service .representative-request-prompt .representative-request-body { margin-bottom:8px }
+#visitor-service .representative-request-prompt .representative-request-hint { margin:0 0 8px }
+#visitor-service .representative-request-prompt .sr-clarification h2 {
+  margin:6px 0; font:inherit; max-width:none; line-height:1.7;
+}
+#visitor-service .representative-request-prompt .representative-request-error { margin:0 0 10px }
+#visitor-service .representative-request-prompt :is(.sr-waiting,.representative-request-preview:has([role=alert])) .sr-primary { order:1 }
+#visitor-service .representative-request-prompt .sr-choices:empty { display:none }
+#visitor-service .representative-request-prompt .sr-muted { margin:6px 0 }
+#visitor-service .representative-request-prompt .sr-footer .sr-muted { margin:0 auto 0 0 }
+#visitor-service .representative-handoff-confirmation {
+  background:var(--d-bg); border:1px solid var(--d-line); padding:14px;
+  margin-bottom:12px; border-radius:12px; flex-wrap:wrap;
+}
+#visitor-service .representative-handoff-confirmation p { color:var(--d-muted); font-size:13px }
+#visitor-service .representative-handoff-confirmation .button-row { display:flex; flex-wrap:wrap; margin-left:auto; gap:8px }
+#visitor-service .representative-handoff-confirmation button {
+  background:white; color:var(--d-text); border:1px solid var(--d-line); border-radius:9px;
+  min-height:36px; padding:7px 12px; font-size:13px; box-shadow:none;
+}
+#visitor-service .representative-handoff-confirmation .button-primary { color:#b42318 }
+#visitor-service .representative-handoff-confirmation button:hover { background:var(--d-soft) }
+@media(max-width:760px), (max-height:600px) {
+  #visitor-service .representative-request-prompt {
+    position:relative; inset:auto; width:auto; max-width:none;
+    max-height:min(70dvh,540px); margin:0 8px 10px; scroll-margin:12px;
+  }
+  #visitor-service .d-public-chat:has(.representative-request-prompt:not([hidden])) { height:auto; min-height:100% }
+  #visitor-service .d-public-chat:has(.representative-request-prompt:not([hidden])) .d-public-transcript { flex:none; height:320px }
 }
 #visitor-service .d-public-services .d-public-offer-rights {
   list-style: none;

@@ -1180,7 +1180,17 @@
   }
   .representative-workbench .d-preview-dialog .d-public-transcript {
     flex: none;
-    height: 320px;
+    height: clamp(228px, 100dvh - 550px, 320px);
+  }
+  .representative-workbench .d-preview-dialog .d-public-compose-actions {
+    flex-wrap: wrap;
+  }
+  .representative-workbench .d-preview-dialog .d-public-compose-actions > div {
+    margin-left: auto;
+    flex-wrap: wrap;
+  }
+  .representative-workbench .d-preview-dialog .d-public-bubble:has(.d-preview-request) {
+    padding: 10px;
   }
 }
 @media (max-width: 500px) {
@@ -1493,7 +1503,32 @@
   white-space: normal;
 }
 .representative-workbench .d-preview-request strong { display: flex; align-items: center; gap: 6px; color: var(--d-accent); }
-.representative-workbench .d-preview-request textarea { display: block; width: 100%; margin-top: 6px; padding: 10px; border-radius: 8px; resize: vertical; font: inherit; border: 1px solid #dde3ed; box-sizing: border-box; }
+.representative-workbench .d-preview-request label { font-size:13px; font-weight:500 }
+.representative-workbench .d-preview-request textarea {
+  display:block; width:100%; margin-top:6px; padding:10px 12px; border-radius:10px;
+  resize:vertical; font:inherit; font-size:14px; font-weight:400; line-height:1.65; color:var(--d-text);
+  border:1px solid var(--d-line); box-sizing:border-box; field-sizing:content; min-height:84px; max-height:190px;
+}
+.representative-workbench .d-preview-request textarea:focus { outline:2px solid var(--d-accent); outline-offset:1px }
+.representative-workbench .d-preview-request [role=status] span { white-space:pre-wrap; overflow-wrap:anywhere }
+.representative-workbench .d-preview-request [role=status] b { color:var(--d-accent); font-size:13px; font-weight:500 }
 .representative-workbench .d-preview-request small { color: var(--d-muted); line-height: 1.6; }
 .representative-workbench .d-preview-request > div { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .representative-workbench .d-preview-request > div[role=status] { flex-direction: column; }
+@media (max-width: 500px) {
+  .representative-workbench .d-preview-dialog .d-public-message-content:has(.d-preview-request) {
+    flex:1;
+    max-width:none;
+  }
+  .representative-workbench .d-preview-dialog .d-preview-request {
+    padding:10px;
+    gap:7px;
+    line-height:1.5;
+  }
+  .representative-workbench .d-preview-dialog .d-preview-request textarea { min-height:66px }
+  .representative-workbench .d-preview-dialog .d-preview-request .d-button {
+    padding:6px 10px;
+    font-size:12px;
+    min-height:34px;
+  }
+}

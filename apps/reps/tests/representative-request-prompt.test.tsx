@@ -2,6 +2,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { RequestPromptCard, requestPromptTargets, acknowledgeRequestPrompt, requestPromptIsOpen } from "../app/reps/[slug]/representative-request-prompt";
 
+import { PreparationEditor } from "@delegate/web-ui/service-request-controls";
+
 type Snapshot = Parameters<typeof requestPromptTargets>[0];
 const draft: Snapshot["preparations"][number] = {
   id: "prep", revision: 4, mode: "initial", status: "draft", parentId: null, expiresAt: "2099-01-01T00:00:00Z",
@@ -105,5 +107,29 @@ describe("original chat composer request prompt", () => {
     expect(requestPromptIsOpen(target, new Set(), null)).toBe(false);
     const html = renderToStaticMarkup(<RequestPromptCard target={target} busy={false} perform={perform} />);
     expect(html).toContain("重新检查草稿"); expect(html).toContain("取消此草稿"); expect(html).not.toContain("确认并发送申请");
+  });
+});
+
+describe("shared request editing surfaces", () => {
+  it("shows one editable reply, preserves both fixed options, and returns to preview before sending", () => {
+    const html = renderToStaticMarkup(<PreparationEditor preparation={draft} busy={false}
+      perform={perform} embedded onBack={() => undefined} />);
+    expect(html.match(/<input /g)).toHaveLength(1);
+    expect(html.match(/class="sr-remove"/g)).toHaveLength(1);
+    expect(html).toContain('aria-label="删除选项 同意"');
+    expect(html).toContain("<span>拒绝</span>");
+    expect(html).toContain("<span>其他</span>");
+    expect(html).toContain("返回预览");
+    expect(html).not.toContain("确认并发送申请");
+    expect(html).not.toContain("<h2");
+  });
+
+  it("keeps independent confirmation in the owner workspace with localized fixed choices", () => {
+    const html = renderToStaticMarkup(<PreparationEditor preparation={draft} busy={false}
+      perform={perform} role="owner" locale="en" />);
+    expect(html).toContain("Confirm and send request");
+    expect(html).toContain("<span>Decline</span>");
+    expect(html).toContain("<span>Other</span>");
+    expect(html).not.toContain("Back to preview");
   });
 });

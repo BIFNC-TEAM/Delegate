@@ -14,6 +14,39 @@ afterAll(async () => { if (enabled) await prisma.$disconnect(); });
 const options = async () => [{ id: "a", label: "商品a" }];
 const summarize = async () => ({ content: "Q: 商品a八折\n\nA: 哪个商品？\n\nQ: 商品a八折", summary: "商品a八折", ruleIds: ["discount"] });
 describe.skipIf(!enabled)("c008 reviewed boundaries", () => {
+  it("keeps a cross-browser answer private until it rejoins the original request chain", async () => {
+    const f = await c008Fixture();
+    const parent = (await submitServiceRequestForm(f.context, {
+      key: randomUUID(), payload: { items: [{ ...f.item, options: [] }] },
+    })).results[0]!.request;
+    const questionDraft = await previewRequestSuccessor(f.ownerActor, {
+      parentId: parent.id, text: "商品a需要多少件？", key: randomUUID(),
+    }, summarize, options);
+    const question = await confirmRequestSuccessor(f.ownerActor, questionDraft) as { id: string };
+
+    const party = { representativeId: f.rep.id, audienceIdentityId: f.audience.id };
+    const contact = await prisma.contact.create({ data: { ...party, sourceChannel: "web" } });
+    const second = await prisma.conversation.create({ data: {
+      ...party, contactId: contact.id, channel: "PRIVATE_CHAT", sourceChannel: "web", channelThreadId: randomUUID(),
+    } });
+    const episode = await prisma.conversationEpisode.create({ data: {
+      conversationId: second.id, sequence: 1, representativeVersionId: f.version.id,
+    } });
+    await prisma.conversation.update({ where: { id: second.id }, data: { activeEpisodeId: episode.id } });
+    const context = { ...f.context, conversationId: second.id, actor: { ...f.context.actor, contactId: contact.id } };
+    const caller = { context, actor: context.actor, summarize, generateOptions: options };
+    const preview = { operation: "preview", parentId: question.id, key: randomUUID(), text: "10件" };
+    const answer = await executeConversationRequestOperation(caller, preview) as { id: string; revision: number };
+    expect(await executeConversationRequestOperation(caller, preview)).toMatchObject({ id: answer.id });
+    expect((await listPreparations(context)).some(row => row.id === answer.id)).toBe(true);
+    expect((await listPreparations(f.context)).some(row => row.id === answer.id)).toBe(false);
+    await expect(editPreparation(f.context.actor, { id: answer.id, revision: answer.revision, cancel: true })).rejects.toThrow("not_found");
+    const result = await executeConversationRequestOperation(caller, {
+      operation: "confirm", id: answer.id, revision: answer.revision,
+    });
+    expect(result).toMatchObject({ conversationId: f.context.conversationId, parentId: question.id });
+  });
+
   // Includes two independent visitors, two approval chains and both owner inbox reads.
   it("previews and sends an answer for only the follow-up explicitly selected by the visitor", { timeout: 15_000 }, async () => {
     const f = await c008Fixture();

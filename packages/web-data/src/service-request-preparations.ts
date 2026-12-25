@@ -146,8 +146,21 @@ async function readClarificationProgress(
 export async function listPreparations(context: PreparationContext) {
   return prisma.$transaction(async tx => {
     const conversation = await authorize(tx, context);
-    const scoped = { conversationId: context.conversationId, representativeId: context.actor.representativeId, actorRole: context.actor.role,
-      ...(context.actor.role === "owner" ? { ownerId: context.actor.ownerId } : { contactId: context.actor.contactId, audienceIdentityId: context.actor.audienceIdentityId }) };
+    const scoped: Prisma.ServiceRequestPreparationWhereInput = {
+      representativeId: context.actor.representativeId, actorRole: context.actor.role,
+      ...(context.actor.role === "owner"
+        ? { ownerId: context.actor.ownerId, conversationId: context.conversationId }
+        : {
+            contactId: context.actor.contactId, audienceIdentityId: context.actor.audienceIdentityId,
+            OR: [
+              { conversationId: context.conversationId },
+              // An answer can concern a submitted request from a different browser.
+              // Only the authenticated drafting thread can reopen it.
+              { mode: "answer", parent: { status: "pending" },
+                idempotencyKey: { startsWith: answerPrefix(context.conversationId) } },
+            ],
+          }),
+    };
     const [actionable, recent] = await Promise.all([
       tx.serviceRequestPreparation.findMany({ where: { ...scoped, status: { in: ["draft", "clarifying"] } }, orderBy: { createdAt: "desc" } }),
       tx.serviceRequestPreparation.findMany({ where: { ...scoped, status: { notIn: ["draft", "clarifying"] } }, orderBy: { createdAt: "desc" }, take: 50 }),
@@ -528,7 +541,11 @@ export async function publishConfirmedInitial(context: PreparationContext, prepa
 }
 
 export type SummarizeRequest = (input: { chain: unknown; question: string; reply: unknown }) => Promise<{ content: string; summary: string }>;
-export async function previewRequestSuccessor(actor: ServiceRequestActor, input: { parentId: string; text?: string | undefined; selectedOptionId?: string | undefined; key: string }, summarize: SummarizeRequest, generateOptions: (q: string) => Promise<Array<{ id: string; label: string }>>) {
+function answerPrefix(conversationId: string) {
+  return "web-answer:" + digest(conversationId) + ":";
+}
+
+export async function previewRequestSuccessor(actor: ServiceRequestActor, input: { parentId: string; text?: string | undefined; selectedOptionId?: string | undefined; key: string }, summarize: SummarizeRequest, generateOptions: (q: string) => Promise<Array<{ id: string; label: string }>>, visitorConversationId?: string) {
   const parent = await getServiceRequest(actor, input.parentId);
   if (parent.status !== "pending") throw new ServiceRequestError("state_conflict", 409);
   const followUp = actor.role === "owner" && parent.direction === "visitor_to_owner";
@@ -537,10 +554,19 @@ export async function previewRequestSuccessor(actor: ServiceRequestActor, input:
   if (input.selectedOptionId && !selected || (!selected || selected.action === "other" || followUp) && !input.text?.trim()) throw new ServiceRequestError("invalid_answer", 400);
   if (selected && ["accept", "reject", "complete"].includes(selected.action)) throw new ServiceRequestError("terminal_option", 400);
   const reply = followUp ? { action: "follow_up", text: input.text! } : { action: "answer", selectedOptionId: selected?.id, selectedOptionLabel: selected?.label, text: input.text ?? "" };
-  const context = { actor, conversationId: parent.conversationId, representativeVersionId: parent.representativeVersionId };
+  // The database requires the original conversation for every link in a chain.
+  // Bind an unconfirmed answer to its author's current contact and browser.
+  const conversationId = parent.conversationId;
+  const draftingThread = actor.role === "visitor" && visitorConversationId
+    ? visitorConversationId : conversationId;
+  const contactId = actor.role === "visitor" ? actor.contactId : parent.contactId;
+  const idempotencyKey = draftingThread === conversationId
+    ? "successor:" + input.key : answerPrefix(draftingThread) + digest(input.key);
+  const context = { actor, conversationId: draftingThread, representativeVersionId: parent.representativeVersionId };
   const retry = await prisma.$transaction(async tx => {
     await authorize(tx, context, true);
-    const prior = await tx.serviceRequestPreparation.findUnique({ where: { conversationId_actorRole_idempotencyKey: { conversationId: parent.conversationId, actorRole: actor.role, idempotencyKey: `successor:${input.key}` } } });
+    const prior = await tx.serviceRequestPreparation.findUnique({ where: { conversationId_actorRole_idempotencyKey: { conversationId, actorRole: actor.role, idempotencyKey } } });
+    if (prior && actor.role === "visitor" && (prior.contactId !== actor.contactId || prior.audienceIdentityId !== actor.audienceIdentityId)) throw new ServiceRequestError("not_found", 404);
     if (prior && prior.payloadHash !== digest([parent.id, reply])) throw new ServiceRequestError("idempotency_conflict", 409);
     return prior;
   });
@@ -556,18 +582,18 @@ export async function previewRequestSuccessor(actor: ServiceRequestActor, input:
     const fresh = await tx.serviceRequest.findUniqueOrThrow({ where: { id: parent.id } });
     if (fresh.status !== "pending") throw new ServiceRequestError("state_conflict", 409);
     const payloadHash = digest([parent.id, reply]);
-    const row = await tx.serviceRequestPreparation.upsert({ where: { conversationId_actorRole_idempotencyKey: { conversationId: parent.conversationId, actorRole: actor.role, idempotencyKey: `successor:${input.key}` } }, update: {},
-      create: { ownerId: parent.ownerId, representativeId: parent.representativeId, conversationId: parent.conversationId, contactId: parent.contactId, audienceIdentityId: parent.audienceIdentityId,
+    const row = await tx.serviceRequestPreparation.upsert({ where: { conversationId_actorRole_idempotencyKey: { conversationId, actorRole: actor.role, idempotencyKey } }, update: {},
+      create: { ownerId: parent.ownerId, representativeId: parent.representativeId, conversationId, contactId, audienceIdentityId: parent.audienceIdentityId,
         representativeVersionId: parent.representativeVersionId, actorRole: actor.role, mode: followUp ? "follow_up" : "answer", parentId: parent.id, payload: json(payload), reply: json(reply),
-        idempotencyKey: `successor:${input.key}`, payloadHash, expiresAt: null } });
+        idempotencyKey, payloadHash, expiresAt: null } });
     if (row.payloadHash !== payloadHash) throw new ServiceRequestError("idempotency_conflict", 409);
     // Owner-only preview must not be published into the visitor's conversation.
     // Only the visitor's editable preparation needs the unconfirmed answer.
-    if (actor.role === "visitor") await writeInteractionMessage(tx, row.conversationId, "补充后的申请草稿待确认。", { version: 1, type: "draft", preparationId: row.id, revision: row.revision });
+    if (actor.role === "visitor") await writeInteractionMessage(tx, draftingThread, "补充后的申请草稿待确认。", { version: 1, type: "draft", preparationId: row.id, revision: row.revision });
     return row;
   });
 }
-export async function confirmRequestSuccessor(actor: ServiceRequestActor, input: { id: string; revision: number }) {
+export async function confirmRequestSuccessor(actor: ServiceRequestActor, input: { id: string; revision: number }, visitorConversationId?: string) {
   return runServiceRequestTransaction(async tx => {
     await tx.$queryRaw`SELECT id FROM "ServiceRequestPreparation" WHERE id = ${input.id} FOR UPDATE`;
     const row = await owned(tx, actor, input.id);
@@ -575,7 +601,11 @@ export async function confirmRequestSuccessor(actor: ServiceRequestActor, input:
     if (row.status === "published") return row.result;
     active(row, input.revision);
     if (row.status !== "draft" || !row.parentId || row.mode === "initial") throw new ServiceRequestError("invalid_target", 400);
-    await authorize(tx, { actor, conversationId: row.conversationId, representativeVersionId: row.representativeVersionId }, true);
+    const draftingThread = actor.role === "visitor" && visitorConversationId ? visitorConversationId : row.conversationId;
+    if (draftingThread !== row.conversationId && !row.idempotencyKey.startsWith(answerPrefix(draftingThread))) {
+      throw new ServiceRequestError("not_found", 404);
+    }
+    await authorize(tx, { actor, conversationId: draftingThread, representativeVersionId: row.representativeVersionId }, true);
     const payload = preparationPayloadSchema.parse(row.payload);
     if (payload.items.length !== 1) throw new ServiceRequestError("invalid_target", 400);
     const item = payload.items[0]!;

@@ -182,7 +182,7 @@ async function openEpisode(tx: Tx, s: Scope, workspaceSnapshotId: string | null)
 }
 
 async function enqueue(tx: Tx, t: FileTask, now: Date) {
-  // One durable wake-up per step. Reopening after human control reuses the
+  // One durable wake-up per step. Recovering a legacy pause reuses the
   // same event and never resets the prior claim counter.
   await tx.outboxEvent.upsert({
     where: { idempotencyKey: eventKey(t.id) },
@@ -430,7 +430,9 @@ export function changeFileTask(actor: FileActor, c: Command) {
         await tx.fileTask.update({ where: { id: t.id }, data: { status: "cancelled", cancelledAt: now } }),
       );
     }
-    if (status === "version_changed" || s.human) return show(t);
+    // Human chat still permits answering an existing question or retrying
+    // after replenishing credit. Keep the legacy pause recovery guard.
+    if (status === "version_changed" || (s.human && status === "paused")) return show(t);
     if (!(await canPrepare(tx, s, t.versionId))) fail("blocked");
     if (c.action === "resume") {
       if (!["paused", "credit_required"].includes(t.status)) return show(t);
@@ -493,7 +495,7 @@ async function work(tx: Tx, taskId: string, eventId: string, claim?: Claim) {
   )
     return null;
   if (!claim && !["PENDING", "PROCESSING"].includes(event.status)) return null;
-  const allowed = !s.human && (await canPrepare(tx, s, t.versionId));
+  const allowed = await canPrepare(tx, s, t.versionId);
   const credit = await hasCredit(tx, s);
   const now = await clock(tx);
   if (claim ? event.availableAt <= now : event.availableAt > now) return null;

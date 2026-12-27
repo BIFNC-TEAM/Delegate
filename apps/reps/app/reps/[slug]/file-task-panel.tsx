@@ -118,7 +118,7 @@ export function FileTaskCard({task, locale, busy, submit}: {
     {task.status === "expired" && task.fields.length > 0 && <p>
       {zh ? "原问题 " : "Previous question "}{task.fields.map(field => zh ? field.label : labels[field.key]?.[i] ?? field.label).join(" / ")}
     </p>}
-    {!task.human && task.status === "waiting_user" && <form onSubmit={event=>{
+    {task.status === "waiting_user" && <form onSubmit={event=>{
       event.preventDefault();
       void submit({action:"answer",taskId,version:task.version,choices,text:text.trim()});
     }}>
@@ -157,7 +157,7 @@ export function FileTaskCard({task, locale, busy, submit}: {
         <button type="button" disabled={busy} onClick={()=>setReviewedRevision(task.revision)}>
           {zh ? "查看最新版本" : "Review the latest version"}
         </button>)}
-      {!task.human && ["paused","credit_required"].includes(task.status) &&
+      {(task.status === "credit_required" || (!task.human && task.status === "paused")) &&
         <button type="button" disabled={busy} onClick={()=>void submit({action:"resume",taskId})}>{zh ? "继续任务" : "Resume task"}</button>}
       {canCancel && <button type="button" disabled={busy} onClick={()=>void submit({action:"cancel",taskId})}>
         {zh ? "取消任务" : "Cancel task"}

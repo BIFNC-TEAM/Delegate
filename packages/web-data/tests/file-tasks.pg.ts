@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { createAppSession, revokeAppSession } from "../src/app-sessions";
 import { reconcileLogtoIdentityLifecycleState } from "../src/logto-lifecycle";
+import { assignConversationOperator, returnConversationToAi } from "../src/conversation-platform";
 import { prisma as db } from "../src/prisma";
 import {
   submitFileTask,
@@ -138,28 +139,58 @@ assert.deepEqual(
 assert.equal(partial.deadline, weekly.deadline);
 assert.equal((await answer(weekly.id, "年龄")).confirmed.value, "体重");
 await assert.rejects(answer(weekly.id, "年龄", 2), { code: "invalid_answer" });
-await db.conversation.update({ where: { id: conv.id }, data: { state: "HUMAN_ACTIVE" } });
-await db.conversation.update({ where: { id: conv.id }, data: { state: "ACTIVE" } });
-assert.equal((await answer(weekly.id, "保留", 2)).status, "paused");
+const operator = { representativeSlug: rep.slug, conversationId: conv.id, operatorId: rep.ownerId, operatorName: "Synthetic owner" };
 const resume = (taskId: string) => changeFileTask(actor, { action: "resume", taskId });
-assert.equal((await resume(weekly.id)).deadline, partial.deadline);
-assert.equal((await answer(weekly.id, "保留", 2)).status, "queued");
-const old = await claimFileStep();
-assert.ok(old);
-assert.equal(old.workspaceSnapshotId, s2);
-await db.conversation.update({ where: { id: conv.id }, data: { state: "NEEDS_HUMAN" } });
-await db.conversation.update({ where: { id: conv.id }, data: { state: "ACTIVE" } });
-assert.equal((await resume(weekly.id)).status, "queued");
-const renewed = await claimFileStep();
-assert.ok(renewed && renewed.attempt > old.attempt);
-await finishFileStep(old);
-assert.equal((await answer(weekly.id)).status, "processing");
-await finishFileStep(renewed);
-assert.equal((await answer(weekly.id)).status, "unavailable");
-console.log(
-  "PASS partial, old question, human takeover during wait and after claim, explicit recovery, terminal handoff",
-);
+const readTask = (id: string) => db.fileTask.findUniqueOrThrow({ where: { id } });
+const eventsFor = (aggregateId: string) => db.outboxEvent.findMany({ where: { aggregateId } });
+{
+  const waiting = await readTask(weekly.id);
+  await assignConversationOperator(operator);
+  assert.deepEqual(await readTask(weekly.id), waiting);
+  const during = (await listFileTasks(actor, false)).find(t => t.id === weekly.id)!;
+  assert.equal(during.human, true);
+  assert.equal(during.status, "waiting_user");
+  assert.equal(during.deadline, partial.deadline);
+  assert.deepEqual(during.fields, partial.fields);
+  await assert.rejects(create(), { code: "blocked" });
+  assert.equal((await answer(weekly.id, "保留", 2)).status, "queued");
+  const queued = await readTask(weekly.id);
+  const pending = await eventsFor(weekly.id);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]!.status, "PENDING");
+  await returnConversationToAi(operator);
+  await db.conversation.update({ where: { id: conv.id }, data: { state: "NEEDS_HUMAN" } });
+  assert.deepEqual(await readTask(weekly.id), queued);
+  assert.deepEqual(await eventsFor(weekly.id), pending);
+  const inProgress = await claimFileStep();
+  assert.ok(inProgress);
+  assert.equal(inProgress.workspaceSnapshotId, s2);
+  const processing = await readTask(weekly.id);
+  const claimed = await eventsFor(weekly.id);
+  await assignConversationOperator(operator);
+  assert.deepEqual(await readTask(weekly.id), processing);
+  assert.deepEqual(await eventsFor(weekly.id), claimed);
+  assert.equal(await claimFileStep(), null);
+  await finishFileStep(inProgress);
+  assert.equal((await answer(weekly.id)).status, "unavailable");
+  assert.equal((await db.conversation.findUniqueOrThrow({ where: { id: conv.id } })).state, "HUMAN_ACTIVE");
+  await returnConversationToAi(operator);
+  assert.equal(await claimFileStep(), null);
+  assert.equal((await eventsFor(weekly.id)).length, 1);
+  console.log("PASS takeover keeps original question, answer, queue, snapshot and lease through terminal handoff");
 
+  const legacy = await create();
+  await db.fileTask.update({ where: { id: legacy.id }, data: { status: "paused", pausedFrom: "waiting_user" } });
+  await assignConversationOperator(operator);
+  assert.equal((await resume(legacy.id)).status, "paused");
+  await returnConversationToAi(operator);
+  assert.equal((await answer(legacy.id)).status, "paused");
+  assert.equal((await resume(legacy.id)).deadline, legacy.deadline);
+  assert.equal((await answer(legacy.id)).status, "queued");
+  await cancel(legacy.id);
+  assert.equal(await claimFileStep(), null);
+  console.log("PASS pre-migration paused task requires explicit recovery without deadline extension");
+}
 const direct = await submitFileTask(actor, {
   ...request,
   requestId: randomUUID(),
@@ -304,7 +335,9 @@ await db.serviceEntitlementAccount.create({
     remainingUnits: 1,
   },
 });
+await assignConversationOperator(operator);
 assert.equal((await resume(limited.id)).status, "queued");
+await returnConversationToAi(operator);
 const [one, two] = await Promise.all([claimFileStep(), claimFileStep()]);
 assert.equal([one, two].filter(Boolean).length, 1);
 const firstClaim = (one ?? two)!;

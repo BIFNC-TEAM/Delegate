@@ -39,7 +39,16 @@ it("only permits serving the original task on a recovered conversation", () => {
   expect(render({current:false,status:"version_changed"})).toContain("确认按新版本");
 });
 
-it("allows explicit resume only once human control ends", () => {
+it("allows a targeted answer and credit retry during human control, without starting new work", () => {
+  const html = render({human:true});
+  expect(html).toContain("提交答复");
+  expect(html).toContain("取消任务");
+  expect(render({human:true,status:"credit_required"})).toContain("继续任务");
+  expect(render({human:true,status:"uploaded"})).not.toContain("求均值");
+  expect(render({human:true,status:"version_changed"})).not.toContain("确认按新版本");
+});
+
+it("requires explicit recovery of legacy pauses after human control ends", () => {
   expect(render({status:"paused",human:true})).not.toContain("继续任务");
   expect(render({status:"paused",human:false})).toContain("继续任务");
 });

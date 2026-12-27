@@ -227,7 +227,8 @@ export function effectiveStatus(task: FileTask, s: Scope, now: Date) {
     return task.status;
   const until = deadline(task);
   if (until && now >= until) return "expired";
-  if (s.human || task.status === "paused") return "paused";
+  // Only an actual pause persisted by an older release requires recovery.
+  if (task.status === "paused") return "paused";
   if (
     ["waiting_user", "uploaded", "credit_required"].includes(task.status) &&
     task.publicationSequence !== s.rep.publicationSequence

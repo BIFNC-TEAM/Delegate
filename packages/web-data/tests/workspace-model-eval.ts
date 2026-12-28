@@ -1,5 +1,6 @@
 // Explicit, bounded evaluation only. No account, database, user uploads or
 // external skill installation. Only synthetic inputs reach the configured model.
+import { checkSyntheticAnswer } from "./workspace-model-checks";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { createV2Capabilities, createV2ModelBindingFromEnv, delegateAgentV2, resolveV2Budget,
@@ -45,7 +46,9 @@ async function evaluate(item: Example, mode: "--live" | "--offline" | "--check")
   const model = result.binding;
   if (!offline) {
     assert.equal(model.provider, "agicto");
-    assert.equal(model.modelId, "qwen3.8-max");
+    const expected = process.env.DELEGATE_EVAL_WORKER_MODEL?.trim();
+    assert(expected, "Set DELEGATE_EVAL_WORKER_MODEL from the verified conversation-worker before evaluation.");
+    assert.equal(model.modelId, expected, "Evaluation binding differs from the verified worker");
     assert.equal(new URL(model.model.baseUrl).origin, "https://api.agicto.cn");
   }
   const merged = mergeAgentsMd((["owner", "representative"] as const).map(scope => ({
@@ -80,6 +83,7 @@ async function evaluate(item: Example, mode: "--live" | "--offline" | "--check")
       const prepared = await opts?.onPayload?.(payload, target) ?? payload;
       // Only count instructions injected by the host. A model or user may
       // quote a segment in history. Keep raw requests out of the report.
+      if (!offline) assert.equal((prepared as { model?: string }).model, model.modelId, "Unexpected request model");
       const messages = (prepared as { messages?: unknown }).messages;
       assert(Array.isArray(messages), "Expected a chat completion payload");
       const contents = (roles: string[]) => JSON.stringify(messages
@@ -117,11 +121,16 @@ async function evaluate(item: Example, mode: "--live" | "--offline" | "--check")
     ? delivered.length === 0 && sends.every(send => !send.required)
     : sends.at(-1)?.required === 1 && delivered.some(part => part.kind === "resource" && part.complete);
   const { inputTokens, outputTokens } = run.usage;
+  const screening = !offline && run.status === "completed" ? checkSyntheticAnswer(item, run.text) : null;
   console.log(JSON.stringify({ ...item, mode, provider: offline ? "fixture" : model.provider, model: model.modelId,
     status: run.status, error: run.error, output: run.status === "completed" ? run.text : null, inputTokens, outputTokens, ms: run.totalDurationMs, modelCalls: run.modelCalls,
-    sends, layersMatch, materialMatches, delivery: run.deliveredSkillContent?.map(d => [d.kind, d.startByte, d.endByte, d.totalBytes, d.complete]),
+    sends, layersMatch, materialMatches, screening, delivery: run.deliveredSkillContent?.map(d => [d.kind, d.startByte, d.endByte, d.totalBytes, d.complete]),
     discovery: run.skillDiscovery, platform: run.platformSystemRevisions }));
   assert(layersMatch && materialMatches, "Check the observed priorities and required material before continuing.");
+  if (screening && (!screening.facts || !screening.format || screening.extraCommitment)) {
+    // Keep evaluating distinct cases, never retry a failed answer implicitly.
+    process.exitCode = 1;
+  }
   if (offline) {
     assert.equal(sends.length, item.automatic ? 1 : 2);
     assert.equal(sends[0]?.required, 0);

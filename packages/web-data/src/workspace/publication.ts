@@ -71,17 +71,14 @@ export async function hasKnowledgeContent(tx: Tx, ownerId: string, assetIds: str
 
 type PublicationTarget = Pick<Awaited<ReturnType<typeof lockEditor>>, "id" | "lifecycleState" | "activeVersionId">;
 
-function checkPublicationTarget(rep: PublicationTarget) {
+export function checkPublicationTarget(rep: PublicationTarget) {
   if (!rep.activeVersionId && rep.lifecycleState === "DRAFT") throw new WorkspaceEditorError("WORKSPACE_SETUP_INCOMPLETE");
   if (rep.activeVersionId ? rep.lifecycleState !== "PUBLISHED" : !["CONFIGURING", "READY"].includes(rep.lifecycleState)) conflict();
 }
 
 export function publicationTransaction<T>(input: Input, work: (tx: Tx, rep: PublicationTarget) => Promise<T>) {
   const target = { slug: input.representativeSlug, ownerId: input.ownerId };
-  return withWorkspaceConfirmation(target, tx => lockEditor(tx, target), (tx, rep) => {
-    checkPublicationTarget(rep);
-    return work(tx, rep);
-  }, { retryDelayMs: 50 });
+  return withWorkspaceConfirmation(target, tx => lockEditor(tx, target), work, { retryDelayMs: 50 });
 }
 
 export async function lockPublication(tx: Tx, input: Input): Promise<PublicationTarget> {

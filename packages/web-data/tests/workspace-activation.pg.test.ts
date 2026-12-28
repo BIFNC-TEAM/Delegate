@@ -274,6 +274,8 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     expect(JSON.stringify(event.payload)).not.toContain("Middle");
     expect(await prisma.outboxEvent.count({ where: { aggregateId: queued.id, eventType: "generation.requested" } })).toBe(0);
     await expect(prisma.outboxEvent.update({ where: { id: event.id },
+      data: { idempotencyKey: "generation.requested:" + randomUUID() } })).rejects.toThrow();
+    await expect(prisma.outboxEvent.update({ where: { id: event.id },
       data: { payload: { workspaceSnapshotId: first.snapshotId } } })).rejects.toThrow();
     await expect(prisma.generationRun.create({ data: { conversationId, episodeId, representativeVersionId: t.versionId,
       inputMessageId: queued.inputMessageId, idempotencyKey: randomUUID(), status: "QUEUED" } })).rejects.toThrow();
@@ -302,6 +304,15 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     expect(claimed).toMatchObject({ runId: queued.id, representativeName: "Shop", workspaceExecution: {
       snapshotId: queued.workspaceSnapshotId, prompt: expect.stringContaining("Middle"),
     } });
+    const where = { id: queued.id };
+    const before = await prisma.generationRun.findUniqueOrThrow({ where });
+    expect(before.status).toBe("PROCESSING");
+    const claimedEvent = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: before.id } });
+    await expect(editConversationMessage({ ...inbound, messageId: queued.inputMessageId, text: "Late", editedBy: "user" }))
+      .rejects.toMatchObject({ statusCode: 409 });
+    expect(await prisma.generationRun.findMany({ where: { inputMessageId: queued.inputMessageId } })).toEqual([before]);
+    expect(await prisma.outboxEvent.findUnique({ where: { id: claimedEvent.id } })).toEqual(claimedEvent);
+    expect((await prisma.message.findUniqueOrThrow({ where: { id: queued.inputMessageId } })).text).toBe(inbound.text);
     const sent = claimed!.workspaceExecution!.prompt;
     expect(sent).not.toMatch(/Earliest|Latest|继承:|\[开\]/);
     for (const token of ["# Tone", "## Style", "### Details", "Top", "Middle", "Second", "Third", "Extra"]) {
@@ -322,6 +333,20 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     expect((await prisma.conversationEpisode.findUniqueOrThrow({ where: { id: episodeId } })).workspaceSnapshotId).toBe(first.snapshotId);
     expect((await currentExecution(prisma, t)).prompt).toContain("Latest");
     expect((await readExecution(prisma, { ...t, snapshotId: first.snapshotId })).prompt).toContain("Earliest");
+  });
+
+  it("only replaces failed work with no evidence of a prior dispatch", async () => {
+    const t = await setup("[开]");
+    const inbound = await newChat(t);
+    const { message, run } = await acceptInboundConversationMessage(inbound);
+    const revise = () => editConversationMessage({ ...inbound, messageId: message.id, text: "Revised", editedBy: "user" });
+    const where = { id: run!.id };
+    await prisma.generationRun.update({ where, data: { status: "FAILED", attemptCount: 1 } });
+    await expect(revise()).rejects.toMatchObject({ statusCode: 409 });
+    await prisma.generationRun.update({ where, data: { attemptCount: 0 } });
+    expect((await revise()).action).toBe("cancel_and_requeue");
+    expect(await prisma.generationRun.findMany({ where: { inputMessageId: message.id, status: "QUEUED" } }))
+      .toMatchObject([{ workspaceSnapshotId: run!.workspaceSnapshotId }]);
   });
 
   it("keeps the queued revision on edit and holds new messages during human control", async () => {

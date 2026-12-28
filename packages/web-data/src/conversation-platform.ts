@@ -3,11 +3,11 @@ import { verificationFailed } from "./skill-publication-bindings";
 import { generationEvent, generationRequests, matchesEnqueueRecord, matchesReplacementSource, pinForGeneration, versionMapping } from "./workspace/generation";
 import type { FrozenPatch } from "./workspace/patch-content";
 import { InvalidWorkspacePin, readExecution } from "./workspace/history";
-import { publicSkillSelectionPrefix, stripPublicSkillSelectionPrefix } from "./public-skill-selection";
-import { refreshSkillPublication, refreshPinnedSkillPublication, validateSkillPublication, checkPublicationCapacity } from "./skill-publication";
-import { reviewRequest, commitRequest, hasKnowledgeContent, lockPublication, publicationTransaction, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication } from "./workspace/publication";
+import { stripPublicSkillSelectionPrefix } from "./public-skill-selection";
+import { authorizedSkillSelection, refreshSkillPublication, refreshPinnedSkillPublication, validateSkillPublication, checkPublicationCapacity } from "./skill-publication";
+import { checkPublicationTarget, reviewRequest, commitRequest, hasKnowledgeContent, lockPublication, publicationTransaction, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication } from "./workspace/publication";
 import { createPublishedInstructions } from "./workspace/activation";
-import { WorkspaceEditorError } from "./workspace/editor";
+import { lockEditor, WorkspaceEditorError } from "./workspace/editor";
 import { indexClawHubPins } from "./clawhub-runtime-release";
 import { clawHubSkillMatchingRules, parseClawHubSkillSelection } from "./clawhub-skill-adapter";
 import { readRequestInteraction, requestInteractionDisplayText } from "./conversation-service-request-contract";
@@ -1801,6 +1801,7 @@ async function acceptConversationInput(
         representative: {
           select: {
             id: true,
+            ownerId: true,
             accessMode: true,
             freeReplyLimit: true,
             activeVersion: versionMapping,
@@ -1995,13 +1996,19 @@ async function acceptConversationInput(
     }
     // The public catalog may have changed after the web preflight. Recheck
     // the exact menu choice before persisting the message or reserving credit.
-    if (shouldQueueAi && !reusedAnswer && publicSkillSelectionPrefix.exec(text)?.[2]) {
+    if (shouldQueueAi && !reusedAnswer && text.startsWith("$@")) {
       const version = chosenVersion && await tx.representativeVersion.findFirst({
         where: { id: chosenVersion, representativeId: conversation.representative.id, status: "PUBLISHED" },
         select: { id: true, snapshot: true },
       });
-      if (!version || parseClawHubSkillSelection(text, [...indexClawHubPins(version.snapshot).pins.values()],
-        version.id, workspaceSnapshotId ?? undefined).kind !== "explicit") {
+      const pins = version ? [...indexClawHubPins(version.snapshot).pins.values()] : [];
+      const choice = version && parseClawHubSkillSelection(text, pins, version.id, workspaceSnapshotId ?? undefined);
+      const selected = choice && choice.kind === "explicit" ? choice.selectedSkill : null;
+      const matches = selected && pins.filter(pin => pin.slug === selected.id && pin.version === selected.version
+        && pin.contentDigest === selected.contentDigest);
+      if (!matches || matches.length !== 1 || !await authorizedSkillSelection(tx, {
+        ownerId: conversation.representative.ownerId, representativeId: conversation.representative.id,
+      }, matches[0]!)) {
         throw new ConversationIngressValidationError("skill_selection_unavailable", 409);
       }
     }
@@ -10523,7 +10530,7 @@ export async function editConversationMessage(input: {
             status: { in: run.status === GenerationRunStatus.WAITING_APPROVAL
               ? [...activeGenerationOutboxStatuses, "PROCESSED"] : [...activeGenerationOutboxStatuses] },
           },
-          select: { conversationId: true, status: true, eventType: true, payload: true },
+          select: { conversationId: true, status: true, attemptCount: true, eventType: true, payload: true },
         })
       : [];
     const humanControlsConversation =
@@ -10543,18 +10550,37 @@ export async function editConversationMessage(input: {
       if (run.conversationId !== message.conversationId || run.inputMessageId !== message.id ||
           sourceEvents.length !== 1 || !source || source.conversationId !== run.conversationId ||
           !matchesReplacementSource(source, run)) throw new InvalidWorkspacePin();
-      if (source.status === "PROCESSED") {
-        const approval = await tx.approvalRequest.findFirst({
-          where: { generationRunId: run.id, representativeId: message.conversation.representativeId,
-            conversationId: message.conversationId, status: "PENDING" },
-          select: { id: true },
-        });
-        if (!approval) throw new InvalidWorkspacePin();
-      }
       replacementPin = await pinForGeneration(tx, {
         representativeId: message.conversation.representativeId,
         versionId: run.representativeVersionId, mapping: run.representativeVersion, original: run,
       });
+    }
+
+    // The worker takes the same conversation/run locks before acquiring the
+    // right to execute. A failed or retried lease is not proof of non-dispatch.
+    if (replacing && run) {
+      const waiting = run.status === GenerationRunStatus.WAITING_APPROVAL;
+      const claimed = run.status === GenerationRunStatus.PROCESSING || run.startedAt || run.attemptCount > 0
+        || sourceEvents.some(event => event.status === "PROCESSING" || event.attemptCount > 0);
+      if (waiting) {
+        const pending = await tx.approvalRequest.findFirst({
+          where: { generationRunId: run.id, representativeId: message.conversation.representativeId,
+            conversationId: message.conversationId, status: "PENDING" },
+          select: { id: true },
+        });
+        if (!pending) throw new InvalidWorkspacePin();
+      }
+      const priorDispatch = waiting && (await tx.approvalRequest.findFirst({
+        where: { generationRunId: run.id, status: "APPROVED" }, select: { id: true },
+      }) || await tx.computeSession.findFirst({
+        where: { generationRunId: run.id, toolExecutions: { some: { startedAt: { not: null } } } }, select: { id: true },
+      }));
+      if (priorDispatch || (!waiting && claimed)) {
+        // Keep provider memory invalidation and edit watermarks committed.
+        if (providerMemoryControl) return { revision: message.revisions[0] ?? null,
+          action: "update_only" as const, providerEditStatus: "superseded" as const };
+        throw new ConversationIngressValidationError("generation_already_claimed", 409);
+      }
     }
     const revision = await tx.messageRevision.create({
       data: {
@@ -10610,24 +10636,6 @@ export async function editConversationMessage(input: {
             : {}),
         },
       });
-      await transferConversationEntitlementByGenerationRunId(
-        {
-          fromGenerationRunId: run.id,
-          toGenerationRunId: replacement.id,
-        },
-        tx as unknown as ServiceEntitlementClient,
-      );
-      if (walletReservation) {
-        await transferAgentUsageEntitlementReservation(
-          {
-            usageChargeId: walletReservation.usageChargeId,
-            fromGenerationRunId: run.id,
-            toGenerationRunId: replacement.id,
-            conversationId: message.conversationId,
-          },
-          tx as unknown as UsageChargeClient,
-        );
-      }
       const transferredSnapshot = markGenerationWalletTransferred(
         run.runtimePolicySnapshot,
         replacement.id,
@@ -10650,7 +10658,7 @@ export async function editConversationMessage(input: {
           "Generation changed while its input message was being edited.",
         );
       }
-      await tx.approvalRequest.updateMany({
+      const stopped = await tx.approvalRequest.updateMany({
         where: {
           generationRunId: run.id,
           status: "PENDING",
@@ -10662,6 +10670,27 @@ export async function editConversationMessage(input: {
           decisionNote: "The input message was edited and the generation was replaced.",
         },
       });
+      if (run.status === GenerationRunStatus.WAITING_APPROVAL && stopped.count !== 1) {
+        throw new ConversationIngressValidationError("generation_approval_changed", 409);
+      }
+      await transferConversationEntitlementByGenerationRunId(
+        {
+          fromGenerationRunId: run.id,
+          toGenerationRunId: replacement.id,
+        },
+        tx as unknown as ServiceEntitlementClient,
+      );
+      if (walletReservation) {
+        await transferAgentUsageEntitlementReservation(
+          {
+            usageChargeId: walletReservation.usageChargeId,
+            fromGenerationRunId: run.id,
+            toGenerationRunId: replacement.id,
+            conversationId: message.conversationId,
+          },
+          tx as unknown as UsageChargeClient,
+        );
+      }
       await tx.outboxEvent.create({
         data: {
           conversationId: message.conversationId,
@@ -12122,6 +12151,8 @@ async function cancelAudienceHandoffWorkflowsInTransaction(
 
 async function prepareRepresentativePublication(tx: Prisma.TransactionClient, input: ReturnType<typeof reviewRequest.parse>,
   target: Awaited<ReturnType<typeof lockPublication>>) {
+  // New work requires a publishable lifecycle. Replays only read a verified receipt.
+  checkPublicationTarget(target);
   const representative = await tx.representative.findUnique({
     where: { slug: input.representativeSlug },
     include: {
@@ -12247,7 +12278,7 @@ export async function publishRepresentativeVersion(request: unknown) {
     ownerId_operationId: { ownerId: input.ownerId, operationId: input.operationId },
   }, select: { operationId: true } });
   if (prior) return prisma.$transaction(async tx => {
-    const rep = await lockPublication(tx, input);
+    const rep = await lockEditor(tx, { ownerId: input.ownerId, slug: input.representativeSlug });
     const replay = await priorPublication(tx, input, rep.id);
     if (!replay) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
     return replay;

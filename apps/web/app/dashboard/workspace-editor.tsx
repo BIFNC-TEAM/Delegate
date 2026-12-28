@@ -7,6 +7,7 @@ import { fieldLabel, sourceLabel, WorkspaceFields, WorkspaceOutline } from "./wo
 import {
   applySavedScope, restoreDraftContent, editFields, isChanged, previewWorkspace, scopes, workspaceSave, type WorkspaceSnapshot,
 } from "./workspace-editor-state";
+import { guardWorkspaceHistory } from "./dashboard-history-tracker";
 import { SharedImpact } from "./workspace-impact";
 import { InstructionTrial } from "./workspace-trial";
 import { LiveInstructions } from "./workspace-live";
@@ -99,10 +100,12 @@ function useWorkspaceLeaveGuard(dirty: boolean, slug: string, zh: boolean) {
       event.preventDefault();
       event.returnValue = true;
     }
+    const removeHistoryGuard = guardWorkspaceHistory(window, url => !leavesEditor(url) || window.confirm(prompt));
     document.addEventListener("click", guardLink, true);
     document.addEventListener("submit", guardCreation, true);
     window.addEventListener("beforeunload", warn);
     return () => {
+      removeHistoryGuard();
       document.removeEventListener("click", guardLink, true);
       document.removeEventListener("submit", guardCreation, true);
       window.removeEventListener("beforeunload", warn);

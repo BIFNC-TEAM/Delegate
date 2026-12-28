@@ -17,8 +17,8 @@ import { edit, newChat, setup } from "./workspace-activation-fixture";
 // dispatch authority needs separate receipt checks in the joint c016 suite.
 const postgres = describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1");
 postgres.each(["pass", "wallet"] as const)("queued message before dispatch (%s)", funding => {
-  it.each(["redact", "cancel", "takeover"] as const)(
-    "keeps one reservation and the original instructions through edit, replay and %s",
+  it.each(["redact", "cancel", "takeover", "dispatch uncertainty"] as const)(
+    "keeps the reservation and instruction identity correct on edit and %s",
     async stop => {
       const target = await setup("[开]\n# Tone\nFirst");
       const inbound = await newChat(target);
@@ -69,6 +69,28 @@ postgres.each(["pass", "wallet"] as const)("queued message before dispatch (%s)"
       expect(changed.snapshotId).not.toBe(run.workspaceSnapshotId);
       const source = { representativeSlug, conversationId, messageId: message.id };
       const revise = () => editConversationMessage({ ...source, text: "Revised", editedBy: identity.id });
+      if (stop === "dispatch uncertainty") {
+        await prisma.generationRun.update({ where: { id: run.id }, data: { status: "PROCESSING" } });
+        const session = await prisma.computeSession.create({ data: {
+          representativeId, representativeVersionId: run.representativeVersionId, conversationId,
+          contactId: thread.contactId, generationRunId: run.id, requestedBy: "AUDIENCE",
+          baseImage: "test-only", leaseTokenHash: randomUUID(), subagentId: "compute-agent",
+        } });
+        const execution = await prisma.toolExecution.create({ data: {
+          id: "py_" + randomUUID(), sessionId: session.id, capability: "EXEC", status: "RUNNING",
+          requestedCommand: "isolated_python", startedAt: new Date(), transportOutcome: "outcome_unknown",
+        } });
+        await expect(revise()).rejects.toMatchObject({ statusCode: 409, message: "generation_already_claimed" });
+        expect(await prisma.toolExecution.findUnique({ where: { id: execution.id } })).toEqual(execution);
+        expect(await prisma.generationRun.findMany({ where: { inputMessageId: message.id } }))
+          .toMatchObject([{ id: run.id, status: "PROCESSING", workspaceSnapshotId: run.workspaceSnapshotId }]);
+        expect(await prisma.serviceEntitlementAccount.findFirstOrThrow({ where: account }))
+          .toMatchObject({ reservedUnits: 1, remainingUnits: 0 });
+        expect(await prisma.serviceEntitlementLedgerEntry.findMany({ where: { generationRunId: run.id } }))
+          .toMatchObject([{ kind: "RESERVE" }]);
+        expect(await charges()).toEqual(before);
+        return;
+      }
       expect((await revise()).action).toBe("replace_queued_run");
       expect((await revise()).action).toBe("update_only");
       const runs = () => prisma.generationRun.findMany({ where: { inputMessageId: message.id } });

@@ -183,13 +183,7 @@ export async function validateSkillPublication(tx: Prisma.TransactionClient, inp
   const ids = [...pins.keys()].sort();
   // Serialize the final trust check with concurrent revocation. A conflict retries
   // the transaction with the original deadlines and invalidation identities.
-  await tx.$queryRaw`
-    SELECT r.id FROM "WorkspaceSkillRelease" r
-    JOIN "WorkspaceSkillInstall" i ON i.id = r."installId"
-    JOIN "RepresentativeSkillPack" b ON b."workspaceInstallId" = i.id
-    WHERE i."ownerId" = ${input.ownerId} AND b."representativeId" = ${input.representativeId}
-      AND r.id IN (${Prisma.join(ids)})
-    ORDER BY r.id FOR SHARE`;
+  await lockSkillReleases(tx, { ownerId: input.ownerId, representativeId: input.representativeId }, ids);
   const rows = await readAuthorizedClawHubReleases(tx, {
     ownerId: input.ownerId, representativeId: input.representativeId, published: !!input.pinned,
   }, ids);
@@ -203,15 +197,7 @@ export async function validateSkillPublication(tx: Prisma.TransactionClient, inp
     const deadline = clawHubVerdictDeadline(release.registryTrustEvidence);
     if (!deadline || clawHubRevocationKey(release.registryTrustEvidence) !== checked.revocationKey) throw verificationFailed();
     earliestDeadline = Math.min(earliestDeadline, deadline, checked.deadline);
-    const approval = release.approvalRequest;
-    if (approval) {
-      const evidence = release.registryTrustEvidence;
-      const legacy = evidence && typeof evidence === "object" && !Array.isArray(evidence) && evidence.legacyCompletion === true;
-      if (approval.status !== "APPROVED" || !release.provenanceDigest ||
-        approval.requestPayloadHash !== workspaceSkillApprovalDigest(release.provenanceDigest, legacy ? null : pin.contentDigest)) {
-        throw verificationFailed();
-      }
-    }
+    if (!validSkillApproval(release, pin)) throw verificationFailed();
     const binding = release.install.representativeBindings[0]!;
     if (!input.pinned || pin.capabilityTags.some(tag => /(?:^mcp(?:-|$)|-mcp$)/iu.test(tag))) {
       if (release.status !== "INSTALLED" || release.install.installedVersion !== pin.version
@@ -221,4 +207,42 @@ export async function validateSkillPublication(tx: Prisma.TransactionClient, inp
   }
   assertStillFresh();
   return assertStillFresh;
+}
+
+async function lockSkillReleases(tx: Prisma.TransactionClient, input: Scope, ids: string[]) {
+  await tx.$queryRaw`
+    SELECT r.id FROM "WorkspaceSkillRelease" r
+    JOIN "WorkspaceSkillInstall" i ON i.id = r."installId"
+    JOIN "RepresentativeSkillPack" b ON b."workspaceInstallId" = i.id
+    WHERE i."ownerId" = ${input.ownerId} AND b."representativeId" = ${input.representativeId}
+      AND r.id IN (${Prisma.join(ids)})
+    ORDER BY r.id FOR SHARE`;
+  await tx.$queryRaw`
+    SELECT id FROM "ApprovalRequest" WHERE "workspaceSkillReleaseId" IN (${Prisma.join(ids)})
+    ORDER BY id FOR SHARE`;
+}
+
+type Release = Parameters<typeof matchesClawHubPin>[0];
+function validSkillApproval(release: Release, pin: ClawHubPin) {
+  const approval = release.approvalRequest;
+  if (approval) {
+    const evidence = release.registryTrustEvidence;
+    const legacy = evidence && typeof evidence === "object" && !Array.isArray(evidence) && evidence.legacyCompletion === true;
+    if (approval.status !== "APPROVED" || !release.provenanceDigest ||
+      approval.requestPayloadHash !== workspaceSkillApprovalDigest(release.provenanceDigest, legacy ? null : pin.contentDigest)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The menu can be stale. Check only the selected package, without fetching
+// registry data or refreshing trust inside the conversation transaction.
+export async function authorizedSkillSelection(tx: Prisma.TransactionClient, scope: Scope, pin: ClawHubPin) {
+  const ids = [pin.releaseId];
+  await lockSkillReleases(tx, scope, ids);
+  const rows = await readAuthorizedClawHubReleases(tx, { ...scope, published: true }, ids);
+  const release = rows.get(pin.releaseId)?.release;
+  return !!release && matchesClawHubPin(release, pin) && validSkillApproval(release, pin)
+    && (clawHubVerdictDeadline(release.registryTrustEvidence) ?? 0) > Date.now();
 }

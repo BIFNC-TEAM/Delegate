@@ -613,10 +613,10 @@ describe("generation wallet reservation lifecycle", () => {
     expect(mocks.reserveConversationWalletUsage).not.toHaveBeenCalled();
   });
 
-  it("transfers a paid reservation when editing replaces an active run", async () => {
+  it("transfers a paid reservation when editing replaces a queued run", async () => {
     const paidRun = {
       ...reservedRun,
-      status: "PROCESSING",
+      status: "QUEUED",
       runtimePolicySnapshot: {
         billingMode: "service_credit",
         walletReservation: {
@@ -647,7 +647,7 @@ describe("generation wallet reservation lifecycle", () => {
         text: "edited paid request",
         editedBy: "audience-1",
       }),
-    ).resolves.toMatchObject({ action: "cancel_and_requeue" });
+    ).resolves.toMatchObject({ action: "replace_queued_run" });
 
     expect(
       mocks.transferAgentUsageEntitlementReservation,
@@ -661,7 +661,7 @@ describe("generation wallet reservation lifecycle", () => {
       mocks.tx,
     );
     expect(mocks.tx.generationRun.updateMany).toHaveBeenCalledWith({
-      where: { id: "run-paid", status: { in: ["PROCESSING"] } },
+      where: { id: "run-paid", status: { in: ["QUEUED"] } },
       data: {
         status: "CANCELED",
         canceledAt: expect.any(Date),

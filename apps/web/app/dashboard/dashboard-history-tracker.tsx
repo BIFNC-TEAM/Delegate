@@ -145,3 +145,26 @@ export function registerDashboardHistoryGuard(
     if (runtime.guard === guard) runtime.guard = null;
   };
 }
+
+// Read the last committed position at traversal time. Moving between settings
+// tabs can add history entries without unmounting the workspace editor.
+export function guardWorkspaceHistory(target: TrackedWindow, shouldLeave: (destination: URL) => boolean) {
+  const runtime = target.__delegateDashboardHistoryTrackingRuntime;
+  if (!runtime) return () => {};
+  let restoring = false;
+  return registerDashboardHistoryGuard(target, (event, destination) => {
+    const current = runtime.currentMarker;
+    if (!destination || destination.lineage !== current.lineage) return false;
+    const delta = current.position - destination.position;
+    if (restoring && !delta) {
+      restoring = false;
+      event.stopImmediatePropagation();
+      return true;
+    }
+    if (!delta || (!restoring && shouldLeave(new URL(target.location.href)))) return false;
+    event.stopImmediatePropagation();
+    restoring = true;
+    queueMicrotask(() => target.history.go(delta));
+    return true;
+  });
+}

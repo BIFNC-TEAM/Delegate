@@ -4,6 +4,16 @@ import { describe, expect, it } from "vitest";
 import { saveRepresentativeSetupRequests } from "../app/dashboard/representative-setup-save";
 
 describe("representative setup save requests", () => {
+  it("removes empty language entries only on submit", async () => {
+    const setup = { languages: [" en ", "", "zh", "  "] };
+    await saveRepresentativeSetupRequests({ representativeSlug: "rep", setup, bindingChanged: false,
+      knowledgeAssetIds: [], fetchImpl: async (_url, options) => {
+        expect(JSON.parse(String(options?.body)).languages).toEqual(["en", "zh"]);
+        return Response.json({});
+      } });
+    expect(setup.languages).toHaveLength(4);
+  });
+
   it("waits for the setup CAS before persisting knowledge bindings", async () => {
     const calls: string[] = [];
     let releaseSetup!: () => void;

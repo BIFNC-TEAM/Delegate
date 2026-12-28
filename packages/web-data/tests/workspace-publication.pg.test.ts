@@ -53,6 +53,20 @@ async function fixture() {
   return { target, full, knowledge, command, setup, edit, rep, ownerId, execution, counts, where };
 }
 describe.skipIf(!enabled)("reviewed publication", () => {
+  it("replays a committed publication after pausing or archiving without allowing a fresh publication", async () => {
+    const { setup, full, command, rep, counts } = await fixture();
+    await setup();
+    const request = command((await preview(full)).previewId);
+    const version = await publish(request);
+    const original = await counts();
+    for (const lifecycleState of ["PAUSED", "ARCHIVED"] as const) {
+      await db.representative.update({ where: { id: rep.id }, data: { lifecycleState } });
+      expect((await publish(request)).id).toBe(version.id);
+      await expect(publish({ ...request, changeSummary: "different" })).rejects.toThrow("WORKSPACE_CONFLICT");
+      await expect(preview(full)).rejects.toThrow("WORKSPACE_CONFLICT");
+      expect(await counts()).toEqual(original);
+    }
+  });
   it("publishes the form alone, retries concurrent confirmations and rejects old callers", async () => {
     const { target, full, knowledge, command, setup, rep, execution, counts } = await fixture();
     await expect(readWorkspaceDraft(target)).rejects.toThrow("WORKSPACE_SETUP_INCOMPLETE");
@@ -741,7 +755,30 @@ describe.skipIf(!enabled)("published skill choices", () => {
     const original = { ownerId: t.ownerId, representativeSlug: t.slug, versionId: version.id };
     const review = await reviewRestore(original);
     await restore({ ...original, activatedBy: t.ownerId, operationId: randomUUID(), previewId: review.previewId, snapshotId: review.snapshotId });
-    expect(await sendChoice(review.snapshotId, updated)).not.toBe(initial);
+    const choice = await sendChoice(review.snapshotId, updated);
+    expect(choice).not.toBe(initial);
+    const inbound = await newChat(t);
+    const release = { id: catalog.snapshot.skills[0]!.releaseId };
+    await db.workspaceSkillRelease.update({ where: release, data: { registryTrustEvidence: { verdictObservedAt: Date.now() - 600_000 } } });
+    await expect(acceptInboundConversationMessage({ ...inbound, text: choice }))
+      .rejects.toMatchObject({ statusCode: 409, message: "skill_selection_unavailable" });
+    await db.workspaceSkillRelease.update({ where: release, data: { registryTrustEvidence: { verdictObservedAt: Date.now() } } });
+    const approval = await db.approvalRequest.create({ data: {
+      representativeId: t.representativeId, workspaceSkillReleaseId: release.id, reason: "test",
+      requestedActionSummary: "test", riskSummary: "test", status: "REJECTED",
+    } });
+    await expect(acceptInboundConversationMessage({ ...inbound, text: choice }))
+      .rejects.toMatchObject({ statusCode: 409, message: "skill_selection_unavailable" });
+    await db.approvalRequest.update({ where: { id: approval.id }, data: { workspaceSkillReleaseId: null } });
+    await db.workspaceSkillRelease.update({ where: release, data: { status: "REJECTED" } });
+    expect(await checkPublicClawHubSkillSelection(catalog, choice)).toBe(false);
+    for (const text of [choice, "$" + catalog.slugs[0] + " Polish"]) {
+      await expect(acceptInboundConversationMessage({ ...inbound, text }))
+        .rejects.toMatchObject({ statusCode: 409, message: "skill_selection_unavailable" });
+    }
+    const where = { conversationId: inbound.conversationId };
+    expect(await db.message.count({ where })).toBe(0);
+    expect(await db.generationRun.count({ where })).toBe(0);
   });
   it("tries and releases only reviewed knowledge against two superseded packages without affecting the sibling", async () => {
     const { setup, ownerId, target, rep, full, knowledge, command, where, execution, edit } = await fixture();

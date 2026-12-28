@@ -507,8 +507,19 @@ describe("conversation human control and message-edit fencing", () => {
     ).not.toHaveBeenCalled();
   });
 
+  it("keeps the original reservation when processing has begun", async () => {
+    mockEditableMessage(processingRun);
+    await expect(editConversationMessage({ representativeSlug: "representative", conversationId,
+      messageId: inputMessageId, text: "late", editedBy: "@alice:example.org" })).rejects.toMatchObject({ statusCode: 409 });
+    expect(mocks.tx.generationRun.create).not.toHaveBeenCalled();
+    expect(mocks.transferAgentUsageEntitlementReservation).not.toHaveBeenCalled();
+    expect(mocks.transferConversationEntitlementByGenerationRunId).not.toHaveBeenCalled();
+  });
+
   it("atomically cancels the old run and transfers its wallet reservation to one replacement", async () => {
     mockEditableMessage(processingRun);
+    mocks.tx.generationRun.findUnique.mockResolvedValue({ ...processingRun, status: "QUEUED" });
+    mocks.tx.outboxEvent.findMany.mockResolvedValue([{ id: generationOutboxId, aggregateId: processingRunId, status: "PENDING" }]);
 
     const result = await editConversationMessage({
       representativeSlug: "representative",
@@ -518,7 +529,7 @@ describe("conversation human control and message-edit fencing", () => {
       editedBy: "@alice:example.org",
     });
 
-    expect(result.action).toBe("cancel_and_requeue");
+    expect(result.action).toBe("replace_queued_run");
     expect(lockInvocationOrder(conversationId)).toBeDefined();
     expect(lockInvocationOrder(processingRunId)).toBeDefined();
     expect(mocks.tx.generationRun.updateMany).toHaveBeenCalledWith(
@@ -526,7 +537,7 @@ describe("conversation human control and message-edit fencing", () => {
         where: expect.objectContaining({
           id: processingRunId,
           status: expect.objectContaining({
-            in: expect.arrayContaining(["PROCESSING"]),
+            in: expect.arrayContaining(["QUEUED"]),
           }),
         }),
         data: expect.objectContaining({

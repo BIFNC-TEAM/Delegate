@@ -81,7 +81,10 @@ fi
 if [[ "${1:-}" == "--skills" ]]; then
   pnpm --filter @delegate/web-data test:postgres:skills
 fi
-if [[ "${1:-}" == "--http" ]]; then
+if [[ "${1:-}" == "--http" || "${1:-}" == "--http-browser" ]]; then
+  if [[ "$1" == "--http-browser" ]]; then
+    : "${DELEGATE_TEST_PLAYWRIGHT_ROOT:?Browser verification requires a Playwright installation}"
+  fi
   pnpm exec tsx scripts/tests/workspace-http.ts required
   pnpm exec tsx scripts/tests/workspace-http.ts optional
 fi

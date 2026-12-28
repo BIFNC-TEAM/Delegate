@@ -6,12 +6,17 @@ export async function saveRepresentativeSetupRequests(params: {
   fetchImpl?: typeof fetch;
 }) {
   const fetchImpl = params.fetchImpl ?? fetch;
+  const setup = params.setup;
+  const payload = setup && typeof setup === "object" && "languages" in setup && Array.isArray(setup.languages)
+    ? { ...setup, languages: setup.languages.map(value => typeof value === "string" ? value.trim() : value)
+        .filter(value => value !== "") }
+    : setup;
   const setupResponse = await fetchImpl(
     `/api/dashboard/representatives/${params.representativeSlug}/setup`,
     {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(params.setup),
+      body: JSON.stringify(payload),
     },
   );
   let bindingResponse: Response | null = null;

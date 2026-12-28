@@ -584,8 +584,9 @@ async function main() {
     assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 2);
     assert.equal(await prisma.representativeVersion.count({ where: { representativeId: rep.id } }), 1);
     assert.equal(modelRequests.length, calls);
-    if (process.env.DELEGATE_TEST_PLAYWRIGHT_ROOT) {
-      const { verifyWorkspaceEditor } = await import("./workspace-browser.mjs");
+    const browser = process.env.DELEGATE_TEST_PLAYWRIGHT_ROOT ? await import("./workspace-browser.mjs") : null;
+    const completed = new Set<string>();
+    {
       const versions = directory + "/" + stored.slug + "/versions";
       const full = { mode: "full", action: "preview" };
       const faq = [{ id: "public", title: "Support", kind: "faq", summary: "Published terms" }];
@@ -601,16 +602,48 @@ async function main() {
       assert.equal(pre.body.review.skills.length, 2);
       assert.equal(pre.body.review.skipped.length, 1);
       assert.equal(await prisma.representativeVersion.count({ where: { representativeId: stored.id } }), 0);
-      await verifyWorkspaceEditor(origin, stored.slug, session, true);
+      const publishHttp = async (mode: "full" | "knowledge", label: string) => {
+        const plan = await call(label + " preview", session, { action: "preview", mode }, "", versions);
+        assert.equal(plan.status, 200);
+        const confirmed = await call(label + " confirm", session, { action: "confirm", mode,
+          previewId: plan.body.review.previewId, operationId: randomUUID() }, "", versions);
+        assert.equal(confirmed.status, 201);
+      };
+      if (browser) {
+        await browser.verifyWorkspaceEditor(origin, stored.slug, session, true);
+      } else {
+        await publishHttp("full", "initial");
+        const live = draftUrl + "/instructions";
+        for (const marker of ["FIRST", "SECOND"]) {
+          const current = await call("draft", session, undefined, "", draftUrl);
+          const saved = await call("edit " + marker, session, { ...save, selection: { owner: false, representative: true },
+            expectedRevision: current.body.representative.revisionId, text: "[开]\n# Format\n" + marker,
+            operationId: randomUUID() }, "", draftUrl);
+          assert.equal(saved.status, 200);
+          const plan = await call("preview " + marker, session, { action: "preview", mode: "personal",
+            revisionId: saved.body.revisionId }, "", live);
+          assert.equal(plan.status, 200);
+          const confirmed = await call("apply " + marker, session, { action: "confirm", versionId: plan.body.versionId,
+            previewId: plan.body.previewId, operationId: randomUUID() }, "", live);
+          assert.equal(confirmed.status, 200);
+        }
+      }
+      completed.add("publish");
       const afterSetup = await prisma.representative.findUniqueOrThrow({ where: { id: stored.id } });
       assert.equal(afterSetup.publicMode, true);
-      assert.equal((afterSetup.workspaceAccessDraft as { publicMode: boolean }).publicMode, false);
+      if (browser) assert.equal((afterSetup.workspaceAccessDraft as { publicMode: boolean }).publicMode, false);
       const published = await prisma.representativeVersion.findFirstOrThrow({ where: { representativeId: stored.id } });
       assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: b.id, versionId: published.id } }), 3);
       const restore = versions + "/" + published.id + "/activate";
       const list = { action: "list" };
       assert.equal((await call("invalid old restore", session, {}, "", restore)).status, 400);
       assert.equal((await call("other owner history", cookie(a.id), list, "", restore)).status, 403);
+      if (!browser) {
+        const preview = await call("restore original", session, { action: "preview" }, "", restore);
+        assert.equal(preview.status, 200);
+        assert.equal((await call("confirm restore", session, { action: "confirm", operationId: randomUUID(),
+          previewId: preview.body.review.previewId, snapshotId: preview.body.review.snapshotId }, "", restore)).status, 200);
+      }
       const history = await call("list history", session, list, "", restore);
       assert.equal(history.status, 200);
       assert.equal(history.body.revisions.length, 3);
@@ -625,6 +658,7 @@ async function main() {
       assert.equal((await call("expired first preview", session, confirm, "", versions)).status, 409);
       assert.equal(await prisma.representativeVersion.count({ where: { representativeId: stored.id } }), 1);
       assert.equal(await prisma.representativeContextSync.count({ where: { requestedVersionId: published.id } }), 1);
+      completed.add("history");
       // A second representative of the same personal Owner goes live independently.
       const siblingResponse = await create("sibling", session);
       assert.equal(siblingResponse.status, 201);
@@ -670,16 +704,20 @@ async function main() {
       const queued = await queue(oldChat);
       assert.equal(queued.representativeVersionId, published.id);
       await saveFaq(stored.slug, "SUPPORT_ONLY_AFTER. Download CSV if needed.");
-      await verifyWorkspaceEditor(origin, stored.slug, session, false, { sibling: sibling.slug, other: slug, faq: salesFaq });
-      assert.equal(modelRequests.length, calls + 2);
-      const sent = modelRequests[calls]!;
-      assert.match(sent, /REFUND_KNOWLEDGE_SAMPLE/);
-      assert.match(sent, /SUPPORT_ONLY_AFTER/);
-      assert.doesNotMatch(sent, /SALES_ONLY|RETRIED_DRAFT|LOCAL_ONLY|SHARED_ONLY/);
-      // A reference to CSV in the FAQ must not select a spreadsheet method.
-      assert.deepEqual(JSON.parse(sent).tools ?? [], []);
-      const trialTools = (JSON.parse(modelRequests[calls + 1]!).tools ?? []).map((t: { function: { name: string } }) => t.function.name);
-      assert(trialTools.length && trialTools.every((name: string) => name.includes("skill")));
+      if (browser) {
+        await browser.verifyWorkspaceEditor(origin, stored.slug, session, false, { sibling: sibling.slug, other: slug, faq: salesFaq });
+        assert.equal(modelRequests.length, calls + 2);
+        const sent = modelRequests[calls]!;
+        assert.match(sent, /REFUND_KNOWLEDGE_SAMPLE/);
+        assert.match(sent, /SUPPORT_ONLY_AFTER/);
+        assert.doesNotMatch(sent, /SALES_ONLY|RETRIED_DRAFT|LOCAL_ONLY|SHARED_ONLY/);
+        // A reference to CSV in the FAQ must not select a spreadsheet method.
+        assert.deepEqual(JSON.parse(sent).tools ?? [], []);
+        const trialTools = (JSON.parse(modelRequests[calls + 1]!).tools ?? []).map((t: { function: { name: string } }) => t.function.name);
+        assert(trialTools.length && trialTools.every((name: string) => name.includes("skill")));
+      } else {
+        await publishHttp("knowledge", "knowledge only");
+      }
       assert.deepEqual(await untouched(sibling.id), beforeSales);
       assert.deepEqual(await untouched(rep.id), beforeOther);
       const v2 = await prisma.representativeVersion.findFirstOrThrow({ where: { representativeId: stored.id, versionNumber: 2 } });
@@ -704,12 +742,15 @@ async function main() {
       assert.equal(receipt.body.enabled, false);
       assert.deepEqual((await call("replay stop", session, stopCompute, "", policy)).body, receipt.body);
       assert.equal((await call("verify restriction", session, undefined, "", policy)).body.runtimeCeiling.enabled, false);
-      await verifyWorkspaceEditor(origin, slug, cookie(a.id));
-      assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 4);
-      assert.equal(modelRequests.length, calls + 4);
-      for (const request of modelRequests.slice(calls + 2)) {
-        assert(request.includes("处理退换货"));
-        assert(!JSON.parse(request).tools?.length);
+      completed.add("isolation and compute");
+      if (browser) {
+        await browser.verifyWorkspaceEditor(origin, slug, cookie(a.id));
+        assert.equal(await prisma.workspaceSnapshot.count({ where: { ownerId: a.id } }), 4);
+        assert.equal(modelRequests.length, calls + 4);
+        for (const request of modelRequests.slice(calls + 2)) {
+          assert(request.includes("处理退换货"));
+          assert(!JSON.parse(request).tools?.length);
+        }
       }
     }
 
@@ -752,10 +793,9 @@ async function main() {
     assert.deepEqual((await trial(changing)).body, { status: "incomplete" });
     assert.equal(modelRequests.length, afterMixed);
     assert.equal(await comparisonCount(), originalCount);
-    if (process.env.DELEGATE_TEST_PLAYWRIGHT_ROOT) {
-      const { verifyWorkspaceEditor } = await import("./workspace-browser.mjs");
-      await verifyWorkspaceEditor(origin, created.slug, session, false, "skill-console");
-    }
+    if (browser) await browser.verifyWorkspaceEditor(origin, created.slug, session, false, "skill-console");
+    assert.deepEqual([...completed], ["publish", "history", "isolation and compute"]);
+    console.info("Workspace HTTP required segments:", completed.size, "browser:", browser ? "passed" : "not requested");
     async function verifySharedChanges() {
       const live = (label: string, body: unknown) => call(label, cookie(a.id), body, "", liveEndpoint);
       const state = async () => prisma.representative.findUniqueOrThrow({ where: { id: rep.id },

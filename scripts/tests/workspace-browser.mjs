@@ -99,6 +99,31 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
       assert.equal(await name.inputValue(), expected);
       console.info("Late setup response browser passed");
+      stage = "cancel browser history traversal with unsaved instructions";
+      const instructions = page.locator(".workspace-editor");
+      await instructions.locator("summary").first().click();
+      await instructions.getByRole("button", { name: /^当前代表 AGENTS/ }).click();
+      const draft = instructions.locator("textarea.workspace-code");
+      const saved = await draft.inputValue();
+      await draft.fill(saved + "\n# Pending\nLOCAL_ONLY");
+      const current = page.url();
+      const dialog = page.waitForEvent("dialog", { timeout: 5000 });
+      await page.evaluate(sibling => {
+        // Skip same-representative section entries on the way back to Sales.
+        const entries = navigation.entries();
+        const previous = entries.slice(0, navigation.currentEntry.index).reverse()
+          .find(entry => new URL(entry.url).searchParams.get("rep") === sibling);
+        if (!previous) throw Error("Missing previous representative");
+        history.go(previous.index - navigation.currentEntry.index);
+      }, isolation.sibling);
+      const confirmation = await dialog;
+      await confirmation.dismiss();
+      assert.equal(confirmation.type(), "confirm");
+      await page.waitForURL(current);
+      assert.equal(new URL(page.url()).searchParams.get("rep"), slug);
+      assert.match(await draft.inputValue(), /LOCAL_ONLY/);
+      await draft.fill(saved);
+      console.info("History draft guard passed");
       stage = "publish knowledge for one representative";
       await page.getByRole("button", { name: "发布与运行", exact: true }).click();
       await page.waitForURL(url => url.searchParams.get("repSection") === "operations" && url.searchParams.get("rep") === slug);

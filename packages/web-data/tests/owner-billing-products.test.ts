@@ -540,6 +540,47 @@ describe("owner billing products", () => {
     ).rejects.toMatchObject({ code: "billing_product_conflict" });
   });
 
+  it("requires an exact confirmation and versions all paid handoff offers once", async () => {
+    const client = new MemoryOwnerBillingClient();
+    const rep = client.representatives[0]!;
+    rep.id = "onboarding-test";
+    const db = client.asPrisma();
+    await updateOwnerRepresentativeCommerceSettings({
+      ...metadata("enable-handoff"), settings: { handoffAccessMode: "PACKAGE_REQUIRED" },
+    }, db);
+    const products = [];
+    for (const number of [1, 2]) {
+      products.push(await createAndPublishOwnerBillingProduct({
+        ...metadata("create-" + number),
+        product: {kind:"SERVICE_PACKAGE", name:"Bundle " + number, price: {
+          amountMinor: 1900, entitlementUnits: 500, handoffAllowance: "LIMITED",
+          handoffUnits: number, handoffServiceLevel: "STANDARD", handoffValidityDays: 30,
+        }},
+      }, db));
+    }
+    const changes = products.map(p => ({productId: p.id, expectedRevision: p.revision,
+      expectedActivePriceVersionId: p.activePriceVersion!.id}));
+    const confirm = (removeHandoffFrom: typeof changes) => updateOwnerRepresentativeCommerceSettings({
+      ...metadata("confirm"), settings: {handoffAccessMode: "FREE", removeHandoffFrom},
+    }, db);
+    for (const invalid of [changes.slice(1), [changes[1]!, changes[1]!],
+      changes.map(c => ({...c,expectedRevision: 999})),
+      changes.map(c => ({...c,expectedActivePriceVersionId: "obsolete"}))]) {
+      await expect(confirm(invalid)).rejects.toThrow("套餐已变化");
+      expect(client.prices).toHaveLength(2);
+    }
+    await expect(confirm(changes)).resolves.toMatchObject({handoffAccessMode:"FREE"});
+    await expect(confirm(changes)).resolves.toMatchObject({handoffAccessMode:"FREE"});
+    expect(client.prices).toHaveLength(4);
+    for (const p of products) {
+      const [old, current] = client.prices.filter(price => price.billingProductId === p.id);
+      expect(old).toMatchObject({status:"RETIRED", handoffAllowance:"LIMITED",version:1});
+      expect(current).toMatchObject({status:"ACTIVE",handoffAllowance:"NONE",handoffUnits:null,
+        handoffValidityDays:null, handoffServiceLevel:null, amountMinor:1900, entitlementUnits:500,
+        creatorRevenueShareBps:old!.creatorRevenueShareBps, version:2});
+    }
+  });
+
   it("protects sold handoff grants after the catalog stops selling that benefit", async () => {
     const client = new MemoryOwnerBillingClient();
     await updateOwnerRepresentativeCommerceSettings(
@@ -812,6 +853,10 @@ class MemoryOwnerBillingClient {
   };
 
   billingProduct = {
+    findMany: async ({where}: {where:{representativeId:string; status:string; kind:string}}) =>
+      this.products.filter(p => p.representativeId === where.representativeId && p.status === where.status && p.kind === where.kind)
+        .map(p => ({...p, priceVersions: this.prices.filter(v => v.billingProductId === p.id && v.status === "ACTIVE")}))
+        .filter(p => p.priceVersions.some(v => v.handoffAllowance !== "NONE")),
     create: async (args: { data: Omit<MemoryProduct, "id" | "createdAt" | "updatedAt"> }) => {
       const product: MemoryProduct = {
         ...args.data,

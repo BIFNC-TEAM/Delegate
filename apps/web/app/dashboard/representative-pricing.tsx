@@ -104,6 +104,8 @@ export function RepresentativePricing({
   const [settings, setSettings] = useState<Settings | null>(null);
   const [view, setView] = useState<View>(null);
   const [staged, setStaged] = useState<Extract<ProductEditor,{mode:"create"}>[]>([]);
+  const [confirmFree, setConfirmFree] = useState(false);
+  const freeRequest = useRef<{body: string; key: string} | null>(null);
   const pendingSave = useRef<{key:string; body:string} | null>(null);
   const [editor, setEditor] = useState<ProductEditor | null>(null);
   const [item, setItem] = useState<Product | null>(null);
@@ -111,6 +113,7 @@ export function RepresentativePricing({
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
   const inFlight = useRef(false);
+  const pendingEdits = useRef<Partial<Settings>>({});
   const previousVisible = useRef(visible);
   useEffect(() => {
     if (visible && !previousVisible.current && error && !catalog) {
@@ -126,7 +129,8 @@ export function RepresentativePricing({
       .then((data) => {
         if (!abort.signal.aborted) {
           setCatalog(data);
-          setSettings(data.representative);
+          setSettings({...data.representative, ...pendingEdits.current});
+          pendingEdits.current = {};
         }
       })
       .catch((e) => {
@@ -149,10 +153,8 @@ export function RepresentativePricing({
   );
   const tips = products.filter((p) => p.kind === "TIP");
   const activeTips = tips.filter((tip) => tip.status === "ACTIVE");
-  const conflictingPackages = settings.handoffAccessMode === "FREE"
-    ? packages.filter(({ activePriceVersion: price }) =>
-        price && price.amountMinor > 0 && price.handoffAllowance !== "NONE")
-    : [];
+  const conflictingPackages = packages.filter(({activePriceVersion: price}) =>
+    price && price.handoffAllowance !== "NONE");
   const archived = products.filter(
     (p) => p.kind === "SERVICE_PACKAGE" && p.status === "ARCHIVED",
   );
@@ -212,6 +214,35 @@ export function RepresentativePricing({
         body: JSON.stringify(body),
       }),
     );
+  }
+  function switchToFree() {
+    if (!settings || !catalog || !conflictingPackages.length) return;
+    const payload = {handoffAccessMode: "FREE", removeHandoffFrom: conflictingPackages.map(pkg => ({
+      productId: pkg.id, expectedRevision: pkg.revision, expectedActivePriceVersionId: pkg.activePriceVersion!.id,
+    }))};
+    const body = JSON.stringify(payload);
+    if (freeRequest.current?.body !== body) freeRequest.current = {body, key: crypto.randomUUID()};
+    const key = freeRequest.current.key;
+    void run(async () => {
+      const {representative} = await request<{representative: Settings}>("", "PATCH", payload, key);
+      // Preserve unrelated edits (including pending tips). Only the switch was confirmed.
+      onSaved(representative);
+      let next: OwnerBillingCatalog;
+      try {
+        next = await readResponse<OwnerBillingCatalog>(await fetch(base, {cache:"no-store"}));
+      } catch {
+        // The mutation is already committed. Never present the previous paid catalog as current.
+        pendingEdits.current = {...patch, handoffAccessMode: representative.handoffAccessMode};
+        setConfirmFree(false);
+        setCatalog(null);
+        setReload(n => n + 1);
+        return;
+      }
+      setCatalog(next);
+      setSettings({...next.representative, ...patch, handoffAccessMode: next.representative.handoffAccessMode});
+      freeRequest.current = null;
+      setConfirmFree(false);
+    });
   }
   function saveSettings() {
     if (!settings || !catalog) return;
@@ -476,12 +507,14 @@ export function RepresentativePricing({
           <Field name="人工服务收费方式">
             <select
               value={settings.handoffAccessMode}
-              onChange={(e) =>
-                change({
-                  handoffAccessMode: e.target
-                    .value as Settings["handoffAccessMode"],
-                })
-              }
+              disabled={busy}
+              onChange={e => {
+                const mode = e.target.value as Settings["handoffAccessMode"];
+                if (mode === "FREE" && conflictingPackages.length) {
+                  setError("");
+                  setConfirmFree(true);
+                } else change({handoffAccessMode: mode});
+              }}
             >
               <option value="PACKAGE_REQUIRED">凭套餐人工权益申请</option>
               <option value="FREE">所有访客免费申请</option>
@@ -509,17 +542,22 @@ export function RepresentativePricing({
             </div>
           </div>
         </div>
-        {conflictingPackages.length > 0 && (
-          <WorkbenchNotice kind="warning">
-            “所有访客免费申请”与 {conflictingPackages.map((pkg) => `「${pkg.name}」`).join("、")} 的付费人工权益冲突。请将人工服务收费方式改为“凭套餐人工权益申请”，或先发布不含人工权益的新价格版本。
-          </WorkbenchNotice>
-        )}
+        {confirmFree && <Modal title="切换为免费人工服务？" busy={busy}
+          onClose={() => {setConfirmFree(false);setError("")}}
+          footer={<>
+            {btn("取消", () => {setConfirmFree(false);setError("")})}
+            {btn(busy ? "正在切换…" : "确认切换", switchToFree, false, true)}
+          </>}>
+          <p>确认后，所有访客都可以免费申请人工服务。</p>
+          <p>将为{conflictingPackages.map(pkg => "「" + pkg.name + "」").join("、")}发布不含人工接管权益的新价格版本。金额、服务额度和历史订单不变。</p>
+          {alert}
+        </Modal>}
         {!settings.tipsEnabled && activeTips.length > 0 && (
           <WorkbenchNotice kind="warning">
             仍有在售打赏档位。请先在“管理打赏档位”中归档全部在售档位，再保存关闭打赏。
           </WorkbenchNotice>
         )}
-        {!view && alert}
+        {!view && !confirmFree && alert}
         <hr />
         <div className="d-between">
           <small>{dirty ? "有未保存的实时设置" : "当前设置已生效"}</small>

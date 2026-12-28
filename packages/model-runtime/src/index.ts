@@ -10,3 +10,4 @@ export * from "./service-content";
 export * from "./owner-dialog";
 export { generateServiceRequestOptions } from "./service-request-options";
 export { summarizeServiceRequest } from "./service-request-summary";
+export { judgePublicServices } from "./plaza";

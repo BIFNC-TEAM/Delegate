@@ -85,7 +85,7 @@ const topics = [
 ];
 const normalize = (value: string) =>
   value.normalize("NFKC").trim().toLocaleLowerCase();
-function idQuery(value: string, origin: string) {
+export function idQuery(value: string, origin: string) {
   if (/^\d+$/.test(value)) return value;
   if (value.startsWith("/reps/"))
     return /^\/reps\/([1-9]\d{6})\/?$/.exec(value)?.[1] ?? "";

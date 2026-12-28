@@ -18,7 +18,8 @@ import {
   X,
 } from "lucide-react";
 import type { PublicDirectoryCard } from "@delegate/web-data";
-import { matchTask, searchCards } from "./search";
+import { searchCards } from "./search";
+import type { Recommendation } from "./recommendation";
 import "./plaza.css";
 
 const examples = [
@@ -229,23 +230,60 @@ export function PublicPlaza({
     [task, setTask] = useState(""),
     [submitted, setSubmitted] = useState("");
   const answerRef = useRef<HTMLDivElement>(null);
-  function recommend(value: string) {
+  const request = useRef<AbortController | null>(null);
+  const [thinking, setThinking] = useState(false);
+  const [error, setError] = useState("");
+  const [results, setResults] = useState<Recommendation[]>([]);
+  function clearRecommendation() {
+    request.current?.abort();
+    request.current = null;
+    setThinking(false);
+    setError("");
+    setSubmitted("");
+    setResults([]);
+  }
+  async function recommend(value: string) {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
     setQuery("");
+    setError("");
+    setResults([]);
     setSubmitted(value.trim());
-    requestAnimationFrame(() => answerRef.current?.scrollIntoView({ block: "center" }));
+    setThinking(true);
+    requestAnimationFrame(() => answerRef.current?.scrollIntoView({ block: "nearest" }));
+    try {
+      const response = await fetch("/plaza/recommend", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({task: value.trim()}),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(45000)]),
+      });
+      if (response.status === 429) {
+        if (request.current === controller) setError("请求较多，请稍后再试。");
+        return;
+      }
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      if (!Array.isArray(data.results)) throw Error();
+      if (request.current === controller) setResults(data.results);
+    } catch {
+      if (request.current === controller) setError("AI 推荐暂时不可用，请重试或使用下方搜索。");
+    } finally {
+      if (request.current === controller) {
+        setThinking(false);
+        request.current = null;
+      }
+    }
   }
   const origin = typeof window === "undefined" ? "" : window.location.origin;
-  const matches = submitted
-    ? matchTask(cards, submitted, origin)
-    : searchCards(cards, query, origin).map((card) => ({
-        card,
-        reasons: [],
-        missing: [],
-      }));
+  const matches = submitted ? results : searchCards(cards, query, origin).map(card => ({
+    card, reasons: [], missing: [],
+  }));
   function reset() {
+    clearRecommendation();
     setQuery("");
     setTask("");
-    setSubmitted("");
+
   }
   return (
     <div id="public-plaza">
@@ -291,12 +329,12 @@ export function PublicPlaza({
               maxLength={600}
               placeholder="例如：我有一个 AI 产品想法，想找人梳理第一版功能，并给出一份可执行的需求清单。"
               value={task}
-              onChange={(e) => setTask(e.target.value)}
+              onChange={(e) => { clearRecommendation(); setTask(e.target.value); }}
             />
             <div className="d-plaza-assistant-tools">
-              <span>依据公开资料与套餐起价匹配</span>
-              <button className="d-button d-primary" disabled={!task.trim()}>
-                {submitted ? "更新推荐" : "帮我找对外代理"} <ArrowUpRight />
+              <span>AI 根据公开资料与套餐起价推荐，请勿输入隐私信息</span>
+              <button className="d-button d-primary" disabled={thinking || !task.trim()}>
+                {thinking ? "正在匹配…" : error ? "重试" : submitted ? "更新推荐" : "帮我找对外代理"} <ArrowUpRight />
               </button>
             </div>
             <div className="d-plaza-task-examples">
@@ -304,6 +342,7 @@ export function PublicPlaza({
               {examples.map((q) => (
                 <button
                   type="button"
+                  disabled={thinking}
                   key={q}
                   className="d-button d-ghost"
                   onClick={() => {
@@ -320,9 +359,9 @@ export function PublicPlaza({
                 <Sparkles />
                 <div>
                   <strong>
-                    {matches.length
+                    {thinking ? "AI 正在逐一比对公开服务…" : error || (matches.length
                       ? "找到了 " + matches.length + " 个可进一步了解的对外代理"
-                      : "暂时没有找到合适的对外代理"}
+                      : "暂无匹配，可补充具体领域、想做的事或调整预算。")}
                   </strong>
                 </div>
                 <button
@@ -345,7 +384,7 @@ export function PublicPlaza({
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
-                setSubmitted("");
+                clearRecommendation();
               }}
             />
             {query && (
@@ -361,7 +400,7 @@ export function PublicPlaza({
           <p className="d-plaza-local-note">
             仅展示已发布并允许公开访问的对外代理
           </p>
-          <section aria-live="polite">
+          {(!submitted || matches.length > 0) && <section aria-live="polite">
             <div className="d-plaza-result-heading">
               <span>
                 {submitted
@@ -407,7 +446,7 @@ export function PublicPlaza({
                 )}
               </div>
             )}
-          </section>
+          </section>}
         </main>
         <footer className="d-plaza-bottom">
           Delegate · 让专业能力被更多人找到

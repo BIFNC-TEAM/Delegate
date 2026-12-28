@@ -14,12 +14,15 @@ import { prisma } from "../src/prisma";
 
 // One real Prisma connection pool, counting only completed statements. Never
 // retain query text or bind parameters in the benchmark output.
-const counts = vi.hoisted(() => ({ sql: 0, parses: [] as string[] }));
+const counts = vi.hoisted(() => ({ sql: 0, commits: 0, parses: [] as string[] }));
 vi.mock("../src/prisma", async importOriginal => {
   const actual = await importOriginal<typeof import("../src/prisma")>();
   const { PrismaClient } = await import("@prisma/client");
   const db = new PrismaClient({ log: [{ emit: "event", level: "query" }] });
-  db.$on("query", () => counts.sql++);
+  db.$on("query", event => {
+    counts.sql++;
+    if (event.query.trim() === "COMMIT") counts.commits++;
+  });
   return { ...actual, prisma: db };
 });
 const container = process.env.DELEGATE_SCALE_CONTAINER;
@@ -34,6 +37,7 @@ async function measure<T>(size: number, name: string, stage: string, action: () 
   const start = bytes();
   counts.parses = [];
   counts.sql = 0;
+  counts.commits = 0;
   const t = performance.now();
   const value = await action();
   const ms = Math.round((performance.now() - t) * 10) / 10;
@@ -123,6 +127,9 @@ async function compare(targets: Target[], name: string, revisionId: string, patc
     const result = await measure(size, name, "apply", () => changeSharedInstructions(first, {
       action: "apply", selection: "all", batchId: impact.batchId,
     }));
+    // Built-in skills require one batch authorization and a separate atomic
+    // confirmation per eligible representative, with no extra preflight commit.
+    expect(counts.commits).toBe(1 + candidates);
     const writes = (await snapshots()) - before;
     Object.assign(result.sample, { candidates, blocked, writes });
     expect(result.value.items.map(r => r.slug).sort()).toEqual(impact.items.filter(r => r.status === "ready").map(r => r.slug).sort());

@@ -303,7 +303,12 @@ export async function confirmInstructions(tx: Tx, target: VersionScope, input: u
   const assertFresh = await verify?.(renderAgentsPrompt(segments), additions);
   // A hidden change can leave the effective candidate identical. Always
   // commit the exact reviewed documents, never the newer unreviewed draft.
-  const basisId = await writeBasis(tx, ctx, await readLinks(tx, ctx, links), patches, request.mode);
+  // Reuse only the exact immutable documents read by this transaction.
+  // Historical baselines still need the original published snapshot check.
+  const sameBasis = !links.local.startsWith("legacy:") && links.versionId === versionId
+    && links.local === plan.basis.local.id && links.owner === (plan.basis.owner?.id ?? null);
+  const reviewedBasis = sameBasis ? plan.basis : await readLinks(tx, ctx, links);
+  const basisId = await writeBasis(tx, ctx, reviewedBasis, patches, request.mode);
   const runtime = plan.change === "runtime";
   const snapshotId = runtime ? await writeSnapshot(tx, ctx, basisId, segments, patches, links.local.startsWith("legacy:")) : state.currentId;
   const moved = await tx.workspaceVersion.updateMany({

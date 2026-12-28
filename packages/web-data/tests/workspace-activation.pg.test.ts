@@ -717,6 +717,52 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     expect((await currentExecution(prisma, other)).prompt).toContain("30 days");
   }, 30000);
 
+  it.each(["representative", "owner"] as const)("rechecks the preview after waiting for a %s writer", async lock => {
+    const t = await setup("[开]", true, "[开]");
+    const draft = await edit(t, "owner", "[开]\n# Tone\nReviewed");
+    const plan = await changeLiveInstructions(t, { action: "preview", mode: "shared", revisionId: draft.revisionId });
+    if (plan.action !== "preview" || !plan.previewId) throw Error("Expected preview");
+    const submit = () => changeLiveInstructions(t, { action: "confirm", versionId: t.versionId,
+      operationId: randomUUID(), previewId: plan.previewId });
+    const before = await state(t);
+    let outcome: Promise<string> | undefined;
+    await prisma.$transaction(async tx => {
+      // Simulate the editor holding either this row or just the common lock
+      // when a sibling is used to save the Owner draft.
+      if (lock === "representative") {
+        await tx.$executeRaw`SELECT id FROM "Representative" WHERE id = ${t.representativeId} FOR UPDATE`;
+      }
+      const key = "workspace:edit:" + t.ownerId;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+      const head = await tx.workspaceRevision.findUniqueOrThrow({ where: { id: draft.revisionId } });
+      await tx.workspaceRevision.create({ data: { ownerId: t.ownerId, stream: "agents:owner",
+        sequence: head.sequence! + 1, content: { text: "[开]\n# Tone\nChanged" } } });
+      outcome = submit().then(result => result.action, error => error.message);
+      for (let n = 0; n < 100; n++) {
+        const [row] = await tx.$queryRaw<{ blocked: boolean }[]>`
+          SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+            AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS blocked
+        `;
+        if (row?.blocked) return;
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      throw Error("Confirmation never waited for the draft writer");
+    });
+    expect(await outcome).toBe("WORKSPACE_CONFLICT");
+    expect(await state(t)).toEqual(before);
+  });
+
+  it("returns the same live receipt when duplicate confirmations compete", async () => {
+    const t = await setup("[开]", true, "[开]");
+    const draft = await edit(t, "owner", "[开]\n# Tone\nFriendly");
+    const plan = await changeLiveInstructions(t, { action: "preview", mode: "shared", revisionId: draft.revisionId });
+    if (plan.action !== "preview" || !plan.previewId) throw Error("Expected preview");
+    const operation = { action: "confirm", previewId: plan.previewId, versionId: t.versionId, operationId: randomUUID() };
+    const [one, two] = await Promise.all([changeLiveInstructions(t, operation), changeLiveInstructions(t, operation)]);
+    expect(one).toEqual(two);
+    expect((await state(t)).confirmation).toBe(1);
+  });
+
   it("serializes duplicate operations, rolls back interrupted changes and rejects foreign or revoked replays", async () => {
     const t = await setup("[开]", false, "[开]");
     const start = await state(t);

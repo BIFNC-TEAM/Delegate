@@ -206,28 +206,33 @@ suite("isolated Python: real Broker / isolated PostgreSQL / controlled provider 
     expect(start).not.toHaveBeenCalled(); expect(transport.loadInputs).not.toHaveBeenCalled();
   });
 
-  it.skipIf(process.env.DELEGATE_RUN_CLOUD_BOUNDARY_PROBE !== "1")("real Tencent AIO through worker HTTP Broker, immutable CSV input, artifact persistence and audience download", async () => {
+  it("controlled provider through worker HTTP Broker, CSV and audience download", () => verifyWorkerFile(false));
+  it.skipIf(process.env.DELEGATE_RUN_CLOUD_BOUNDARY_PROBE !== "1")("real Tencent AIO through worker HTTP Broker, immutable CSV input, artifact persistence and audience download", () => verifyWorkerFile(true), 90000);
+
+  async function verifyWorkerFile(real: boolean) {
     const root = resolve(import.meta.dirname, "../../..");
-    const { parse: parseEnv } = createRequire(resolve(root, "apps/compute-broker/package.json"))("dotenv") as { parse: (input: Buffer) => Record<string, string> };
-    const env = parseEnv(await readFile(resolve(root, ".env")));
-    const apiKey = env.TENCENT_AGS_API_KEY?.trim(), allInOneTool = env.TENCENT_AGS_ALL_IN_ONE_TOOL?.trim();
-    const domain = env.TENCENT_AGS_DOMAIN?.trim().replace(/^https?:\/\//u, "").replace(/\/$/u, "") || `${env.TENCENT_AGS_REGION?.trim()}.tencentags.com`;
-    if (!apiKey || !allInOneTool || !domain.endsWith(".tencentags.com")) throw new Error("authorized_cloud_configuration_missing");
-    Object.assign(computeBrokerConfig.tencent, { apiKey, domain, allInOneTool });
-    const { TencentAgsxSandboxProvider, createTencentAgsxSdkClient } = await import("../../../apps/compute-broker/src/tencent-agsx-provider");
     let sdkDiagnostic: Record<string, unknown> | undefined;
-    const client = createTencentAgsxSdkClient();
-    const create = client.create.bind(client);
-    client.create = async value => {
-      try { return await create(value); }
-      catch (error) {
-        let message = error instanceof Error ? error.message : "non_error";
-        for (const secret of Object.values(env).filter(value => value.length >= 4).sort((a,b) => b.length-a.length)) message = message.split(secret).join("[REDACTED]");
-        sdkDiagnostic = { name: error instanceof Error ? error.name : "unknown", sanitizedMessage: message.slice(0, 250) };
-        throw error;
-      }
-    };
-    provider = new TencentAgsxSandboxProvider({ client, apiKey, domain, allInOneTool, sandboxTimeoutMs: 180000 });
+    if (real) {
+      const { parse: parseEnv } = createRequire(resolve(root, "apps/compute-broker/package.json"))("dotenv") as { parse: (input: Buffer) => Record<string, string> };
+      const env = parseEnv(await readFile(resolve(root, ".env")));
+      const apiKey = env.TENCENT_AGS_API_KEY?.trim(), allInOneTool = env.TENCENT_AGS_ALL_IN_ONE_TOOL?.trim();
+      const domain = env.TENCENT_AGS_DOMAIN?.trim().replace(/^https?:\/\//u, "").replace(/\/$/u, "") || `${env.TENCENT_AGS_REGION?.trim()}.tencentags.com`;
+      if (!apiKey || !allInOneTool || !domain.endsWith(".tencentags.com")) throw new Error("authorized_cloud_configuration_missing");
+      Object.assign(computeBrokerConfig.tencent, { apiKey, domain, allInOneTool });
+      const { TencentAgsxSandboxProvider, createTencentAgsxSdkClient } = await import("../../../apps/compute-broker/src/tencent-agsx-provider");
+      const client = createTencentAgsxSdkClient();
+      const create = client.create.bind(client);
+      client.create = async value => {
+        try { return await create(value); }
+        catch (error) {
+          let message = error instanceof Error ? error.message : "non_error";
+          for (const secret of Object.values(env).filter(value => value.length >= 4).sort((a,b) => b.length-a.length)) message = message.split(secret).join("[REDACTED]");
+          sdkDiagnostic = { name: error instanceof Error ? error.name : "unknown", sanitizedMessage: message.slice(0, 250) };
+          throw error;
+        }
+      };
+      provider = new TencentAgsxSandboxProvider({ client, apiKey, domain, allInOneTool, sandboxTimeoutMs: 180000 });
+    }
     // Real artifact persistence and parsing, with an in-memory S3 transport.
     // No production bucket is accessed. Public audience download uses real DB ACL.
     vi.mocked(artifacts.persistExecutionArtifacts).mockRestore();
@@ -248,10 +253,15 @@ suite("isolated Python: real Broker / isolated PostgreSQL / controlled provider 
         const segments = (incoming.url ?? "").split("/").filter(Boolean);
         const chunks = []; for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
         const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
-        const response = segments.at(-1) === "sessions" ? await createComputeSession(body)
+        // Match the Broker feature handshake before the Worker submits a
+        // rejectApprovalWait execution. Unknown routes must not advertise it.
+        const response = incoming.method === "GET" && incoming.url === "/internal/compute/features"
+          ? { rejectApprovalWait: 1 }
+          : segments.at(-1) === "sessions" ? await createComputeSession(body)
           : segments.at(-1) === "code-preflight" ? await getCodeExecutionPreflight(segments.at(-2)!)
           : segments.at(-1) === "executions" ? await executeTool(segments.at(-2)!, body) : null;
-        outgoing.writeHead(response ? 200 : 404, { "Content-Type": "application/json" }).end(JSON.stringify(response));
+        outgoing.writeHead(response ? 200 : 404, { "Content-Type": "application/json" })
+          .end(JSON.stringify(response ?? { error: "unknown_broker_route" }));
       } catch { outgoing.writeHead(500, { "Content-Type": "application/json" }).end(JSON.stringify({ error: "synthetic_broker_failure" })); }
     });
     await new Promise<void>(resolve => bridge.listen(0, "127.0.0.1", resolve));
@@ -289,15 +299,18 @@ suite("isolated Python: real Broker / isolated PostgreSQL / controlled provider 
       for (const record of records) if (record.status !== "ARCHIVED") await retirePythonLease(record.id).catch(() => undefined);
       const finalRecords = await prisma.sandboxLease.findMany({ where: { sandboxIdentity: { representativeId: f.repId } } });
       const deleted = finalRecords.length > 0 && finalRecords.every(record => record.status === "ARCHIVED");
-      await mkdir(resolve(root, ".local/agent-remediation"), { recursive: true });
-      const operations = await prisma.sandboxProviderOperation.findMany({ where: { sandboxLeaseId: { in: finalRecords.map(record => record.id) } } });
-      await writeFile(resolve(root, ".local/agent-remediation/d04b2-cloud-leases.json"), JSON.stringify({ leases: finalRecords.map(record => ({ providerSandboxId: record.providerSandboxId, status: record.status })), operations: operations.map(operation => ({ creationKey: operation.creationKey, state: operation.state, lastErrorCode: operation.lastErrorCode })) }), { mode: 0o600 });
-      const safeState = finalRecords.map(record => ({ status: record.status, hasProviderHandle: Boolean(record.providerSandboxId), errorReason: record.errorReason }));
-      const reportName = `cloud-broker-case-${Date.now()}.json`;
-      await writeFile(resolve(root, "reports/agent-remediation/20260929-d04b2", reportName), JSON.stringify({ completedAt: new Date().toISOString(), passed, deleted, instances: finalRecords.length, safeState, sdkDiagnostic, providerOperations: operations.map(operation => ({ state: operation.state, error: operation.lastErrorCode })), environment: "real worker adapter and HTTP client; test HTTP bridge into real Broker; real Tencent AIO; isolated PostgreSQL; real artifact persistence; controlled S3 transport; real audience download service", applicationDatabaseAccessed: false, businessMessagesSent: false }, null, 2));
+      if (real) {
+        await mkdir(resolve(root, "reports/agent-remediation/20260929-d04b2"), { recursive: true });
+        await mkdir(resolve(root, ".local/agent-remediation"), { recursive: true });
+        const operations = await prisma.sandboxProviderOperation.findMany({ where: { sandboxLeaseId: { in: finalRecords.map(record => record.id) } } });
+        await writeFile(resolve(root, ".local/agent-remediation/d04b2-cloud-leases.json"), JSON.stringify({ leases: finalRecords.map(record => ({ providerSandboxId: record.providerSandboxId, status: record.status })), operations: operations.map(operation => ({ creationKey: operation.creationKey, state: operation.state, lastErrorCode: operation.lastErrorCode })) }), { mode: 0o600 });
+        const safeState = finalRecords.map(record => ({ status: record.status, hasProviderHandle: Boolean(record.providerSandboxId), errorReason: record.errorReason }));
+        const reportName = `cloud-broker-case-${Date.now()}.json`;
+        await writeFile(resolve(root, "reports/agent-remediation/20260929-d04b2", reportName), JSON.stringify({ completedAt: new Date().toISOString(), passed, deleted, instances: finalRecords.length, safeState, sdkDiagnostic, providerOperations: operations.map(operation => ({ state: operation.state, error: operation.lastErrorCode })), environment: "real worker adapter and HTTP client; test HTTP bridge into real Broker; real Tencent AIO; isolated PostgreSQL; real artifact persistence; controlled S3 transport; real audience download service", applicationDatabaseAccessed: false, businessMessagesSent: false }, null, 2));
+      }
       expect(deleted).toBe(true);
     }
-  }, 90000);
+  }
 
   it("records one action for concurrent replay", async () => {
     const f = await fixture(); const values = await Promise.allSettled([executeTool(f.sessionId, f.request()), executeTool(f.sessionId, f.request())]);

@@ -48,6 +48,19 @@ it("allows a targeted answer and credit retry during human control, without star
   expect(render({human:true,status:"version_changed"})).not.toContain("确认按新版本");
 });
 
+it("explains why a fresh upload cannot start during human control", () => {
+  const uploaded = {human:true, status:"uploaded"} as const;
+  const html = render(uploaded);
+  expect(html).toContain("文件已上传。人工接待期间无法发起新任务。");
+  expect(html).not.toMatch(/请选择操作|求均值/);
+  expect(html).toContain("取消任务");
+  const en = render(uploaded, "en");
+  expect(en).toContain("You can’t start a new task during human support.");
+  expect(en).not.toContain("Choose an action");
+  expect(render({...uploaded, current:false})).toContain("请在当前会话重新上传");
+  expect(render({...uploaded, human:false})).toContain("请选择操作");
+});
+
 it("requires explicit recovery of legacy pauses after human control ends", () => {
   expect(render({status:"paused",human:true})).not.toContain("继续任务");
   expect(render({status:"paused",human:false})).toContain("继续任务");

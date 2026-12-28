@@ -100,11 +100,17 @@ export function FileTaskCard({task, locale, busy, submit}: {
   const needsReview = task.status === "version_changed" ||
     (task.current && task.publicationChanged && ["expired","unavailable"].includes(task.status));
   const canCancel = ["uploaded","waiting_user","queued","processing","paused","version_changed","credit_required"].includes(task.status);
+  let statusMessage: string = status[task.status][i];
+  if (task.status === "uploaded") {
+    if (!task.current) {
+      statusMessage = zh ? "仅限原会话使用。发起新任务请在当前会话重新上传。" : "For a new task, upload this file again in your current conversation.";
+    } else if (task.human) {
+      statusMessage = zh ? "文件已上传。人工接待期间无法发起新任务。" : "File uploaded. You can’t start a new task during human support.";
+    }
+  }
   return <article>
     <p><strong>{task.fileName}</strong>{task.operation && <> · {actions[task.operation][i]}</>}</p>
-    <p role="status">{!task.current && task.status === "uploaded"
-      ? (zh ? "仅限原会话使用。发起新任务请在当前会话重新上传。" : "For a new task, upload this file again in your current conversation.")
-      : status[task.status][i]}</p>
+    <p role="status">{statusMessage}</p>
     {needsReview && <p>
       {task.status !== "version_changed" && status.version_changed[i]}
       {zh ? `发布修订 ${task.revision}` : `Publication revision ${task.revision}`}

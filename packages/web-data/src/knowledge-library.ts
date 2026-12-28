@@ -254,6 +254,29 @@ export async function resolveKnowledgeLibraryOwnerId(
   return representative.ownerId;
 }
 
+// Poll only the file badges and the last completed processing milestone.
+// File contents, storage keys and the full processing history stay on the server.
+export async function listWorkbenchKnowledgeFiles(ownerId?: string | null) {
+  if (shouldUseDemoKnowledge(ownerId)) {
+    return (await listKnowledgeAssets(ownerId)).map(({id, title, originalFileName, kind, status, processingError, processingLogs}) =>
+      ({id, title, originalFileName, kind, status, processingError, stage: processingLogs.at(-1)?.stage}));
+  }
+  const rows = await prisma.knowledgeAsset.findMany({
+    where: { ownerId: requireOwnerId(ownerId), archivedAt: null, status: { not: KnowledgeAssetStatus.ARCHIVED } },
+    orderBy: [{createdAt: "desc"}, {id: "asc"}],
+    select: {
+      id: true, title: true, originalFileName: true, kind: true, status: true, processingError: true,
+      processingLogs: { orderBy: {createdAt: "desc"}, take: 1, select: {stage: true, createdAt: true} },
+    },
+  });
+  return rows.map(({processingLogs, kind, status, ...file}) => ({
+    ...file, kind: fromAssetKind(kind), status: fromAssetStatus(status), stage: processingLogs[0]?.stage,
+    ...(status === KnowledgeAssetStatus.PROCESSING && processingLogs[0] ? {
+      stageMinutes: Math.max(0, Math.floor((Date.now() - processingLogs[0].createdAt.getTime()) / 60_000)),
+    } : {}),
+  }));
+}
+
 export async function listKnowledgeAssets(
   ownerId?: string | null,
   filters: KnowledgeAssetListFilters = {},

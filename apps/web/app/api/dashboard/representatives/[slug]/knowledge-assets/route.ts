@@ -2,6 +2,7 @@ import { after, NextResponse } from "next/server";
 
 import {
   listKnowledgeAssets,
+  listWorkbenchKnowledgeFiles,
   processKnowledgeAsset,
   resolveKnowledgeLibraryOwnerId,
   setRepresentativeKnowledgeAssetBindings,
@@ -20,6 +21,9 @@ export async function GET(_request: Request, context: RouteContext) {
     const { slug } = await context.params;
     const session = await requireDashboardRepresentativeAccess(slug);
     const ownerId = await resolveKnowledgeLibraryOwnerId(session?.ownerId, slug);
+    if (new URL(_request.url).searchParams.get("view") === "files") {
+      return NextResponse.json({assets: await listWorkbenchKnowledgeFiles(ownerId)}, {headers: {"Cache-Control":"private, no-store"}});
+    }
     const assets = await listKnowledgeAssets(ownerId);
     return NextResponse.json({ assets });
   } catch (error) {

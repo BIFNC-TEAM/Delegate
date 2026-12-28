@@ -1196,6 +1196,33 @@
 .representative-workbench .d-modal {
   overflow-y: auto;
 }
+.representative-workbench .d-file-progress {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 5px;
+  color: var(--d-muted);
+  font-size: 11px;
+}
+.representative-workbench .d-file-progress progress,
+.representative-workbench .d-modal-body progress {
+  display: block;
+  width: min(148px, 100%);
+  height: 5px;
+  border: none;
+  border-radius: 10px;
+  overflow: hidden;
+  appearance: none;
+  background: var(--d-line);
+  accent-color: var(--d-accent);
+}
+.representative-workbench progress::-webkit-progress-bar { background: var(--d-line); }
+.representative-workbench progress::-webkit-progress-value {
+  background: var(--d-accent);
+  border-radius: 10px;
+}
+.representative-workbench progress::-moz-progress-bar { background: var(--d-accent); }
 .representative-workbench .d-kb-picker-item input {
   width: auto;
 }

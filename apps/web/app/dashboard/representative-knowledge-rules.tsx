@@ -39,15 +39,7 @@ type Faq = {
     | "download";
   url?: string | undefined;
 };
-type Asset = {
-  id: string;
-  title: string;
-  originalFileName: string | null;
-  status: string;
-  kind: string;
-  processingError?: string | null;
-  sizeBytes?: number | null;
-};
+import { FileProgress, useWorkbenchFiles, type WorkbenchFile as Asset } from "./workbench-files";
 type Candidate = Faq & { selected: boolean; source: string };
 
 type Props = {
@@ -152,9 +144,9 @@ export function Modal({
 export function RepresentativeKnowledgeRules(p: Props) {
   const [tab, setTab] = useState<string>(p.initialTab??"files"),
     [modal, setModal] = useState<string | null>(null);
-  const [assets, setAssets] = useState<Asset[]>([]),
-    [loading, setLoading] = useState(true),
-    [error, setError] = useState("");
+  const {assets, setAssets, loading, readError, refresh} = useWorkbenchFiles(p.representativeSlug);
+  const [error, setError] = useState("");
+  const [uploadPercent, setUploadPercent] = useState<number | null>(null);
   const [picker, setPicker] = useState<string[]>([]),
     [busy, setBusy] = useState(false),
     [uploadNote, setUploadNote] = useState("");
@@ -174,45 +166,18 @@ export function RepresentativeKnowledgeRules(p: Props) {
     (f) =>
       assets.find((a) => a.id === f.id) ?? {
         id: f.id,
-        title: "文件不可用",
+        title: loading ? "正在读取文件…" : readError ? "正在重试…" : "文件不可用",
         originalFileName: null,
-        status: "unavailable",
+        status: loading || readError ? "checking" : "unavailable",
         kind: "",
       },
   );
   const ready = linked.filter((a) => a.status === "ready");
   useEffect(() => {
     mounted.current = true;
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const controller = new AbortController();
-    async function load() {
-      try {
-        const r = await fetch(
-          `/api/dashboard/representatives/${encodeURIComponent(p.representativeSlug)}/knowledge-assets`,
-          { signal: controller.signal },
-        );
-        const body = await r.json();
-        if (!r.ok) throw Error(body.error || "读取知识库失败");
-        if (!stopped) {
-          setAssets(body.assets.filter((a: Asset) => a.status !== "archived"));
-          setLoading(false);
-        }
-      } catch (e) {
-        if (!stopped) {
-          setError(e instanceof Error ? e.message : "读取知识库失败");
-          setLoading(false);
-        }
-      }
-      if (!stopped) timer = setTimeout(load, 5000);
-    }
-    void load();
     return () => {
-      stopped = true;
       mounted.current = false;
-      controller.abort();
       activeRequest.current?.abort();
-      clearTimeout(timer);
     };
   }, [p.representativeSlug]);
   function changeSettings(patch: Partial<KnowledgeSettings>) {
@@ -264,11 +229,14 @@ export function RepresentativeKnowledgeRules(p: Props) {
           p.representativeSlug,
           form,
           (progress) => {
-            if (mounted.current)
-              setUploadNote(`${file.name} · 正在上传 ${progress}%`);
+            if (!mounted.current) return;
+            setUploadPercent(progress);
+            setUploadNote(progress === 100 ? `${file.name} · 正在保存文件…` : `${file.name} · 正在上传 ${progress}%`);
           },
+          100,
         );
         uploaded.push(result.asset);
+        if (mounted.current) refresh();
         if (mounted.current)
           setAssets((old) => [
             result.asset,
@@ -294,8 +262,9 @@ export function RepresentativeKnowledgeRules(p: Props) {
       },
     });
     setPicker((old) => [...new Set([...old, ...uploaded.map((a) => a.id)])]);
+    setUploadPercent(null);
     setUploadNote(
-      uploaded.length ? `已上传 ${uploaded.length} 份文件，后台继续解析。` : "",
+      uploaded.length ? `已上传 ${uploaded.length} 份文件。` : "",
     );
     setError(failures.join("\n"));
     activity(false);
@@ -318,6 +287,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
       );
       const data = await r.json();
       if (!r.ok) throw Error(data.error || "重试失败");
+      refresh();
       setAssets((old) =>
         old.map((a) =>
           a.id === asset.id ? { ...a, status: "processing" } : a,
@@ -609,6 +579,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                 <Icon name="folder" />
               </span>
               <div>
+                {readError && <p role="status">{readError}</p>}
                 <h3>{linked.length ? "继续关联资料" : "关联知识库文件"}</h3>
                 <p>选择资料，供当前对外代理提供服务时参考。</p>
               </div>
@@ -640,6 +611,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                         <strong>{a.originalFileName || a.title}</strong>
                         <span>
                           {a.status === "ready" ? "已保存到知识库" : ""}
+                          <FileProgress file={a} />
                         </span>
                         {a.processingError && (
                           <p className="d-error">{processingErrorText(a.processingError)}</p>
@@ -647,7 +619,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                       </div>
                       <div className="d-kb-row-status" role="status">
                         <span className="d-badge">
-                          {statusLabels[a.status] || "不可用"}
+                          {a.status === "checking" ? "检查中" : statusLabels[a.status] || "不可用"}
                         </span>
                       </div>
                       <label className="d-kb-download">
@@ -1147,8 +1119,10 @@ export function RepresentativeKnowledgeRules(p: Props) {
               {uploadNote && (
                 <p className="d-help" role="status">
                   {uploadNote}
+                  {uploadPercent !== null && <progress aria-label="上传进度" max={100} value={uploadPercent} />}
                 </p>
               )}
+              {readError && <p role="status">{readError}</p>}
               {loading ? (
                 <p>正在读取知识库…</p>
               ) : (
@@ -1173,6 +1147,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                       <span className="d-kb-picker-name">
                         <strong>{a.originalFileName || a.title}</strong>
                         <small>{a.kind}</small>
+                        <FileProgress file={a} />
                       </span>
                       <span className="d-badge">
                         {statusLabels[a.status] || a.status}

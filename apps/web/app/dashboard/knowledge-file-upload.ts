@@ -12,6 +12,7 @@ export function uploadKnowledgeFile(
   activeSlug: string,
   form: FormData,
   onProgress: (progress: number) => void,
+  uploadScale = 78,
 ): Promise<FileUploadResponse> {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
@@ -22,7 +23,7 @@ export function uploadKnowledgeFile(
       onProgress(
         Math.max(
           1,
-          Math.min(78, Math.round((event.loaded / event.total) * 78)),
+          Math.min(uploadScale, Math.round((event.loaded / event.total) * uploadScale)),
         ),
       );
     });
@@ -42,7 +43,7 @@ export function uploadKnowledgeFile(
         );
         return;
       }
-      onProgress(80);
+      onProgress(uploadScale === 100 ? 100 : 80);
       resolve(payload);
     });
     request.addEventListener("error", () =>

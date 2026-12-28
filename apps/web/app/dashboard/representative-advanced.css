@@ -167,26 +167,16 @@
 .representative-workbench .d-exec-save-state.pending {
   color: var(--d-warn);
 }
-.representative-workbench .d-modal.d-execution-drawer {
-  position: fixed;
-  inset: 0 0 0 auto;
-  margin: 0;
-  height: 100dvh;
-  max-height: 100dvh;
-  width: min(640px, 94vw);
-  border-radius: 15px 0 0 15px;
-}
-.representative-workbench .d-modal.d-execution-drawer[open] {
-  display: flex;
-  flex-direction: column;
+.representative-workbench dialog.d-workbench-dialog.d-execution-drawer {
+  width: min(620px, calc(100vw - 32px));
 }
 .representative-workbench .d-execution-drawer .d-modal-head {
   flex-shrink: 0;
   padding: 19px 24px;
 }
 .representative-workbench .d-execution-drawer .d-modal-body {
-  flex: 1;
   min-height: 0;
+  flex: 0 1 auto;
   overflow-y: auto;
   padding: 20px 24px;
   overscroll-behavior: contain;
@@ -325,10 +315,7 @@
   .representative-workbench .d-memory-retention {
     align-items: flex-start;
   }
-  .representative-workbench .d-modal.d-execution-drawer {
-    width: 100vw;
-    border-radius: 0;
-  }
+
   .representative-workbench .d-execution-drawer .d-modal-head {
     padding: 16px;
   }
@@ -404,11 +391,7 @@
 .representative-workbench .d-account-owner img {
   object-fit: cover;
 }
-.representative-workbench .d-workbench-dialog.d-execution-drawer {
-  height: 100dvh;
-  max-height: 100dvh;
-  width: min(640px, 100vw);
-}
+
 .representative-workbench .d-account-owner:hover {
   background: var(--d-bg);
 }

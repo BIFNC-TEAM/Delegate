@@ -1114,44 +1114,7 @@
     gap: 14px;
   }
 }
-.representative-workbench .d-modal.d-execution-drawer {
-  position: fixed;
-  inset: 0 0 0 auto;
-  margin: 0;
-  height: 100dvh;
-  max-height: 100dvh;
-  width: min(640px, 94vw);
-  border-radius: 15px 0 0 15px;
-}
-.representative-workbench .d-modal.d-execution-drawer[open] {
-  display: flex;
-  flex-direction: column;
-}
-.representative-workbench .d-execution-drawer .d-modal-head {
-  flex-shrink: 0;
-  padding: 19px 24px;
-}
-.representative-workbench .d-execution-drawer .d-modal-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 20px 24px;
-  overscroll-behavior: contain;
-}
-.representative-workbench .d-execution-drawer .d-modal-footer {
-  flex-shrink: 0;
-  background: var(--d-panel);
-}
-.representative-workbench .d-modal.d-execution-drawer {
-  width: 100vw;
-  border-radius: 0;
-}
-.representative-workbench .d-execution-drawer .d-modal-head {
-  padding: 16px;
-}
-.representative-workbench .d-execution-drawer .d-modal-body {
-  padding: 16px;
-}
+
 .representative-workbench .d-payment-modal .d-modal-head {
   padding: 20px 24px 16px;
   align-items: flex-start;
@@ -1193,8 +1156,25 @@
   background: #f7f9fc;
   border-radius: 8px;
 }
-.representative-workbench .d-modal {
-  overflow-y: auto;
+/* Shared workbench dialogs keep their controls accessible with tall content. */
+.representative-workbench dialog.d-modal[open] {
+  display: flex;
+  flex-direction: column;
+  inset: 0;
+  margin: auto;
+  height: fit-content;
+  max-height: min(82dvh, 680px);
+  max-width: calc(100vw - 32px);
+  overflow: hidden;
+}
+.representative-workbench dialog.d-modal > .d-modal-body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.representative-workbench dialog.d-modal > :is(.d-modal-head, .d-modal-footer) {
+  flex: none;
+  background: var(--d-panel);
 }
 .representative-workbench .d-file-progress {
   display: flex;
@@ -1223,6 +1203,10 @@
   border-radius: 10px;
 }
 .representative-workbench progress::-moz-progress-bar { background: var(--d-accent); }
+@media (max-height: 500px) {
+  .representative-workbench dialog.d-modal[open] { max-height: calc(100dvh - 20px); }
+  .representative-workbench dialog.d-modal > :is(.d-modal-head,.d-modal-footer) { padding: 8px 14px; }
+}
 .representative-workbench .d-kb-picker-item input {
   width: auto;
 }

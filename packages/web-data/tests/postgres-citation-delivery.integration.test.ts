@@ -216,6 +216,10 @@ suite("r003 correction, persistence and delivery on isolated PostgreSQL", () => 
     await prisma.representative.update({
       where: { id: f.repId }, data: { lifecycleState: "PUBLISHED" },
     });
+    // Legacy conversations can lack a binding FK. Delivery still needs the
+    // representative's current Web channel, independently of the retry clock.
+    const web = { representativeId: f.repId, kind: "WEB", healthStatus: "HEALTHY" } as const;
+    const binding = await prisma.representativeChannelBinding.create({ data: web });
     await prisma.conversationChannelBinding.create({
       data: { conversationId: f.conversationId, kind: "WEB", externalConversationId: `web:${f.conversationId}` },
     });
@@ -238,8 +242,23 @@ suite("r003 correction, persistence and delivery on isolated PostgreSQL", () => 
     })).toMatchObject({ status: "FAILED", attemptPhase: "FAILED_CONFIRMED" });
     await expect(claimNextGenerationWorkItem()).resolves.toBeNull();
 
-    // Simulate reaching the eligible time without waiting on wall-clock time.
-    await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { availableAt: new Date(0) } });
+    const due = () => prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { availableAt: new Date(0) } });
+    const where = { id: binding.id };
+    // While the answer is waiting, the channel can pause or disappear. A
+    // blocked claim must not consume the next delivery attempt.
+    await prisma.representativeChannelBinding.update({ where, data: { desiredState: "PAUSED" } });
+    await due();
+    await expect(claimNextGenerationWorkItem()).resolves.toBeNull();
+    await expect(prisma.outboxEvent.findUniqueOrThrow({ where: { id: f.outboxId } }))
+      .resolves.toMatchObject({ status: "FAILED", lastError: "channel_paused", attemptCount: 1 });
+    await prisma.representativeChannelBinding.delete({ where });
+    await due();
+    await expect(claimNextGenerationWorkItem()).resolves.toBeNull();
+    await expect(prisma.outboxEvent.findUniqueOrThrow({ where: { id: f.outboxId } }))
+      .resolves.toMatchObject({ status: "FAILED", lastError: "channel_not_connected", attemptCount: 1 });
+
+    await prisma.representativeChannelBinding.create({ data: web });
+    await due();
     const claimed = await claimNextGenerationWorkItem();
     expect(claimed).toMatchObject({
       outboxId: f.outboxId, leaseAttempt: 2, runId: f.runId,

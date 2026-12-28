@@ -220,6 +220,7 @@ enum EventType {
   WORKFLOW_COMPLETED
   WORKFLOW_FAILED
   SKILL_INSTALLED
+  SKILL_CONTENT_COMPLETED
   SKILL_BINDING_CHANGED
   SKILL_UPDATE_DISCOVERED
   SKILL_VERSION_ADOPTED
@@ -1264,6 +1265,8 @@ enum ReliableEventStatus {
 model Owner {
   id                           String                     @id @default(cuid())
   accountId                    String?                    @unique
+  workspaceReceipts WorkspaceReceipt[]
+  workspaceRevisions WorkspaceRevision[]
   organizationId               String?
   telegramUserId               String?                    @unique
   displayName                  String
@@ -1291,6 +1294,8 @@ model Owner {
   knowledgeAssets              KnowledgeAsset[]
   matrixVirtualUsers           MatrixVirtualUserBinding[]
   workspaceSkillInstalls       WorkspaceSkillInstall[]
+  representativeSkillTrials    RepresentativeSkillTrial[]
+  representativeSkillDiagnostics RepresentativeSkillDiagnostic[]
   rechargeRefundRequests       RechargeRefund[]
   walletExceptionCases         WalletExceptionCase[]      @relation("WalletExceptionOwner")
   claimedWalletExceptions      WalletExceptionCase[]      @relation("WalletExceptionClaimedBy")
@@ -2309,6 +2314,14 @@ model CustomerAccount {
 }
 
 model Representative {
+  skillInitialization RepresentativeSkillInitialization?
+  skillPatchChoices WorkspaceSkillPatchChoice[]
+  workspaceRevisions WorkspaceRevision[]
+  workspaceSequence  Int @default(0)
+  workspaceAccessDraft Json?
+  workspaceAuthoritySequence Int @default(0)
+  @@unique([id, ownerId], map: "Representative_workspace_owner_key")
+  publicationSequence Int @default(0)
   id                                    String                                 @id @default(cuid())
   ownerId                               String
   slug                                  String                                 @unique
@@ -2390,6 +2403,8 @@ model Representative {
   memoryRecords                         OpenVikingMemoryRecord[]
   billingProducts                       BillingProduct[]
   skillPackLinks                        RepresentativeSkillPack[]
+  skillTrials                           RepresentativeSkillTrial[]
+  skillDiagnostics                      RepresentativeSkillDiagnostic[]
   mcpBindings                           RepresentativeMcpBinding[]
   chatSessions                          ChatSession[]
   workflowRuns                          WorkflowRun[]
@@ -2438,6 +2453,8 @@ model Representative {
 }
 
 model RepresentativeVersion {
+  workspaceSnapshots WorkspaceSnapshot[]
+  workspaceVersion   WorkspaceVersion?
   id                             String                          @id @default(cuid())
   representativeId               String
   versionNumber                  Int
@@ -2728,7 +2745,37 @@ model SkillPack {
   @@unique([source, slug])
 }
 
+model RepresentativeSkillInitialization {
+  representativeId String @id
+  ownerId          String
+  content          Json
+  representative   Representative @relation(fields: [representativeId, ownerId], references: [id, ownerId], onDelete: Cascade)
+
+  @@unique([representativeId, ownerId])
+}
+
+model WorkspaceSkillPatchChoice {
+  representativeId String
+  ownerId          String
+  installId        String
+  useOwner         Boolean @default(true)
+  useLocal         Boolean?
+  revision         Int @default(0)
+  representative   Representative @relation(fields: [representativeId, ownerId], references: [id, ownerId], onDelete: Cascade)
+  install          WorkspaceSkillInstall @relation(fields: [installId, ownerId], references: [id, ownerId], onDelete: Cascade)
+
+  @@id([representativeId, installId])
+  @@index([installId, ownerId])
+}
+
 model WorkspaceSkillInstall {
+  patchRevisions               WorkspaceRevision[]
+  defaultForNewRepresentatives Boolean @default(false)
+  defaultRevision              Int @default(0)
+  patchChoices                 WorkspaceSkillPatchChoice[]
+
+  @@unique([id, ownerId])
+  @@index([ownerId, defaultForNewRepresentatives])
   id                     String                      @id @default(cuid())
   ownerId                String
   skillPackId            String
@@ -2777,6 +2824,9 @@ model WorkspaceSkillRelease {
   instructions          String?                        @db.Text
   instructionsSha256    String?                        @db.Char(64)
   resources             Json?
+  contentDigest         String?
+  textResources         Json?
+  contentIndex          Json?
   reviewedBy            String?
   reviewedAt            DateTime?
   reviewNote            String?
@@ -2786,12 +2836,48 @@ model WorkspaceSkillRelease {
   updatedAt             DateTime                      @updatedAt
   install               WorkspaceSkillInstall         @relation(fields: [installId], references: [id], onDelete: Cascade)
   approvalRequest       ApprovalRequest?
+  trials                RepresentativeSkillTrial[]
 
   @@unique([installId, version])
   @@index([installId, status, discoveredAt])
 }
 
+model RepresentativeSkillTrial {
+  id                       String                @id @default(cuid())
+  ownerId                  String
+  representativeId         String
+  releaseId                String
+  contentDigest            String
+  configurationFingerprint String
+  evidenceDigest           String
+  confirmedAt              DateTime?
+  consumedAt               DateTime?
+  createdAt                DateTime              @default(now())
+  owner                    Owner                 @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  representative           Representative        @relation(fields: [representativeId], references: [id], onDelete: Cascade)
+  release                  WorkspaceSkillRelease @relation(fields: [releaseId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, representativeId, createdAt])
+  @@index([releaseId])
+}
+
+model RepresentativeSkillDiagnostic {
+  id               String         @id @default(cuid())
+  ownerId          String
+  representativeId String
+  runId            String
+  mode             String
+  evidence         Json
+  createdAt        DateTime       @default(now())
+  owner            Owner          @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  representative   Representative @relation(fields: [representativeId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, representativeId, createdAt])
+  @@index([runId])
+}
+
 model RepresentativeSkillPack {
+  bindingRevision    Int                        @default(1)
   id                 String                     @id @default(cuid())
   representativeId   String
   skillPackId        String
@@ -3024,6 +3110,9 @@ model ConversationTurn {
 }
 
 model ConversationEpisode {
+  workspaceSnapshotId String?
+  workspaceSnapshot WorkspaceSnapshot? @relation(fields: [workspaceSnapshotId, representativeVersionId], references: [id, versionId], onDelete: Restrict, onUpdate: Restrict)
+  @@index([workspaceSnapshotId])
   id                      String                     @id @default(cuid())
   conversationId          String
   representativeVersionId String?
@@ -3312,6 +3401,9 @@ model MessageCitation {
 }
 
 model GenerationRun {
+  workspaceSnapshotId String?
+  workspaceSnapshot WorkspaceSnapshot? @relation(fields: [workspaceSnapshotId, representativeVersionId], references: [id, versionId], onDelete: Restrict, onUpdate: Restrict)
+  @@index([workspaceSnapshotId])
   id                      String                          @id @default(cuid())
   conversationId          String
   episodeId               String?
@@ -5359,4 +5451,152 @@ model KnowledgeSourceCleanup {
 
   @@unique([bucket, objectKey])
   @@index([availableAt, leaseExpiresAt])
+}
+
+/// Private upload. Never promoted to ordinary conversation history.
+model FileTaskSource {
+  id               String @id @default(cuid())
+  conversationId   String
+  identityId       String
+  representativeId String
+  episodeId        String
+  fileName         String
+  objectKey        String @unique
+  sizeBytes        Int
+  checksum         String
+  columns          Json
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  createdAt        DateTime @default(now())
+  tasks            FileTask[]
+
+  @@unique([id, conversationId, identityId, representativeId])
+  @@index([expiresAt])
+}
+
+model FileTask {
+  workspaceSnapshot WorkspaceSnapshot? @relation(fields: [workspaceSnapshotId, versionId, representativeId], references: [id, versionId, representativeId], onDelete: Restrict, onUpdate: Restrict)
+  @@index([workspaceSnapshotId])
+  id                  String @id @default(cuid())
+  identityId          String
+  accountId           String?
+  linkId              String
+  ownerId             String
+  representativeId    String
+  conversationId      String
+  episodeId           String
+  versionId           String
+  publicationSequence Int
+  workspaceSnapshotId String?
+  sourceId            String
+  source              FileTaskSource @relation(fields: [sourceId, conversationId, identityId, representativeId], references: [id, conversationId, identityId, representativeId], onDelete: Restrict)
+  requestId           String
+  fingerprint         String
+  originalText        String
+  operation           String?
+  status              String
+  step                String
+  confirmed           Json
+  questionVersion     Int @default(0)
+  questions           FileTaskQuestion[]
+  firstWaitAt         DateTime?
+  waitUntil           DateTime?
+  stepDeadline        DateTime?
+  pausedFrom          String?
+  cancelledAt         DateTime?
+  restartedFrom       String?
+  executionId         String? @unique
+  resultId            String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@unique([identityId, representativeId, requestId])
+  @@unique([restartedFrom, publicationSequence])
+  @@index([identityId, representativeId, createdAt])
+  @@index([conversationId, status])
+}
+
+model FileTaskQuestion {
+  taskId     String
+  version    Int
+  task       FileTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  fields     Json
+  answer     Json?
+  answeredAt DateTime?
+  createdAt  DateTime @default(now())
+
+  @@id([taskId, version])
+}
+
+/// A null representative key denotes the owner's shared source. No writeable parent tree.
+model WorkspaceReceipt {
+  ownerId          String
+  operationId      String
+  requestDigest    String
+  result           Json
+  createdAt        DateTime @default(now())
+  owner            Owner @relation(fields: [ownerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([ownerId, operationId])
+}
+
+model WorkspaceRevision {
+  patchInstallId   String?
+  patchInstall     WorkspaceSkillInstall? @relation(fields: [patchInstallId, ownerId], references: [id, ownerId], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([patchInstallId, ownerId])
+  stream           String?
+  sequence         Int?
+  @@unique([ownerId, stream, sequence])
+  id               String @id @default(cuid())
+  ownerId          String
+  representativeId String?
+  content          Json
+  createdAt        DateTime @default(now())
+  owner            Owner @relation(fields: [ownerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  representative   Representative? @relation(fields: [representativeId, ownerId], references: [id, ownerId], onDelete: Restrict, onUpdate: Restrict)
+  snapshots        WorkspaceSnapshot[]
+  confirmations    WorkspaceVersion[]
+
+  @@unique([id, representativeId, ownerId], map: "workspace_revision_scope")
+  @@index([ownerId, representativeId, createdAt])
+}
+
+model WorkspaceSnapshot {
+  id               String @id @default(cuid())
+  ownerId          String
+  representativeId String
+  versionId        String
+  basisId          String
+  content          Json
+  createdAt        DateTime @default(now())
+  basis            WorkspaceRevision @relation(fields: [basisId, representativeId, ownerId], references: [id, representativeId, ownerId], onDelete: Restrict, onUpdate: Restrict)
+  version          RepresentativeVersion @relation(fields: [versionId, representativeId], references: [id, representativeId], onDelete: Restrict, onUpdate: Restrict)
+  publishedFor     WorkspaceVersion[] @relation("WorkspacePublished")
+  currentFor       WorkspaceVersion[] @relation("WorkspaceCurrent")
+  episodes         ConversationEpisode[]
+  runs             GenerationRun[]
+  files            FileTask[]
+
+  @@unique([id, versionId])
+  @@unique([id, versionId, representativeId], map: "workspace_snapshot_version_rep")
+  @@index([versionId, createdAt])
+}
+
+/// A version keeps its own last effective snapshot, even after a different version becomes active.
+model WorkspaceVersion {
+  versionId        String @id
+  ownerId          String
+  representativeId String
+  publishedId      String
+  currentId        String
+  basisId          String
+  confirmation     Int @default(0)
+  version          RepresentativeVersion @relation(fields: [versionId, representativeId], references: [id, representativeId], onDelete: Restrict, onUpdate: Restrict)
+  basis            WorkspaceRevision @relation(fields: [basisId, representativeId, ownerId], references: [id, representativeId, ownerId], onDelete: Restrict, onUpdate: Restrict)
+  published        WorkspaceSnapshot @relation("WorkspacePublished", fields: [publishedId, versionId, representativeId], references: [id, versionId, representativeId], onDelete: Restrict, onUpdate: Restrict)
+  current          WorkspaceSnapshot @relation("WorkspaceCurrent", fields: [currentId, versionId, representativeId], references: [id, versionId, representativeId], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([versionId, representativeId])
+  @@index([ownerId, representativeId])
 }

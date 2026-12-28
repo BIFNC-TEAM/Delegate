@@ -142,6 +142,10 @@ export * from "./telegram-bot-credentials";
 export * from "./telegram-channel-security";
 export * from "./web-audience";
 export * from "./workspace-skills";
+export * from "./clawhub-skill-adapter";
+export { recordClawHubWorkspaceVerdictDenial } from "./clawhub-runtime-release";
+export * from "./public-skill-catalog";
+export * from "./representative-skill-diagnostics";
 export * from "./workspace-audit";
 export * from "./workspace-wallet";
 export * from "./wallet-reconciliation";
@@ -177,3 +181,9 @@ export * from "./conversation-service-request-api";
 export { parseRequestWorkflowJson } from "./request-workflow-body";
 
 export { withServiceRequestPartyNames } from "./service-request-visitor-names";
+
+export { resolveBuiltinTrialRelease } from "./workspace/builtin-trial";
+export { loadSkillTrialDraft, beginSkillTrial, finishSkillTrial, skillTrialStatus, confirmSkillTrial } from "./skill-trial";
+export * from "./skill-delivery";
+export * from "./file-tasks";
+export { inspectCsv } from "./file-task-fields";

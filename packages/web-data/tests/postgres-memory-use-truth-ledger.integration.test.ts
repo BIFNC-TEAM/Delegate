@@ -19,7 +19,6 @@ describePostgres("Memory use PostgreSQL truth ledger guards", () => {
 
   it("derives five-stage counts, requires proven citations, and preserves retention", async () => {
     const fixture = await createUseFixture("truth");
-    const now = new Date();
     await createRepresentativeResourceManifest(fixture);
 
     await prisma.$executeRawUnsafe(`
@@ -54,7 +53,6 @@ describePostgres("Memory use PostgreSQL truth ledger guards", () => {
     await createInjectedPublicItem({
       fixture,
       itemId: fixture.itemId,
-      now,
     });
 
     await expect(prisma.$executeRawUnsafe(`
@@ -398,7 +396,6 @@ describePostgres("Memory use PostgreSQL truth ledger guards", () => {
         `non-web-${sourceChannel.toLowerCase()}`,
         sourceChannel,
       );
-      const now = new Date();
       await createRepresentativeResourceManifest(fixture);
 
       await prisma.$executeRawUnsafe(`
@@ -417,7 +414,6 @@ describePostgres("Memory use PostgreSQL truth ledger guards", () => {
       await createInjectedPublicItem({
         fixture,
         itemId: fixture.itemId,
-        now,
       });
 
       const citationId = `citation_non_web_${fixture.suffix}`;
@@ -679,9 +675,8 @@ async function createUseRun(
 async function createInjectedPublicItem(input: {
   fixture: Awaited<ReturnType<typeof createUseFixture>>;
   itemId: string;
-  now: Date;
 }) {
-  const timestamp = input.now.toISOString();
+  // Use the same database clock as the later citation and display writes.
   await prisma.$executeRawUnsafe(`
     INSERT INTO "MemoryUseItem" (
       "id", "useRunId", "representativeId", "itemKey", "sourceKind",
@@ -692,8 +687,8 @@ async function createInjectedPublicItem(input: {
       '${input.itemId}', '${input.fixture.useRunId}',
       '${input.fixture.representative.id}', 'identity-${input.fixture.suffix}',
       'PUBLIC_KNOWLEDGE'::"MemoryUseSourceKind", '${input.fixture.projectionId}',
-      '${input.fixture.contentHash}', 1, 0.99, '${timestamp}', '${timestamp}',
-      '${timestamp}', '${timestamp}', '${timestamp}', '${timestamp}',
+      '${input.fixture.contentHash}', 1, 0.99, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+      CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
       CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
     )
   `);

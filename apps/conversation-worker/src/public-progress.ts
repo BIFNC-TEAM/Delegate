@@ -22,7 +22,7 @@ export function createPublicProgress(persist: (frame: { sequence: number; stage:
       const next: PublicAgentStage = name === 'retrieve_authorized_knowledge' ? 'knowledge'
         : name === 'search_current_web' ? 'search' : name === 'browse_in_sandbox' ? 'browser'
         : name === 'execute_in_sandbox' ? 'compute' : name.startsWith('mcp_') ? 'mcp'
-        : ['discover_skills', 'load_skill'].includes(name) ? 'skills' : 'processing';
+        : ['discover_skills', 'load_skill', 'read_skill_resource'].includes(name) ? 'skills' : 'processing';
       activeTools.set(String(event.data?.toolCallId ?? name), next);
       return publish(next);
     }

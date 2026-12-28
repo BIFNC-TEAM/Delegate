@@ -1,3 +1,4 @@
+import { completeSyntheticSetup, reviewSyntheticPublication } from "./publication-fixture";
 import { requestServiceHandoffs } from "../src/service-request-preparations";
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
@@ -238,7 +239,8 @@ describe.skipIf(!enabled)("PostgreSQL service requests", () => {
     await setServiceBoundaryDraft(f.ownerActor, rules);
     await prisma.knowledgePack.update({ where: { representativeId: f.visitor.representativeId }, data: { faq: [{ id: "synthetic", title: "FAQ", kind: "faq", summary: "Synthetic public fact" }] } });
     const rep = await prisma.representative.findUniqueOrThrow({ where: { id: f.visitor.representativeId } });
-    const version = await publishRepresentativeVersion({ representativeSlug: rep.slug, ownerId: rep.ownerId, publishedBy: rep.ownerId });
+    await completeSyntheticSetup(rep.slug);
+    const version = await publishRepresentativeVersion(await reviewSyntheticPublication(rep.slug, rep.ownerId));
     expect((await readPublishedServiceBoundaries(rep.id, version.id))!.boundaries[1]!.action).toBe("approve");
     await setServiceBoundaryDraft(f.ownerActor, { ...rules, boundaries: rules.boundaries.map(rule => ({ ...rule, action: "decline" })) });
     expect((await readPublishedServiceBoundaries(rep.id, version.id))!.boundaries[1]!.action).toBe("approve");

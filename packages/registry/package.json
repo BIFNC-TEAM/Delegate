@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@delegate/domain": "workspace:*",
+    "@delegate/model-runtime": "workspace:*",
     "yaml": "^2.9.0"
   }
 }

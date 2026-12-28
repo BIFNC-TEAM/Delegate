@@ -343,6 +343,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
             {!hasActiveRepresentative
               && props.activeView !== "representatives"
               && props.activeView !== "knowledge"
+              && props.activeView !== "skills"
               && props.activeView !== "settings" ? (
               <DashboardRepresentativeOnboarding
                 activeView={props.activeView}
@@ -363,7 +364,10 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
               />
             ) : props.activeView === "representatives" ? (
               <DashboardRepresentativeOperations
-                accountLabel={props.accountLabel}
+                key={props.activeSlug}
+                accountLabel={props.loginHref
+                  ? (props.locale === "zh" ? "以登录账号为准" : "Signed-in account")
+                  : props.accountLabel}
                 activeSlug={props.activeSlug}
                 initialSnapshot={props.representativeOperations}
                 locale={props.locale}

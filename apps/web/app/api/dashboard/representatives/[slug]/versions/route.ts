@@ -1,9 +1,13 @@
+import { commitBody, reviewBody } from "@delegate/web-data/workspace-publication";
+import { WorkspaceEditorError } from "@delegate/web-data/workspace-editor";
 import { NextResponse } from "next/server";
+import { deliveryBudgetResponse } from "./delivery-budget";
 
 import {
   assertOwnerCanManageSkills,
   getRepresentativeOperationsSnapshot,
   publishRepresentativeVersion,
+  previewRepresentativeVersion,
 } from "@delegate/web-data";
 
 import {
@@ -41,40 +45,35 @@ export async function POST(
   const { slug } = await params;
   try {
     const session = await requireDashboardRepresentativeAccess(slug);
-    if (session?.ownerId) await assertOwnerCanManageSkills(session.ownerId);
-    const body = (await request.json().catch(() => ({}))) as {
-      changeSummary?: unknown;
-    };
-    if (
-      body.changeSummary !== undefined
-      && body.changeSummary !== null
-      && typeof body.changeSummary !== "string"
-    ) {
-      return NextResponse.json(
-        { error: "Change summary must be a string." },
-        { status: 400 },
-      );
+    const headers = { "Cache-Control": "private, no-store" };
+    if (!session?.ownerId) return NextResponse.json({ error: "Sign in to publish." }, { status: 401, headers });
+    await assertOwnerCanManageSkills(session.ownerId);
+    const body = await request.json().catch(() => null);
+    const parsed = reviewBody.or(commitBody).safeParse(body);
+    if (!parsed.success || new URL(request.url).search) {
+      return NextResponse.json({ code: "publication_invalid", error: "Review the current draft before confirming." }, { status: 400, headers });
     }
-    const changeSummary =
-      typeof body.changeSummary === "string" ? body.changeSummary.trim() : "";
-    if (changeSummary.length > 1000) {
-      return NextResponse.json(
-        { error: "Change summary is too long." },
-        { status: 400 },
-      );
+    const target = { representativeSlug: slug, ownerId: session.ownerId };
+    const { action, ...requestFields } = parsed.data;
+    if (action === "preview") {
+      const review = await previewRepresentativeVersion({ ...target, ...requestFields });
+      return NextResponse.json({ review }, { headers });
     }
-    const version = await publishRepresentativeVersion({
-      representativeSlug: slug,
-      publishedBy: session?.ownerId || "Owner",
-      ...(session?.ownerId ? { ownerId: session.ownerId } : {}),
-      ...(changeSummary ? { changeSummary } : {}),
-    });
-    return NextResponse.json({ version }, { status: 201 });
+    const { id, versionNumber } = await publishRepresentativeVersion({ ...target, ...requestFields, publishedBy: session.ownerId });
+    return NextResponse.json({ version: { id, versionNumber } }, { status: 201, headers });
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
+    if (error instanceof WorkspaceEditorError) {
+      return NextResponse.json({ code: error.code, error: "Review the saved setup, selected changes and current release again." }, { status: 409 });
+    }
+    const budget = deliveryBudgetResponse(error);
+    if (budget) return budget;
+    if (error instanceof Error && error.message.startsWith("Skill verification is unavailable.")) {
+      return NextResponse.json({ code: "skill_verification_unavailable", error: error.message }, { status: 409 });
+    }
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Failed to publish representative version." },
+      { error: "Failed to verify publication. Check the saved draft and retry." },
       { status: 500 },
     );
   }

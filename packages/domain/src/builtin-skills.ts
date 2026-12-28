@@ -29,3 +29,20 @@ export const builtinSpreadsheetAnalysisSkill = {
 } satisfies SkillPack;
 
 export const builtinSkillCatalog = [builtinSpreadsheetAnalysisSkill] as const;
+
+export const builtinFounderCoreSkill = {
+  id: "pack_founder_core",
+  slug: "founder-core",
+  displayName: "Founder Core",
+  source: "builtin",
+  summary: "基础 FAQ、合作意向初筛、资料投递和人工转接规则。",
+  version: "1.0.0",
+  sourceUrl: "https://delegate.local/skill-packs/founder-core",
+  capabilityTags: ["faq", "lead-qualification", "handoff"],
+  executesCode: false,
+  enabled: true,
+  installStatus: "installed",
+} satisfies SkillPack;
+
+// Applied only on creation. The release catalog above serves a different purpose.
+export const platformDefaultSkills: readonly SkillPack[] = [builtinFounderCoreSkill, builtinSpreadsheetAnalysisSkill];

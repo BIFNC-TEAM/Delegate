@@ -158,22 +158,22 @@ describe("OpenViking memory safety", () => {
       new URL("../src/conversation-platform.ts", import.meta.url),
       "utf8",
     );
-    const publishStart = source.indexOf("export async function publishRepresentativeVersion");
+    const publishStart = source.indexOf("async function prepareRepresentativePublication");
     const activateStart = source.indexOf(
-      "export async function activateRepresentativeVersion",
+      "export { activateRepresentativeVersion,",
       publishStart,
     );
     const snapshotStart = source.indexOf("function buildRepresentativeSnapshot", activateStart);
     const publishSource = source.slice(publishStart, activateStart);
-    const activateSource = source.slice(activateStart, snapshotStart);
+    const activateSource = readFileSync(new URL("../src/workspace/restore.ts", import.meta.url), "utf8");
     const snapshotSource = source.slice(snapshotStart);
 
     expect(publishSource).toContain(
-      "reviewStatus: KnowledgeAssetReviewStatus.APPROVED",
+      "reviewStatus !== KnowledgeAssetReviewStatus.APPROVED",
     );
-    expect(publishSource).toContain("status: KnowledgeAssetStatus.READY");
-    expect(publishSource).toContain("archivedAt: null");
-    expect(publishSource).toContain("checksum: { not: null }");
+    expect(publishSource).toContain("asset.status !== KnowledgeAssetStatus.READY");
+    expect(publishSource).toContain("asset.archivedAt || !asset.checksum");
+    expect(publishSource).toContain("asset.ownerId !== input.ownerId");
     expect(publishSource).toContain("checksum: true");
     expect(publishSource).toContain("processingVersion: true");
     expect(publishSource).toContain("await tx.representativeContextSync.create");
@@ -182,7 +182,7 @@ describe("OpenViking memory safety", () => {
     expect(publishSource).toContain('trigger: "publish"');
     expect(activateSource).toContain("await tx.representativeContextSync.create");
     expect(activateSource).not.toContain("maybeSyncRepresentativeOpenVikingResources");
-    expect(activateSource).toContain("requestedVersionId: version.id");
+    expect(activateSource).toContain("requestedVersionId: versionId");
     expect(activateSource).toContain('trigger: "activate"');
     expect(snapshotSource).toContain(
       "knowledgeAssets: representative.knowledgeAssetLinks.map",

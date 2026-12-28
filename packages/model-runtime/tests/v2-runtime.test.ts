@@ -279,6 +279,55 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     expect(result.error).toBe("unknown_effect"); expect(execute).toHaveBeenCalledOnce(); expect(result.modelCalls).toBe(1);
   });
 
+  it("only advertises a query for public knowledge discovery", async () => {
+    const search = vi.fn(async () => ({ text: "{}" }));
+    const read = vi.fn(async () => ({ status: "not_found" as const, text: "not found" }));
+    const context = input([]).context;
+    const signal = new AbortController().signal;
+    const [discover, readPassage] = await createV2Capabilities({ publicKnowledge: { search, read } }, context, signal);
+    expect(discover?.parameters.properties).toEqual({ query: expect.any(Object) });
+    await discover!.execute("search", { query: "退款" }, signal, context);
+    expect(search).toHaveBeenCalledExactlyOnceWith({ query: "退款", context, signal });
+    expect(readPassage?.name).toBe("read_authorized_knowledge");
+  });
+
+  it.each(["first dispatch", "replay"] as const)("withholds revoked candidate metadata on %s without injecting candidates", async revocation => {
+    const candidate = { candidateId: "candidate-only", title: "Refund handbook", heading: "Confidentially withdrawn heading", memoryUseItemId: "ledger-item" };
+    const discovery = tool("retrieve_authorized_knowledge", async () => ({ text: "placeholder", status: "completed", knowledgeCandidates: [candidate] }));
+    const parseDiscovery = (context: Parameters<Extract<Responses[number], Function>>[0]) => {
+      const message = context.messages.find(item => item.role === "toolResult" && item.toolName === discovery.name);
+      if (message?.role !== "toolResult") throw new Error("expected the discovery tool result");
+      return JSON.parse(message.content.filter(item => item.type === "text").map(item => item.text).join(""));
+    };
+    let shipments = 0;
+    const reviewBatch = vi.fn(async (ids: string[]) => ids);
+    const result = await new DelegateAgentV2().run(input([call(discovery.name), context => {
+      const payload = parseDiscovery(context);
+      expect(payload.sources).toEqual([]);
+      expect(payload.text).not.toContain(candidate.memoryUseItemId);
+      if (revocation === "first dispatch") expect(payload.text).not.toContain(candidate.title);
+      else expect(payload.text).toContain(candidate.heading);
+      return call("continue_observation");
+    }, context => {
+      expect(parseDiscovery(context)).toMatchObject({ status: "not_found", sources: [] });
+      expect(JSON.stringify(context.messages)).not.toContain(candidate.title);
+      expect(JSON.stringify(context.messages)).not.toContain(candidate.heading);
+      return fauxAssistantMessage("目前无法核实该条款。");
+    }], { tools: [discovery, tool("continue_observation")], publicKnowledgeDispatch: {
+      reviewBatch,
+      expose: async ({ itemIds, prepare }) => {
+        expect(itemIds).toEqual([candidate.memoryUseItemId]);
+        const approved = revocation === "replay" && shipments++ === 0 ? itemIds : [];
+        const prepared = prepare(approved);
+        expect(prepared.selectedItemIds).toEqual([]);
+        return prepared;
+      },
+    } }));
+    expect(reviewBatch).toHaveBeenCalledTimes(2);
+    expect(result.status).toBe("completed");
+    expect(result.sources).toEqual([]);
+  });
+
   it("never automatically retries a write or repeats its identical intent", async () => {
     const execute = vi.fn(async () => { throw new V2Error("transient"); });
     const result = await new DelegateAgentV2().run(input([call("write"), call("write"), fauxAssistantMessage("<partial>状态未知")], { tools: [tool("write", execute, "write")] }));
@@ -400,6 +449,31 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     }], { tools: [tool("lookup", async () => ({ text: "sensitive-result".repeat(1000) }))], budget: { toolOutputBytes: 300 } }));
     expect(result.calls[0]!.outputBytes).toBeLessThanOrEqual(300);
     expect(JSON.stringify([result.calls, result.events, result.spans])).not.toMatch(/super-secret|sensitive-result/);
+  });
+
+  it.each([false, true])("keeps a late knowledge restriction that fits the model tool budget (leading context: %s)", async withLeadingContext => {
+    const restriction = "只有生产尚未开始才可以退款。";
+    const filler = "办理流程记录只供核对。";
+    const heading = "## 售后规则\n";
+    const leading = withLeadingContext ? `${filler.repeat(40)}\n` : "";
+    const body = `${heading}${leading}定制商品尚未发货时，可以退款。\n${filler.repeat(withLeadingContext ? 320 : 295)}\n- ${restriction}\n${'后续 "说明" 🧾\n'.repeat(65)}`;
+    const sources = [{ id: "refund", title: "流程".repeat(42), channel: "knowledge" as const }];
+    const read = vi.fn(async () => ({ text: body, status: "found", sources, sourceContents: [{ sourceId: "refund", text: body,
+      ...(withLeadingContext ? { leadingContext: { start: heading.length, end: heading.length + leading.length } } : {}),
+    }] }));
+    const result = await new DelegateAgentV2().run(input([call("read_authorized_knowledge"), context => {
+      const message = context.messages.filter(item => item.role === "toolResult").at(-1)!;
+      const raw = message.content.filter(item => item.type === "text").map(item => item.text).join("");
+      const payload = JSON.parse(raw);
+      expect(payload).toMatchObject({ truncated: true, sources: [expect.objectContaining({ channel: "knowledge" })] });
+      expect(payload.text).toContain(restriction);
+      expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(12_000);
+      expect(Buffer.byteLength(raw)).toBeGreaterThanOrEqual(11_996);
+      return fauxAssistantMessage(`<reference source="${payload.sources[0].id}">${restriction}</reference>`);
+    }], { userText: "定制商品退款条件是什么？", tools: [tool("read_authorized_knowledge", read)],
+      citationSourceNumber: async () => "1", budget: { toolOutputBytes: 12_000 } }));
+    expect(result.status).toBe("completed");
+    expect(result.text).toContain(restriction);
   });
   it("rejects invented source IDs without another model call", async () => {
     const result = await new DelegateAgentV2().run(input([fauxAssistantMessage("未经支持的伪造结论 [S:invented]")]));

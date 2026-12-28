@@ -184,7 +184,7 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
     await guard.registerDerivedHistory(history, { trackDispatch: true });
     let projectionId = first.knowledge.projectionId;
     if (historical) {
-      const recalled = await guard.readHistoricalPublicKnowledge(4);
+      const recalled = (await guard.readHistoricalPublicKnowledge(4)).matches;
       expect(recalled).toEqual([{ projectionId, title: expect.any(String), text: canary }]);
       projectionId = recalled[0]!.projectionId;
     }
@@ -307,13 +307,13 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
 
   it("hides the old card title and does not reacquire a source revoked after the anonymous reply", async () => {
     const { first, oldRow, next, guard, cardRequest } = await mergeAfterAnonymousReply(false, false, "valid");
-    expect(await guard.readHistoricalPublicKnowledge(4)).toHaveLength(1);
+    expect((await guard.readHistoricalPublicKnowledge(4)).matches).toHaveLength(1);
     await prisma.knowledgeAssetRepresentative.updateMany({
       where: { assetId: first.assetId, representativeId: first.repId },
       data: { enabled: false },
     });
 
-    expect(await guard.readHistoricalPublicKnowledge(4)).toEqual([]);
+    expect((await guard.readHistoricalPublicKnowledge(4)).matches).toEqual([]);
     const history = await loadSafeCitationHistory({ ...next.input, byteBudget: 24_000 });
     expect(history.messages.map(message => message.text)).toEqual([first.input.userText, CITATION_HISTORY_UNAVAILABLE]);
     const batch = await guard.admitPublicKnowledge(
@@ -371,7 +371,7 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
       const current = "retrieve_authorized_knowledge";
       const lookup: V2Tool = { name: historical, label: "历史公开资料", description: "Check the exact earlier source", category: "knowledge",
         effect: "read", parameters: Type.Object({ query: Type.String() }), execute: async (_id, args) => {
-          expect(await guard.readHistoricalPublicKnowledge(4, String(args.query), question)).toEqual([]);
+          expect((await guard.readHistoricalPublicKnowledge(4, String(args.query), question)).matches).toEqual([]);
           return { status: "not_found", text: unknown };
         } };
       const currentSearch: V2Tool = { name: current, label: "当前公开资料", description: "Search the current approved version",
@@ -453,9 +453,9 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
     expect((await prisma.message.findUniqueOrThrow({ where: { id: oldReply.message.id } })).text).toBe(canary);
   }, 15_000);
 
-  it("excludes a saved citation from model exposure when short-term memory is disabled after selection", async () => {
+  it("keeps the historical check when ordinary discovery finds the same source before model exposure", async () => {
     const { first, guard } = await mergeAfterAnonymousReply(false, false, "valid");
-    const recalled = await guard.readHistoricalPublicKnowledge(4);
+    const recalled = (await guard.readHistoricalPublicKnowledge(4)).matches;
     expect(recalled).toEqual([{ projectionId: first.knowledge.projectionId, title: expect.any(String), text: canary }]);
     const hits = recalled.map(item => ({
       sourceKind: "PUBLIC_KNOWLEDGE" as const,
@@ -463,6 +463,8 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
     }));
     const batch = await guard.admitPublicKnowledge({ hits }, { historical: true });
     expect(batch.eligibleItems).toHaveLength(1);
+    const discovery = await guard.admitPublicKnowledge({ hits }, { discoveryOnly: true });
+    expect(discovery.eligibleItems[0]?.memoryUseItemId).toBe(batch.eligibleItems[0]?.memoryUseItemId);
     await prisma.representativeMemoryPolicy.upsert({
       where: { representativeId: first.repId },
       create: {
@@ -473,7 +475,7 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
       },
       update: { shortTermMemoryEnabled: false },
     });
-    expect(await guard.readHistoricalPublicKnowledge(4)).toEqual([]);
+    expect((await guard.readHistoricalPublicKnowledge(4)).matches).toEqual([]);
     expect(await guard.exposePublicKnowledge([batch.eligibleItems[0]!.memoryUseItemId])).toEqual([]);
     expect(guard.memorySources().itemIds).toEqual([]);
   });
@@ -492,13 +494,13 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
     const history = await loadSafeCitationHistory({ ...current.input, byteBudget: 0 });
     expect(history.messages).toEqual([]);
     await eighth.registerDerivedHistory(history, { trackDispatch: true });
-    expect(await eighth.readHistoricalPublicKnowledge(4, "#1")).toEqual([
+    expect((await eighth.readHistoricalPublicKnowledge(4, "#1")).matches).toEqual([
       { projectionId: first.knowledge.projectionId, title: expect.any(String), text: canary },
     ]);
 
     await addDeliveredTurn(8);
     const ninth = await createAgentContextAuthorization(current.input);
-    expect(await ninth.readHistoricalPublicKnowledge(4, "#1")).toEqual([]);
+    expect((await ninth.readHistoricalPublicKnowledge(4, "#1")).matches).toEqual([]);
   }, 15_000);
 
   it.each(["telegram", "matrix"] as const)("delivers and reacquires a bound source number in %s", async channel => {
@@ -534,9 +536,10 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
     const history = await loadSafeCitationHistory({ ...next.input, byteBudget: 0 });
     await guard.registerDerivedHistory(history, { trackDispatch: true });
     expect(history.messages).toEqual([]);
-    expect(await guard.readHistoricalPublicKnowledge(4, "#987")).toEqual([]);
-    const entries = await guard.readHistoricalPublicKnowledge(4, "旧版原文", `刚才第 ${displayNumber} 条来源怎么说？`);
+    expect((await guard.readHistoricalPublicKnowledge(4, "#987")).matches).toEqual([]);
+    const entries = (await guard.readHistoricalPublicKnowledge(4, "旧版原文", `刚才第 ${displayNumber} 条来源怎么说？`)).matches;
     expect(entries).toEqual([{ projectionId: first.knowledge.projectionId, title: expect.any(String), text: canary }]);
+    expect((await guard.readHistoricalPublicKnowledge(4, `#${displayNumber}`, `上次的会话阶段里的引用 #${displayNumber} 怎么说？`)).matches).toEqual([]);
     const batch = await guard.admitPublicKnowledge({ hits: entries.map(entry => ({
       sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: entry.projectionId,
     })) }, { historical: true });
@@ -554,12 +557,12 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
     const crossChannel = await nextRun({ ...first, episodeId: episode.id, conversationId: conversation.id,
       input: { ...first.input, conversationId: conversation.id, contactId: contact.id, sourceChannel: otherChannel } });
     const crossGuard = await createAgentContextAuthorization(crossChannel.input);
-    expect(await crossGuard.readHistoricalPublicKnowledge(4, `#${displayNumber}`)).toEqual([]);
+    expect((await crossGuard.readHistoricalPublicKnowledge(4, `#${displayNumber}`)).matches).toEqual([]);
 
     await prisma.knowledgeAssetRepresentative.updateMany({
       where: { assetId: first.assetId, representativeId: first.repId }, data: { enabled: false },
     });
-    expect(await guard.readHistoricalPublicKnowledge(4, `#${displayNumber}`)).toEqual([]);
+    expect((await guard.readHistoricalPublicKnowledge(4, `#${displayNumber}`)).matches).toEqual([]);
     expect(await guard.exposePublicKnowledge([itemId])).toEqual([]);
     expect(await prisma.episodeCitationSource.findFirst({
       where: { episodeId: first.episodeId, ordinal: Number(displayNumber) },
@@ -569,7 +572,7 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
   it("excludes the stored body of a saved citation whose manifest hash does not match it", async () => {
     const { first, guard, cardRequest } = await mergeAfterAnonymousReply(false, false, "mismatched");
     expect(await getPublicCitationSources(cardRequest)).toEqual({ status: "unavailable", sources: [] });
-    expect(await guard.readHistoricalPublicKnowledge(4)).toEqual([]);
+    expect((await guard.readHistoricalPublicKnowledge(4)).matches).toEqual([]);
     const batch = await guard.admitPublicKnowledge({
       hits: [{ sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: first.knowledge.projectionId }],
     }, { historical: true });

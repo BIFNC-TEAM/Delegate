@@ -23,6 +23,20 @@ beforeEach(() => {
   mocks.complete.mockResolvedValue({ message: { id: "output" } });
 });
 describe("single V2 worker entry", () => {
+  it("persists earlier model revisions on a blocked completion without adding agent delivery requirements", async () => {
+    const revisions = ["a".repeat(64), "b".repeat(64), "b".repeat(64)];
+    mocks.run.mockImplementationOnce(async input => {
+      input.onPlatformSystemRevisions(revisions);
+      throw new AgentContextUnavailableError();
+    });
+    await expect(processNextConversationWork(config)).resolves.toMatchObject({ status: "context_blocked" });
+    expect(mocks.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      countUsage: false, platformSystemRevisions: revisions,
+      evidenceIndependentSystemFailure: { failureCode: "agent_context_unavailable" },
+    }));
+    expect(mocks.complete.mock.calls[0]![0]).not.toHaveProperty("agentTrace");
+    expect(mocks.fail).not.toHaveBeenCalled();
+  });
   it("saves a source-independent temporary failure without charging or replaying the generation", async () => {
     mocks.run.mockRejectedValueOnce(new AgentContextTemporaryError());
     await processNextConversationWork(config);

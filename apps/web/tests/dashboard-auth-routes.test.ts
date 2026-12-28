@@ -85,13 +85,16 @@ describe("dashboard representative API auth coverage", () => {
     }
   });
 
-  it("requires representative access on workspace skill reads and mutations", () => {
+  it("requires representative access except on the Owner’s independent default list", () => {
     const routeFiles = collectRouteFiles(fileURLToPath(workspaceSkillsRoutesRoot));
 
-    expect(routeFiles).toHaveLength(5);
+    const defaults = fileURLToPath(new URL("defaults/route.ts", new URL("./skills/", dashboardApiAuth)));
+    expect(routeFiles).toContain(defaults);
+    expect(routeFiles).toHaveLength(8);
     for (const routeFile of routeFiles) {
       const source = readFileSync(routeFile, "utf8");
-      expect(source, routeFile).toContain("requireDashboardRepresentativeAccess");
+      expect(source, routeFile).toContain(routeFile === defaults
+        ? "requireDashboardApiOwnerSession()" : "requireDashboardRepresentativeAccess");
     }
   });
 
@@ -150,9 +153,10 @@ describe("dashboard representative API auth coverage", () => {
 
   it("bounds representative version change summaries before publishing", () => {
     const source = readFileSync(representativeVersionMutationRoutes[0]!, "utf8");
-    expect(source).toContain('typeof body.changeSummary !== "string"');
-    expect(source).toContain("changeSummary.length > 1000");
-    expect(source).toContain("...(changeSummary ? { changeSummary } : {})");
+    expect(source).toContain("reviewBody.or(commitBody).safeParse(body)");
+    const schema = readFileSync(new URL("../../../packages/web-data/src/workspace/publication.ts", import.meta.url), "utf8");
+    expect(schema).toContain('changeSummary: z.string().trim().max(1000).default("")');
+    expect(source).toContain("...requestFields");
   });
 });
 

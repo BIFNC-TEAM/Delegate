@@ -1,5 +1,5 @@
 import { resolvePublicChatClientAddress } from "../public-client-address";
-import { withLocalTrace, localTraceEvent, localTraceEventLazy } from "@delegate/runtime/local-trace";
+import { withLocalTrace, localTraceEvent, localTraceEventLazy, markLocalTraceSensitive } from "@delegate/runtime/local-trace";
 import { createHash } from "node:crypto";
 
 import { cookies } from "next/headers";
@@ -15,11 +15,12 @@ import {
   acceptInboundConversationMessage,
   controlPublicAudienceTask,
   AgentWalletReconciliationError,
-  buildRepresentativeRuntimeProfile,
   buildWebAudienceExternalUserId,
+  checkPublicClawHubSkillSelection,
   ConversationIngressValidationError,
   getUserAgentWalletBalance,
   getPublicConversationHistory,
+  getPublicRepresentativeAccess,
   getPublicRepresentativeRuntime,
   resolvePublicAudienceWalletExternalUserId,
   enforcePublicChatNetworkAdmission,
@@ -52,7 +53,7 @@ export async function GET(
   { params }: { params: Promise<{ slug: string }> },
 ) {
   const { slug } = await params;
-  const runtime = await getPublicRepresentativeRuntime(slug);
+  const runtime = await getPublicRepresentativeAccess(slug);
   if (runtime.status !== "available") return publicRuntimeError(runtime.status);
 
   try {
@@ -135,6 +136,7 @@ async function postChat(
       });
     }
     const { body, attachmentFiles } = await readPublicChatRequest(request);
+    if (body.message.startsWith("$@")) markLocalTraceSensitive();
     localTraceEvent("http.parsed", { body, attachments: attachmentFiles.map(file => ({ name: file.name, size: file.size, type: file.type })) });
     if (!body.message) return privateJson({ error: "Message is required." }, 400);
     const control = parseTaskControlCommand(body.message);
@@ -174,6 +176,19 @@ async function postChat(
         representativeId: runtime.setup.id,
         audienceIdentityId: principal.audienceIdentityId,
       });
+    }
+
+    if (body.message.startsWith("$@")) {
+      const validSelection = await checkPublicClawHubSkillSelection({
+        representativeSlug: slug,
+        audienceIdentityId: principal.audienceIdentityId,
+        audienceId: principal.audienceId,
+      }, body.message).catch(() => false);
+      if (!validSelection) {
+        const unavailable = privateJson({ error: "The selected skill is unavailable.", code: "skill_selection_unavailable" }, 409);
+        setPublicAudienceSessionCookie(unavailable, request, slug, sessionState);
+        return unavailable;
+      }
     }
 
     try {
@@ -303,10 +318,10 @@ async function postChat(
       if (!shouldUseNonPersistentDemoChat(error, slug)) throw error;
     }
 
-    const representative = buildRepresentativeRuntimeProfile(runtime.setup);
+    // The offline demo has no published workspace. A profile is display data.
     const usage = deriveTierUsage({
       freeRepliesUsed: 0,
-      freeReplyLimit: representative.contract.freeReplyLimit,
+      freeReplyLimit: runtime.setup.contract.freeReplyLimit,
     });
     const modelBinding = createV2ModelBindingFromEnv();
     if (!modelBinding.ok) {
@@ -324,7 +339,7 @@ async function postChat(
       requestId, sessionId: principal.audienceId, scope: requestId, userText: body.message, timezone,
       model: modelBinding.binding, tools: [], authorize: async () => undefined,
       context: { traceId: requestId, runId: requestId, sessionId: principal.audienceId, timezone, attachments: [], idempotencyKey: requestId },
-      instructions: `Representative: ${representative.name}. Role: ${representative.tagline}. Tone: ${representative.tone}. This nonpersistent demo has no knowledge or execution tools. Explain unavailable capabilities; do not imply a real lookup or action.`,
+      instructions: "This nonpersistent demo has no knowledge or execution tools. Explain unavailable capabilities and never imply a real lookup or action.",
       budget: { activeMs: 30000, finalReserveMs: 5000, modelTurns: 2 },
     });
     if (piResult.status === "failed" || piResult.status === "cancelled") {
@@ -350,6 +365,9 @@ async function postChat(
     localTraceEvent("http.error", { error });
     if (error instanceof Error && error.message === "public_task_control_conflict") return privateJson({ error: "Task state changed. Check its current state before trying again.", code: "task_control_conflict" }, 409);
     if (error instanceof ConversationIngressValidationError) {
+      if (error.message === "skill_selection_unavailable") {
+        return privateJson({ error: "The selected skill is unavailable. Refresh the skill list.", code: error.message }, 409);
+      }
       return privateJson(
         {
           error: error.message,
@@ -598,6 +616,7 @@ function walletReconciliationErrorResponse(error: unknown) {
 
 function shouldUseNonPersistentDemoChat(error: unknown, representativeSlug: string): boolean {
   return process.env.NODE_ENV !== "production"
+    && !process.env.DATABASE_URL?.trim()
     && representativeSlug === demoRepresentative.slug
     && isPrismaUnavailableError(error);
 }

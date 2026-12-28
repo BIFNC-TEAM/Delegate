@@ -4,6 +4,16 @@ import { describe, expect, it } from "vitest";
 import { saveRepresentativeSetupRequests } from "../app/dashboard/representative-setup-save";
 
 describe("representative setup save requests", () => {
+  it("removes empty language entries only on submit", async () => {
+    const setup = { languages: [" en ", "", "zh", "  "] };
+    await saveRepresentativeSetupRequests({ representativeSlug: "rep", setup, bindingChanged: false,
+      knowledgeAssetIds: [], fetchImpl: async (_url, options) => {
+        expect(JSON.parse(String(options?.body)).languages).toEqual(["en", "zh"]);
+        return Response.json({});
+      } });
+    expect(setup.languages).toHaveLength(4);
+  });
+
   it("waits for the setup CAS before persisting knowledge bindings", async () => {
     const calls: string[] = [];
     let releaseSetup!: () => void;
@@ -40,6 +50,19 @@ describe("representative setup save requests", () => {
     expect(result.setupResponse.ok).toBe(true);
     expect(result.bindingResponse?.ok).toBe(true);
     expect(result.bindingError).toBeNull();
+  });
+
+  it("does not overwrite asset selections when a saved revision has since changed", async () => {
+    const calls: string[] = [];
+    const result = await saveRepresentativeSetupRequests({
+      representativeSlug: "sktone", setup: {}, knowledgeAssetIds: ["old"], bindingChanged: true,
+      fetchImpl: async input => {
+        calls.push(String(input));
+        return new Response("{}", { headers: { "X-Setup-Replayed-Revision": "8" } });
+      },
+    });
+    expect(calls).toEqual(["/api/dashboard/representatives/sktone/setup"]);
+    expect(result.bindingResponse).toBeNull();
   });
 
   it("does not persist knowledge bindings when the setup CAS conflicts", async () => {
@@ -97,7 +120,7 @@ describe("representative setup save requests", () => {
     expect(result.bindingError).toBe(bindingFailure);
   });
 
-  it("reloads the latest setup and shows an actionable message after a 409", () => {
+  it("keeps unsaved input separate from the latest server draft after a 409", () => {
     const source = readFileSync(
       new URL(
         "../app/dashboard/dashboard-representative-setup.tsx",
@@ -108,7 +131,11 @@ describe("representative setup save requests", () => {
 
     expect(source).toContain("response.status === 409");
     expect(source).toContain('failure.code === "KNOWLEDGE_PACK_CONFLICT"');
-    expect(source).toContain("refreshSetupAfterConflict");
+    const conflict = source.slice(source.indexOf("async function refreshSetupAfterConflict"), source.indexOf("async function refreshRepresentativeKnowledgeAssets"));
+    expect(conflict).toContain("setConflict(latest)");
+    expect(conflict).not.toContain("setDraft(");
+    expect(source).toContain("setUnsaved(draft)");
+    expect(source).toContain("operationId: pendingSetup.current.id");
     expect(source).toContain("setDraft(cloneSnapshot(nextSnapshot))");
     expect(source).toContain("setError(t.setupConflictMessage)");
   });

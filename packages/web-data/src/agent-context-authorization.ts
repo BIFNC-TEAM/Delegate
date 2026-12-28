@@ -21,7 +21,8 @@ import { resolveServerOwnedMcpCapabilityPolicy } from "./mcp-server-policy";
 import { derivedCitationHistorySchema, type CitationHistoryMessage, type DerivedCitationHistoryProof } from "./citation-history-types";
 import { loadHistoricalPublicProjectionIdsInTransaction, revalidateDerivedCitationHistoryInTransaction } from "./citation-history";
 import { readClarificationRetryBinding } from "./clarification-retry-run";
-import { readPublishedKnowledgeByProjectionInTransaction } from "./openviking";
+import { knowledgePassageTerms, knowledgeQueryWords } from "./knowledge-passages";
+import { readPublishedKnowledgeByProjectionInTransaction, readPublishedKnowledgePassagesInTransaction, type PublicKnowledgeAdmissionOptions, type PublicKnowledgeCandidate, type PublishedKnowledgePassage } from "./openviking";
 import { readRequestInteraction } from "./conversation-service-request-contract";
 
 const scopeSchema = z.object({
@@ -290,9 +291,13 @@ export async function createAgentContextAuthorization(input: {
   checkpointProof?: unknown; restoring: boolean; signal?: AbortSignal;
 }): Promise<AgentContextAuthorization & {
   registerKnowledge(useRunId: string, itemIds: string[]): Promise<void>;
-  admitPublicKnowledge(batch: PublicKnowledgeBatchInput, options?: { historical?: boolean }): Promise<RecordMemoryUseSearchHitsResult>;
+  admitPublicKnowledge(batch: PublicKnowledgeBatchInput, options?: PublicKnowledgeAdmissionOptions): Promise<RecordMemoryUseSearchHitsResult>;
   hasHistoricalPublicKnowledge(requestText?: string): Promise<boolean>;
-  readHistoricalPublicKnowledge(maximumResults: number, query?: string, requestText?: string): ReturnType<typeof readPublishedKnowledgeByProjectionInTransaction>;
+  readHistoricalPublicKnowledge(maximumResults: number, query?: string, requestText?: string): Promise<{
+    matches: Array<PublishedKnowledgePassage & { text: string }>;
+    authorizedDocumentFound: boolean;
+  }>;
+  readPublicKnowledgeCandidate(candidate: PublicKnowledgeCandidate, query: string): Promise<PublishedKnowledgePassage | undefined>;
   reviewPublicKnowledgeBatch(itemIds: string[]): Promise<string[]>;
   exposePublicKnowledge(itemIds: string[]): Promise<string[]>;
   preparePublicKnowledgeDispatch<T extends ModelDispatchSelection>(itemIds: string[], prepare: (eligibleIds: string[]) => T):
@@ -343,6 +348,39 @@ export async function createAgentContextAuthorization(input: {
     return stateSchema.parse({ ...latest, memory: [{
       useRunId, itemIds: [...new Set([...(latest.memory[0]?.itemIds ?? []), ...itemIds])].sort(),
     }] });
+  }
+
+  function readHistoricalKnowledge(maximumResults: number, query = "", requestText = "") {
+    return serialize(() => safe(() => prisma.$transaction(async tx => {
+      await fenceGenerationWorkLease(tx, input);
+      const current = await frame(tx, input.runId);
+      const latest = stateSchema.parse(current.snapshot[key]);
+      if (hash(latest) !== hash(state)) return fail();
+      await validate(tx, latest);
+      const version = latest.scope.representativeVersionId;
+      if (!version) return { matches: [], authorizedDocumentFound: false };
+      const ordinal = historicalCitationOrdinal(requestText) ?? historicalCitationOrdinal(query, true);
+      const earlierPhase = /(?:上一(?:个)?|上个|上次的?|之前的?|旧的?)(?:会话)?阶段|\b(?:previous|earlier|prior|last) (?:conversation )?(?:phase|episode)\b/iu;
+      if (ordinal !== undefined && (earlierPhase.test(requestText) || earlierPhase.test(query))) {
+        return { matches: [], authorizedDocumentFound: false };
+      }
+      const ids = await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope, ordinal);
+      const focus = ordinal !== undefined && !knowledgePassageTerms(query).length && knowledgePassageTerms(requestText).length ? requestText : query;
+      const entries = await readPublishedKnowledgePassagesInTransaction(tx, latest.scope.representativeId, version, ids, focus,
+        { allowShortDocument: ordinal !== undefined || !focus });
+      const normalized = focus.normalize("NFKC").toLowerCase();
+      const words = knowledgeQueryWords(focus);
+      const matches = entries.flatMap(entry => {
+        if (!entry.text) return [];
+        const title = entry.title.normalize("NFKC").toLowerCase();
+        const body = entry.text.normalize("NFKC").toLowerCase();
+        const titleMatch = title.length > 1 && normalized.includes(title) ? words.length * 4 + 1 : 0;
+        const score = words.reduce((total, word) => total + (title.includes(word) ? 3 : body.includes(word) ? 1 : 0), titleMatch);
+        return [{ entry: { ...entry, text: entry.text }, score }];
+      }).sort((a, b) => b.score - a.score).map(({ entry }) => entry)
+        .slice(0, Math.min(8, Math.max(0, maximumResults)));
+      return { matches, authorizedDocumentFound: entries.length > 0 };
+    }), { retryConflicts: true }));
   }
 
   function checkPublicKnowledge<T extends ModelDispatchSelection>(itemIds: string[], expose: boolean, prepare: (eligibleIds: string[]) => T, trackDispatch = false) {
@@ -481,29 +519,25 @@ export async function createAgentContextAuthorization(input: {
       return historicalCitationOrdinal(requestText) !== undefined
         || (await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope)).length > 0;
     }), { retryConflicts: true })),
-    readHistoricalPublicKnowledge: (maximumResults, query = "", requestText = "") => serialize(() => safe(() => prisma.$transaction(async tx => {
+    readHistoricalPublicKnowledge: readHistoricalKnowledge,
+    readPublicKnowledgeCandidate: (candidate, query) => serialize(() => safe(() => prisma.$transaction(async tx => {
       await fenceGenerationWorkLease(tx, input);
       const current = await frame(tx, input.runId);
       const latest = stateSchema.parse(current.snapshot[key]);
       if (hash(latest) !== hash(state)) return fail();
       await validate(tx, latest);
       const version = latest.scope.representativeVersionId;
-      if (!version) return [];
-      const ordinal = historicalCitationOrdinal(requestText) ?? historicalCitationOrdinal(query, true);
-      const ids = await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope, ordinal);
-      const entries = await readPublishedKnowledgeByProjectionInTransaction(tx, latest.scope.representativeId, version, ids);
-      const normalized = query.normalize("NFKC").toLowerCase();
-      const segments = new Intl.Segmenter(undefined, { granularity: "word" }).segment(normalized);
-      const words = [...new Set([...segments].filter(segment => segment.isWordLike && segment.segment.length > 1).map(segment => segment.segment))];
-      return entries.map(entry => {
-        const title = entry.title.normalize("NFKC").toLowerCase();
-        const body = entry.text.normalize("NFKC").toLowerCase();
-        const titleMatch = title.length > 1 && normalized.includes(title) ? words.length * 4 + 1 : 0;
-        const score = words.reduce((total, word) => total + (title.includes(word) ? 3 : body.includes(word) ? 1 : 0), titleMatch);
-        return { entry, score };
-      }).sort((a, b) => b.score - a.score).map(({ entry }) => entry)
-        .slice(0, Math.min(8, Math.max(0, maximumResults)));
-    }), { retryConflicts: true })),
+      const grant = current.snapshot[candidateKey] === undefined ? undefined : memoryGrantSchema.parse(current.snapshot[candidateKey]);
+      if (!version || !grant?.itemIds.includes(candidate.memoryUseItemId)) return undefined;
+      const eligible = await revalidateMemoryUseContextSourcesInTransaction(tx, {
+        generationRunId: input.runId, conversationId: latest.scope.conversationId,
+        useRunId: grant.useRunId, itemIds: [candidate.memoryUseItemId],
+      }, { skipWithdrawnPublicKnowledge: true });
+      if (!eligible.includes(candidate.memoryUseItemId)) return undefined;
+      const [passage] = await readPublishedKnowledgePassagesInTransaction(tx, latest.scope.representativeId, version,
+        [candidate.projectionId], query, { contentHash: candidate.contentHash });
+      return passage;
+    }), { retryConflicts: true, retryConnection: true, signal: input.signal })),
     admitPublicKnowledge: (batch, options) => serialize(() => safe(() => prisma.$transaction(async tx => {
       // Completion takes the advisory run lock before the lease. Starting the
       // ledger inside this transaction must follow that order as well.
@@ -534,7 +568,8 @@ export async function createAgentContextAuthorization(input: {
       const historicalIds = new Set(z.array(z.string()).parse(current.snapshot[historicalCandidateKey] ?? []));
       for (const item of result.eligibleItems) {
         if (historicalProjections) historicalIds.add(item.memoryUseItemId);
-        else historicalIds.delete(item.memoryUseItemId);
+        // Discovery does not independently reacquire any body already read through history.
+        else if (!options?.discoveryOnly) historicalIds.delete(item.memoryUseItemId);
       }
       await tx.generationRun.update({ where: { id: input.runId }, data: {
         contextSnapshot: { ...current.snapshot, [candidateKey]: grant, [historicalCandidateKey]: [...historicalIds] } as Prisma.InputJsonObject,

@@ -1,7 +1,9 @@
+import { demoRepresentative } from "@delegate/domain";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   acceptInboundConversationMessage: vi.fn(),
+  checkPublicClawHubSkillSelection: vi.fn(),
   buildRepresentativeRuntimeProfile: vi.fn(),
   buildWebAudienceExternalUserId: vi.fn(),
   cookies: vi.fn(),
@@ -42,6 +44,7 @@ vi.mock("@delegate/runtime", async (original) => ({
 
 vi.mock("@delegate/web-data", () => ({
   acceptInboundConversationMessage: mocks.acceptInboundConversationMessage,
+  checkPublicClawHubSkillSelection: mocks.checkPublicClawHubSkillSelection,
   AgentWalletReconciliationError: class AgentWalletReconciliationError extends Error {},
   buildRepresentativeRuntimeProfile: mocks.buildRepresentativeRuntimeProfile,
   buildWebAudienceExternalUserId: mocks.buildWebAudienceExternalUserId,
@@ -53,6 +56,7 @@ vi.mock("@delegate/web-data", () => ({
   },
   getPublicConversationHistory: vi.fn(),
   getPublicRepresentativeRuntime: mocks.getPublicRepresentativeRuntime,
+  getPublicRepresentativeAccess: mocks.getPublicRepresentativeRuntime,
   getUserAgentWalletBalance: mocks.getUserAgentWalletBalance,
   PublicChatRateLimitError: mocks.PublicChatRateLimitError,
   resolvePublicAudienceWalletExternalUserId:
@@ -228,6 +232,58 @@ describe("public chat memory disclosure boundary", () => {
     expectNoPostDisclosureSideEffects();
   });
 
+  it.each([
+    { configured: false, modelEnabled: true },
+    { configured: false, modelEnabled: false },
+    { configured: true, modelEnabled: true },
+  ])("never rebuilds a workspace from the public profile during a database outage (configured=$configured, modelEnabled=$modelEnabled)", async ({ configured, modelEnabled }) => {
+    vi.stubEnv("DELEGATE_MODEL_ENABLED", String(modelEnabled));
+    vi.stubEnv("DATABASE_URL", configured ? "postgresql://delegate.test/delegate" : "");
+    vi.stubEnv("DELEGATE_V2_MODEL_ID", "fixture");
+    vi.stubEnv("DELEGATE_V2_MODEL_BASE_URL", "https://fixture.invalid/v1");
+    vi.stubEnv("DELEGATE_V2_MODEL_API_KEY", "fixture");
+    const setup = { id: demoRepresentative.id, name: "CARD_NAME", tagline: "CARD_ROLE", tone: "CARD_TONE",
+      languages: ["CARD_LANGUAGE"], handoffPrompt: "CARD_HANDOFF", contract: { freeReplyLimit: 5 } };
+    mocks.getPublicRepresentativeRuntime.mockResolvedValueOnce({ status: "available", setup,
+      accessMode: "CREDITS_ONLY", governedContextEnabled: true, governedMemoryDisclosure: currentDisclosure });
+    mocks.buildRepresentativeRuntimeProfile.mockReturnValue(setup);
+    mocks.resolveWebAudienceContact.mockRejectedValueOnce(new Error("P1001"));
+    mocks.runAgent.mockResolvedValue({ status: "completed", text: "Demo" });
+    const logger = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const res = await postPublicChat(publicChatRequest({ policyRevision: currentDisclosure.policyRevision,
+        fingerprint: currentDisclosure.fingerprint }), { params: Promise.resolve({ slug: demoRepresentative.slug }) });
+      if (configured) {
+        expect(res.status).toBeGreaterThanOrEqual(500);
+        expect(mocks.runAgent).not.toHaveBeenCalled();
+      } else if (!modelEnabled) {
+        expect(res.status).toBe(503);
+        expect(await res.json()).toMatchObject({ code: "pi_model_unavailable" });
+        expect(mocks.runAgent).not.toHaveBeenCalled();
+      } else {
+        expect(res.status).toBe(200);
+        expect(mocks.runAgent).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(mocks.runAgent.mock.calls[0])).not.toContain("CARD_");
+        expect(mocks.runAgent.mock.calls[0]![0].tools).toEqual([]);
+      }
+    } finally {
+      logger.mockRestore();
+    }
+  });
+
+  it("asks for a refresh if the skill choice changes after preflight", async () => {
+    const { ConversationIngressValidationError } = await import("@delegate/web-data");
+    mocks.checkPublicClawHubSkillSelection.mockResolvedValueOnce(true);
+    mocks.acceptInboundConversationMessage.mockRejectedValueOnce(new ConversationIngressValidationError("skill_selection_unavailable"));
+    const response = await postPublicChat(publicChatRequest({
+      policyRevision: currentDisclosure.policyRevision, fingerprint: currentDisclosure.fingerprint,
+    }, "$@author/polish~" + "1".repeat(64) + " rewrite"), { params: Promise.resolve({ slug: "delegate" }) });
+    expect(mocks.checkPublicClawHubSkillSelection).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "skill_selection_unavailable", error: expect.stringContaining("Refresh") });
+    expect(mocks.runAgent).not.toHaveBeenCalled();
+  });
+
   it("accepts an exact current proof and only then enters the message pipeline", async () => {
     const response = await postPublicChat(
       publicChatRequest({
@@ -364,12 +420,13 @@ function publicChatRequest(
   memoryDisclosure:
     | { policyRevision: number | null; fingerprint: string }
     | undefined,
+  message = "hello",
 ) {
   return new Request("http://localhost/reps/delegate/chat", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      message: "hello",
+      message,
       clientMessageId: "message-1",
       ...(memoryDisclosure ? { memoryDisclosure } : {}),
     }),

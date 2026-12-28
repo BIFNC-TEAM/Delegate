@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({ artifact: vi.fn(), principal: vi.fn() }));
 vi.mock("next/headers", () => ({ cookies: async () => ({ get: vi.fn() }) }));
-vi.mock("@delegate/web-data", () => ({ getPublicRepresentativeRuntime: async () => ({ status: "available" }), getPublicConversationArtifactDownload: mocks.artifact }));
+vi.mock("@delegate/web-data", () => ({ getPublicRepresentativeAccess: async () => ({ status: "available" }), getPublicConversationArtifactDownload: mocks.artifact }));
 vi.mock("../app/reps/[slug]/public-principal", () => ({ resolvePublicAudienceRequestPrincipal: mocks.principal, publicAudiencePrincipalErrorStatus: () => null, setPublicAudienceSessionCookie: vi.fn() }));
 import { GET } from "../app/reps/[slug]/chat/artifacts/[artifactId]/download/route";
 

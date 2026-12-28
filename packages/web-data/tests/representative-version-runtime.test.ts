@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   applyRepresentativeVersionSnapshot,
+  readPublishedRepresentativeFaq,
   buildComputePolicyAuditPayload,
   getPublicRepresentativeRuntime,
   getRepresentativeRuntimeAuthoritySnapshot,
@@ -1059,5 +1060,51 @@ describe("representative published runtime snapshot", () => {
     expect(publishingSource).toContain("mcpBindings: representative.mcpBindings.flatMap");
     expect(setupSource).toContain("type: EventType.COMPUTE_POLICY_CHANGED");
     expect(setupSource).toContain("if (computePolicyAuditPayload)");
+  });
+});
+
+describe("public FAQ snapshot", () => {
+  it("returns no entries when a legacy published snapshot has no FAQ, even when its draft has entries", () => {
+    const draft = currentDraft();
+    draft.knowledgePack.faq = demoRepresentative.knowledgePack.faq;
+    const legacy = { ...publishedSnapshot(), knowledge: undefined };
+    expect(draft.knowledgePack.faq.length).toBeGreaterThan(0);
+    expect(applyRepresentativeVersionSnapshot(draft, legacy).knowledgePack.faq).toEqual([]);
+    expect(readPublishedRepresentativeFaq(legacy)).toEqual([]);
+  });
+
+  it("never borrows missing published knowledge, languages or profile details from editable setup", () => {
+    const draft = currentDraft();
+    const documents = demoRepresentative.knowledgePack.faq;
+    draft.knowledgePack = { identitySummary: "DRAFT_MARKER", faq: documents, materials: documents, policies: documents };
+    for (const knowledge of [null, undefined, {}, { faq: [], materials: [], policies: [] }, { faq: "invalid" }]) {
+      const snapshot = { ...publishedSnapshot(), identity: { displayName: "Original", languages: [] }, knowledge };
+      const runtime = applyRepresentativeVersionSnapshot(draft, snapshot);
+      expect(runtime).toMatchObject({ name: "Original", tagline: "", tone: "", languages: [],
+        knowledgePack: { identitySummary: "", faq: [], materials: [], policies: [] } });
+    }
+    for (const invalid of [null, {}, { ...publishedSnapshot(), identity: {} }]) {
+      expect(() => applyRepresentativeVersionSnapshot(draft, invalid)).toThrow("representative_version_invalid");
+    }
+  });
+
+  it("preserves the complete published answer across paragraphs", () => {
+    const document = demoRepresentative.knowledgePack.faq[0]!;
+    const answer = `办理办法。
+
+${"已发布补充说明。".repeat(300)}请以正式通知为准。`;
+    expect(readPublishedRepresentativeFaq({ knowledge: { faq: [{ ...document, summary: answer }] } }))
+      .toEqual([{ question: document.title, answer }]);
+  });
+
+  it("returns only public-safe questions and answers from the published snapshot", () => {
+    const doc = demoRepresentative.knowledgePack.faq[0]!;
+    const faq = [
+      { ...doc, title: "已发布问题", summary: "已发布答案" },
+      { ...doc, title: "内部说明", summary: "API key: synthetic marker" },
+    ];
+    expect(readPublishedRepresentativeFaq({ knowledge: { faq } })).toEqual([
+      { question: "已发布问题", answer: "已发布答案" },
+    ]);
   });
 });

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => {
   const tx = {
+    workspaceSnapshot: { findFirst: vi.fn() },
     $executeRaw: vi.fn(),
     $queryRaw: vi.fn(),
     generationRun: {
@@ -153,6 +154,7 @@ const validRun = {
       lifecycleState: "PUBLISHED",
       activeVersionId: "version-1",
       publicMode: true,
+      channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
       runtimePolicyOverlays: [],
     },
     channelBindings: [],
@@ -256,6 +258,44 @@ describe("conversation generation work leases", () => {
       },
       select: { id: true, contextSnapshot: true },
     });
+  });
+
+  it.each(["ok", "missing", "unsupported", "unbound", "swapped"])("uses the run pin, never the episode or latest pointer (%s)", async kind => {
+    mocks.tx.$queryRaw.mockResolvedValue([{
+      id: "outbox-stale", aggregateId: validRun.id, conversationId: validRun.conversationId,
+      delegationTaskId: null, status: "PROCESSING", attemptCount: 2,
+    }]);
+    mocks.tx.generationRun.findUnique.mockResolvedValue({
+      ...validRun, workspaceSnapshotId: kind === "unbound" ? null : "run-pin",
+      episode: { ...validRun.episode, workspaceSnapshotId: "first-pin" },
+      conversation: { ...validRun.conversation, representative: { ...validRun.conversation.representative, ownerId: "owner" } },
+    });
+    mocks.tx.outboxEvent.update.mockResolvedValueOnce({
+      id: "outbox-stale", aggregateId: validRun.id, attemptCount: 3, eventType: "generation.workspace.requested",
+      payload: { runId: validRun.id, conversationId: validRun.conversationId, messageId: validRun.inputMessageId,
+        workspaceSnapshotId: kind === "swapped" ? "another-same-version-pin" : "run-pin" },
+    });
+    mocks.tx.workspaceSnapshot.findFirst.mockResolvedValue(kind === "missing" ? null : {
+      id: "run-pin", basisId: "original", content: {
+        format: 1, versionId: "version-1", chain: { platform: "platform", owner: "owner", representative: "representative-1" },
+        segments: [{ scope: "representative", text: "PINNED_TEXT" }], patches: kind === "unsupported" ? [{}] : [],
+      },
+    });
+    const claimed = await claimNextGenerationWorkItem();
+    if (kind === "unbound" || kind === "swapped") expect(mocks.tx.workspaceSnapshot.findFirst).not.toHaveBeenCalled();
+    else expect(mocks.tx.workspaceSnapshot.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { ownerId: "owner", representativeId: "representative-1", versionId: "version-1", id: "run-pin" },
+    }));
+    if (kind === "ok") {
+      expect(claimed?.workspaceExecution).toEqual({ snapshotId: "run-pin", patches: [], prompt: expect.stringContaining("PINNED_TEXT") });
+      expect(mocks.releaseConversationWalletUsage).not.toHaveBeenCalled();
+    } else {
+      expect(claimed).toBeNull();
+      expect(mocks.releaseConversationWalletUsage).toHaveBeenCalledTimes(1);
+      expect(mocks.tx.generationRun.update).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ status: "FAILED", errorCode: "representative_version_context_mismatch" }),
+      }));
+    }
   });
 
   it("atomically reclaims an expired PROCESSING item and starts a new lease", async () => {
@@ -534,7 +574,7 @@ describe("conversation generation work leases", () => {
         id: "outbox-stale",
         aggregateType: "generation_run",
         aggregateId: "run-stale",
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: "PROCESSING",
         attemptCount: 1,
       },
@@ -681,7 +721,7 @@ describe("conversation generation work leases", () => {
         id: "outbox-stale",
         aggregateType: "generation_run",
         aggregateId: "run-stale",
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: "PROCESSING",
         attemptCount: 3,
       },

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
-import { getRepresentativeSetupSnapshot, updateRepresentativeSetup } from "../src/representative-setup";
+import { createRepresentative, getRepresentativeSetupSnapshot, updateRepresentativeSetup } from "../src/representative-setup";
 
 const enabled = process.env.DELEGATE_POSTGRES_E2E === "1";
 if (enabled) {
@@ -42,7 +42,7 @@ if (enabled) {
     expect(await overlays(rep.ownerId)).toEqual(before);
   });
 
-  it("initializes only a missing profile without replacing a surviving owner's rules", async () => {
+  it("only initializes a missing profile on creation, never through draft saves", async () => {
     const rep = await fixture();
     await save(rep.slug);
     const trustedId = `cap_profile_owner_trusted_${rep.ownerId}`;
@@ -52,6 +52,8 @@ if (enabled) {
     await prisma.capabilityPolicyRule.deleteMany({ where: { profileId: trustedId } });
     await prisma.capabilityPolicyProfile.delete({ where: { id: trustedId } });
     await save(rep.slug);
+    expect(await overlays(rep.ownerId)).toEqual([baseline]);
+    await fixture(rep.ownerId);
     const after = await overlays(rep.ownerId);
     expect(after.find(profile => profile.id === baselineId)).toEqual(baseline);
     expect(after.find(profile => profile.id === trustedId)?.rules).toHaveLength(2);
@@ -64,12 +66,13 @@ function overlays(ownerId: string) {
 async function save(slug: string) {
   const setup = await getRepresentativeSetupSnapshot(slug);
   if (!setup) throw new Error("fixture_setup_missing");
-  return updateRepresentativeSetup({ representativeSlug: slug, input: { ...setup, tone: "Synthetic edited tone" }, syncOpenViking: false });
+  const { ownerId } = await prisma.representative.findUniqueOrThrow({ where: { slug }, select: { ownerId: true } });
+  return updateRepresentativeSetup({ changedBy: ownerId, operationId: randomUUID(), representativeSlug: slug, input: { ...setup, tone: "Synthetic edited tone" }, syncOpenViking: false });
 }
 async function fixture(ownerId?: string) {
   const id = ownerId ?? (await prisma.owner.create({ data: { displayName: "Synthetic policy owner" } })).id;
-  return prisma.representative.create({ data: { ownerId: id, slug: `policy-preserve-${randomUUID()}`, displayName: "Fixture", roleSummary: "Test representative", tone: "neutral",
-    languages: ["zh"], freeScope: [], paywalledIntents: [], handoffPrompt: "Fixture", allowedSkills: [], actionGate: {}, humanInLoop: false, publicMode: true, computeEnabled: false,
-    knowledgePack: { create: { identitySummary: "Synthetic identity", faq: [], materials: [], policies: [] } },
-  } });
+  const rep = await createRepresentative({
+    ownerName: "Synthetic policy owner", representativeName: "Fixture", slug: `policy-preserve-${randomUUID()}`,
+  }, { ownerId: id, operationId: randomUUID() });
+  return { ...rep, ownerId: id };
 }

@@ -22,7 +22,7 @@ const mocks = vi.hoisted(() => {
   return {
     acknowledgePublicMemoryDisplay: vi.fn(),
     cookies: vi.fn(),
-    getPublicRepresentativeRuntime: vi.fn(),
+    getPublicRepresentativeAccess: vi.fn(),
     publicAudiencePrincipalErrorStatus: vi.fn(),
     resolvePublicAudienceRequestPrincipal: vi.fn(),
     setPublicAudienceSessionCookie: vi.fn(),
@@ -35,7 +35,7 @@ vi.mock("next/headers", () => ({ cookies: mocks.cookies }));
 
 vi.mock("@delegate/web-data", () => ({
   acknowledgePublicMemoryDisplay: mocks.acknowledgePublicMemoryDisplay,
-  getPublicRepresentativeRuntime: mocks.getPublicRepresentativeRuntime,
+  getPublicRepresentativeAccess: mocks.getPublicRepresentativeAccess,
   PublicMemoryDisplayError: mocks.PublicMemoryDisplayError,
   MemoryUseExecutionError: mocks.MemoryUseExecutionError,
 }));
@@ -67,7 +67,7 @@ describe("public memory display acknowledgement route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.cookies.mockResolvedValue({ get: vi.fn() });
-    mocks.getPublicRepresentativeRuntime.mockResolvedValue({
+    mocks.getPublicRepresentativeAccess.mockResolvedValue({
       status: "available",
       setup: { id: "representative_1" },
     });

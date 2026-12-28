@@ -59,6 +59,7 @@ vi.hoisted(() => {
       updateMany: vi.fn(),
     },
     outboxEvent: {
+      createMany: vi.fn(),
       create: vi.fn(),
       upsert: vi.fn(),
       update: vi.fn(),
@@ -165,6 +166,7 @@ describe("conversation runtime version pin", () => {
         activeVersionId: "representative-version-2",
         lifecycleState: "PUBLISHED",
         publicMode: true,
+        channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
         runtimePolicyOverlays: [],
       },
       episodes: [{
@@ -220,6 +222,7 @@ describe("conversation runtime version pin", () => {
         activeVersionId: "representative-version-2",
         lifecycleState: "PUBLISHED",
         publicMode: true,
+        channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
         runtimePolicyOverlays: [],
       },
       episodes: [{
@@ -827,6 +830,7 @@ describe("conversation runtime version pin", () => {
           lifecycleState: "PUBLISHED",
           activeVersionId: "representative-version-1",
           publicMode: true,
+          channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
           runtimePolicyOverlays: [],
         },
         channelBindings: [{
@@ -1932,7 +1936,7 @@ describe("conversation runtime version pin", () => {
         id: "outbox-telegram-reassigned",
         aggregateType: "generation_run",
         aggregateId: "run-telegram-reassigned",
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: "PROCESSING",
         attemptCount: 1,
       },
@@ -2391,7 +2395,7 @@ describe("conversation runtime version pin", () => {
     );
     const publishStart = source.indexOf("export async function publishRepresentativeVersion");
     const publishEnd = source.indexOf(
-      "export async function activateRepresentativeVersion",
+      "export { activateRepresentativeVersion,",
       publishStart,
     );
     const publishSource = source.slice(publishStart, publishEnd);
@@ -2402,7 +2406,9 @@ describe("conversation runtime version pin", () => {
     const upsertSource = publishSource.slice(upsertStart, upsertEnd);
     const updateSource = upsertSource.slice(upsertSource.lastIndexOf("update: {"));
 
-    expect(updateSource).toContain('status: "CONNECTED"');
+    expect(publishSource).toContain('!representative.channelBindings.some(b => b.kind === "WEB")');
+    expect(upsertSource).toContain('status: "CONNECTED"');
+    expect(updateSource).toContain("update: {}");
     expect(updateSource).not.toContain("desiredState:");
     expect(updateSource).not.toContain("healthStatus:");
     expect(updateSource).not.toContain("lastError:");

@@ -1,3 +1,5 @@
+import type { PiModelBinding } from "../pi/types";
+import { fingerprint } from "./guards";
 import { z } from "zod";
 
 // PI 0.85.1 api/simple-options reserves this much answer space when fitting
@@ -38,4 +40,18 @@ export function resolveV2Budget(env: NodeJS.ProcessEnv = process.env): V2Budget 
     const value = env[`DELEGATE_V2_${suffix}`];
     return value === undefined ? [] : [[key, Number(value)]];
   })));
+}
+
+// Resolve each sender independently. Never serialize a binding (it can contain
+// request headers and credentials), or an unrelated fallback's environment.
+export function v2ModelProfile(binding: PiModelBinding, budget: V2Budget, timezone: string) {
+  const { provider, modelId, model } = binding;
+  let endpoint: string | undefined;
+  if (model.baseUrl && URL.canParse(model.baseUrl)) {
+    const url = new URL(model.baseUrl);
+    endpoint = url.origin + url.pathname;
+  }
+  return fingerprint({ schema: 1, provider, modelId, endpoint, api: model.api, id: model.id,
+    compat: model.compat, reasoning: model.reasoning, contextWindow: model.contextWindow,
+    maxTokens: model.maxTokens, timezone, budget });
 }

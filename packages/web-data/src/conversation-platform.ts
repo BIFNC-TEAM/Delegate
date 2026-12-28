@@ -1,3 +1,16 @@
+import { applyReleasedAccess, readAccessDraft } from "./representative-setup";
+import { verificationFailed } from "./skill-publication-bindings";
+import { generationEvent, generationRequests, matchesEnqueueRecord, matchesReplacementSource, pinForGeneration, versionMapping } from "./workspace/generation";
+import type { FrozenPatch } from "./workspace/patch-content";
+import { InvalidWorkspacePin, readExecution } from "./workspace/history";
+import { stripPublicSkillSelectionPrefix } from "./public-skill-selection";
+export { withSkillSelectionRefresh } from "./skill-publication";
+import { withSkillSelectionRefresh, authorizedSkillSelection, refreshSkillPublication, refreshPinnedSkillPublication, validateSkillPublication, checkPublicationCapacity } from "./skill-publication";
+import { checkPublicationTarget, reviewRequest, commitRequest, hasKnowledgeContent, lockPublication, publicationTransaction, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication } from "./workspace/publication";
+import { createPublishedInstructions } from "./workspace/activation";
+import { lockEditor, WorkspaceEditorError } from "./workspace/editor";
+import { indexClawHubPins } from "./clawhub-runtime-release";
+import { clawHubSkillMatchingRules, parseClawHubSkillSelection } from "./clawhub-skill-adapter";
 import { readRequestInteraction, requestInteractionDisplayText } from "./conversation-service-request-contract";
 import { clarificationRetryRunKey, readClarificationRetryBinding, type ClarificationRetryBinding } from "./clarification-retry-run";
 import { readPublicSuggestedActions, type PublicSuggestedAction, readPublicAgentProgress, readPublicAnswerSources, readPublicExecution, type PublicExecutionCall, type PublicAnswerSource, type PublicAgentStage } from "./public-agent-presentation";
@@ -256,10 +269,16 @@ export function mergeGenerationCompletionContext(
   input: {
     runtimeOutcome?: GenerationRuntimeOutcome;
     agentTrace?: GenerationAgentTrace;
+    platformSystemRevisions?: string[];
     turnTrace?: ConversationTurnTrace;
     deliveryBillingPending?: boolean;
   },
 ): Prisma.InputJsonObject {
+  const revisions = input.platformSystemRevisions;
+  if (revisions !== undefined && (!Array.isArray(revisions)
+    || revisions.some(value => typeof value !== "string" || !/^[a-f0-9]{64}$/u.test(value)))) {
+    throw new Error("invalid_platform_system_revision");
+  }
   const withRuntime = input.runtimeOutcome
     ? mergeGenerationRuntimeOutcome(snapshot, input.runtimeOutcome)
     : snapshot && typeof snapshot === "object" && !Array.isArray(snapshot)
@@ -267,6 +286,7 @@ export function mergeGenerationCompletionContext(
       : {};
   return {
     ...withRuntime,
+    ...(revisions ? { platformSystemRevisions: revisions } : {}),
     ...(input.agentTrace
       ? { agentTrace: input.agentTrace as unknown as Prisma.InputJsonObject }
       : {}),
@@ -737,6 +757,9 @@ export type RepresentativeOperationsSnapshot = {
     changeSummary?: string;
     publishedBy?: string;
     publishedAt: string;
+    currentSnapshotId?: string;
+    publishedSnapshotId?: string;
+    syncStatus?: string;
     active: boolean;
   }>;
   metrics: {
@@ -983,6 +1006,48 @@ const episodeStateMap: Record<ConversationEpisodeStatus, ConversationEpisodeStat
   ARCHIVED: "archived",
   FAILED: "failed",
 };
+
+function planInboundEpisodeVersion(latestEpisode: {
+  status: ConversationEpisodeStatus;
+  representativeVersionId: string | null;
+} | undefined, activeVersionId: string | null) {
+  const latestState = latestEpisode ? episodeStateMap[latestEpisode.status] : "active";
+  const action = resolveInboundEpisodeAction(latestState);
+  const shouldAdvancePublishedVersion = Boolean(latestEpisode && latestState === "waiting_user"
+    && activeVersionId && latestEpisode.representativeVersionId !== activeVersionId);
+  return { latestState, action, shouldAdvancePublishedVersion };
+}
+
+export async function resolveWebConversationSkillVersion(input: {
+  representativeSlug: string;
+  audienceIdentityId: string;
+  audienceId: string;
+}) {
+  const representative = await prisma.representative.findUnique({
+    where: { slug: input.representativeSlug },
+    select: { activeVersionId: true },
+  });
+  if (!representative?.activeVersionId) return null;
+  const conversation = await prisma.conversation.findFirst({
+    where: {
+      representative: { slug: input.representativeSlug },
+      audienceIdentityId: input.audienceIdentityId,
+      sourceChannel: "web",
+      channelThreadId: buildWebConversationThreadId(input.audienceId),
+    },
+    select: { episodes: {
+      orderBy: { sequence: "desc" }, take: 1,
+      select: { status: true, representativeVersionId: true },
+    } },
+    orderBy: { lastMessageAt: "desc" },
+  });
+  const episode = conversation?.episodes[0];
+  const { action, shouldAdvancePublishedVersion } = planInboundEpisodeVersion(episode, representative.activeVersionId);
+  if (action === "hold_for_operator") return null;
+  return !episode || shouldAdvancePublishedVersion || action === "start_new_episode"
+    ? representative.activeVersionId
+    : episode.representativeVersionId;
+}
 
 const generationStateMap: Record<GenerationRunStatus, GenerationRunState> = {
   QUEUED: "queued",
@@ -1590,7 +1655,10 @@ export async function getRepresentativeOperationsSnapshot(
       include: {
         activeVersion: { select: { id: true, versionNumber: true } },
         owner: { select: { timezone: true } },
-        versions: { orderBy: { versionNumber: "desc" }, take: 20 },
+        versions: { orderBy: { versionNumber: "desc" }, select: {
+          id: true, versionNumber: true, changeSummary: true, publishedBy: true, publishedAt: true,
+          workspaceVersion: { select: { currentId: true, publishedId: true } },
+        } },
         channelBindings: { orderBy: { kind: "asc" } },
         knowledgeAssetLinks: { where: { enabled: true } },
         skillPackLinks: {
@@ -1619,7 +1687,7 @@ export async function getRepresentativeOperationsSnapshot(
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
       tone: representative.tone,
-      publicMode: representative.publicMode,
+      publicMode: readAccessDraft(representative.workspaceAccessDraft)?.publicMode ?? representative.publicMode,
       humanInLoop: representative.humanInLoop,
       handoffPrompt: normalizeRepresentativeHandoffPrompt(representative.handoffPrompt),
       knowledgeCount: representative.knowledgeAssetLinks.length,
@@ -1636,7 +1704,7 @@ export async function getRepresentativeOperationsSnapshot(
         displayName: representative.displayName,
         roleSummary: representative.roleSummary,
         lifecycleState: representative.lifecycleState.toLowerCase() as RepresentativeOperationsSnapshot["representative"]["lifecycleState"],
-        publicMode: representative.publicMode,
+        publicMode: readAccessDraft(representative.workspaceAccessDraft)?.publicMode ?? representative.publicMode,
         ...(representative.activeVersion
           ? { activeVersion: representative.activeVersion.versionNumber }
           : {}),
@@ -1656,6 +1724,11 @@ export async function getRepresentativeOperationsSnapshot(
         ...(version.changeSummary ? { changeSummary: version.changeSummary } : {}),
         ...(version.publishedBy ? { publishedBy: version.publishedBy } : {}),
         publishedAt: version.publishedAt.toISOString(),
+        ...(ownerId && version.workspaceVersion ? {
+          currentSnapshotId: version.workspaceVersion.currentId, publishedSnapshotId: version.workspaceVersion.publishedId,
+        } : {}),
+        ...(version.id === representative.activeVersion?.id && representative.openvikingLastSyncStatus
+          ? { syncStatus: representative.openvikingLastSyncStatus } : {}),
         active: version.id === representative.activeVersion?.id,
       })),
       metrics: {
@@ -1695,17 +1768,51 @@ export async function queueClarificationRetryInTransaction(
   }, tx, { message, retry });
 }
 
+// Web conversations created before the binding foreign key was populated
+// must still obey this representative's live Web channel, even on retry.
+const webAdmissionSelect = { where: { kind: RepresentativeChannelKind.WEB },
+  select: { id: true, status: true, desiredState: true, healthStatus: true } } as const;
+function webAdmission(row: { id: string; status: string; desiredState: string; healthStatus: string } | undefined,
+  boundId: string | null | undefined) {
+  if (!row || (boundId && row.id !== boundId)) return null;
+  return { legacyStatus: row.status, desiredState: row.desiredState, healthStatus: row.healthStatus };
+}
+
+async function validQueuedSelection(tx: Prisma.TransactionClient, text: string, representativeId: string,
+  versionId: string | null | undefined, snapshotId: string | null, allowRefresh: boolean) {
+  if (!text.startsWith("$@")) return true;
+  if (!versionId) return false;
+  const version = await tx.representativeVersion.findFirst({
+    where: { id: versionId, representativeId, status: "PUBLISHED" },
+    select: { snapshot: true, representative: { select: { ownerId: true } } },
+  });
+  if (!version) return false;
+  const pins = [...indexClawHubPins(version.snapshot).pins.values()];
+  const choice = parseClawHubSkillSelection(text, pins, versionId, snapshotId ?? undefined);
+  if (choice.kind !== "explicit") return false;
+  const selected = choice.selectedSkill;
+  const matches = pins.filter(pin => pin.slug === selected.id && pin.version === selected.version
+    && pin.contentDigest === selected.contentDigest);
+  return matches.length === 1 && authorizedSkillSelection(tx, {
+    ownerId: version.representative.ownerId, representativeId,
+  }, matches[0]!, allowRefresh);
+}
+
 export async function acceptInboundConversationMessage(
   input: AcceptInboundMessageInput,
   existingTransaction?: Prisma.TransactionClient,
 ) {
-  return acceptConversationInput(input, existingTransaction);
+  if (existingTransaction || input.channel === "web" || !input.text.trimStart().startsWith("$@")) {
+    return acceptConversationInput(input, existingTransaction);
+  }
+  return withSkillSelectionRefresh(refresh => acceptConversationInput(input, undefined, undefined, refresh));
 }
 
 async function acceptConversationInput(
   input: AcceptInboundMessageInput,
   existingTransaction?: Prisma.TransactionClient,
   reusedAnswer?: { message: Message; retry: ClarificationRetryBinding },
+  allowRefresh = false,
 ) {
   const text = input.text.trim();
   const attachments = validateInboundConversationPayload({ ...input, text });
@@ -1721,9 +1828,11 @@ async function acceptConversationInput(
             id: true,
             accessMode: true,
             freeReplyLimit: true,
+            activeVersion: versionMapping,
             activeVersionId: true,
             lifecycleState: true,
             publicMode: true,
+            channelBindings: webAdmissionSelect,
             runtimePolicyOverlays: {
               where: { enabled: true },
               select: {
@@ -1736,7 +1845,8 @@ async function acceptConversationInput(
             },
           },
         },
-        episodes: { orderBy: { sequence: "desc" }, take: 1 },
+        episodes: { orderBy: { sequence: "desc" }, take: 1,
+          include: { representativeVersion: versionMapping } },
         channelBindings: {
           include: {
             representativeBinding: {
@@ -1772,21 +1882,13 @@ async function acceptConversationInput(
       lifecycleState: conversation.representative.lifecycleState,
       activeVersionId: conversation.representative.activeVersionId,
       publicMode: conversation.representative.publicMode,
-      binding: binding
-        ? binding.representativeBinding
-          ? {
-              legacyStatus: binding.representativeBinding.status,
-              desiredState: binding.representativeBinding.desiredState,
-              healthStatus: binding.representativeBinding.healthStatus,
-            }
-          : normalizedChannel === "web"
-            ? {
-                legacyStatus: "CONNECTED",
-                desiredState: "ACTIVE",
-                healthStatus: "UNKNOWN",
-              }
-            : null
-        : null,
+      binding: normalizedChannel === "web"
+        ? binding && webAdmission(conversation.representative.channelBindings?.[0], binding.representativeBindingId) || null
+        : binding?.representativeBinding ? {
+            legacyStatus: binding.representativeBinding.status,
+            desiredState: binding.representativeBinding.desiredState,
+            healthStatus: binding.representativeBinding.healthStatus,
+          } : null,
       ...(normalizedChannel === "telegram" && binding
         ? {
             telegramEndpoint: {
@@ -1897,22 +1999,32 @@ async function acceptConversationInput(
     }
 
     const latestEpisode = conversation.episodes[0];
-    const latestState = latestEpisode ? episodeStateMap[latestEpisode.status] : "active";
-    const action = resolveInboundEpisodeAction(latestState);
+    const { latestState, action, shouldAdvancePublishedVersion } = planInboundEpisodeVersion(
+      latestEpisode, conversation.representative.activeVersionId,
+    );
     const shouldQueueAi =
       action !== "hold_for_operator" && input.queueGeneration !== false;
     if (reusedAnswer && !shouldQueueAi) {
       return { message: reusedAnswer.message, run: null, heldForOperator: true, walletReservation: null, replayed: false };
     }
-    let episode = latestEpisode;
-    const shouldAdvancePublishedVersion = Boolean(
-      episode
-      && latestState === "waiting_user"
-      && conversation.representative.activeVersionId
-      && episode.representativeVersionId
-        !== conversation.representative.activeVersionId,
-    );
-
+    const startEpisode = !latestEpisode || shouldAdvancePublishedVersion || action === "start_new_episode";
+    const chosenVersion = startEpisode ? conversation.representative.activeVersionId : latestEpisode.representativeVersionId;
+    const workspaceSnapshotId = startEpisode || shouldQueueAi ? await pinForGeneration(tx, {
+      representativeId: conversation.representative.id,
+      versionId: chosenVersion,
+      mapping: startEpisode ? conversation.representative.activeVersion : latestEpisode.representativeVersion,
+      ...(reusedAnswer ? { retry: { conversationId: conversation.id, messageId: reusedAnswer.message.id } } : {}),
+    }) : null;
+    if (shouldQueueAi && !startEpisode && latestEpisode.workspaceSnapshotId && !workspaceSnapshotId) {
+      throw new InvalidWorkspacePin();
+    }
+    // The public catalog may have changed after the web preflight. Recheck
+    // the exact menu choice before persisting the message or reserving credit.
+    if (shouldQueueAi && !await validQueuedSelection(tx, text, conversation.representative.id,
+      chosenVersion, workspaceSnapshotId, allowRefresh)) {
+      throw new ConversationIngressValidationError("skill_selection_unavailable", 409);
+    }
+    let episode: Omit<NonNullable<typeof latestEpisode>, "representativeVersion"> | undefined = latestEpisode;
     if (episode && shouldAdvancePublishedVersion) {
       assertConversationEpisodeTransition(latestState, "resolved");
       await tx.conversationEpisode.update({
@@ -1927,6 +2039,7 @@ async function acceptConversationInput(
         data: {
           conversationId: conversation.id,
           representativeVersionId: conversation.representative.activeVersionId,
+          ...(workspaceSnapshotId ? { workspaceSnapshotId } : {}),
           sequence: episode.sequence + 1,
           status: ConversationEpisodeStatus.ACTIVE,
         },
@@ -1936,6 +2049,7 @@ async function acceptConversationInput(
         data: {
           conversationId: conversation.id,
           representativeVersionId: conversation.representative.activeVersionId,
+          ...(workspaceSnapshotId ? { workspaceSnapshotId } : {}),
           sequence: (latestEpisode?.sequence ?? 0) + 1,
           status: ConversationEpisodeStatus.ACTIVE,
         },
@@ -1998,7 +2112,7 @@ async function acceptConversationInput(
               where: {
                 conversationId: conversation.id,
                 aggregateType: "generation_run",
-                eventType: "generation.requested",
+                eventType: generationRequests,
                 status: "FAILED",
                 attemptCount: { lt: 5 },
               },
@@ -2132,6 +2246,7 @@ async function acceptConversationInput(
             episodeId: episode.id,
             inputMessageId: message.id,
             representativeVersionId: episode.representativeVersionId,
+            ...(workspaceSnapshotId ? { workspaceSnapshotId } : {}),
             status: GenerationRunStatus.QUEUED,
             idempotencyKey: runKey,
             // Select the agent under the worker lease. A PI protocol here would
@@ -2211,13 +2326,14 @@ async function acceptConversationInput(
           },
         });
       }
-      await tx.outboxEvent.upsert({
-        where: { idempotencyKey: `generation.requested:${run.id}` },
-        create: {
+      // No returned row is needed. Avoid a read-before-insert in this serializable transaction.
+      await tx.outboxEvent.createMany({
+        skipDuplicates: true,
+        data: {
           conversationId: conversation.id,
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationEvent(run.workspaceSnapshotId),
           ...(binding?.transport ? { transport: binding.transport } : {}),
           ...(binding?.sourceProvider
             ? { sourceProvider: binding.sourceProvider }
@@ -2225,10 +2341,10 @@ async function acceptConversationInput(
           ...(binding?.connectionId
             ? { connectionId: binding.connectionId }
             : {}),
-          payload: { runId: run.id, conversationId: conversation.id, messageId: message.id },
+          payload: { runId: run.id, conversationId: conversation.id, messageId: message.id,
+            ...(run.workspaceSnapshotId ? { workspaceSnapshotId: run.workspaceSnapshotId } : {}) },
           idempotencyKey: `generation.requested:${run.id}`,
         },
-        update: {},
       });
 
       await tx.conversation.update({
@@ -2495,7 +2611,7 @@ export async function authorizeGenerationRunFreeUsage(input: {
         where: {
           conversationId: run.conversationId,
           aggregateType: "generation_run",
-          eventType: "generation.requested",
+          eventType: generationRequests,
           status: "FAILED",
           attemptCount: { lt: 5 },
         },
@@ -2647,6 +2763,8 @@ export async function completeInlineGenerationRun(input: {
   runtimeOutcome?: GenerationRuntimeOutcome;
   /** Operational Pi lifecycle/timing evidence. It contains no hidden reasoning or raw tool payloads. */
   agentTrace?: GenerationAgentTrace;
+  /** Ordered release digests, also retained for source-independent failure notices. */
+  platformSystemRevisions?: string[];
   publicKnowledgeIncomplete?: true;
   publicSources?: PublicAnswerSource[];
   /** Final LF Markdown ranges; persisted atomically with the output message. */
@@ -2845,7 +2963,7 @@ export async function completeInlineGenerationRun(input: {
           id: input.outboxId,
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationRequests,
           status: "PROCESSING",
           attemptCount: input.leaseAttempt,
         },
@@ -3200,13 +3318,14 @@ export async function completeInlineGenerationRun(input: {
         ...(input.inputTokens !== undefined ? { inputTokens: input.inputTokens } : {}),
         ...(input.outputTokens !== undefined ? { outputTokens: input.outputTokens } : {}),
         ...(input.costCents !== undefined ? { costCents: input.costCents } : {}),
-        ...(input.runtimeOutcome || input.agentTrace || resolvedTurnTrace || deferUsageFinalization
+        ...(input.runtimeOutcome || input.agentTrace || input.platformSystemRevisions || resolvedTurnTrace || deferUsageFinalization
           ? {
               contextSnapshot: mergeGenerationCompletionContext(
                 run.contextSnapshot,
                 {
                   ...(input.runtimeOutcome ? { runtimeOutcome: input.runtimeOutcome } : {}),
                   ...(input.agentTrace ? { agentTrace: input.agentTrace } : {}),
+                  ...(input.platformSystemRevisions ? { platformSystemRevisions: input.platformSystemRevisions } : {}),
                   ...(resolvedTurnTrace ? { turnTrace: resolvedTurnTrace } : {}),
                   ...(deferUsageFinalization
                     ? { deliveryBillingPending: true }
@@ -3331,7 +3450,7 @@ export async function completeInlineGenerationRun(input: {
           id: input.outboxId,
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationRequests,
           status: "PROCESSING",
           attemptCount: input.leaseAttempt,
         },
@@ -3606,6 +3725,7 @@ export async function waitGenerationRunForComputeApproval(input: {
 }
 
 export type ClaimedGenerationWorkItem = {
+  workspaceExecution?: { snapshotId: string; prompt: string; patches: FrozenPatch[]; legacyRole?: true };
   outboxId: string;
   /**
    * The outbox attempt that owns the current visibility lease. Workers pass
@@ -3764,7 +3884,7 @@ export async function fenceGenerationWorkLease(
       id: input.outboxId,
       aggregateType: "generation_run",
       aggregateId: input.runId,
-      eventType: "generation.requested",
+      eventType: generationRequests,
       status: "PROCESSING",
       attemptCount: input.leaseAttempt,
       availableAt: { gt: new Date() },
@@ -4162,7 +4282,7 @@ export async function claimNextGenerationWorkItem(
       FROM "OutboxEvent" AS outbox
       LEFT JOIN "GenerationRun" AS run
         ON run."id" = outbox."aggregateId"
-      WHERE outbox."eventType" = 'generation.requested'
+      WHERE outbox."eventType" IN ('generation.requested', 'generation.workspace.requested')
         AND outbox."availableAt" <= NOW()
         AND (
           (
@@ -4202,6 +4322,7 @@ export async function claimNextGenerationWorkItem(
       runStatus: string | null;
       conversationId: string | null;
       outputMessageId: string | null;
+      publishedName: string | null;
     }>>`
       SELECT
         outbox."id",
@@ -4210,12 +4331,17 @@ export async function claimNextGenerationWorkItem(
         outbox."attemptCount",
         run."status" AS "runStatus",
         run."conversationId" AS "conversationId",
-        run."outputMessageId" AS "outputMessageId"
+        run."outputMessageId" AS "outputMessageId",
+        version."snapshot" #>> '{identity,displayName}' AS "publishedName"
       FROM "OutboxEvent" AS outbox
       LEFT JOIN "GenerationRun" AS run
         ON run."id" = outbox."aggregateId"
+      LEFT JOIN "Conversation" AS conversation ON conversation.id = run."conversationId"
+      LEFT JOIN "RepresentativeVersion" AS version
+        ON version.id = run."representativeVersionId" AND version."representativeId" = conversation."representativeId"
+        AND version.status = 'PUBLISHED'
       WHERE outbox."id" = ${selectedCandidate.id}
-        AND outbox."eventType" = 'generation.requested'
+        AND outbox."eventType" IN ('generation.requested', 'generation.workspace.requested')
         AND outbox."availableAt" <= NOW()
         AND run."conversationId"
           IS NOT DISTINCT FROM ${selectedCandidate.conversationId}
@@ -4385,6 +4511,7 @@ export async function claimNextGenerationWorkItem(
         outputMessage: true,
         episode: {
           select: {
+            workspaceSnapshotId: true,
             representativeVersionId: true,
           },
         },
@@ -4392,11 +4519,12 @@ export async function claimNextGenerationWorkItem(
           include: {
             representative: {
               select: {
+                ownerId: true,
                 slug: true,
-                displayName: true,
                 lifecycleState: true,
                 activeVersionId: true,
                 publicMode: true,
+                channelBindings: webAdmissionSelect,
                 runtimePolicyOverlays: {
                   where: { enabled: true },
                   select: {
@@ -4474,9 +4602,26 @@ export async function claimNextGenerationWorkItem(
       });
       return null;
     }
+    // The episode identifies the formal version, not the instruction revision
+    // for later messages. Never substitute the current pointer on a retry.
+    let workspaceExecution: ClaimedGenerationWorkItem["workspaceExecution"];
+    const matchesEnqueue = matchesEnqueueRecord(outbox, run);
+    if (matchesEnqueue && run.status !== GenerationRunStatus.COMPLETED && run.workspaceSnapshotId && run.representativeVersionId) {
+      try {
+        const { snapshotId, prompt, patches, legacyRole } = await readExecution(tx, {
+          ownerId: run.conversation.representative.ownerId, representativeId: run.conversation.representativeId,
+          versionId: run.representativeVersionId, snapshotId: run.workspaceSnapshotId,
+        });
+        workspaceExecution = { snapshotId, prompt, patches, ...(legacyRole ? { legacyRole } : {}) };
+      } catch (error) {
+        if (!(error instanceof InvalidWorkspacePin)) throw error;
+      }
+    }
     if (
       run.status !== GenerationRunStatus.COMPLETED
       && (
+        !matchesEnqueue ||
+        ((run.workspaceSnapshotId != null || run.episode?.workspaceSnapshotId != null) && !workspaceExecution) ||
         !run.representativeVersionId ||
         (
           run.episodeId
@@ -4788,21 +4933,13 @@ export async function claimNextGenerationWorkItem(
       lifecycleState: run.conversation.representative.lifecycleState,
       activeVersionId: run.conversation.representative.activeVersionId,
       publicMode: run.conversation.representative.publicMode,
-      binding: activeBinding
-        ? activeBinding.representativeBinding
-          ? {
-              legacyStatus: activeBinding.representativeBinding.status,
-              desiredState: activeBinding.representativeBinding.desiredState,
-              healthStatus: activeBinding.representativeBinding.healthStatus,
-            }
-          : channel === "web"
-            ? {
-                legacyStatus: "CONNECTED",
-                desiredState: "ACTIVE",
-                healthStatus: "UNKNOWN",
-              }
-            : null
-        : null,
+      binding: channel === "web"
+        ? activeBinding && webAdmission(run.conversation.representative.channelBindings?.[0], activeBinding.representativeBindingId) || null
+        : activeBinding?.representativeBinding ? {
+            legacyStatus: activeBinding.representativeBinding.status,
+            desiredState: activeBinding.representativeBinding.desiredState,
+            healthStatus: activeBinding.representativeBinding.healthStatus,
+          } : null,
       ...(channel === "telegram" && activeBinding
         ? {
             telegramEndpoint: {
@@ -5002,8 +5139,11 @@ export async function claimNextGenerationWorkItem(
       runId: run.id,
       ...(run.contextSnapshot !== null ? { contextSnapshot: run.contextSnapshot } : {}),
       representativeVersionId: run.representativeVersionId,
+      ...(workspaceExecution ? { workspaceExecution } : {}),
       representativeSlug: run.conversation.representative.slug,
-      representativeName: run.conversation.representative.displayName,
+      // A pending draft rename cannot change an existing reply's public signature.
+      // Runtime setup rejects missing published identities before generation.
+      representativeName: candidate.publishedName?.trim() ?? "",
       conversationId: run.conversationId,
       contactId: run.conversation.contactId,
       ...(run.conversation.audienceIdentityId
@@ -5645,7 +5785,7 @@ export async function deferGenerationRunForHuman(input: {
         id: input.outboxId,
         aggregateType: "generation_run",
         aggregateId: run.id,
-        eventType: "generation.requested",
+        eventType: generationRequests,
         status: "PROCESSING",
         attemptCount: input.leaseAttempt,
       },
@@ -5794,7 +5934,7 @@ export async function markGenerationDeliveryComplete(input: {
         id: input.outboxId,
         aggregateType: "generation_run",
         aggregateId: input.runId,
-        eventType: "generation.requested",
+        eventType: generationRequests,
         status: "PROCESSING",
         attemptCount: input.leaseAttempt,
       },
@@ -6231,7 +6371,7 @@ async function revalidateGenerationMessageMemoryDeliveryInTransaction(
       id: input.outboxId,
       aggregateType: "generation_run",
       aggregateId: input.runId,
-      eventType: "generation.requested",
+      eventType: generationRequests,
       status: "PROCESSING",
       attemptCount: input.leaseAttempt,
     },
@@ -6598,7 +6738,7 @@ export async function retryGenerationDelivery(input: {
         id: input.outboxId,
         aggregateType: "generation_run",
         aggregateId: input.runId,
-        eventType: "generation.requested",
+        eventType: generationRequests,
         status: "PROCESSING",
         attemptCount: input.leaseAttempt,
       },
@@ -6866,7 +7006,7 @@ export async function recordGenerationMessageProviderAcceptance(input: {
       !outbox
       || outbox.aggregateType !== "generation_run"
       || outbox.aggregateId !== input.runId
-      || outbox.eventType !== "generation.requested"
+      || !generationRequests.in.includes(outbox.eventType)
       || !run
       || run.outputMessageId !== input.outputMessageId
     ) {
@@ -7061,7 +7201,7 @@ async function terminalizeGenerationMessageDeliveryInTransaction(
       id: input.outboxId,
       aggregateType: "generation_run",
       aggregateId: input.runId,
-      eventType: "generation.requested",
+      eventType: generationRequests,
       status: "PROCESSING",
       attemptCount: input.attemptNumber,
     },
@@ -8542,7 +8682,7 @@ export async function failGenerationRun(input: {
         id: input.outboxId,
         aggregateType: "generation_run",
         aggregateId: run.id,
-        eventType: "generation.requested",
+        eventType: generationRequests,
         status: "PROCESSING",
         attemptCount: input.leaseAttempt,
       },
@@ -8679,7 +8819,7 @@ export async function getPublicGenerationRunSnapshot(input: {
             where: {
               aggregateType: "generation_run",
               aggregateId: input.runId,
-              eventType: "generation.requested",
+              eventType: generationRequests,
             },
             orderBy: { createdAt: "desc" },
             take: 1,
@@ -8990,7 +9130,10 @@ export async function getPublicConversationHistory(input: {
         role: message.senderType === MessageSenderType.AUDIENCE ? ("user" as const) : ("assistant" as const),
         senderType: normalizeSenderType(message.senderType),
         ...(message.senderDisplayName ? { senderDisplayName: message.senderDisplayName } : {}),
-        text: requestInteractionDisplayText(renderPublicConversationMessageText(message), interaction, preparationById.get(interaction?.preparationId ?? ""), requestById.get(interaction?.requestId ?? "")),
+        text: requestInteractionDisplayText(
+          message.senderType === MessageSenderType.AUDIENCE ? stripPublicSkillSelectionPrefix(renderPublicConversationMessageText(message)) : renderPublicConversationMessageText(message),
+          interaction, preparationById.get(interaction?.preparationId ?? ""), requestById.get(interaction?.requestId ?? ""),
+        ),
         ...(projectPublicCitationRanges(message) ? { citationRanges: projectPublicCitationRanges(message) } : {}),
         status: message.deliveryStatus.toLowerCase(),
         createdAt: message.createdAt.toISOString(),
@@ -9800,7 +9943,7 @@ export async function ingestMatrixApplicationServiceTransaction(input: {
       if (!representativeMatrixUserId) {
         throw new ChannelUnavailableError("channel_disconnected");
       }
-      const fenced = await withActiveMatrixRepresentativeChannelFence(
+      const fenced = await withSkillSelectionRefresh(allowRefresh => withActiveMatrixRepresentativeChannelFence(
         {
           representativeId: binding.conversation.representative.id,
           representativeMatrixUserId,
@@ -10110,13 +10253,13 @@ export async function ingestMatrixApplicationServiceTransaction(input: {
                       representativeMatrixUserId,
                     },
                   },
-                  tx,
+                  tx, allowRefresh,
                 );
               } catch (error) {
                 throw error;
               }
             } else if (msgtype === "m.text" && body) {
-              await acceptInboundConversationMessage(
+              await acceptConversationInput(
                 {
                   representativeSlug:
                     binding.conversation.representative.slug,
@@ -10131,7 +10274,7 @@ export async function ingestMatrixApplicationServiceTransaction(input: {
                     ? { occurredAt: new Date(event.origin_server_ts) }
                     : {}),
                 },
-                tx,
+                tx, undefined, allowRefresh,
               );
             } else {
               await markMatrixInboxProcessed(inboxId, tx);
@@ -10146,7 +10289,7 @@ export async function ingestMatrixApplicationServiceTransaction(input: {
           await markMatrixInboxProcessed(inboxId, tx);
           return { eventId, status: "processed" };
         },
-      );
+      ));
       if (!fenced.executed) {
         await markMatrixInboxProcessed(inboxId);
         results.push({
@@ -10168,6 +10311,11 @@ export async function ingestMatrixApplicationServiceTransaction(input: {
           status: "ignored",
           reason: error.code,
         });
+        continue;
+      }
+      if (error instanceof ConversationIngressValidationError && error.message === "skill_selection_unavailable") {
+        await markMatrixInboxProcessed(inboxId);
+        results.push({ eventId, status: "ignored", reason: error.message });
         continue;
       }
       const nextAttemptCount = attemptCount + 1;
@@ -10262,14 +10410,14 @@ export async function editConversationMessage(input: {
     updateId: number;
     editedAt: string;
   };
-}, existingTransaction?: Prisma.TransactionClient) {
+}, existingTransaction?: Prisma.TransactionClient, refreshInOuterTransaction = false) {
   const text = input.text.trim();
   if (!text) throw new Error("Edited message text is required.");
   const telegramGuard = input.telegramGuard
     ? normalizeTelegramMessageEditGuard(input.telegramGuard)
     : null;
 
-  const edit = async (tx: Prisma.TransactionClient) => {
+  const edit = async (tx: Prisma.TransactionClient, allowRefresh: boolean) => {
     await tx.$executeRaw`
       SELECT pg_advisory_xact_lock(hashtext(${input.conversationId}))
     `;
@@ -10296,7 +10444,7 @@ export async function editConversationMessage(input: {
       include: {
         revisions: { orderBy: { version: "desc" }, take: 1 },
         conversation: {
-          select: { state: true },
+          select: { state: true, representativeId: true },
         },
         channelBinding: {
           select: {
@@ -10381,20 +10529,25 @@ export async function editConversationMessage(input: {
       `;
     }
     const run = runReference
-      ? await tx.generationRun.findUnique({ where: { id: runReference.id } })
+      ? await tx.generationRun.findUnique({
+          where: { id: runReference.id },
+          include: { representativeVersion: versionMapping },
+        })
       : null;
     if (runReference && !run) {
       throw new Error("Generation run not found.");
     }
-    const activeOutboxes = run
+    const sourceEvents = run
       ? await tx.outboxEvent.findMany({
           where: {
             aggregateType: "generation_run",
             aggregateId: run.id,
-            eventType: "generation.requested",
-            status: { in: [...activeGenerationOutboxStatuses] },
+            eventType: generationRequests,
+            // A waiting run may already have delivered the approval notice.
+            status: { in: run.status === GenerationRunStatus.WAITING_APPROVAL
+              ? [...activeGenerationOutboxStatuses, "PROCESSED"] : [...activeGenerationOutboxStatuses] },
           },
-          select: { id: true },
+          select: { conversationId: true, status: true, attemptCount: true, eventType: true, payload: true },
         })
       : [];
     const humanControlsConversation =
@@ -10404,9 +10557,57 @@ export async function editConversationMessage(input: {
       ? "update_only"
       : run.status === GenerationRunStatus.WAITING_HUMAN
         ? "update_only"
-        : run.status === GenerationRunStatus.FAILED && activeOutboxes.length > 0
+        : run.status === GenerationRunStatus.FAILED && sourceEvents.length > 0
           ? "cancel_and_requeue"
           : resolveMessageEditAction(generationStateMap[run.status]);
+    const replacing = run && (action === "replace_queued_run" || action === "cancel_and_requeue");
+    let replacementPin = run?.workspaceSnapshotId ?? null;
+    if (replacing && run.representativeVersion?.workspaceVersion) {
+      const [source] = sourceEvents;
+      if (run.conversationId !== message.conversationId || run.inputMessageId !== message.id ||
+          sourceEvents.length !== 1 || !source || source.conversationId !== run.conversationId ||
+          !matchesReplacementSource(source, run)) throw new InvalidWorkspacePin();
+      replacementPin = await pinForGeneration(tx, {
+        representativeId: message.conversation.representativeId,
+        versionId: run.representativeVersionId, mapping: run.representativeVersion, original: run,
+      });
+    }
+
+    let pendingApproval: { id: string; toolExecutionId: string | null } | null = null;
+    // The worker takes the same conversation/run locks before acquiring the
+    // right to execute. A failed or retried lease is not proof of non-dispatch.
+    if (replacing && run) {
+      const waiting = run.status === GenerationRunStatus.WAITING_APPROVAL;
+      const claimed = run.status === GenerationRunStatus.PROCESSING || run.startedAt || run.attemptCount > 0
+        || sourceEvents.some(event => event.status === "PROCESSING" || event.attemptCount > 0);
+      if (waiting) {
+        const pending = await tx.approvalRequest.findMany({
+          where: { generationRunId: run.id, status: "PENDING" }, take: 2,
+          select: { id: true, representativeId: true, conversationId: true, toolExecutionId: true, expiresAt: true },
+        });
+        const approval = pending[0];
+        if (pending.length !== 1 || !approval || approval.representativeId !== message.conversation.representativeId
+          || approval.conversationId !== message.conversationId || (approval.expiresAt && approval.expiresAt <= new Date())) {
+          if (providerMemoryControl) return { revision: message.revisions[0] ?? null,
+            action: "update_only" as const, providerEditStatus: "superseded" as const };
+          throw new InvalidWorkspacePin();
+        }
+        pendingApproval = approval;
+      }
+      const priorDispatch = waiting && (await tx.approvalRequest.findFirst({
+        where: { generationRunId: run.id, status: "APPROVED" }, select: { id: true },
+      }) || await tx.computeSession.findFirst({
+        where: { generationRunId: run.id, toolExecutions: { some: { startedAt: { not: null } } } }, select: { id: true },
+      }));
+      const alreadyClaimed = priorDispatch || (!waiting && claimed);
+      if (alreadyClaimed || !await validQueuedSelection(tx, text, message.conversation.representativeId,
+        run.representativeVersionId, replacementPin, allowRefresh)) {
+        // Keep provider memory invalidation and edit watermarks committed.
+        if (providerMemoryControl) return { revision: message.revisions[0] ?? null,
+          action: "update_only" as const, providerEditStatus: "superseded" as const };
+        throw new ConversationIngressValidationError(alreadyClaimed ? "generation_already_claimed" : "skill_selection_unavailable", 409);
+      }
+    }
     const revision = await tx.messageRevision.create({
       data: {
         messageId: message.id,
@@ -10427,7 +10628,7 @@ export async function editConversationMessage(input: {
       });
     }
 
-    if (run && (action === "replace_queued_run" || action === "cancel_and_requeue")) {
+    if (replacing) {
       const walletReservation = readGenerationWalletReservation(
         run.runtimePolicySnapshot,
       );
@@ -10436,7 +10637,7 @@ export async function editConversationMessage(input: {
         where: {
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationRequests,
           status: { in: [...activeGenerationOutboxStatuses] },
         },
         data: {
@@ -10451,6 +10652,7 @@ export async function editConversationMessage(input: {
           episodeId: message.episodeId,
           inputMessageId: message.id,
           representativeVersionId: run.representativeVersionId,
+          ...(replacementPin ? { workspaceSnapshotId: replacementPin } : {}),
           status: GenerationRunStatus.QUEUED,
           idempotencyKey: `reply:${message.conversationId}:${message.id}:revision:${revision.version}`,
           // A replacement is a new request; its worker pins the selected runtime.
@@ -10460,24 +10662,6 @@ export async function editConversationMessage(input: {
             : {}),
         },
       });
-      await transferConversationEntitlementByGenerationRunId(
-        {
-          fromGenerationRunId: run.id,
-          toGenerationRunId: replacement.id,
-        },
-        tx as unknown as ServiceEntitlementClient,
-      );
-      if (walletReservation) {
-        await transferAgentUsageEntitlementReservation(
-          {
-            usageChargeId: walletReservation.usageChargeId,
-            fromGenerationRunId: run.id,
-            toGenerationRunId: replacement.id,
-            conversationId: message.conversationId,
-          },
-          tx as unknown as UsageChargeClient,
-        );
-      }
       const transferredSnapshot = markGenerationWalletTransferred(
         run.runtimePolicySnapshot,
         replacement.id,
@@ -10500,10 +10684,15 @@ export async function editConversationMessage(input: {
           "Generation changed while its input message was being edited.",
         );
       }
-      await tx.approvalRequest.updateMany({
+      const stopped = await tx.approvalRequest.updateMany({
         where: {
           generationRunId: run.id,
           status: "PENDING",
+          ...(pendingApproval ? {
+            id: pendingApproval.id, toolExecutionId: pendingApproval.toolExecutionId,
+            representativeId: message.conversation.representativeId, conversationId: message.conversationId,
+            OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+          } : {}),
         },
         data: {
           status: "REJECTED",
@@ -10512,13 +10701,45 @@ export async function editConversationMessage(input: {
           decisionNote: "The input message was edited and the generation was replaced.",
         },
       });
+      if (pendingApproval && stopped.count !== 1) {
+        throw new ConversationIngressValidationError("generation_approval_changed", 409);
+      }
+      if (pendingApproval?.toolExecutionId) {
+        const tool = await tx.toolExecution.updateMany({
+          where: { id: pendingApproval.toolExecutionId, approvalRequestId: pendingApproval.id,
+            status: { in: ["QUEUED", "BLOCKED"] }, startedAt: null,
+            session: { generationRunId: run.id, conversationId: message.conversationId,
+              representativeId: message.conversation.representativeId } },
+          data: { status: "CANCELED", finishedAt: replacedAt },
+        });
+        if (tool.count !== 1) throw new ConversationIngressValidationError("generation_approval_changed", 409);
+      }
+      await transferConversationEntitlementByGenerationRunId(
+        {
+          fromGenerationRunId: run.id,
+          toGenerationRunId: replacement.id,
+        },
+        tx as unknown as ServiceEntitlementClient,
+      );
+      if (walletReservation) {
+        await transferAgentUsageEntitlementReservation(
+          {
+            usageChargeId: walletReservation.usageChargeId,
+            fromGenerationRunId: run.id,
+            toGenerationRunId: replacement.id,
+            conversationId: message.conversationId,
+          },
+          tx as unknown as UsageChargeClient,
+        );
+      }
       await tx.outboxEvent.create({
         data: {
           conversationId: message.conversationId,
           aggregateType: "generation_run",
           aggregateId: replacement.id,
-          eventType: "generation.requested",
-          payload: { runId: replacement.id, conversationId: message.conversationId, messageId: message.id },
+          eventType: generationEvent(replacementPin),
+          payload: { runId: replacement.id, conversationId: message.conversationId, messageId: message.id,
+            ...(replacementPin ? { workspaceSnapshotId: replacementPin } : {}) },
           idempotencyKey: `generation.requested:${replacement.id}`,
         },
       });
@@ -10554,8 +10775,8 @@ export async function editConversationMessage(input: {
     };
   };
   return existingTransaction
-    ? edit(existingTransaction)
-    : runConversationWriteTransaction(edit);
+    ? edit(existingTransaction, refreshInOuterTransaction)
+    : withSkillSelectionRefresh(refresh => runConversationWriteTransaction(tx => edit(tx, refresh)));
 }
 
 function normalizeTelegramMessageEditGuard(input: {
@@ -10678,7 +10899,7 @@ export async function redactConversationMessage(input: {
         where: {
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationRequests,
           status: { in: [...activeGenerationOutboxStatuses] },
         },
         select: {
@@ -10717,7 +10938,7 @@ export async function redactConversationMessage(input: {
           where: {
             aggregateType: "generation_run",
             aggregateId: run.id,
-            eventType: "generation.requested",
+            eventType: generationRequests,
             status: { in: [...activeGenerationOutboxStatuses] },
           },
           data: {
@@ -11343,7 +11564,7 @@ export async function assignConversationOperator(input: {
           where: {
             aggregateType: "generation_run",
             aggregateId: { in: runIds },
-            eventType: "generation.requested",
+            eventType: generationRequests,
             status: { in: [...activeGenerationOutboxStatuses] },
           },
           select: {
@@ -11398,7 +11619,7 @@ export async function assignConversationOperator(input: {
         where: {
           aggregateType: "generation_run",
           aggregateId: run.id,
-          eventType: "generation.requested",
+          eventType: generationRequests,
           status: { in: [...activeGenerationOutboxStatuses] },
         },
         data: {
@@ -11969,72 +12190,72 @@ async function cancelAudienceHandoffWorkflowsInTransaction(
   }
 }
 
-export async function publishRepresentativeVersion(input: {
-  representativeSlug: string;
-  publishedBy: string;
-  ownerId?: string;
-  changeSummary?: string;
-}) {
-  const version = await prisma.$transaction(async (tx) => {
-    const representative = await tx.representative.findUnique({
-      where: { slug: input.representativeSlug },
-      include: {
-        knowledgePack: true,
-        knowledgeAssetLinks: {
-          where: {
-            enabled: true,
-            reviewStatus: KnowledgeAssetReviewStatus.APPROVED,
-            asset: {
-              status: KnowledgeAssetStatus.READY,
-              archivedAt: null,
-              checksum: { not: null },
-            },
-          },
-          orderBy: { assetId: "asc" },
-          select: {
-            assetId: true,
-            asset: {
-              select: {
-                checksum: true,
-                processingVersion: true,
-              },
+async function prepareRepresentativePublication(tx: Prisma.TransactionClient, input: ReturnType<typeof reviewRequest.parse>,
+  target: Awaited<ReturnType<typeof lockPublication>>) {
+  // New work requires a publishable lifecycle. Replays only read a verified receipt.
+  checkPublicationTarget(target);
+  const representative = await tx.representative.findUnique({
+    where: { slug: input.representativeSlug },
+    include: {
+      knowledgePack: true,
+      knowledgeAssetLinks: {
+        where: { enabled: true },
+        orderBy: { assetId: "asc" },
+        select: {
+          id: true, assetId: true, reviewStatus: true, usageMode: true,
+          asset: {
+            select: {
+              checksum: true, status: true, visibility: true, ownerId: true, archivedAt: true,
+              processingVersion: true,
             },
           },
         },
-        capabilityProfiles: {
-          where: { isDefault: true, isManaged: false },
-          orderBy: { createdAt: "desc" },
-          take: 1,
-          include: { rules: true },
-        },
-        skillPackLinks: {
-          include: {
-            skillPack: true,
-            workspaceInstall: {
-              include: {
-                releases: {
-                  where: { status: WorkspaceSkillReleaseStatus.INSTALLED },
-                  orderBy: { adoptedAt: "desc" },
-                  take: 1,
-                },
-              },
-            },
-            mcpBindings: { select: { enabled: true } },
-          },
-        },
-        mcpBindings: {
-          orderBy: { createdAt: "asc" },
-        },
-        channelBindings: true,
       },
-    });
-    if (!representative) throw new Error("Representative not found.");
+      capabilityProfiles: {
+        where: { isDefault: true, isManaged: false },
+        orderBy: { createdAt: "desc" },
+        take: 1,
+        include: { rules: true },
+      },
+      skillPackLinks: {
+        where: input.mode === "knowledge" ? { id: { in: [] } } : {},
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        include: {
+          skillPack: true,
+          workspaceInstall: {
+            include: {
+              releases: {
+                where: { status: WorkspaceSkillReleaseStatus.INSTALLED },
+                orderBy: { adoptedAt: "desc" },
+                take: 1,
+              },
+            },
+          },
+          mcpBindings: { select: { enabled: true } },
+        },
+      },
+      mcpBindings: {
+        where: input.mode === "knowledge" ? { id: { in: [] } } : {},
+        orderBy: { createdAt: "asc" },
+      },
+      channelBindings: { orderBy: { id: "asc" } },
+    },
+  });
+  if (!representative || (input.ownerId && representative.ownerId !== input.ownerId)) throw new Error("Representative not found.");
 
+  if (target.id !== representative.id || representative.knowledgeAssetLinks.some(({ asset, reviewStatus }) =>
+    reviewStatus !== KnowledgeAssetReviewStatus.APPROVED || asset.status !== KnowledgeAssetStatus.READY ||
+    asset.ownerId !== input.ownerId || asset.archivedAt || !asset.checksum ||
+    !["SELECTED_REPRESENTATIVES", "PUBLIC_MATERIAL"].includes(asset.visibility))) {
+    throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  }
+  const access = input.mode === "full" ? readAccessDraft(representative.workspaceAccessDraft) : null;
+  if (input.mode === "full") {
     const readiness = buildRepresentativeReadiness({
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
       tone: representative.tone,
-      publicMode: representative.publicMode,
+      publicMode: access?.publicMode ?? representative.publicMode,
       humanInLoop: representative.humanInLoop,
       handoffPrompt: normalizeRepresentativeHandoffPrompt(representative.handoffPrompt),
       knowledgeCount: representative.knowledgeAssetLinks.length,
@@ -12044,6 +12265,7 @@ export async function publishRepresentativeVersion(input: {
       skillIssueCount: countRepresentativeSkillIssues(representative.skillPackLinks.filter((link) => link.enabled)),
     });
     const incomplete = readiness.filter((item) => !item.complete);
+    if (incomplete.some(item => item.id === "skills")) throw verificationFailed();
     if (incomplete.length) {
       throw new Error(`Representative is not publish-ready: ${incomplete.map((item) => item.label).join(", ")}.`);
     }
@@ -12051,12 +12273,78 @@ export async function publishRepresentativeVersion(input: {
       throw new Error("Representative answer policy is not supported by the current V2 runtime.");
     }
 
+  }
+  const draft = input.mode === "knowledge" ? {
+    knowledge: { faq: representative.knowledgePack?.faq ?? [], materials: representative.knowledgePack?.materials ?? [] },
+    knowledgeAssets: representative.knowledgeAssetLinks.map(({ assetId, asset }) => ({
+      assetId, checksum: asset.checksum, processingVersion: asset.processingVersion,
+    })),
+  } : { ...buildRepresentativeSnapshot(representative), ...access };
+  if (!await hasKnowledgeContent(tx, input.ownerId, representative.knowledgeAssetLinks.map(l => l.assetId))) {
+    throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  }
+  const assetGrants = representative.knowledgeAssetLinks.map(({ id, usageMode, asset }) => [id, usageMode, asset.visibility]);
+  const plan = await publicationPlan(tx, input, representative, draft, assetGrants);
+  return { representative, plan };
+}
+
+// A trial may read the same reviewed projection as a knowledge-only commit.
+// It never creates a review, consumes a confirmation, or switches a version.
+export async function readReviewedKnowledge(tx: Prisma.TransactionClient,
+  request: { ownerId: string; slug: string; previewId: string; changeSummary: string }) {
+  const input = reviewRequest.parse({ ownerId: request.ownerId, representativeSlug: request.slug,
+    mode: "knowledge", changeSummary: request.changeSummary });
+  const target = await lockPublication(tx, input);
+  if (!target.activeVersionId) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  const { representative, plan } = await prepareRepresentativePublication(tx, input, target);
+  await verifyReview(tx, plan, request);
+  const sources = representative.knowledgeAssetLinks.filter(link => link.usageMode !== "PUBLIC_MATERIAL");
+  return { plan, versionId: target.activeVersionId, sources: sources.map(link => link.assetId),
+    faq: representative.knowledgePack?.faq ?? [], materials: representative.knowledgePack?.materials ?? [] };
+}
+
+export async function previewRepresentativeVersion(request: unknown) {
+  const input = reviewRequest.parse(request);
+  return publicationTransaction(input, async (tx, target) => {
+    const { plan } = await prepareRepresentativePublication(tx, input, target);
+    await checkPublicationCapacity(tx, { ...plan.scope, ...plan });
+    return writeReview(tx, plan, input);
+  });
+}
+
+export async function publishRepresentativeVersion(request: unknown) {
+  const input = commitRequest.parse(request);
+  if (input.ownerId !== input.publishedBy) throw new WorkspaceEditorError("WORKSPACE_INVALID");
+  const prior = await prisma.workspaceReceipt.findUnique({ where: {
+    ownerId_operationId: { ownerId: input.ownerId, operationId: input.operationId },
+  }, select: { operationId: true } });
+  if (prior) return prisma.$transaction(async tx => {
+    const rep = await lockEditor(tx, { ownerId: input.ownerId, slug: input.representativeSlug });
+    const replay = await priorPublication(tx, input, rep.id);
+    if (!replay) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+    return replay;
+  });
+  const live = input.mode === "knowledge" ? await prisma.representative.findUnique({
+    where: { slug: input.representativeSlug, ownerId: input.ownerId }, select: { id: true, activeVersion: { select: { snapshot: true } } },
+  }) : null;
+  if (input.mode === "knowledge" && !live?.activeVersion) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  const checked = live?.activeVersion ? await refreshPinnedSkillPublication({
+    representativeId: live.id, ownerId: input.ownerId, snapshot: live.activeVersion.snapshot,
+  }) : await refreshSkillPublication(input.representativeSlug, input.ownerId);
+  return publicationTransaction(input, async (tx, target) => {
+    const replay = await priorPublication(tx, input, target.id);
+    if (replay) return replay;
+    const { representative, plan } = await prepareRepresentativePublication(tx, input, target);
+    const reviewed = await verifyReview(tx, plan, input);
+    const { snapshot, agentsPrompt, skillPatches, pinned } = plan;
     const lastVersion = await tx.representativeVersion.findFirst({
       where: { representativeId: representative.id },
       orderBy: { versionNumber: "desc" },
       select: { versionNumber: true },
     });
-    const snapshot = buildRepresentativeSnapshot(representative);
+    const assertSkillVerdictsStillFresh = await validateSkillPublication(tx, { ...input, checked, snapshot,
+      agentsPrompt, skillPatches, pinned, representativeId: representative.id, activeVersionId: representative.activeVersionId });
+    assertSkillVerdictsStillFresh();
     const version = await tx.representativeVersion.create({
       data: {
         representativeId: representative.id,
@@ -12087,13 +12375,18 @@ export async function publishRepresentativeVersion(input: {
       where: { id: representative.id },
       data: {
         activeVersionId: version.id,
+        workspaceSequence: { increment: 1 },
         lifecycleState: RepresentativeLifecycleState.PUBLISHED,
         openvikingLastSyncJobId: syncJob.id,
         openvikingLastSyncStatus: "queued",
         openvikingLastSyncError: null,
       },
     });
-    if (representative.publicMode) {
+    const workspaceSnapshotId = await createPublishedInstructions(tx, { ...plan.scope, versionId: version.id },
+      plan.composition, reviewed, input.mode);
+    await recordPublication(tx, input, representative.id, version.id, workspaceSnapshotId);
+    if (input.mode === "full") await applyReleasedAccess(tx, representative.id, input.ownerId, snapshot);
+    if (input.mode === "full" && snapshot.publicMode === true && !representative.channelBindings.some(b => b.kind === "WEB")) {
       await tx.representativeChannelBinding.upsert({
         where: {
           representativeId_kind: {
@@ -12113,13 +12406,7 @@ export async function publishRepresentativeVersion(input: {
           displayName: representative.displayName,
           configuration: { publicMode: true, source: "publish" },
         },
-        update: {
-          externalUserId: `/reps/${representative.slug}`,
-          status: "CONNECTED",
-          transport: ChannelTransport.WEB,
-          sourceProvider: ChannelSourceProvider.WEB,
-          displayName: representative.displayName,
-        },
+        update: {},
       });
     }
     await tx.eventAudit.create({
@@ -12132,136 +12419,17 @@ export async function publishRepresentativeVersion(input: {
         payload: {
           versionId: version.id,
           versionNumber: version.versionNumber,
-          publishedBy: input.publishedBy,
+          publishedBy: input.publishedBy, mode: input.mode, workspaceSnapshotId,
           changeSummary: input.changeSummary?.trim() || null,
         },
       },
     });
+    assertSkillVerdictsStillFresh();
     return version;
   });
-  return version;
 }
 
-export async function activateRepresentativeVersion(input: {
-  representativeSlug: string;
-  versionId: string;
-  activatedBy: string;
-  ownerId?: string;
-}) {
-  const version = await prisma.$transaction(async (tx) => {
-    const version = await tx.representativeVersion.findFirst({
-      where: {
-        id: input.versionId,
-        representative: { slug: input.representativeSlug },
-      },
-      include: {
-        representative: {
-          select: {
-            id: true,
-            ownerId: true,
-            activeVersionId: true,
-            skillPackLinks: {
-              where: { enabled: true },
-              select: {
-                id: true,
-                skillPackId: true,
-                installedVersion: true,
-                workspaceInstall: {
-                  select: {
-                    status: true,
-                    reviewStatus: true,
-                    installedVersion: true,
-                    releases: {
-                      where: { status: WorkspaceSkillReleaseStatus.INSTALLED },
-                      orderBy: { adoptedAt: "desc" },
-                      take: 1,
-                      select: {
-                        version: true,
-                        status: true,
-                        executesCode: true,
-                        registryTrustEligible: true,
-                        signatureStatus: true,
-                      },
-                    },
-                  },
-                },
-                skillPack: {
-                  select: {
-                    id: true,
-                    source: true,
-                    slug: true,
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    });
-    if (!version) throw new Error("Representative version not found.");
-    const runtimeFilteredSkillIds = [
-      ...new Set(
-        readSnapshotSkillReleasePins(version.snapshot)
-          .filter((pin) =>
-            !version.representative.skillPackLinks.some((link) =>
-              isRuntimeAvailableSkillLink(link, pin),
-            ),
-          )
-          .map((pin) => pin.skillPackId),
-      ),
-    ];
-
-    const syncRequestedAt = new Date();
-    const syncJob = await tx.representativeContextSync.create({
-      data: {
-        representativeId: version.representative.id,
-        requestedVersionId: version.id,
-        trigger: "activate",
-        requestedByOwnerId:
-          input.ownerId === version.representative.ownerId
-            ? version.representative.ownerId
-            : null,
-        status: "queued",
-        itemCount: 0,
-        attemptCount: 0,
-        availableAt: syncRequestedAt,
-        startedAt: syncRequestedAt,
-      },
-    });
-    await tx.representative.update({
-      where: { id: version.representative.id },
-      data: {
-        activeVersionId: version.id,
-        lifecycleState: RepresentativeLifecycleState.PUBLISHED,
-        openvikingLastSyncJobId: syncJob.id,
-        openvikingLastSyncStatus: "queued",
-        openvikingLastSyncError: null,
-      },
-    });
-    await tx.eventAudit.create({
-      data: {
-        ...(input.ownerId === version.representative.ownerId
-          ? { ownerId: version.representative.ownerId }
-          : {}),
-        representativeId: version.representative.id,
-        type: "REPRESENTATIVE_VERSION_ACTIVATED",
-        payload: {
-          kind: "representative_version_activated",
-          versionId: version.id,
-          versionNumber: version.versionNumber,
-          previousVersionId: version.representative.activeVersionId,
-          activatedBy: input.activatedBy,
-          runtimeFilteredSkillIds,
-        },
-      },
-    });
-    return {
-      ...version,
-      runtimeFilteredSkillIds,
-    };
-  });
-  return version;
-}
+export { activateRepresentativeVersion, previewRepresentativeRestore, listRepresentativeRevisions } from "./workspace/restore";
 
 function buildRepresentativeSnapshot(representative: {
   displayName: string;
@@ -12327,6 +12495,8 @@ function buildRepresentativeSnapshot(representative: {
         registryTrustEligible: boolean;
         signatureStatus: string;
         instructions: string | null;
+        id: string;
+        contentDigest: string | null;
         instructionsSha256: string | null;
         resources: Prisma.JsonValue | null;
       }>;
@@ -12401,7 +12571,9 @@ function buildRepresentativeSnapshot(representative: {
           ? release.capabilityTags.filter((tag): tag is string => typeof tag === "string")
           : [],
         executesCode: release.executesCode,
-        ...verifiedInstructions,
+        ...(link.skillPack.source === "CLAWHUB" && release.contentDigest
+          ? { releaseId: release.id, contentDigest: release.contentDigest }
+          : verifiedInstructions),
         enabled: true,
         installStatus: "installed",
       },
@@ -12471,6 +12643,8 @@ function buildRepresentativeSnapshot(representative: {
       processingVersion: link.asset.processingVersion,
     })),
     skills: publishedSkillLinks.map((link) => link.snapshot),
+    ...(publishedSkillLinks.some(link => "contentDigest" in link.snapshot)
+      ? { skillMatchingRules: clawHubSkillMatchingRules } : {}),
     mcpBindings: representative.mcpBindings.flatMap((binding) => {
       if (
         !binding.enabled ||
@@ -12539,84 +12713,6 @@ function resolveSnapshotCapabilityModes(profile: {
     }
   }
   return modes;
-}
-
-type SnapshotSkillReleasePin = {
-  skillPackId: string;
-  source: string;
-  slug: string;
-  version: string;
-};
-
-function isRuntimeAvailableSkillLink(link: {
-  id: string;
-  installedVersion: string | null;
-  workspaceInstall: {
-    status: string;
-    reviewStatus: string;
-    installedVersion: string | null;
-    releases: Array<{
-      version: string;
-      status: string;
-      executesCode: boolean;
-      registryTrustEligible: boolean;
-      signatureStatus: string;
-    }>;
-  } | null;
-  skillPack: {
-    id: string;
-    source: string;
-    slug: string;
-  };
-}, pin: SnapshotSkillReleasePin): boolean {
-  const install = link.workspaceInstall;
-  const release = install?.releases[0];
-  return Boolean(
-    install &&
-    release &&
-    link.skillPack.id === pin.skillPackId &&
-    link.skillPack.source.toLowerCase() === pin.source &&
-    link.skillPack.slug === pin.slug &&
-    link.installedVersion === pin.version &&
-    install.installedVersion === pin.version &&
-    release.version === pin.version &&
-    release.status === WorkspaceSkillReleaseStatus.INSTALLED &&
-    install.status !== WorkspaceSkillInstallStatus.ARCHIVED &&
-    (
-      install.reviewStatus === WorkspaceSkillReviewStatus.APPROVED ||
-      install.status === WorkspaceSkillInstallStatus.UPDATE_AVAILABLE
-    ) &&
-    isWorkspaceSkillReleaseRuntimeTrusted({
-      source: link.skillPack.source,
-      executesCode: release.executesCode,
-      registryTrustEligible: release.registryTrustEligible,
-      signatureStatus: release.signatureStatus,
-    }),
-  );
-}
-
-function readSnapshotSkillReleasePins(
-  value: Prisma.JsonValue,
-): SnapshotSkillReleasePin[] {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
-  const skills = (value as Prisma.JsonObject).skills;
-  if (!Array.isArray(skills)) return [];
-
-  return skills.flatMap((skill) => {
-    if (!skill || typeof skill !== "object" || Array.isArray(skill)) return [];
-    const record = skill as Prisma.JsonObject;
-    const skillPackId =
-      typeof record.id === "string" ? record.id.trim() : "";
-    const source =
-      typeof record.source === "string" ? record.source.trim().toLowerCase() : "";
-    const slug =
-      typeof record.slug === "string" ? record.slug.trim() : "";
-    const version =
-      typeof record.version === "string" ? record.version.trim() : "";
-    return skillPackId && source && slug && version
-      ? [{ skillPackId, source, slug, version }]
-      : [];
-  });
 }
 
 function normalizeChannel(value: string | null): "web" | "matrix" | "telegram" {

@@ -1,3 +1,4 @@
+import { generationRequests, versionMapping, pinForGeneration } from "./workspace/generation";
 import { runServiceRequestTransaction } from "./service-request-transaction";
 import { createHash } from "node:crypto";
 import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
@@ -124,7 +125,7 @@ async function readClarificationProgress(
   const runsByKey = new Map(runs.map(run => [run.idempotencyKey, run]));
   const failedRunIds = runs.filter(run => run.status === "FAILED").map(run => run.id);
   const retryEvents = failedRunIds.length ? await tx.outboxEvent.findMany({
-    where: { conversationId, aggregateType: "generation_run", aggregateId: { in: failedRunIds }, eventType: "generation.requested",
+    where: { conversationId, aggregateType: "generation_run", aggregateId: { in: failedRunIds }, eventType: generationRequests,
       OR: [{ status: "PROCESSING" }, { status: { in: ["PENDING", "FAILED"] }, attemptCount: { lt: GENERATION_WORK_MAX_ATTEMPTS } }] },
     select: { aggregateId: true },
   }) : [];
@@ -208,7 +209,17 @@ export async function prepareWebServiceRequestContext(input: { slug: string; aud
     const fresh = await tx.conversation.findUniqueOrThrow({ where: { id: conversation.id } });
     if (fresh.activeEpisodeId) return tx.conversationEpisode.findUnique({ where: { id: fresh.activeEpisodeId } });
     const latest = await tx.conversationEpisode.findFirst({ where: { conversationId: conversation.id }, orderBy: { sequence: "desc" } });
-    const created = await tx.conversationEpisode.create({ data: { conversationId: conversation.id, sequence: (latest?.sequence ?? 0) + 1, representativeVersionId: representative.activeVersionId } });
+    const live = await tx.representative.findUniqueOrThrow({
+      where: { id: representative.id }, select: { activeVersionId: true, activeVersion: versionMapping },
+    });
+    if (!live.activeVersionId) throw new ServiceRequestError("representative_unavailable", 404);
+    const workspaceSnapshotId = await pinForGeneration(tx, {
+      representativeId: representative.id, versionId: live.activeVersionId, mapping: live.activeVersion,
+    });
+    const created = await tx.conversationEpisode.create({ data: {
+      conversationId: conversation.id, sequence: (latest?.sequence ?? 0) + 1,
+      representativeVersionId: live.activeVersionId, ...(workspaceSnapshotId ? { workspaceSnapshotId } : {}),
+    } });
     await tx.conversation.update({ where: { id: conversation.id }, data: { activeEpisodeId: created.id } });
     return created;
   });

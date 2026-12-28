@@ -1,3 +1,7 @@
+import { RepresentativeAccessError } from "./owner-access";
+import { lockManagedWorkspace, lockWorkspaceManager } from "./workspace/scope";
+import { taskKnowledgeFilter } from "./workspace/public-knowledge";
+import { initializeWorkspaceDraft } from "./workspace/editor";
 import { createHash } from "node:crypto";
 
 import {
@@ -20,6 +24,7 @@ import {
   buildOpenVikingAgentId,
   buildRepresentativeResourceRootUri,
   resolveOpenVikingEnv,
+  isPublicSafeText,
 } from "@delegate/openviking";
 import {
   computeFilesystemModeSchema,
@@ -52,7 +57,14 @@ import { prisma } from "./prisma";
 import { resolveChannelAvailability } from "./channel-availability";
 import { acquireRepresentativeKnowledgePackLock } from "./knowledge-pack-lock";
 import { isWorkspaceSkillReleaseRuntimeTrusted } from "./workspace-skills";
-import { buildBuiltinWorkspaceSkillReleaseData } from "./builtin-skill-releases";
+import { platformDefaultSkills } from "@delegate/domain";
+import { beginRepresentativeCreation } from "./workspace/creation-receipt";
+export { RepresentativeCreationConflictError } from "./workspace/creation-receipt";
+import { initializeDefaultSkills } from "./workspace/initialize-skills";
+import { verifyWorkspaceClawHubTextContent } from "./workspace-skill-content";
+import { indexClawHubPins, inspectClawHubBatch } from "./clawhub-runtime-release";
+
+export { inspectClawHubRuntimeRelease, resolveClawHubRuntimeRelease } from "./clawhub-runtime-release";
 
 const defaultCnyServicePackages = [
   {
@@ -132,6 +144,13 @@ const computeSetupSchema = z.object({
   capabilityModes: capabilityModesSchema,
 });
 
+const accessSchema = z.object({ publicMode: z.boolean(), compute: computeSetupSchema });
+type AccessSettings = z.infer<typeof accessSchema>;
+
+export function readAccessDraft(value: unknown) {
+  return value == null ? null : accessSchema.parse(value);
+}
+
 const editableKnowledgeDocumentSchema = z.object({
   id: z.string().trim().min(1).optional(),
   title: z.string().trim().min(1),
@@ -207,6 +226,8 @@ export type RepresentativeSetupSnapshot = Pick<
   | "handoffPrompt"
 > & {
   knowledgePackRevision: number;
+  clawHubCatalogIncomplete?: boolean;
+  skillMatchingRules?: { version: number; digest: string };
   publicMode: boolean;
   humanInLoop: boolean;
   handoffAccessMode: "FREE" | "PACKAGE_REQUIRED";
@@ -312,6 +333,7 @@ export type PublicRepresentativeRuntimeResult =
   | {
       status: "available";
       setup: RepresentativeSetupSnapshot;
+      publishedFaq?: PublishedRepresentativeFaqEntry[];
       accessMode: RepresentativeAccessMode;
       governedContextEnabled: boolean;
       governedMemoryDisclosure: PublicGovernedMemoryDisclosure;
@@ -591,8 +613,10 @@ export async function listRepresentativeDirectoryItems(ownerId?: string | null):
 
 export async function createRepresentative(
   input: RepresentativeCreateInput,
-  options: { ownerId?: string | null } = {},
+  options: { ownerId: string; operationId?: string },
 ): Promise<RepresentativeSetupSnapshot> {
+  const ownerId = options?.ownerId?.trim();
+  if (!ownerId) throw new RepresentativeAccessError("Authentication required.", 401);
   const parsed = representativeCreateSchema.parse(input);
 
   if (!process.env.DATABASE_URL?.trim()) {
@@ -603,13 +627,14 @@ export async function createRepresentative(
     const openVikingEnv = resolveOpenVikingEnv();
     const created = await prisma.$transaction(async (tx) => {
       const now = new Date();
-      const requestedOwnerId = options.ownerId?.trim();
-      const owner = requestedOwnerId
-        ? await tx.owner.findUnique({ where: { id: requestedOwnerId } })
-        : (await tx.owner.findFirst({ orderBy: [{ createdAt: "asc" }, { id: "asc" }] })) ??
-          (await tx.owner.create({ data: { displayName: parsed.ownerName } }));
-      if (!owner) {
-        throw new Error("The authenticated owner no longer exists.");
+      const owner = await lockWorkspaceManager(tx, ownerId);
+      const receipt = options.operationId === undefined ? null
+        : await beginRepresentativeCreation(tx, ownerId, options.operationId, parsed);
+      if (receipt?.previousId) {
+        return tx.representative.findFirstOrThrow({
+          where: { id: receipt.previousId, ownerId },
+          include: representativeSetupInclude,
+        });
       }
 
       const slug = await reserveRepresentativeSlug(
@@ -617,7 +642,7 @@ export async function createRepresentative(
         parsed.slug?.trim() || slugify(parsed.representativeName),
       );
       const template = buildRepresentativeTemplate({
-        ownerName: parsed.ownerName,
+        ownerName: owner.displayName,
         representativeName: parsed.representativeName,
         ...(parsed.tagline ? { tagline: parsed.tagline } : {}),
       });
@@ -725,123 +750,8 @@ export async function createRepresentative(
         },
       });
 
-      for (const pack of demoRepresentative.skillPacks) {
-        const skillPack = await tx.skillPack.upsert({
-          where: {
-            source_slug: {
-              source: mapSkillPackSourceToDb(pack.source),
-              slug: pack.slug,
-            },
-          },
-          create: {
-            id: pack.id,
-            source: mapSkillPackSourceToDb(pack.source),
-            slug: pack.slug,
-            displayName: pack.displayName,
-            summary: pack.summary,
-            version: pack.version ?? null,
-            sourceUrl: pack.sourceUrl ?? null,
-            ownerHandle: pack.ownerHandle ?? null,
-            verificationTier: pack.verificationTier ?? null,
-            capabilityTags: pack.capabilityTags,
-            executesCode: pack.executesCode,
-          },
-          update: {
-            displayName: pack.displayName,
-            summary: pack.summary,
-            version: pack.version ?? null,
-            sourceUrl: pack.sourceUrl ?? null,
-            ownerHandle: pack.ownerHandle ?? null,
-            verificationTier: pack.verificationTier ?? null,
-            capabilityTags: pack.capabilityTags,
-            executesCode: pack.executesCode,
-          },
-        });
-
-        const workspaceInstall = pack.installStatus === "available"
-          ? null
-          : await tx.workspaceSkillInstall.upsert({
-              where: {
-                ownerId_skillPackId: {
-                  ownerId: owner.id,
-                  skillPackId: skillPack.id,
-                },
-              },
-              create: {
-                ownerId: owner.id,
-                skillPackId: skillPack.id,
-                status: pack.installStatus === "update_available" ? "UPDATE_AVAILABLE" : "INSTALLED",
-                reviewStatus: "APPROVED",
-                installedVersion: pack.version ?? null,
-                installedBy: owner.id,
-                installedAt: now,
-              },
-              update: {},
-            });
-
-        if (workspaceInstall) {
-          const installedWorkspaceRelease = await tx.workspaceSkillRelease.findFirst({
-            where: {
-              installId: workspaceInstall.id,
-              status: WorkspaceSkillReleaseStatus.INSTALLED,
-            },
-            select: { id: true },
-          });
-          if (!installedWorkspaceRelease) {
-            await tx.workspaceSkillRelease.upsert({
-              where: {
-                installId_version: {
-                  installId: workspaceInstall.id,
-                  version: pack.version ?? "unversioned",
-                },
-              },
-              create: {
-                installId: workspaceInstall.id,
-                version: pack.version ?? "unversioned",
-                status: WorkspaceSkillReleaseStatus.INSTALLED,
-                displayName: pack.displayName,
-                summary: pack.summary,
-                sourceUrl: pack.sourceUrl ?? null,
-                ownerHandle: pack.ownerHandle ?? null,
-                verificationTier: pack.verificationTier ?? null,
-                capabilityTags: pack.capabilityTags,
-                executesCode: pack.executesCode,
-                ...(pack.source === "builtin"
-                  ? buildBuiltinWorkspaceSkillReleaseData({
-                      version: pack.version ?? "unversioned",
-                      executesCode: pack.executesCode,
-                      ...(pack.instructions ? { instructions: pack.instructions } : {}),
-                      ...(pack.instructionsSha256
-                        ? { instructionsSha256: pack.instructionsSha256 }
-                        : {}),
-                      ...(pack.resources ? { resources: pack.resources } : {}),
-                    })
-                  : {
-                      instructions: pack.instructions ?? null,
-                      instructionsSha256: pack.instructionsSha256 ?? null,
-                      resources: pack.resources ?? [],
-                    }),
-                reviewedBy: owner.id,
-                reviewedAt: now,
-                adoptedAt: now,
-              },
-              update: {},
-            });
-          }
-        }
-
-        await tx.representativeSkillPack.create({
-          data: {
-            representativeId: representative.id,
-            skillPackId: skillPack.id,
-            workspaceInstallId: workspaceInstall?.id ?? null,
-            enabled: pack.enabled,
-            installStatus: pack.installStatus,
-            installedVersion: workspaceInstall?.installedVersion ?? pack.version ?? null,
-            installedAt: workspaceInstall?.installedAt ?? null,
-          },
-        });
-      }
+      await initializeDefaultSkills(tx, { ownerId, representativeId: representative.id });
+      await receipt?.complete(representative.id);
 
       const createdRepresentative = await tx.representative.findUnique({
         where: { id: representative.id },
@@ -882,7 +792,7 @@ export async function getRepresentativeSetupSnapshot(
       return null;
     }
 
-    return serializeRepresentativeSetup(representative);
+    return serializeSetupDraft(representative);
   } catch (error) {
     if (shouldUseDemoFallback(error, representativeSlug)) {
       return cloneRepresentativeSetupSnapshot(getOrCreateDemoFallbackSetupSnapshot());
@@ -910,29 +820,44 @@ export async function getRepresentativeRuntimeSetupSnapshot(
     return cloneRepresentativeSetupSnapshot(getOrCreateDemoFallbackSetupSnapshot());
   }
 
+  return (await loadRuntimeSetup(representativeSlug, requestedVersionId))?.setup ?? null;
+}
+
+// Public FAQ and runtime configuration must refer to the very same version.
+// Read the snapshot once, then recheck live grants in bounded batches.
+async function loadRuntimeSetup(slug: string, versionId: string | null) {
+  const version = await prisma.representativeVersion.findFirst({
+    where: {
+      representative: { slug }, status: "PUBLISHED",
+      ...(versionId ? { id: versionId } : { activeForRepresentatives: { some: { slug } } }),
+    },
+    select: { representativeId: true, snapshot: true },
+  });
+  if (!version || !publishedDisplayName(version.snapshot)) return null;
+
+  const { pins, livePackIds } = indexClawHubPins(version.snapshot);
   const representative = await prisma.representative.findUnique({
-    where: { slug: representativeSlug },
+    where: { id: version.representativeId, slug },
     include: {
       ...representativeSetupInclude,
-      activeVersion: true,
+      skillPackLinks: {
+        ...representativeSetupInclude.skillPackLinks,
+        where: { enabled: true, skillPackId: { in: [...livePackIds] } },
+      },
     },
   });
   if (!representative) return null;
 
-  const version = requestedVersionId
-    ? await prisma.representativeVersion.findFirst({
-        where: {
-          id: requestedVersionId,
-          representativeId: representative.id,
-        },
-      })
-    : representative.activeVersion;
-  if (!version) return null;
-
-  return applyRepresentativeVersionSnapshot(
-    serializeRepresentativeSetup(representative),
-    version.snapshot,
+  const { authorized, unavailable } = await inspectClawHubBatch(
+    { representativeId: representative.id, ownerId: representative.ownerId, published: true },
+    [...pins.values()], false,
   );
+  const permitted = new Set([...authorized].map(([id, row]) => skillReleasePinKey(id, row.content.contentDigest)));
+  const setup = applyRepresentativeVersionSnapshot(
+    { ...serializeRepresentativeSetup(representative), ...(unavailable ? { clawHubCatalogIncomplete: true } : {}) },
+    version.snapshot, permitted,
+  );
+  return { setup, snapshot: version.snapshot };
 }
 
 /**
@@ -943,6 +868,7 @@ export async function getRepresentativeRuntimeSetupSnapshot(
 export async function getRepresentativeRuntimeAuthoritySnapshot(
   representativeSlug: string,
   representativeVersionId?: string | null,
+  client: Prisma.TransactionClient = prisma,
 ): Promise<RepresentativeRuntimeAuthoritySnapshot | null> {
   const requestedVersionId = representativeVersionId?.trim() || null;
   if (representativeVersionId !== undefined && !requestedVersionId) {
@@ -959,12 +885,13 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
     };
   }
 
-  const representative = await prisma.representative.findUnique({
+  const representative = await client.representative.findUnique({
     where: { slug: representativeSlug },
     include: {
       activeVersion: {
         include: {
           publishedResources: {
+            where: taskKnowledgeFilter,
             orderBy: { createdAt: "asc" },
             take: 24,
             select: { citationTitle: true, sourceKind: true },
@@ -1024,13 +951,14 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
   if (!representative) return null;
 
   const version = requestedVersionId
-    ? await prisma.representativeVersion.findFirst({
+    ? await client.representativeVersion.findFirst({
         where: {
           id: requestedVersionId,
           representativeId: representative.id,
         },
         include: {
           publishedResources: {
+            where: taskKnowledgeFilter,
             orderBy: { createdAt: "asc" },
             take: 24,
             select: { citationTitle: true, sourceKind: true },
@@ -1041,26 +969,7 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
   if (!version) return null;
 
   const snapshot = asJsonRecord(version.snapshot);
-  const currentCompute: RepresentativeSetupSnapshot["compute"] = {
-    enabled: representative.computeEnabled,
-    defaultPolicyMode: mapPolicyDecisionFromDb(
-      representative.computeDefaultPolicyMode,
-    ),
-    baseImage: representative.computeBaseImage,
-    maxSessionMinutes: representative.computeMaxSessionMinutes,
-    autoApproveTokenLimit: representative.computeAutoApproveTokenLimit,
-    artifactRetentionDays: representative.computeArtifactRetentionDays,
-    networkMode: mapComputeNetworkModeFromDb(representative.computeNetworkMode),
-    networkAllowlist: sanitizeNetworkAllowlist(
-      representative.computeNetworkAllowlist,
-    ),
-    filesystemMode: mapComputeFilesystemModeFromDb(
-      representative.computeFilesystemMode,
-    ),
-    capabilityModes: resolveCapabilityModesFromProfile(
-      representative.capabilityProfiles[0],
-    ),
-  };
+  const currentCompute = liveCompute(representative);
   return {
     representativeVersionId: version.id,
     compute: resolvePublishedComputeCeiling(currentCompute, snapshot?.compute),
@@ -1077,14 +986,93 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
   };
 }
 
+export type PublishedRepresentativeFaqEntry = { question: string; answer: string };
+
+export function readPublishedRepresentativeFaq(snapshot: unknown): PublishedRepresentativeFaqEntry[] {
+  const knowledge = asJsonRecord(asJsonRecord(snapshot)?.knowledge);
+  const faq = parseKnowledgeDocuments(knowledge?.faq as Prisma.JsonValue | undefined, []);
+  return faq.flatMap(document => {
+    const question = document.title.trim();
+    const answer = document.summary.trim();
+    return isPublicSafeText(question) && isPublicSafeText(answer) ? [{ question, answer }] : [];
+  });
+}
+
 /**
  * Canonical public boundary for every visitor-facing page and API.
  * It prevents draft data, paused representatives, private profiles, and
  * disconnected Web channels from being served by one route while another
  * route correctly blocks them.
  */
+const publicAvailabilitySelect = {
+  lifecycleState: true,
+  publicMode: true,
+  activeVersionId: true,
+  channelBindings: {
+    where: { kind: RepresentativeChannelKind.WEB },
+    select: { status: true, desiredState: true, healthStatus: true },
+  },
+  runtimePolicyOverlays: {
+    where: { enabled: true },
+    select: {
+      enabled: true,
+      priority: true,
+      startsAt: true,
+      expiresAt: true,
+      payload: true,
+    },
+  },
+} satisfies Prisma.RepresentativeSelect;
+
+function publicAvailability(representative: Prisma.RepresentativeGetPayload<{ select: typeof publicAvailabilitySelect }>) {
+  return resolvePublicRepresentativeAvailability({
+    lifecycleState: representative.lifecycleState,
+    publicMode: representative.publicMode,
+    activeVersionId: representative.activeVersionId,
+    webChannelStatuses: representative.channelBindings.map((binding) => binding.status),
+    webChannelBindings: representative.channelBindings,
+    overlays: representative.runtimePolicyOverlays.map((overlay) => ({
+      ...overlay,
+      payload:
+        overlay.payload && typeof overlay.payload === "object" && !Array.isArray(overlay.payload)
+          ? overlay.payload as Record<string, unknown>
+          : {},
+    })),
+  });
+}
+
+// A stream or a picker checks admission without loading instructions, catalog
+// entries or private drafts. The catalog itself follows the visitor's episode.
+export async function getPublicRepresentativeAccess(slug: string): Promise<
+  | { status: "available"; accessMode: RepresentativeAccessMode; setup: { id: string; contract: { freeReplyLimit: number } } }
+  | Exclude<PublicRepresentativeRuntimeResult, { status: "available" }>
+> {
+  if (!process.env.DATABASE_URL?.trim()) return getPublicRepresentativeRuntime(slug);
+  const rep = await prisma.representative.findUnique({
+    where: { slug },
+    select: {
+      ...publicAvailabilitySelect, id: true, accessMode: true, freeReplyLimit: true,
+      activeVersion: { select: { representativeId: true, status: true } },
+    },
+  });
+  if (!rep) return { status: "not_found" };
+  if (rep.activeVersion?.representativeId !== rep.id || rep.activeVersion.status !== "PUBLISHED") {
+    return { status: "unpublished" };
+  }
+  const status = publicAvailability(rep);
+  if (status !== "available") return { status };
+  return { status, accessMode: rep.accessMode, setup: { id: rep.id, contract: { freeReplyLimit: rep.freeReplyLimit } } };
+}
+
+export async function getPublicSkillCatalogAccess(slug: string) {
+  if (!process.env.DATABASE_URL?.trim()) return { status: "not_found" };
+  const { status } = await getPublicRepresentativeAccess(slug);
+  return { status };
+}
+
 export async function getPublicRepresentativeRuntime(
   representativeSlug: string,
+  options?: { includePublishedFaq: boolean },
 ): Promise<PublicRepresentativeRuntimeResult> {
   if (!process.env.DATABASE_URL?.trim()) {
     const setup = await getRepresentativeRuntimeSetupSnapshot(representativeSlug);
@@ -1092,6 +1080,7 @@ export async function getPublicRepresentativeRuntime(
       ? {
           status: "available",
           setup,
+          ...(options?.includePublishedFaq ? { publishedFaq: [] } : {}),
           accessMode: RepresentativeAccessMode.TRIAL_THEN_CREDITS,
           governedContextEnabled: false,
           governedMemoryDisclosure: resolvePublicGovernedMemoryDisclosure({
@@ -1107,9 +1096,7 @@ export async function getPublicRepresentativeRuntime(
     where: { slug: representativeSlug },
     select: {
       accessMode: true,
-      lifecycleState: true,
-      publicMode: true,
-      activeVersionId: true,
+      ...publicAvailabilitySelect,
       memoryPolicy: {
         select: {
           longTermMemoryEnabled: true,
@@ -1126,44 +1113,16 @@ export async function getPublicRepresentativeRuntime(
           revision: true,
         },
       },
-      channelBindings: {
-        where: { kind: RepresentativeChannelKind.WEB },
-        select: { status: true, desiredState: true, healthStatus: true },
-      },
-      runtimePolicyOverlays: {
-        where: { enabled: true },
-        select: {
-          enabled: true,
-          priority: true,
-          startsAt: true,
-          expiresAt: true,
-          payload: true,
-        },
-      },
     },
   });
   if (!representative) return { status: "not_found" };
-  const availability = resolvePublicRepresentativeAvailability({
-    lifecycleState: representative.lifecycleState,
-    publicMode: representative.publicMode,
-    activeVersionId: representative.activeVersionId,
-    webChannelStatuses: representative.channelBindings.map((binding) => binding.status),
-    webChannelBindings: representative.channelBindings,
-    overlays: representative.runtimePolicyOverlays.map((overlay) => ({
-      ...overlay,
-      payload:
-        overlay.payload && typeof overlay.payload === "object" && !Array.isArray(overlay.payload)
-          ? overlay.payload as Record<string, unknown>
-          : {},
-    })),
-  });
+  const availability = publicAvailability(representative);
   if (availability !== "available") return { status: availability };
 
-  const setup = await getRepresentativeRuntimeSetupSnapshot(
-    representativeSlug,
-    representative.activeVersionId,
-  );
-  if (!setup) return { status: "unpublished" };
+  if (!representative.activeVersionId) return { status: "unpublished" };
+  const runtime = await loadRuntimeSetup(representativeSlug, representative.activeVersionId);
+  if (!runtime) return { status: "unpublished" };
+  const { setup, snapshot: publishedSnapshot } = runtime;
 
   const governedContextEnvironment = resolveOpenVikingEnv();
   const governedMemoryDisclosure = resolvePublicGovernedMemoryDisclosure({
@@ -1174,6 +1133,7 @@ export async function getPublicRepresentativeRuntime(
   return {
     status: "available",
     setup,
+    ...(options?.includePublishedFaq ? { publishedFaq: readPublishedRepresentativeFaq(publishedSnapshot) } : {}),
     accessMode: representative.accessMode,
     governedContextEnabled: governedMemoryDisclosure.enabled,
     governedMemoryDisclosure,
@@ -1185,36 +1145,44 @@ export async function updateRepresentativeSetup(
     representativeSlug: string;
     input: RepresentativeSetupUpdateInput;
     syncOpenViking?: boolean;
-    changedBy?: string;
+    changedBy: string;
+    operationId: string;
   },
   client: Pick<typeof prisma, "representative" | "$transaction"> = prisma,
-): Promise<RepresentativeSetupSnapshot> {
+): Promise<RepresentativeSetupSnapshot & { replayedRevision?: number }> {
   const input = representativeSetupUpdateSchema.parse(params.input);
+  const operationId = z.string().uuid().parse(params.operationId).toLowerCase();
+  const ownerId = z.string().trim().min(1).parse(params.changedBy);
 
   if (shouldUseStaticFallbackMode(params.representativeSlug)) {
     return updateDemoFallbackRepresentativeSetup(input);
   }
 
   try {
-    const representative = await client.representative.findUnique({
-      where: { slug: params.representativeSlug },
-      include: representativeSetupInclude,
-    });
-
-    if (!representative) {
-      throw new Error(`Representative "${params.representativeSlug}" not found.`);
-    }
-    const existingSetup = serializeRepresentativeSetup(representative);
-    const computePolicyAuditPayload = buildComputePolicyAuditPayload({
-      currentCompute: existingSetup.compute,
-      nextCompute: input.compute,
-      changedBy: params.changedBy?.trim() || representative.ownerId,
-    });
-
+    const accessDraft = { publicMode: input.publicMode, compute: {
+      ...input.compute, networkAllowlist: sanitizeNetworkAllowlist(input.compute.networkAllowlist),
+    } };
     const updated = await client.$transaction(async (tx) => {
-      await acquireRepresentativeKnowledgePackLock(tx, representative.id, {
-        required: true,
+      const scope = { slug: params.representativeSlug, ownerId };
+      const target = await tx.representative.findUnique({ where: scope, select: { id: true } });
+      if (!target) throw new RepresentativeAccessError("Representative not found.", 404);
+      await acquireRepresentativeKnowledgePackLock(tx, target.id, { required: true });
+      await lockManagedWorkspace(tx, ownerId, target.id);
+      const representative = await tx.representative.findUniqueOrThrow({
+        where: { ...scope, id: target.id }, include: representativeSetupInclude,
       });
+      const key = { ownerId, operationId };
+      const requestDigest = createHash("sha256").update(JSON.stringify(["setup.save", target.id, input])).digest("hex");
+      const receipt = await tx.workspaceReceipt.findUnique({ where: { ownerId_operationId: key } });
+      if (receipt) {
+        const prior = asJsonRecord(receipt.result);
+        if (receipt.requestDigest !== requestDigest || prior?.representativeId !== target.id ||
+          typeof prior.revision !== "number" || !Number.isSafeInteger(prior.revision) ||
+          prior.revision > (representative.knowledgePack?.revision ?? 0)) throw new RepresentativeSetupConflictError();
+        const current = serializeSetupDraft(representative);
+        // The receipt proves the original save. Never replay that write over a later edit.
+        return prior.revision === current.knowledgePackRevision ? current : { ...current, replayedRevision: prior.revision };
+      }
       const currentKnowledgePack = await tx.knowledgePack.findUnique({
         where: { representativeId: representative.id },
         select: { revision: true },
@@ -1230,7 +1198,7 @@ export async function updateRepresentativeSetup(
           roleSummary: input.tagline,
           tone: input.tone,
           ...(input.agentBehavior !== undefined ? { agentBehavior: input.agentBehavior } : {}),
-          publicMode: input.publicMode,
+          workspaceAccessDraft: accessDraft,
           groupActivation: mapGroupActivationToDb(input.groupActivation),
           languages: input.languages,
           // humanInLoop and freeReplyLimit are live commerce settings. The
@@ -1239,31 +1207,9 @@ export async function updateRepresentativeSetup(
           // commerce controls.
           handoffWindowHours: input.contract.handoffWindowHours,
           handoffPrompt: input.handoffPrompt,
-          computeEnabled: input.compute.enabled,
-          computeDefaultPolicyMode: mapPolicyDecisionToDb(input.compute.defaultPolicyMode),
-          computeBaseImage: input.compute.baseImage,
-          computeMaxSessionMinutes: input.compute.maxSessionMinutes,
-          computeAutoApproveTokenLimit: input.compute.autoApproveTokenLimit,
-          computeArtifactRetentionDays: input.compute.artifactRetentionDays,
-          computeNetworkMode: mapComputeNetworkModeToDb(input.compute.networkMode),
-          computeNetworkAllowlist: sanitizeNetworkAllowlist(input.compute.networkAllowlist),
-          computeFilesystemMode: mapComputeFilesystemModeToDb(input.compute.filesystemMode),
         },
         select: { humanInLoop: true },
       });
-
-      await upsertDefaultCapabilityPolicyProfile(tx, representative.id, input.compute);
-      await upsertManagedCapabilityPolicyProfile(tx, representative.id);
-      await upsertOwnerManagedCapabilityProfiles(tx, representative.ownerId);
-      if (computePolicyAuditPayload) {
-        await tx.eventAudit.create({
-          data: {
-            representativeId: representative.id,
-            type: EventType.COMPUTE_POLICY_CHANGED,
-            payload: computePolicyAuditPayload,
-          },
-        });
-      }
 
       await tx.knowledgePack.upsert({
         where: { representativeId: representative.id },
@@ -1324,16 +1270,61 @@ export async function updateRepresentativeSetup(
         throw new Error("Representative disappeared during update.");
       }
 
-      return refreshed;
+      await initializeWorkspaceDraft(tx, representative, refreshed);
+      await tx.workspaceReceipt.create({ data: { ...key, requestDigest, result: {
+        representativeId: target.id, revision: refreshed.knowledgePack?.revision ?? 0,
+      } } });
+      return serializeSetupDraft(refreshed);
     });
 
-    return serializeRepresentativeSetup(updated);
+    return updated;
   } catch (error) {
     if (shouldUseDemoFallback(error, params.representativeSlug)) {
       return updateDemoFallbackRepresentativeSetup(input);
     }
 
     throw error;
+  }
+}
+
+// The representative row and the default policy are the live projection read
+// by existing workers. Only a full release or a narrower restore updates them.
+// Preserve a legacy draft when switching versions for the first time.
+export async function applyReleasedAccess(tx: Prisma.TransactionClient, representativeId: string,
+  ownerId: string, snapshot: unknown, restoring = false) {
+  const next = accessSchema.parse(snapshot);
+  const rep = await tx.representative.findUniqueOrThrow({ where: { id: representativeId, ownerId },
+    include: { capabilityProfiles: representativeSetupInclude.capabilityProfiles } });
+  const current: AccessSettings = { publicMode: rep.publicMode, compute: liveCompute(rep) };
+  if (restoring && ((next.publicMode && !current.publicMode) || !canRestoreComputeCeiling(current.compute, next.compute))) {
+    throw new RepresentativeSetupConflictError();
+  }
+  const computePolicyAuditPayload = buildComputePolicyAuditPayload({
+    currentCompute: current.compute, nextCompute: next.compute, changedBy: ownerId,
+  });
+  await tx.representative.update({
+    where: { id: representativeId, ownerId },
+    data: {
+      ...(restoring && !rep.workspaceAccessDraft ? { workspaceAccessDraft: current } : {}),
+      publicMode: next.publicMode,
+      workspaceAuthoritySequence: { increment: 1 },
+      computeEnabled: next.compute.enabled,
+      computeDefaultPolicyMode: mapPolicyDecisionToDb(next.compute.defaultPolicyMode),
+      computeBaseImage: next.compute.baseImage,
+      computeMaxSessionMinutes: next.compute.maxSessionMinutes,
+      computeAutoApproveTokenLimit: next.compute.autoApproveTokenLimit,
+      computeArtifactRetentionDays: next.compute.artifactRetentionDays,
+      computeNetworkMode: mapComputeNetworkModeToDb(next.compute.networkMode),
+      computeNetworkAllowlist: sanitizeNetworkAllowlist(next.compute.networkAllowlist),
+      computeFilesystemMode: mapComputeFilesystemModeToDb(next.compute.filesystemMode),
+    },
+  });
+  if (computePolicyAuditPayload || !rep.capabilityProfiles.length) {
+    await upsertDefaultCapabilityPolicyProfile(tx, representativeId, next.compute);
+  }
+  if (computePolicyAuditPayload) {
+    await tx.eventAudit.create({ data: { ownerId, representativeId, type: EventType.COMPUTE_POLICY_CHANGED,
+      payload: computePolicyAuditPayload } });
   }
 }
 
@@ -1418,6 +1409,36 @@ function haveSameStringSet(left: string[], right: string[]): boolean {
     normalizedLeft.every((value, index) => value === normalizedRight[index]);
 }
 
+function liveCompute(representative: Pick<RepresentativeSetupRecord, "computeEnabled" | "computeDefaultPolicyMode"
+  | "computeBaseImage" | "computeMaxSessionMinutes" | "computeAutoApproveTokenLimit" | "computeArtifactRetentionDays"
+  | "computeNetworkMode" | "computeNetworkAllowlist" | "computeFilesystemMode" | "capabilityProfiles"
+>): RepresentativeSetupSnapshot["compute"] {
+  return {
+    enabled: representative.computeEnabled,
+    defaultPolicyMode: mapPolicyDecisionFromDb(
+      representative.computeDefaultPolicyMode,
+    ),
+    baseImage: representative.computeBaseImage,
+    maxSessionMinutes: representative.computeMaxSessionMinutes,
+    autoApproveTokenLimit: representative.computeAutoApproveTokenLimit,
+    artifactRetentionDays: representative.computeArtifactRetentionDays,
+    networkMode: mapComputeNetworkModeFromDb(representative.computeNetworkMode),
+    networkAllowlist: sanitizeNetworkAllowlist(
+      representative.computeNetworkAllowlist,
+    ),
+    filesystemMode: mapComputeFilesystemModeFromDb(
+      representative.computeFilesystemMode,
+    ),
+    capabilityModes: resolveCapabilityModesFromProfile(
+      representative.capabilityProfiles[0],
+    ),
+  };
+}
+
+function serializeSetupDraft(rep: RepresentativeSetupRecord): RepresentativeSetupSnapshot {
+  return { ...serializeRepresentativeSetup(rep), ...readAccessDraft(rep.workspaceAccessDraft) };
+}
+
 function serializeRepresentativeSetup(
   representative: RepresentativeSetupRecord,
 ): RepresentativeSetupSnapshot {
@@ -1458,6 +1479,8 @@ function serializeRepresentativeSetup(
         return [];
       }
 
+      const content = release.contentDigest ? verifyWorkspaceClawHubTextContent(release) : null;
+      if (release.contentDigest && !content) return [];
       const parsed = skillPackSchema.safeParse({
         id: link.skillPack.id,
         slug: link.skillPack.slug,
@@ -1472,7 +1495,9 @@ function serializeRepresentativeSetup(
           : {}),
         capabilityTags: parseStringArray(release.capabilityTags, []),
         executesCode: release.executesCode,
-        ...resolveVerifiedSkillInstructions(release),
+        ...(content
+          ? { releaseId: release.id, contentDigest: content.contentDigest }
+          : link.skillPack.source === SkillPackSource.CLAWHUB ? {} : resolveVerifiedSkillInstructions(release)),
         enabled: true,
         installStatus: "installed",
       });
@@ -1499,18 +1524,7 @@ function serializeRepresentativeSetup(
     handoffPrompt: normalizeRepresentativeHandoffPrompt(
       representative.handoffPrompt || demoRepresentative.handoffPrompt,
     ),
-    compute: {
-      enabled: representative.computeEnabled,
-      defaultPolicyMode: mapPolicyDecisionFromDb(representative.computeDefaultPolicyMode),
-      baseImage: representative.computeBaseImage,
-      maxSessionMinutes: representative.computeMaxSessionMinutes,
-      autoApproveTokenLimit: representative.computeAutoApproveTokenLimit,
-      artifactRetentionDays: representative.computeArtifactRetentionDays,
-      networkMode: mapComputeNetworkModeFromDb(representative.computeNetworkMode),
-      networkAllowlist: sanitizeNetworkAllowlist(representative.computeNetworkAllowlist),
-      filesystemMode: mapComputeFilesystemModeFromDb(representative.computeFilesystemMode),
-      capabilityModes: resolveCapabilityModesFromProfile(representative.capabilityProfiles[0]),
-    },
+    compute: liveCompute(representative),
   };
 }
 
@@ -1529,18 +1543,25 @@ export function resolveVerifiedSkillInstructions(release: {
   };
 }
 
+function publishedDisplayName(value: unknown) {
+  return readSnapshotString(asJsonRecord(asJsonRecord(value)?.identity)?.displayName);
+}
+
 export function applyRepresentativeVersionSnapshot(
   current: RepresentativeSetupSnapshot,
   value: unknown,
+  permittedClawHubReleases: ReadonlySet<string> = new Set(),
 ): RepresentativeSetupSnapshot {
   const snapshot = asJsonRecord(value);
   const { agentBehavior: _draftBehavior, ...currentWithoutBehavior } = current;
-  if (!snapshot) return { ...currentWithoutBehavior, skillPacks: [] };
+  const name = publishedDisplayName(snapshot);
+  if (!snapshot || !name) throw new Error("representative_version_invalid");
 
   const identity = asJsonRecord(snapshot.identity);
   const conversation = asJsonRecord(snapshot.conversation);
   const governance = asJsonRecord(snapshot.governance);
   const knowledge = asJsonRecord(snapshot.knowledge);
+  const matching = asJsonRecord(snapshot.skillMatchingRules);
   const parsedContract = conversationContractSchema.safeParse(conversation);
   const parsedGroupActivation = groupActivationSchema.safeParse(snapshot.groupActivation);
   const currentlyAllowedSkills = new Set(current.skills);
@@ -1565,11 +1586,25 @@ export function applyRepresentativeVersionSnapshot(
         if (!parsed.success || !parsed.data.enabled) {
           return [];
         }
+        if (parsed.data.source === "clawhub" && (parsed.data.releaseId || parsed.data.contentDigest)) {
+          const { releaseId, contentDigest, instructions, instructionsSha256, resources, ...skill } = parsed.data;
+          if (
+            !releaseId || !contentDigest || skill.executesCode
+            || !permittedClawHubReleases.has(skillReleasePinKey(releaseId, contentDigest))
+          ) {
+            return [];
+          }
+          return [{ ...skill, releaseId, contentDigest }];
+        }
         const available = currentlyAvailableSkillPacks.get(
           buildSkillPackAvailabilityKey(parsed.data),
         );
         if (!available || (parsed.data.executesCode && !available.executesCode)) {
           return [];
+        }
+        if (parsed.data.source === "clawhub") {
+          const { instructions, instructionsSha256, resources, ...metadata } = parsed.data;
+          return [metadata];
         }
         return [parsed.data];
       })
@@ -1580,13 +1615,13 @@ export function applyRepresentativeVersionSnapshot(
 
   return {
     ...currentWithoutBehavior,
+    ...(matching && typeof matching.version === "number" && typeof matching.digest === "string"
+      ? { skillMatchingRules: { version: matching.version, digest: matching.digest } } : {}),
     ...(publishedBehavior ? { agentBehavior: publishedBehavior } : {}),
-    name: readSnapshotString(identity?.displayName) ?? current.name,
-    tagline: readSnapshotString(identity?.roleSummary) ?? current.tagline,
-    tone: readSnapshotString(identity?.tone) ?? current.tone,
-    languages: identity?.languages
-      ? parseStringArray(identity.languages as Prisma.JsonValue, current.languages)
-      : current.languages,
+    name,
+    tagline: readSnapshotString(identity?.roleSummary) ?? "",
+    tone: readSnapshotString(identity?.tone) ?? "",
+    languages: parseStringArray(identity?.languages as Prisma.JsonValue, []),
     groupActivation: parsedGroupActivation.success
       ? parsedGroupActivation.data
       : "mention_only",
@@ -1598,24 +1633,14 @@ export function applyRepresentativeVersionSnapshot(
     handoffAccessMode: current.handoffAccessMode,
     skills: Array.isArray(governance?.allowedSkills) ? parsedSkills : [],
     skillPacks: parsedSkillPacks,
-    knowledgePack: knowledge
-      ? {
-          identitySummary:
-            readSnapshotString(knowledge.identitySummary) ?? current.knowledgePack.identitySummary,
-          faq: parseKnowledgeDocuments(
-            knowledge.faq as Prisma.JsonValue,
-            current.knowledgePack.faq,
-          ),
-          materials: parseKnowledgeDocuments(
-            knowledge.materials as Prisma.JsonValue,
-            current.knowledgePack.materials,
-          ),
-          policies: parseKnowledgeDocuments(
-            knowledge.policies as Prisma.JsonValue,
-            current.knowledgePack.policies,
-          ),
-        }
-      : current.knowledgePack,
+    // Null was the published representation for a representative with no
+    // knowledge pack. A later draft must not populate that historical version.
+    knowledgePack: {
+      identitySummary: readSnapshotString(knowledge?.identitySummary) ?? "",
+      faq: parseKnowledgeDocuments(knowledge?.faq as Prisma.JsonValue, []),
+      materials: parseKnowledgeDocuments(knowledge?.materials as Prisma.JsonValue, []),
+      policies: parseKnowledgeDocuments(knowledge?.policies as Prisma.JsonValue, []),
+    },
     contract: parsedContract.success
       ? {
           ...parsedContract.data,
@@ -1623,10 +1648,14 @@ export function applyRepresentativeVersionSnapshot(
         }
       : current.contract,
     handoffPrompt: normalizeRepresentativeHandoffPrompt(
-      readSnapshotString(conversation?.handoffPrompt) ?? current.handoffPrompt,
+      readSnapshotString(conversation?.handoffPrompt) ?? "",
     ),
     compute: effectiveCompute,
   };
+}
+
+function skillReleasePinKey(releaseId: string, contentDigest: string): string {
+  return JSON.stringify([releaseId, contentDigest]);
 }
 
 function buildSkillPackAvailabilityKey(
@@ -1638,6 +1667,19 @@ function buildSkillPackAvailabilityKey(
     pack.slug,
     pack.version?.trim() || "",
   ].join("\u0000");
+}
+
+// A history switch can narrow the live ceiling. Only a reviewed release
+// may increase it. Compare normalized settings so allowlist order is irrelevant.
+export function canRestoreComputeCeiling(active: unknown, target: unknown) {
+  const candidate = computeSetupSchema.safeParse(target);
+  if (!candidate.success) return false;
+  if (!candidate.data.enabled) return true;
+  const normalize = (c: RepresentativeSetupSnapshot["compute"]) => JSON.stringify({
+    ...computeSetupSchema.parse(c), networkAllowlist: [...new Set(c.networkAllowlist)].sort(),
+  });
+  return normalize(resolvePublishedComputeCeiling(candidate.data, active)) ===
+    normalize(resolvePublishedComputeCeiling(candidate.data, candidate.data));
 }
 
 export function resolvePublishedComputeCeiling(
@@ -2392,8 +2434,7 @@ function buildRepresentativeTemplate(params: {
     humanInLoop: true,
     handoffAccessMode: "FREE",
     skills: [...demoRepresentative.skills],
-    skillPacks: demoRepresentative.skillPacks
-      .filter((pack) => pack.enabled && !pack.executesCode)
+    skillPacks: platformDefaultSkills
       .map((pack) => ({ ...pack, capabilityTags: [...pack.capabilityTags] })),
     knowledgePack: {
       identitySummary: `${safeOwnerName} 的公开业务代表，适合先处理 FAQ、合作意向、报价请求和预约入口。你可以继续在 dashboard 里补充更具体的公开材料。`,
@@ -2892,18 +2933,6 @@ function mapGroupActivationFromDb(value: GroupActivation): DomainGroupActivation
     case GroupActivation.REPLY_OR_MENTION:
     default:
       return "reply_or_mention";
-  }
-}
-
-function mapSkillPackSourceToDb(value: "builtin" | "owner_upload" | "clawhub"): SkillPackSource {
-  switch (value) {
-    case "clawhub":
-      return SkillPackSource.CLAWHUB;
-    case "owner_upload":
-      return SkillPackSource.OWNER_UPLOAD;
-    case "builtin":
-    default:
-      return SkillPackSource.BUILTIN;
   }
 }
 

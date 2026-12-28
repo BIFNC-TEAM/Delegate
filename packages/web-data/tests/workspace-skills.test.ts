@@ -483,9 +483,16 @@ describe("workspace skill governance", () => {
     expect(source).toContain(
       "This release changed while its trust was being refreshed",
     );
-    expect(source).toContain(
-      "registryTrustEvidence: trustRefresh.registryTrustEvidence",
+    const evidenceMerge = source.indexOf(
+      "reconcileClawHubPositiveVerdict(release.registryTrustEvidence, trustRefresh.registryTrustEvidence, trustRefresh.revocationKey)",
+      transactionStart,
     );
+    const evidenceWrite = source.indexOf(
+      "registryTrustEvidence: registryTrustEvidence ?? trustRefresh.registryTrustEvidence",
+      evidenceMerge,
+    );
+    expect(evidenceMerge).toBeGreaterThan(transactionStart);
+    expect(evidenceWrite).toBeGreaterThan(evidenceMerge);
   });
 
   it("enforces one installed release per workspace installation in the migration", () => {
@@ -534,15 +541,23 @@ describe("workspace skill governance", () => {
 
   it("creates workspace installations for default skills on representative creation", () => {
     const source = readFileSync(new URL("../src/representative-setup.ts", import.meta.url), "utf8");
-    const creationLoop = source.match(/for \(const pack of demoRepresentative\.skillPacks\)[\s\S]*?const createdRepresentative/)?.[0] ?? "";
+    const initializer = readFileSync(new URL("../src/workspace/initialize-skills.ts", import.meta.url), "utf8");
 
-    expect(creationLoop).toContain("workspaceSkillInstall.upsert");
-    expect(creationLoop).toContain("workspaceInstallId: workspaceInstall?.id ?? null");
+    expect(source).toContain("await initializeDefaultSkills(tx,");
+    expect(initializer).toContain("for (const pack of platformDefaultSkills)");
+    expect(initializer).toContain("where: { ownerId, defaultForNewRepresentatives: true }");
+    expect(initializer).toContain("workspaceSkillInstall.create");
+    expect(initializer).toContain("workspaceInstallId: id");
+    expect(initializer).not.toContain("demoRepresentative");
   });
 
   it("routes legacy representative skill actions through workspace governance", () => {
     const source = readFileSync(new URL("../src/representative-skill-packs.ts", import.meta.url), "utf8");
-    expect(source).toContain("installClawHubSkillForWorkspace");
+    const legacyRoute = readFileSync(
+      new URL("../../../apps/web/app/api/dashboard/representatives/[slug]/skill-packs/route.ts", import.meta.url),
+      "utf8",
+    );
+    expect(legacyRoute).toContain("installClawHubSkillForWorkspace");
     expect(source).toContain("setWorkspaceSkillRepresentativeBinding");
     expect(source).not.toContain("workspaceSkillRelease.updateMany");
   });
@@ -701,7 +716,7 @@ describe("workspace skill governance", () => {
 
   it("blocks unreviewed installs and executable third-party packages", () => {
     const binding = [{
-      linkId: "binding-1",
+      linkId: "binding-1", bindingRevision: 1,
       representativeId: "rep-1",
       representativeSlug: "rep",
       representativeName: "Representative",
@@ -752,12 +767,10 @@ describe("workspace skill governance", () => {
 
   it("requires complete official Registry evidence before first install or binding", () => {
     const source = readFileSync(new URL("../src/workspace-skills.ts", import.meta.url), "utf8");
-    expect(source).toContain("assertClawHubInitialInstallTrust({");
-    expect(source).toContain("requestedSkillReference: input.skillPackSlug");
+    expect(source).toContain("assertClawHubTextReleaseTrust(discovered, requestedReference)");
     expect(source).toContain("evaluateClawHubInitialInstallTrust({");
-    expect(source).toMatch(
-      /if \(!current\) \{\s+assertClawHubInitialInstallTrust\(\{/,
-    );
+    expect(source.indexOf("assertClawHubTextReleaseTrust(discovered, requestedReference)"))
+      .toBeLessThan(source.indexOf("const persisted = await runWithPrismaWriteConflictRetry"));
     expect(source).toContain("does not have sufficient runtime trust evidence and cannot be enabled");
   });
 
@@ -767,7 +780,7 @@ describe("workspace skill governance", () => {
       reviewStatus: WorkspaceSkillReviewStatus.NEEDS_REVIEW,
       status: WorkspaceSkillInstallStatus.UPDATE_AVAILABLE,
       bindings: [{
-        linkId: "binding-1",
+        linkId: "binding-1", bindingRevision: 1,
         representativeId: "rep-1",
         representativeSlug: "rep",
         representativeName: "Representative",
@@ -786,7 +799,7 @@ describe("workspace skill governance", () => {
       reviewStatus: WorkspaceSkillReviewStatus.APPROVED,
       status: WorkspaceSkillInstallStatus.INSTALLED,
       bindings: [{
-        linkId: "binding-1",
+        linkId: "binding-1", bindingRevision: 1,
         representativeId: "rep-1",
         representativeSlug: "rep",
         representativeName: "Representative",

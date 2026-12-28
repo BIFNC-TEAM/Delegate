@@ -12,6 +12,7 @@ import {
   contactMemorySharingConsentContractVersion,
   createContactMemorySharingChallenge,
   editConversationMessage,
+  withSkillSelectionRefresh,
   grantContactMemorySharingConsent,
   privateChannelIdentityProviders,
   readContactMemorySharingChallengeToken,
@@ -1017,7 +1018,7 @@ async function applyTelegramMessageEdit(
   }
   const runtime = requireTelegramRuntimeContext();
   try {
-    return await prisma.$transaction(async (tx) => {
+    return await withSkillSelectionRefresh(allowRefresh => prisma.$transaction(async (tx) => {
       await lockTelegramMessageEditLease(tx, lease);
       const result = await editConversationMessage(
         {
@@ -1035,7 +1036,7 @@ async function applyTelegramMessageEdit(
             editedAt: event.editedAt,
           },
         },
-        tx,
+        tx, allowRefresh,
       );
       return {
         conversationId: target.conversationId,
@@ -1044,7 +1045,7 @@ async function applyTelegramMessageEdit(
             ? "superseded" as const
             : "applied" as const,
       };
-    });
+    }));
   } catch (error) {
     if (error instanceof TelegramMessageEditLeaseLostError) throw error;
     if (error instanceof Error) {

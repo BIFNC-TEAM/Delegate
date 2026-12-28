@@ -1,4 +1,4 @@
-import { withLocalTrace, localTraceEvent } from "@delegate/runtime/local-trace";
+import { withLocalTrace, localTraceEvent, markLocalTraceSensitive } from "@delegate/runtime/local-trace";
 import { processV2ConversationTurn } from "./processor-v2";
 
 import { isConversationCancellationRequest } from "@delegate/runtime";
@@ -80,7 +80,10 @@ export async function processNextConversationWork(config: ConversationWorkerConf
   });
   if(!item) return { processed: false as const };
   return withLocalTrace("worker", { runId: item.runId, conversationId: item.conversationId, inputMessageId: item.inputMessageId, leaseAttempt: item.leaseAttempt }, async () => {
-    localTraceEvent("worker.claimed", item);
+    if (item.workspaceExecution) {
+      markLocalTraceSensitive();
+      localTraceEvent("worker.claimed", { runId: item.runId, snapshotId: item.workspaceExecution.snapshotId });
+    } else localTraceEvent("worker.claimed", item);
     return processGenerationItem(config, item);
   });
 }
@@ -249,6 +252,7 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
   const leaseGuard = startGenerationLeaseHeartbeat(item);
   const workLease = { outboxId: item.outboxId, leaseAttempt: item.leaseAttempt };
   let outputMessageId: string | undefined;
+  let platformSystemRevisions: string[] | undefined;
   const onOutputCommitted = (messageId: string) => { outputMessageId = messageId; };
   try {
     leaseGuard.assertOwned();
@@ -362,6 +366,7 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
     return await processV2ConversationTurn({
       config, item, setup, leaseGuard, workLease,
       onOutputCommitted,
+      onPlatformSystemRevisions: revisions => { platformSystemRevisions = revisions; },
     });
   } catch(failure) {
     const preSendFailure = failure instanceof GenerationProviderPreSendError;
@@ -396,6 +401,7 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
         conversationId: item.conversationId, runId: item.runId, ...workLease,
         replyText: contextFailure.text, senderDisplayName: item.representativeName,
         intent: contextFailure.intent, countUsage: false,
+        ...(platformSystemRevisions ? { platformSystemRevisions } : {}),
         evidenceIndependentSystemFailure: { failureCode: contextFailure.failureCode },
       });
       localTraceEvent("worker.context_blocked_committed", { messageId: completed.message.id, text: completed.message.text });

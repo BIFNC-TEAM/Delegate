@@ -5048,3 +5048,13 @@ p.representative-memory-settings-error {
 .knowledge-rename-input input { width: 200px; min-width: 0; max-width: 100%; padding: 6px 8px; border: 1px solid var(--v2-line); border-radius: 8px; background: var(--v2-surface, #fff); color: var(--v2-copy); font: inherit; }
 .knowledge-rename-input input:focus { outline: 2px solid var(--v2-teal); outline-offset: 1px; }
 .knowledge-rename-item > small { flex-basis: 100%; color: var(--v2-error, #DC2626); }
+
+.skills-trials { font-size: .8rem; min-width: 0; overflow-wrap: anywhere; }
+.skills-trials :is(select, textarea, input:not([type=checkbox])) { font: inherit; padding: 9px; width: 100%; min-width: 0; border: 1px solid var(--v2-line); border-radius: 8px; background: white; color: var(--v2-copy); }
+.skills-trials textarea { resize: vertical; }
+.skills-trials summary, .skills-release-list summary { cursor: pointer; padding-block: 5px; font-size: .8rem; }
+.skills-trial-results { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: 8px; }
+.skills-trials article { border: 1px solid var(--v2-line); border-radius: 9px; padding: 10px; line-height: 1.6; color: var(--v2-muted); }
+.skills-trials article p { white-space: pre-wrap; color: var(--v2-copy); }
+.skills-trials [role=alert] { color: #b91c1c; }
+@media (max-width: 600px) { .skills-trial-results { grid-auto-flow: row; } }

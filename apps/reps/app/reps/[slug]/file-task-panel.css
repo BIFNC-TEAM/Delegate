@@ -1,0 +1,33 @@
+.representative-request-prompt.file-task-panel {
+  z-index: 11;
+  border-top-color: #16a394;
+}
+.file-task-panel .file-task-fields {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  margin-bottom: 12px;
+}
+.file-task-panel label {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+.file-task-panel form {
+  margin: 12px 0;
+}
+.file-task-panel select {
+  min-width: 0;
+  max-width: 100%;
+}
+button.representative-request-history {
+  cursor: pointer;
+  background: #fff;
+}
+
+/* Two independent panels share this dock. Preserve in-progress draft edits
+   while keeping covered controls out of the keyboard and pointer order. */
+.file-task-panel ~ .representative-request-prompt,
+.file-task-panel ~ .representative-request-compact {
+  display: none;
+}

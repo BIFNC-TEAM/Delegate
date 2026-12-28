@@ -1,7 +1,7 @@
 "use client";
 
 import type { FormEvent } from "react";
-import { useEffect, useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 
 import {
   DashboardSurface,
@@ -14,6 +14,8 @@ import { DashboardRepresentativeBillingProducts } from "./dashboard-representati
 import { DashboardRepresentativeMemorySettings } from "./dashboard-representative-memory-settings";
 import { saveRepresentativeSetupRequests } from "./representative-setup-save";
 import { ComputePolicyStatus } from "./compute-policy-status";
+import { WorkspaceEditor } from "./workspace-editor";
+import { WorkspaceSkillSetupEditor } from "./workspace-skill-setup";
 import { AgentBehaviorFields } from "./agent-behavior-fields";
 import type { AgentBehavior } from "@delegate/domain";
 
@@ -228,7 +230,7 @@ const setupSections: Array<{
     id: "basics",
     step: "01",
     label: "Basics",
-    blurb: "先定义代表身份、语气和群组触发规则。",
+    blurb: "分别保存工作指令与公开资料。",
   },
   {
     id: "pricing",
@@ -266,7 +268,7 @@ const setupSectionsEn: Array<{
     id: "basics",
     step: "01",
     label: "Basics",
-    blurb: "Define identity, voice, and group activation rules first.",
+    blurb: "Save instructions and the public profile separately.",
   },
   {
     id: "pricing",
@@ -296,10 +298,14 @@ const setupSectionsEn: Array<{
 
 export function DashboardRepresentativeSetup({
   initialSection = "basics",
+  releaseEpoch = 0,
+  onSaved,
   representativeSlug,
   locale,
 }: {
   initialSection?: RepresentativeSetupSectionId;
+  releaseEpoch?: number;
+  onSaved?: () => void;
   representativeSlug: string;
   locale: Locale;
 }) {
@@ -312,6 +318,11 @@ export function DashboardRepresentativeSetup({
   const materialKindOptions = getMaterialKindOptions(locale);
   const [snapshot, setSnapshot] = useState<RepresentativeSetupSnapshot | null>(null);
   const [draft, setDraft] = useState<RepresentativeSetupSnapshot | null>(null);
+  const [conflict, setConflict] = useState<RepresentativeSetupSnapshot | null>(null);
+  const [unsaved, setUnsaved] = useState<RepresentativeSetupSnapshot | null>(null);
+  const pendingSetup = useRef<{ key: string; id: string } | null>(null);
+  const [incompleteSlug, setIncompleteSlug] = useState<string | null>(null);
+  const initializing = incompleteSlug === representativeSlug;
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [knowledgeAssets, setKnowledgeAssets] = useState<RepresentativeKnowledgeAsset[]>([]);
@@ -360,18 +371,20 @@ export function DashboardRepresentativeSetup({
   }
 
   async function persistRepresentativeSetup(showSuccess = true): Promise<boolean> {
-    if (!draft) {
+    if (!draft || draft.slug !== representativeSlug) {
       return false;
     }
 
     setMessage(null);
     setError(null);
     try {
+      const key = JSON.stringify([representativeSlug, draft]);
+      if (pendingSetup.current?.key !== key) pendingSetup.current = { key, id: crypto.randomUUID() };
       const bindingChanged = !sameStringSet(knowledgeAssetIds, savedKnowledgeAssetIds);
       const { setupResponse: response, bindingResponse, bindingError } =
         await saveRepresentativeSetupRequests({
           representativeSlug,
-          setup: draft,
+          setup: { ...draft, operationId: pendingSetup.current.id },
           knowledgeAssetIds,
           bindingChanged,
         });
@@ -382,11 +395,7 @@ export function DashboardRepresentativeSetup({
           response.status === 409
           && failure.code === "KNOWLEDGE_PACK_CONFLICT"
         ) {
-          const refreshed = await refreshSetupAfterConflict(
-            representativeSlug,
-            setSnapshot,
-            setDraft,
-          );
+          const refreshed = await refreshSetupAfterConflict(representativeSlug, setConflict);
           if (!refreshed) {
             throw new Error(t.setupConflictReloadError);
           }
@@ -400,8 +409,21 @@ export function DashboardRepresentativeSetup({
       // revision before reporting a later binding failure, otherwise the
       // next save would retry with a stale revision and always conflict.
       const nextSnapshot = (await response.json()) as RepresentativeSetupSnapshot;
+      pendingSetup.current = null;
+      setConflict(null);
+      setUnsaved(null);
       setSnapshot(nextSnapshot);
       setDraft(cloneSnapshot(nextSnapshot));
+      if (initializing) setIncompleteSlug(null);
+      onSaved?.();
+      if (response.headers.has("X-Setup-Replayed-Revision")) {
+        setUnsaved(draft);
+        await refreshRepresentativeKnowledgeAssets(representativeSlug, setKnowledgeAssets,
+          setKnowledgeAssetIds, setSavedKnowledgeAssetIds, setKnowledgeAssetsLoading, setError);
+        setMessage(locale === "zh" ? "上次保存已成功。此后有新修改，已载入最新草稿，请核对关联资料。"
+          : "Your earlier save succeeded. A later edit is shown. Check the linked assets.");
+        return false;
+      }
 
       if (bindingError) {
         throw bindingError;
@@ -438,12 +460,12 @@ export function DashboardRepresentativeSetup({
       return;
     }
 
-    startTransition(() => {
-      void persistRepresentativeSetup();
+    startTransition(async () => {
+      await persistRepresentativeSetup();
     });
   }
 
-  if (!draft) {
+  if (!draft || draft.slug !== representativeSlug) {
     return (
       <section className="section">
         <div className="section-heading">
@@ -528,6 +550,23 @@ export function DashboardRepresentativeSetup({
 
   return (
     <section className="representative-config-workspace" id="setup">
+      {conflict?.slug === representativeSlug && <section className="representative-config-form">
+        <p>{t.setupConflictMessage}</p>
+        <details><summary>{locale === "zh" ? "对照服务器上的草稿" : "Compare the saved draft"}</summary>
+          <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{setupComparison(conflict)}</pre>
+        </details>
+        <button className="button-secondary" type="button" disabled={isPending} onClick={() => {
+          setUnsaved(draft);
+          setSnapshot(conflict);
+          setDraft(cloneSnapshot(conflict));
+          setConflict(null);
+          setError(null);
+        }}>{locale === "zh" ? "载入最新草稿，保留当前输入供对照" : "Load latest and keep my input for comparison"}</button>
+      </section>}
+      {unsaved?.slug === representativeSlug && <details>
+        <summary>{locale === "zh" ? "查看此前未保存的输入" : "Show my unsaved input"}</summary>
+        <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{setupComparison(unsaved)}</pre>
+      </details>}
       {notification ? (
         <div
           aria-live={notification.kind === "error" ? "assertive" : "polite"}
@@ -606,6 +645,14 @@ export function DashboardRepresentativeSetup({
 
       <div className="representative-config-layout">
       <div className="representative-config-main">
+      {!initializing && snapshot?.slug === representativeSlug && (
+        <div hidden={activeSection !== "basics"}>
+          <WorkspaceEditor releaseEpoch={releaseEpoch} key={representativeSlug} slug={representativeSlug} locale={locale} onIncomplete={setIncompleteSlug} />
+        </div>
+      )}
+      {snapshot?.slug === representativeSlug && <div hidden={activeSection !== "basics"}>
+        <WorkspaceSkillSetupEditor releaseEpoch={releaseEpoch} key={representativeSlug} slug={representativeSlug} locale={locale} initializing={initializing} />
+      </div>}
       <form className="setup-stack representative-config-form" onSubmit={handleSubmit}>
         {activeSection === "basics" ? (
           <DashboardSurfaceGrid columns={1}>
@@ -621,6 +668,9 @@ export function DashboardRepresentativeSetup({
                 title={t.basicsTitle}
                 tone="accent"
               >
+                {initializing && <p className="field-hint">{locale === "zh"
+                  ? "请先核对名称、职责、语气、回复语言和转人工用语。保存后可编辑工作指令，后续修改公开介绍不会改写工作指令。"
+                  : "Check the name, responsibilities, tone, reply languages and handoff wording. Save to unlock instructions. Later profile edits stay separate."}</p>}
                 <div className="setup-grid">
                   <label className="field-stack">
                     <span>{t.ownerName}</span>
@@ -658,30 +708,31 @@ export function DashboardRepresentativeSetup({
                 />
               </label>
 
-              <label className="field-stack field-span-full">
-                <span>{t.tone}</span>
-                <textarea
-                  className="text-input textarea-input"
-                  onChange={(event) =>
-                    updateDraft((value) => ({ ...value, tone: event.target.value }))
-                  }
-                  rows={3}
-                  value={draft.tone}
-                />
-              </label>
+              {initializing && <>
+                <label className="field-stack field-span-full">
+                  <span>{t.tone}</span>
+                  <textarea className="text-input textarea-input" rows={3} value={draft.tone}
+                    onChange={event => updateDraft(value => ({ ...value, tone: event.target.value }))} />
+                </label>
+                <label className="field-stack field-span-full">
+                  <span>{locale === "zh" ? "转人工用语" : "Handoff wording"}</span>
+                  <textarea className="text-input textarea-input" rows={3} value={draft.handoffPrompt}
+                    onChange={event => updateDraft(value => ({ ...value, handoffPrompt: event.target.value }))} />
+                </label>
+              </>}
               <AgentBehaviorFields value={draft.agentBehavior} locale={locale} onChange={agentBehavior => updateDraft(value => ({ ...value, agentBehavior }))} />
 
               <label className="field-stack">
-                <span>{t.languages}</span>
+                <span>{initializing ? t.languages : locale === "zh" ? "公开介绍中的语言" : "Public profile languages"}</span>
                 <input
                   className="text-input"
                   onChange={(event) =>
                     updateDraft((value) => ({
                       ...value,
-                      languages: parseCommaSeparatedList(event.target.value),
+                      languages: event.target.value.split(/[,，]/u),
                     }))
                   }
-                  value={draft.languages.join(", ")}
+                  value={draft.languages.join(",")}
                 />
               </label>
 
@@ -1280,10 +1331,10 @@ export function DashboardRepresentativeSetup({
 
 const setupCopy = {
   zh: {
-    savedMessage: "代表配置已保存为草稿；发布新版本后才会进入公开回答。",
+    savedMessage: "代表配置已保存为草稿。发布新版本后才会进入公开回答。",
     saveError: "保存代表配置失败。",
     setupConflictMessage:
-      "代表配置草稿已被其他操作更新。已加载最新版本，请确认后重新应用并保存你的修改。",
+      "草稿已在别处更新。你的输入已保留，请对照最新草稿后重新编辑。",
     setupConflictReloadError:
       "代表配置草稿已发生冲突，但无法加载最新版本。请刷新页面后重试。",
     successNotificationTitle: "保存成功",
@@ -1313,12 +1364,12 @@ const setupCopy = {
     stepPreviewTitle: (label: string) => `${label} 应该看起来可发布`,
     stepPreviewCopy: "每一步都不是后台参数页，而是在定义一个对外关系接口该如何被理解、收费和接手。",
     basicsEyebrow: "Basics",
-    basicsTitle: "代表是谁、代表谁、说话风格和群组激活规则。",
+    basicsTitle: "公开资料、回答规则与群组激活",
     ownerName: "Owner name",
-    representativeName: "Representative name",
-    tagline: "Tagline",
-    tone: "Tone",
-    languages: "Languages",
+    representativeName: "代表名称",
+    tagline: "职责简介",
+    tone: "语气",
+    languages: "回复语言（用逗号分隔）",
     groupActivation: "Group activation",
     mode: "Mode",
     publicMode: "Public mode",
@@ -1366,7 +1417,7 @@ const setupCopy = {
     savedMessage: "Representative setup saved as a draft. Changes affect public replies only after a new version is published.",
     saveError: "Failed to save representative setup.",
     setupConflictMessage:
-      "Another action changed the representative configuration draft. The latest version is loaded; review it, reapply your edits, and save again.",
+      "The draft changed elsewhere. Your input is preserved. Compare the saved draft before reapplying edits.",
     setupConflictReloadError:
       "The representative configuration draft changed, but the latest version could not be loaded. Refresh the page and try again.",
     successNotificationTitle: "Saved successfully",
@@ -1396,7 +1447,7 @@ const setupCopy = {
     stepPreviewTitle: (label: string) => `${label} should feel publishable`,
     stepPreviewCopy: "Each step defines how an external relationship interface should be understood, priced, and escalated.",
     basicsEyebrow: "Basics",
-    basicsTitle: "Define identity, voice, and group activation rules.",
+    basicsTitle: "Public profile, answer policy and group activation",
     ownerName: "Owner name",
     representativeName: "Representative name",
     tagline: "Tagline",
@@ -1952,22 +2003,23 @@ async function refreshSetup(
   setError(null);
 }
 
+function setupComparison(value: RepresentativeSetupSnapshot) {
+  const { name, tagline, tone, languages, agentBehavior, groupActivation, publicMode, handoffPrompt, contract, knowledgePack, compute } = value;
+  return JSON.stringify({ name, tagline, tone, languages, agentBehavior, groupActivation, publicMode, handoffPrompt, contract, knowledgePack, compute }, null, 2);
+}
+
 async function refreshSetupAfterConflict(
   representativeSlug: string,
-  setSnapshot: (value: RepresentativeSetupSnapshot) => void,
-  setDraft: (value: RepresentativeSetupSnapshot) => void,
+  setConflict: (value: RepresentativeSetupSnapshot) => void,
 ): Promise<boolean> {
   const response = await fetch(
     `/api/dashboard/representatives/${representativeSlug}/setup`,
     { cache: "no-store" },
   );
-  if (!response.ok) {
-    return false;
-  }
-
-  const nextSnapshot = (await response.json()) as RepresentativeSetupSnapshot;
-  setSnapshot(nextSnapshot);
-  setDraft(cloneSnapshot(nextSnapshot));
+  if (!response.ok) return false;
+  const latest = (await response.json()) as RepresentativeSetupSnapshot;
+  if (latest.slug !== representativeSlug) return false;
+  setConflict(latest);
   return true;
 }
 
@@ -2039,13 +2091,6 @@ function cloneSnapshot(snapshot: RepresentativeSetupSnapshot): RepresentativeSet
       capabilityModes: { ...snapshot.compute.capabilityModes },
     },
   };
-}
-
-function parseCommaSeparatedList(value: string): string[] {
-  return value
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
 }
 
 async function extractError(response: Response): Promise<string> {

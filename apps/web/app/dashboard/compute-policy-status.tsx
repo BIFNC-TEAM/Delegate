@@ -12,6 +12,8 @@ export function ComputePolicyStatus({ representativeSlug, locale, savedRevision,
   const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState(false);
   const requestKey = JSON.stringify([representativeSlug, savedRevision, revision]);
   useEffect(() => {
     const controller = new AbortController();
@@ -26,7 +28,31 @@ export function ComputePolicyStatus({ representativeSlug, locale, savedRevision,
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [representativeSlug, requestKey]);
+  const live = result?.key === requestKey ? result.view : null;
+  const zh = locale === "zh";
+  async function disable() {
+    if (!live?.publishedVersion || live.authoritySequence === undefined) return;
+    if (!window.confirm(zh ? "立即停用计算？已有任务也将受限。再次开启需要正式发布。" :
+      "Disable compute for new and existing tasks? Re-enabling requires publication.")) return;
+    setStopping(true);
+    setStopError(false);
+    try {
+      const response = await fetch(`/api/dashboard/representatives/${encodeURIComponent(representativeSlug)}/compute/policy-view`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "disable", versionId: live.publishedVersion.id,
+          authoritySequence: live.authoritySequence, operationId: crypto.randomUUID() }),
+      });
+      if (!response.ok) setStopError(true);
+    } catch { setStopError(true); }
+    finally { setStopping(false); setRevision(value => value + 1); }
+  }
   return <div className="field-stack field-span-full">
+    {live?.runtimeCeiling?.enabled && <div>
+      <button className="button-secondary" type="button" disabled={loading || stopping} onClick={disable}>
+        {zh ? "立即停用计算" : "Disable compute now"}
+      </button>
+    </div>}
+    {stopError && <p role="alert">{zh ? "未收到停用确认，请核对生效策略。" : "No confirmation. Check the effective policy."}</p>}
     <ComputePolicySummary view={result?.key === requestKey ? result.view : null} locale={locale} draft={draft} error={error} loading={loading || Boolean(result && result.key !== requestKey)} />
     <div><button className="button-secondary" type="button" disabled={loading} onClick={() => setRevision(value => value + 1)}>
       {locale === "zh" ? "刷新生效策略" : "Refresh policy"}

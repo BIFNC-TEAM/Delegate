@@ -1,3 +1,4 @@
+import { FileSessionLogoutLink } from "./file-session-link";
 import type { ReactNode } from "react";
 
 export function RepresentativeAccountMenu({
@@ -53,9 +54,9 @@ export function RepresentativeAccountMenu({
           </a>
 
           {authenticated ? (
-            <a className="representative-account-logout" href={logoutHref}>
+            <FileSessionLogoutLink className="representative-account-logout" href={logoutHref}>
               {logoutLabel}
-            </a>
+            </FileSessionLogoutLink>
           ) : (
             <a className="representative-account-login" href={loginHref}>
               {loginLabel}

@@ -7,7 +7,7 @@ import { checkPublicClawHubSkillSelection, listPublicClawHubSkillCatalog } from 
 import { duringOwnerSave, edit, newChat } from "./workspace-activation-fixture";
 import { claw, textInstallFixture } from "./workspace-skill-fixture";
 import { getRepresentativeComputePolicyView, disableRepresentativeCompute } from "../src/compute-policy-view";
-import { acceptInboundConversationMessage, redactConversationMessage } from "../src/conversation-platform";
+import { acceptInboundConversationMessage, editConversationMessage, redactConversationMessage } from "../src/conversation-platform";
 import { getRepresentativeRuntimeAuthoritySnapshot, getRepresentativeRuntimeSetupSnapshot, getRepresentativeSetupSnapshot } from "../src/representative-setup";
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it, vi, afterEach } from "vitest";
@@ -763,13 +763,25 @@ describe.skipIf(!enabled)("published skill choices", () => {
     await expect(acceptInboundConversationMessage({ ...inbound, text: choice }))
       .rejects.toMatchObject({ statusCode: 409, message: "skill_selection_unavailable" });
     await db.workspaceSkillRelease.update({ where: release, data: { registryTrustEvidence: { verdictObservedAt: Date.now() } } });
+    const queued = await acceptInboundConversationMessage(await newChat(t));
+    const editInput = { representativeSlug: t.slug, conversationId: queued.message.conversationId,
+      messageId: queued.message.id, editedBy: "user", text: choice };
     const approval = await db.approvalRequest.create({ data: {
       representativeId: t.representativeId, workspaceSkillReleaseId: release.id, reason: "test",
       requestedActionSummary: "test", riskSummary: "test", status: "REJECTED",
     } });
     await expect(acceptInboundConversationMessage({ ...inbound, text: choice }))
       .rejects.toMatchObject({ statusCode: 409, message: "skill_selection_unavailable" });
+    expect(await checkPublicClawHubSkillSelection(catalog, choice)).toBe(false);
+    expect((await listPublicClawHubSkillCatalog(catalog, 0)).skills).toHaveLength(0);
+    await expect(editConversationMessage(editInput)).rejects.toMatchObject({ statusCode: 409, message: "skill_selection_unavailable" });
+    expect(await db.generationRun.findMany({ where: { inputMessageId: queued.message.id } }))
+      .toMatchObject([{ id: queued.run!.id, status: "QUEUED" }]);
+    expect((await db.message.findUniqueOrThrow({ where: { id: queued.message.id } })).text).toBe(queued.message.text);
     await db.approvalRequest.update({ where: { id: approval.id }, data: { workspaceSkillReleaseId: null } });
+    await db.workspaceSkillRelease.update({ where: release, data: { registryTrustEvidence: { verdictObservedAt: Date.now() - 600_000 } } });
+    expect((await editConversationMessage(editInput)).action).toBe("replace_queued_run");
+    await redactConversationMessage(editInput);
     await db.workspaceSkillRelease.update({ where: release, data: { status: "REJECTED" } });
     expect(await checkPublicClawHubSkillSelection(catalog, choice)).toBe(false);
     for (const text of [choice, "$" + catalog.slugs[0] + " Polish"]) {

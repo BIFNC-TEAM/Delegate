@@ -4,7 +4,8 @@ import { generationEvent, generationRequests, matchesEnqueueRecord, matchesRepla
 import type { FrozenPatch } from "./workspace/patch-content";
 import { InvalidWorkspacePin, readExecution } from "./workspace/history";
 import { stripPublicSkillSelectionPrefix } from "./public-skill-selection";
-import { authorizedSkillSelection, refreshSkillPublication, refreshPinnedSkillPublication, validateSkillPublication, checkPublicationCapacity } from "./skill-publication";
+export { withSkillSelectionRefresh } from "./skill-publication";
+import { withSkillSelectionRefresh, authorizedSkillSelection, refreshSkillPublication, refreshPinnedSkillPublication, validateSkillPublication, checkPublicationCapacity } from "./skill-publication";
 import { checkPublicationTarget, reviewRequest, commitRequest, hasKnowledgeContent, lockPublication, publicationTransaction, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication } from "./workspace/publication";
 import { createPublishedInstructions } from "./workspace/activation";
 import { lockEditor, WorkspaceEditorError } from "./workspace/editor";
@@ -1777,17 +1778,41 @@ function webAdmission(row: { id: string; status: string; desiredState: string; h
   return { legacyStatus: row.status, desiredState: row.desiredState, healthStatus: row.healthStatus };
 }
 
+async function validQueuedSelection(tx: Prisma.TransactionClient, text: string, representativeId: string,
+  versionId: string | null | undefined, snapshotId: string | null, allowRefresh: boolean) {
+  if (!text.startsWith("$@")) return true;
+  if (!versionId) return false;
+  const version = await tx.representativeVersion.findFirst({
+    where: { id: versionId, representativeId, status: "PUBLISHED" },
+    select: { snapshot: true, representative: { select: { ownerId: true } } },
+  });
+  if (!version) return false;
+  const pins = [...indexClawHubPins(version.snapshot).pins.values()];
+  const choice = parseClawHubSkillSelection(text, pins, versionId, snapshotId ?? undefined);
+  if (choice.kind !== "explicit") return false;
+  const selected = choice.selectedSkill;
+  const matches = pins.filter(pin => pin.slug === selected.id && pin.version === selected.version
+    && pin.contentDigest === selected.contentDigest);
+  return matches.length === 1 && authorizedSkillSelection(tx, {
+    ownerId: version.representative.ownerId, representativeId,
+  }, matches[0]!, allowRefresh);
+}
+
 export async function acceptInboundConversationMessage(
   input: AcceptInboundMessageInput,
   existingTransaction?: Prisma.TransactionClient,
 ) {
-  return acceptConversationInput(input, existingTransaction);
+  if (existingTransaction || input.channel === "web" || !input.text.trimStart().startsWith("$@")) {
+    return acceptConversationInput(input, existingTransaction);
+  }
+  return withSkillSelectionRefresh(refresh => acceptConversationInput(input, undefined, undefined, refresh));
 }
 
 async function acceptConversationInput(
   input: AcceptInboundMessageInput,
   existingTransaction?: Prisma.TransactionClient,
   reusedAnswer?: { message: Message; retry: ClarificationRetryBinding },
+  allowRefresh = false,
 ) {
   const text = input.text.trim();
   const attachments = validateInboundConversationPayload({ ...input, text });
@@ -1801,7 +1826,6 @@ async function acceptConversationInput(
         representative: {
           select: {
             id: true,
-            ownerId: true,
             accessMode: true,
             freeReplyLimit: true,
             activeVersion: versionMapping,
@@ -1996,21 +2020,9 @@ async function acceptConversationInput(
     }
     // The public catalog may have changed after the web preflight. Recheck
     // the exact menu choice before persisting the message or reserving credit.
-    if (shouldQueueAi && !reusedAnswer && text.startsWith("$@")) {
-      const version = chosenVersion && await tx.representativeVersion.findFirst({
-        where: { id: chosenVersion, representativeId: conversation.representative.id, status: "PUBLISHED" },
-        select: { id: true, snapshot: true },
-      });
-      const pins = version ? [...indexClawHubPins(version.snapshot).pins.values()] : [];
-      const choice = version && parseClawHubSkillSelection(text, pins, version.id, workspaceSnapshotId ?? undefined);
-      const selected = choice && choice.kind === "explicit" ? choice.selectedSkill : null;
-      const matches = selected && pins.filter(pin => pin.slug === selected.id && pin.version === selected.version
-        && pin.contentDigest === selected.contentDigest);
-      if (!matches || matches.length !== 1 || !await authorizedSkillSelection(tx, {
-        ownerId: conversation.representative.ownerId, representativeId: conversation.representative.id,
-      }, matches[0]!)) {
-        throw new ConversationIngressValidationError("skill_selection_unavailable", 409);
-      }
+    if (shouldQueueAi && !await validQueuedSelection(tx, text, conversation.representative.id,
+      chosenVersion, workspaceSnapshotId, allowRefresh)) {
+      throw new ConversationIngressValidationError("skill_selection_unavailable", 409);
     }
     let episode: Omit<NonNullable<typeof latestEpisode>, "representativeVersion"> | undefined = latestEpisode;
     if (episode && shouldAdvancePublishedVersion) {
@@ -9931,7 +9943,7 @@ export async function ingestMatrixApplicationServiceTransaction(input: {
       if (!representativeMatrixUserId) {
         throw new ChannelUnavailableError("channel_disconnected");
       }
-      const fenced = await withActiveMatrixRepresentativeChannelFence(
+      const fenced = await withSkillSelectionRefresh(allowRefresh => withActiveMatrixRepresentativeChannelFence(
         {
           representativeId: binding.conversation.representative.id,
           representativeMatrixUserId,
@@ -10241,13 +10253,13 @@ export async function ingestMatrixApplicationServiceTransaction(input: {
                       representativeMatrixUserId,
                     },
                   },
-                  tx,
+                  tx, allowRefresh,
                 );
               } catch (error) {
                 throw error;
               }
             } else if (msgtype === "m.text" && body) {
-              await acceptInboundConversationMessage(
+              await acceptConversationInput(
                 {
                   representativeSlug:
                     binding.conversation.representative.slug,
@@ -10262,7 +10274,7 @@ export async function ingestMatrixApplicationServiceTransaction(input: {
                     ? { occurredAt: new Date(event.origin_server_ts) }
                     : {}),
                 },
-                tx,
+                tx, undefined, allowRefresh,
               );
             } else {
               await markMatrixInboxProcessed(inboxId, tx);
@@ -10277,7 +10289,7 @@ export async function ingestMatrixApplicationServiceTransaction(input: {
           await markMatrixInboxProcessed(inboxId, tx);
           return { eventId, status: "processed" };
         },
-      );
+      ));
       if (!fenced.executed) {
         await markMatrixInboxProcessed(inboxId);
         results.push({
@@ -10299,6 +10311,11 @@ export async function ingestMatrixApplicationServiceTransaction(input: {
           status: "ignored",
           reason: error.code,
         });
+        continue;
+      }
+      if (error instanceof ConversationIngressValidationError && error.message === "skill_selection_unavailable") {
+        await markMatrixInboxProcessed(inboxId);
+        results.push({ eventId, status: "ignored", reason: error.message });
         continue;
       }
       const nextAttemptCount = attemptCount + 1;
@@ -10393,14 +10410,14 @@ export async function editConversationMessage(input: {
     updateId: number;
     editedAt: string;
   };
-}, existingTransaction?: Prisma.TransactionClient) {
+}, existingTransaction?: Prisma.TransactionClient, refreshInOuterTransaction = false) {
   const text = input.text.trim();
   if (!text) throw new Error("Edited message text is required.");
   const telegramGuard = input.telegramGuard
     ? normalizeTelegramMessageEditGuard(input.telegramGuard)
     : null;
 
-  const edit = async (tx: Prisma.TransactionClient) => {
+  const edit = async (tx: Prisma.TransactionClient, allowRefresh: boolean) => {
     await tx.$executeRaw`
       SELECT pg_advisory_xact_lock(hashtext(${input.conversationId}))
     `;
@@ -10556,6 +10573,7 @@ export async function editConversationMessage(input: {
       });
     }
 
+    let pendingApproval: { id: string; toolExecutionId: string | null } | null = null;
     // The worker takes the same conversation/run locks before acquiring the
     // right to execute. A failed or retried lease is not proof of non-dispatch.
     if (replacing && run) {
@@ -10563,23 +10581,31 @@ export async function editConversationMessage(input: {
       const claimed = run.status === GenerationRunStatus.PROCESSING || run.startedAt || run.attemptCount > 0
         || sourceEvents.some(event => event.status === "PROCESSING" || event.attemptCount > 0);
       if (waiting) {
-        const pending = await tx.approvalRequest.findFirst({
-          where: { generationRunId: run.id, representativeId: message.conversation.representativeId,
-            conversationId: message.conversationId, status: "PENDING" },
-          select: { id: true },
+        const pending = await tx.approvalRequest.findMany({
+          where: { generationRunId: run.id, status: "PENDING" }, take: 2,
+          select: { id: true, representativeId: true, conversationId: true, toolExecutionId: true, expiresAt: true },
         });
-        if (!pending) throw new InvalidWorkspacePin();
+        const approval = pending[0];
+        if (pending.length !== 1 || !approval || approval.representativeId !== message.conversation.representativeId
+          || approval.conversationId !== message.conversationId || (approval.expiresAt && approval.expiresAt <= new Date())) {
+          if (providerMemoryControl) return { revision: message.revisions[0] ?? null,
+            action: "update_only" as const, providerEditStatus: "superseded" as const };
+          throw new InvalidWorkspacePin();
+        }
+        pendingApproval = approval;
       }
       const priorDispatch = waiting && (await tx.approvalRequest.findFirst({
         where: { generationRunId: run.id, status: "APPROVED" }, select: { id: true },
       }) || await tx.computeSession.findFirst({
         where: { generationRunId: run.id, toolExecutions: { some: { startedAt: { not: null } } } }, select: { id: true },
       }));
-      if (priorDispatch || (!waiting && claimed)) {
+      const alreadyClaimed = priorDispatch || (!waiting && claimed);
+      if (alreadyClaimed || !await validQueuedSelection(tx, text, message.conversation.representativeId,
+        run.representativeVersionId, replacementPin, allowRefresh)) {
         // Keep provider memory invalidation and edit watermarks committed.
         if (providerMemoryControl) return { revision: message.revisions[0] ?? null,
           action: "update_only" as const, providerEditStatus: "superseded" as const };
-        throw new ConversationIngressValidationError("generation_already_claimed", 409);
+        throw new ConversationIngressValidationError(alreadyClaimed ? "generation_already_claimed" : "skill_selection_unavailable", 409);
       }
     }
     const revision = await tx.messageRevision.create({
@@ -10662,6 +10688,11 @@ export async function editConversationMessage(input: {
         where: {
           generationRunId: run.id,
           status: "PENDING",
+          ...(pendingApproval ? {
+            id: pendingApproval.id, toolExecutionId: pendingApproval.toolExecutionId,
+            representativeId: message.conversation.representativeId, conversationId: message.conversationId,
+            OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+          } : {}),
         },
         data: {
           status: "REJECTED",
@@ -10670,8 +10701,18 @@ export async function editConversationMessage(input: {
           decisionNote: "The input message was edited and the generation was replaced.",
         },
       });
-      if (run.status === GenerationRunStatus.WAITING_APPROVAL && stopped.count !== 1) {
+      if (pendingApproval && stopped.count !== 1) {
         throw new ConversationIngressValidationError("generation_approval_changed", 409);
+      }
+      if (pendingApproval?.toolExecutionId) {
+        const tool = await tx.toolExecution.updateMany({
+          where: { id: pendingApproval.toolExecutionId, approvalRequestId: pendingApproval.id,
+            status: { in: ["QUEUED", "BLOCKED"] }, startedAt: null,
+            session: { generationRunId: run.id, conversationId: message.conversationId,
+              representativeId: message.conversation.representativeId } },
+          data: { status: "CANCELED", finishedAt: replacedAt },
+        });
+        if (tool.count !== 1) throw new ConversationIngressValidationError("generation_approval_changed", 409);
       }
       await transferConversationEntitlementByGenerationRunId(
         {
@@ -10734,8 +10775,8 @@ export async function editConversationMessage(input: {
     };
   };
   return existingTransaction
-    ? edit(existingTransaction)
-    : runConversationWriteTransaction(edit);
+    ? edit(existingTransaction, refreshInOuterTransaction)
+    : withSkillSelectionRefresh(refresh => runConversationWriteTransaction(tx => edit(tx, refresh)));
 }
 
 function normalizeTelegramMessageEditGuard(input: {

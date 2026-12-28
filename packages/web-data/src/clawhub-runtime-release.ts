@@ -11,7 +11,7 @@ import {
 } from "@prisma/client";
 
 import { prisma } from "./prisma";
-import { verifyWorkspaceClawHubTextContent } from "./workspace-skill-content";
+import { verifyWorkspaceClawHubTextContent, workspaceSkillApprovalDigest } from "./workspace-skill-content";
 
 const verdictValidityMs = 5 * 60 * 1000;
 const rejectionRetryMs = 5_000;
@@ -132,7 +132,18 @@ export async function readAuthorizedClawHubReleases(
       || !publisher || (install.skillPack.slug.startsWith("@") && !install.skillPack.slug.startsWith("@" + publisher + "/"))
     ) return [];
     const content = verifyWorkspaceClawHubTextContent(release);
-    return content ? [[release.id, { release, content }] as const] : [];
+    if (!content) return [];
+    // A previously published package may lose its approval independently of
+    // the registry verdict. Use the same evidence for menus, intake and use.
+    const approval = release.approvalRequest;
+    if (approval) {
+      const legacy = verdictEvidence(release.registryTrustEvidence).legacyCompletion === true;
+      if (approval.status !== "APPROVED" || !release.provenanceDigest ||
+        approval.requestPayloadHash !== workspaceSkillApprovalDigest(release.provenanceDigest, legacy ? null : content.contentDigest)) {
+        return [];
+      }
+    }
+    return [[release.id, { release, content }] as const];
   }));
 }
 

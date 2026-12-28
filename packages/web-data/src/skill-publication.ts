@@ -7,7 +7,7 @@ import {
   clawHubRevocationKey, clawHubVerdictDeadline, indexClawHubPins, inspectClawHubBatch,
   matchesClawHubPin, readAuthorizedClawHubReleases, type ClawHubPin,
 } from "./clawhub-runtime-release";
-import { verifyWorkspaceClawHubTextContent, workspaceSkillApprovalDigest } from "./workspace-skill-content";
+import { verifyWorkspaceClawHubTextContent } from "./workspace-skill-content";
 import { assertBuiltinPublication, assertPublicationTools, verificationFailed } from "./skill-publication-bindings";
 
 type Scope = { representativeId: string; ownerId: string };
@@ -197,7 +197,6 @@ export async function validateSkillPublication(tx: Prisma.TransactionClient, inp
     const deadline = clawHubVerdictDeadline(release.registryTrustEvidence);
     if (!deadline || clawHubRevocationKey(release.registryTrustEvidence) !== checked.revocationKey) throw verificationFailed();
     earliestDeadline = Math.min(earliestDeadline, deadline, checked.deadline);
-    if (!validSkillApproval(release, pin)) throw verificationFailed();
     const binding = release.install.representativeBindings[0]!;
     if (!input.pinned || pin.capabilityTags.some(tag => /(?:^mcp(?:-|$)|-mcp$)/iu.test(tag))) {
       if (release.status !== "INSTALLED" || release.install.installedVersion !== pin.version
@@ -222,27 +221,32 @@ async function lockSkillReleases(tx: Prisma.TransactionClient, input: Scope, ids
     ORDER BY id FOR SHARE`;
 }
 
-type Release = Parameters<typeof matchesClawHubPin>[0];
-function validSkillApproval(release: Release, pin: ClawHubPin) {
-  const approval = release.approvalRequest;
-  if (approval) {
-    const evidence = release.registryTrustEvidence;
-    const legacy = evidence && typeof evidence === "object" && !Array.isArray(evidence) && evidence.legacyCompletion === true;
-    if (approval.status !== "APPROVED" || !release.provenanceDigest ||
-      approval.requestPayloadHash !== workspaceSkillApprovalDigest(release.provenanceDigest, legacy ? null : pin.contentDigest)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 // The menu can be stale. Check only the selected package, without fetching
 // registry data or refreshing trust inside the conversation transaction.
-export async function authorizedSkillSelection(tx: Prisma.TransactionClient, scope: Scope, pin: ClawHubPin) {
+export async function authorizedSkillSelection(tx: Prisma.TransactionClient, scope: Scope, pin: ClawHubPin,
+  allowRefresh: boolean) {
   const ids = [pin.releaseId];
   await lockSkillReleases(tx, scope, ids);
   const rows = await readAuthorizedClawHubReleases(tx, { ...scope, published: true }, ids);
   const release = rows.get(pin.releaseId)?.release;
-  return !!release && matchesClawHubPin(release, pin) && validSkillApproval(release, pin)
-    && (clawHubVerdictDeadline(release.registryTrustEvidence) ?? 0) > Date.now();
+  if (!release || !matchesClawHubPin(release, pin)) return false;
+  if ((clawHubVerdictDeadline(release.registryTrustEvidence) ?? 0) > Date.now()) return true;
+  if (allowRefresh) throw new ExpiredSkillVerdict(scope, pin);
+  return false;
+}
+
+class ExpiredSkillVerdict extends Error {
+  constructor(readonly scope: Scope, readonly pin: ClawHubPin) { super("expired_skill_verdict"); }
+}
+
+// Roll back all channel and conversation locks before registry I/O. The
+// second transaction must independently authorize the currently selected pin.
+export async function withSkillSelectionRefresh<T>(work: (allowRefresh: boolean) => Promise<T>) {
+  try {
+    return await work(true);
+  } catch (error) {
+    if (!(error instanceof ExpiredSkillVerdict)) throw error;
+    await inspectClawHubBatch({ ...error.scope, published: true }, [error.pin], false);
+    return work(false);
+  }
 }

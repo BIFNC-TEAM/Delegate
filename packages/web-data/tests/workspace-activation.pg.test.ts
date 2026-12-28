@@ -498,7 +498,20 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
       representativeId: t.representativeId, conversationId, generationRunId: run!.id,
       reason: "test", requestedActionSummary: "test", riskSummary: "test",
     } });
+    const session = await prisma.computeSession.create({ data: {
+      representativeId: t.representativeId, representativeVersionId: t.versionId, conversationId,
+      generationRunId: run!.id, requestedBy: "AUDIENCE", baseImage: "test-only", leaseTokenHash: randomUUID(),
+      subagentId: "compute-agent",
+    } });
+    const tool = await prisma.toolExecution.create({ data: {
+      sessionId: session.id, approvalRequestId: approval.id, capability: "EXEC", status: "BLOCKED",
+    } });
+    await prisma.approvalRequest.update({ where: { id: approval.id }, data: { toolExecutionId: tool.id, expiresAt: new Date(0) } });
+    await expect(revise()).rejects.toThrow("Invalid workspace snapshot");
+    expect((await prisma.toolExecution.findUniqueOrThrow({ where: { id: tool.id } })).status).toBe("BLOCKED");
+    await prisma.approvalRequest.update({ where: { id: approval.id }, data: { expiresAt: new Date(Date.now() + 60_000) } });
     expect((await revise()).action).toBe("cancel_and_requeue");
+    expect((await prisma.toolExecution.findUniqueOrThrow({ where: { id: tool.id } })).status).toBe("CANCELED");
     expect(await prisma.approvalRequest.findUniqueOrThrow({ where: { id: approval.id } })).toMatchObject({ status: "REJECTED" });
     expect(await prisma.outboxEvent.findUniqueOrThrow({ where: { id: event.id } })).toEqual(event);
     expect(await prisma.generationRun.findMany({ where: { inputMessageId: message.id, status: "QUEUED" } }))

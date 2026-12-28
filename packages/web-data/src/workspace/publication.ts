@@ -8,6 +8,7 @@ import { AgentsParseCache, mergedAgentsText, renderAgentsPrompt } from "./agents
 import { draftSources, lockEditor, WorkspaceEditorError } from "./editor";
 import { collectPublicationPatches } from "./patch-snapshot";
 import { patchSuffix, lastPublishedLayers } from "./patch-content";
+import { withWorkspaceConfirmation } from "./confirmation";
 import { initialization } from "./skill-defaults";
 
 const id = z.string().min(1).max(191);
@@ -68,9 +69,24 @@ export async function hasKnowledgeContent(tx: Tx, ownerId: string, assetIds: str
   return row?.count === assetIds.length;
 }
 
-export async function lockPublication(tx: Tx, input: Input) {
-  const rep = await lockEditor(tx, { slug: input.representativeSlug, ownerId: input.ownerId });
+type PublicationTarget = Pick<Awaited<ReturnType<typeof lockEditor>>, "id" | "lifecycleState" | "activeVersionId">;
+
+function checkPublicationTarget(rep: PublicationTarget) {
+  if (!rep.activeVersionId && rep.lifecycleState === "DRAFT") throw new WorkspaceEditorError("WORKSPACE_SETUP_INCOMPLETE");
   if (rep.activeVersionId ? rep.lifecycleState !== "PUBLISHED" : !["CONFIGURING", "READY"].includes(rep.lifecycleState)) conflict();
+}
+
+export function publicationTransaction<T>(input: Input, work: (tx: Tx, rep: PublicationTarget) => Promise<T>) {
+  const target = { slug: input.representativeSlug, ownerId: input.ownerId };
+  return withWorkspaceConfirmation(target, tx => lockEditor(tx, target), (tx, rep) => {
+    checkPublicationTarget(rep);
+    return work(tx, rep);
+  }, { retryDelayMs: 50 });
+}
+
+export async function lockPublication(tx: Tx, input: Input): Promise<PublicationTarget> {
+  const rep = await lockEditor(tx, { slug: input.representativeSlug, ownerId: input.ownerId });
+  checkPublicationTarget(rep);
   const name = "workspace:edit:" + rep.ownerId;
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${name}, 0))`;
   return rep;

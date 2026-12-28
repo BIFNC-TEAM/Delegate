@@ -4,7 +4,7 @@ import { beginSkillTrial, confirmSkillTrial, finishSkillTrial, loadSkillTrialDra
 import { generateAgentsMd } from "../src/workspace/agents";
 import { seedCatalog } from "./workspace-catalog-fixture";
 import { checkPublicClawHubSkillSelection, listPublicClawHubSkillCatalog } from "../src/public-skill-catalog";
-import { edit, newChat } from "./workspace-activation-fixture";
+import { duringOwnerSave, edit, newChat } from "./workspace-activation-fixture";
 import { claw, textInstallFixture } from "./workspace-skill-fixture";
 import { getRepresentativeComputePolicyView, disableRepresentativeCompute } from "../src/compute-policy-view";
 import { acceptInboundConversationMessage, redactConversationMessage } from "../src/conversation-platform";
@@ -75,6 +75,36 @@ describe.skipIf(!enabled)("reviewed publication", () => {
     await expect(publish(command(plan.previewId))).rejects.toThrow("WORKSPACE_NO_RELEASE_CHANGE");
     await expect(preview(full)).rejects.toThrow("WORKSPACE_NO_RELEASE_CHANGE");
     expect(await counts()).toEqual([1, 1, 1, 1, 0]);
+  });
+  it.each(["representative", "owner"] as const)("rechecks first publication after waiting for the %s writer", async lock => {
+    const { target, full, command, setup, edit, rep, ownerId, execution, counts } = await fixture();
+    await setup();
+    const draft = await edit("[开]\n# Style\nFirst", "owner");
+    await edit("[开]\n# Style {继承: Owner}\nLocal", "representative", true);
+    const old = await preview(full);
+    const before = await counts();
+    const request = command(old.previewId);
+    const saving = { ownerId, representativeId: rep.id };
+    await expect(duringOwnerSave(saving, lock, draft.revisionId, "[开]\n# Style\nChanged", () => publish(request)))
+      .rejects.toThrow("WORKSPACE_CONFLICT");
+    expect(await counts()).toEqual(before);
+    expect(await db.workspaceReceipt.count({ where: { ownerId, operationId: request.operationId } })).toBe(0);
+    expect((await readWorkspaceDraft(target)).owner.text).toContain("Changed");
+    const fresh = await preview(full);
+    const version = await publish(command(fresh.previewId));
+    expect((await execution(version.id)).prompt).toMatch(/Changed[\s\S]*Local/);
+  });
+  it("shows the committed Owner draft when publication preview waits for a sibling", async () => {
+    const { full, setup, edit, rep, ownerId, counts } = await fixture();
+    await setup();
+    const draft = await edit("[开]\n# Style\nFirst", "owner");
+    await edit("[开]\n# Style {继承: Owner}\nLocal", "representative", true);
+    const before = await counts();
+    const plan = await duringOwnerSave({ ownerId, representativeId: rep.id }, "owner", draft.revisionId,
+      "[开]\n# Style\nChanged", () => preview(full));
+    expect(plan.text).toMatch(/Changed[\s\S]*Local/);
+    expect(plan.text).not.toContain("First");
+    expect(await counts()).toEqual(before);
   });
   it("takes the advanced path before publication and checks inherited input again at commit", async () => {
     const { target, full, command, setup, edit, rep, ownerId, execution, counts } = await fixture();

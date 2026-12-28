@@ -1,11 +1,11 @@
 import { patchRequest } from "./patch-change";
 import { z } from "zod";
 import type { Prisma } from "@prisma/client";
-import { runWithPrismaWriteConflictRetry } from "../prisma-write-conflict-retry";
+import { withWorkspaceConfirmation } from "./confirmation";
 import { prisma } from "../prisma";
 import { instructionCapacity, refreshPinnedSkillPublication, validateSkillPublication } from "../skill-publication";
 import { indexClawHubPins } from "../clawhub-runtime-release";
-import { lockManagedWorkspace, lockWorkspaceManager } from "./scope";
+import { lockManagedWorkspace } from "./scope";
 import { confirmInstructions, previewInstructions, previewKey, replayInstructions } from "./activation";
 import type { AgentsParseCache } from "./agents-merge";
 import { WorkspaceEditorError } from "./editor";
@@ -44,37 +44,10 @@ async function current(tx: Prisma.TransactionClient, { slug, ownerId }: Target, 
     snapshot: version.snapshot, versionNumber: version.versionNumber };
 }
 
-// Waiting for a draft writer does not refresh a Serializable snapshot.
-// Take the same locks in editor order. On contention, wait for the writer
-// without using this snapshot, then reauthorize in a new transaction.
-async function confirmationTransaction<T>(target: Target,
-  work: (tx: Prisma.TransactionClient, representativeId: string) => Promise<T>): Promise<T> {
-  const { ownerId, slug } = target;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const result = await runWithPrismaWriteConflictRetry(() => prisma.$transaction(async tx => {
-      const [rep] = await tx.$queryRaw<{ id: string }[]>`
-        SELECT id FROM "Representative"
-        WHERE "ownerId" = ${ownerId} AND slug = ${slug} FOR UPDATE SKIP LOCKED
-      `;
-      if (!rep) {
-        // Distinguish a locked row from a missing or unauthorized target.
-        await authorizeWorkspaceTarget(tx, target);
-        return null;
-      }
-      await lockWorkspaceManager(tx, ownerId);
-      const name = "workspace:edit:" + ownerId;
-      const [lock] = await tx.$queryRaw<{ acquired: boolean }[]>`
-        SELECT pg_try_advisory_xact_lock(hashtextextended(${name}, 0)) AS acquired
-      `;
-      if (!lock?.acquired) {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${name}, 0))`;
-        return null;
-      }
-      return { value: await work(tx, rep.id) };
-    }, { isolationLevel: "Serializable" }));
-    if (result) return result.value;
-  }
-  conflict();
+function confirmationTransaction<T>(target: Target,
+  work: (tx: Prisma.TransactionClient, representativeId: string) => Promise<T>) {
+  return withWorkspaceConfirmation(target, tx => authorizeWorkspaceTarget(tx, target),
+    (tx, rep) => work(tx, rep.id));
 }
 
 // Only a server-issued preview and the authenticated dashboard target authorize

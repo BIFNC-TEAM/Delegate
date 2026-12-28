@@ -134,7 +134,15 @@ async function restart() {
   assert.equal(after.representativeVersionId, original.versionId);
   assert.equal(after.workspaceSnapshotId, update.snapshotId);
   const migrated = await claimNextGenerationWorkItem();
-  assert.equal(migrated?.runId, after.id);
+  if (!migrated) {
+    // Report only queue state from this synthetic rollout. Never reschedule a failed claim.
+    const state = await db.$queryRaw`
+      SELECT status, "attemptCount", "availableAt" <= NOW() AS due, "lastError"
+      FROM "OutboxEvent" WHERE "aggregateType" = 'generation_run' AND "aggregateId" = ${after.id}
+    `;
+    throw Error("Migrated claim failed: " + JSON.stringify(state));
+  }
+  assert.equal(migrated.runId, after.id);
   assert.match(migrated?.workspaceExecution?.prompt ?? "", /FIRST_MIGRATED/);
   assert.doesNotMatch(migrated?.workspaceExecution?.prompt ?? "", /Personal draft/);
 }

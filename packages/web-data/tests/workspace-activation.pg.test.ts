@@ -13,7 +13,7 @@ import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor"
 import { createPublishedInstructions, previewInstructions, confirmInstructions } from "../src/workspace/activation";
 import { backfillWorkspaceBatch, currentExecution, readExecution } from "../src/workspace/history";
 
-import { type Target, edit, setup, newChat, shared, latest } from "./workspace-activation-fixture";
+import { type Target, duringOwnerSave, edit, setup, newChat, shared, latest } from "./workspace-activation-fixture";
 
 const state = (t: Target) => prisma.workspaceVersion.findUniqueOrThrow({ where: { versionId: t.versionId } });
 const counters = (t: Target) => prisma.representative.findUniqueOrThrow({ where: { id: t.representativeId },
@@ -725,30 +725,8 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     const submit = () => changeLiveInstructions(t, { action: "confirm", versionId: t.versionId,
       operationId: randomUUID(), previewId: plan.previewId });
     const before = await state(t);
-    let outcome: Promise<string> | undefined;
-    await prisma.$transaction(async tx => {
-      // Simulate the editor holding either this row or just the common lock
-      // when a sibling is used to save the Owner draft.
-      if (lock === "representative") {
-        await tx.$executeRaw`SELECT id FROM "Representative" WHERE id = ${t.representativeId} FOR UPDATE`;
-      }
-      const key = "workspace:edit:" + t.ownerId;
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
-      const head = await tx.workspaceRevision.findUniqueOrThrow({ where: { id: draft.revisionId } });
-      await tx.workspaceRevision.create({ data: { ownerId: t.ownerId, stream: "agents:owner",
-        sequence: head.sequence! + 1, content: { text: "[开]\n# Tone\nChanged" } } });
-      outcome = submit().then(result => result.action, error => error.message);
-      for (let n = 0; n < 100; n++) {
-        const [row] = await tx.$queryRaw<{ blocked: boolean }[]>`
-          SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
-            AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS blocked
-        `;
-        if (row?.blocked) return;
-        await new Promise(resolve => setTimeout(resolve, 15));
-      }
-      throw Error("Confirmation never waited for the draft writer");
-    });
-    expect(await outcome).toBe("WORKSPACE_CONFLICT");
+    await expect(duringOwnerSave(t, lock, draft.revisionId, "[开]\n# Tone\nChanged", submit))
+      .rejects.toThrow("WORKSPACE_CONFLICT");
     expect(await state(t)).toEqual(before);
   });
 

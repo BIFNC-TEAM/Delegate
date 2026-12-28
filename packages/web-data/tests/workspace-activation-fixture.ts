@@ -52,3 +52,36 @@ async function newChat(t: Target) {
 }
 
 export { type Target, edit, setup, newChat, shared, latest };
+
+// Model either the selected representative's editor or a sibling editor.
+// Commit the Owner change only after PostgreSQL observes the competing reader.
+export async function duringOwnerSave<T>(
+  target: Pick<Target, "ownerId" | "representativeId">,
+  lock: "representative" | "owner", revisionId: string, text: string, start: () => Promise<T>,
+) {
+  const { ownerId, representativeId } = target;
+  const { outcome } = await prisma.$transaction(async tx => {
+    if (lock === "representative") {
+      await tx.$executeRaw`SELECT id FROM "Representative" WHERE id = ${representativeId} FOR UPDATE`;
+    }
+    const key = "workspace:edit:" + ownerId;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+    const head = await tx.workspaceRevision.findUniqueOrThrow({ where: { id: revisionId } });
+    await tx.workspaceRevision.create({ data: { ownerId, stream: "agents:owner",
+      sequence: head.sequence! + 1, content: { text } } });
+    // Returning the promise inside an object lets the writer commit before awaiting the reader.
+    const outcome = start().then(value => ({ value }), error => ({ error }));
+    for (let n = 0; n < 120; n++) {
+      const [row] = await tx.$queryRaw<{ blocked: boolean }[]>`
+        SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+          AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS blocked
+      `;
+      if (row?.blocked) return { outcome };
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    throw Error("Workspace reader never waited for the draft writer");
+  });
+  const result = await outcome;
+  if ("error" in result) throw result.error;
+  return result.value;
+}

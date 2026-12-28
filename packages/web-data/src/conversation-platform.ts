@@ -5,7 +5,7 @@ import type { FrozenPatch } from "./workspace/patch-content";
 import { InvalidWorkspacePin, readExecution } from "./workspace/history";
 import { publicSkillSelectionPrefix, stripPublicSkillSelectionPrefix } from "./public-skill-selection";
 import { refreshSkillPublication, refreshPinnedSkillPublication, validateSkillPublication, checkPublicationCapacity } from "./skill-publication";
-import { reviewRequest, commitRequest, hasKnowledgeContent, lockPublication, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication } from "./workspace/publication";
+import { reviewRequest, commitRequest, hasKnowledgeContent, lockPublication, publicationTransaction, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication } from "./workspace/publication";
 import { createPublishedInstructions } from "./workspace/activation";
 import { WorkspaceEditorError } from "./workspace/editor";
 import { indexClawHubPins } from "./clawhub-runtime-release";
@@ -12233,11 +12233,11 @@ export async function readReviewedKnowledge(tx: Prisma.TransactionClient,
 
 export async function previewRepresentativeVersion(request: unknown) {
   const input = reviewRequest.parse(request);
-  return runWithPrismaWriteConflictRetry(() => prisma.$transaction(async tx => {
-    const { plan } = await prepareRepresentativePublication(tx, input, await lockPublication(tx, input));
+  return publicationTransaction(input, async (tx, target) => {
+    const { plan } = await prepareRepresentativePublication(tx, input, target);
     await checkPublicationCapacity(tx, { ...plan.scope, ...plan });
     return writeReview(tx, plan, input);
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), { retryDelayMs: 50 });
+  });
 }
 
 export async function publishRepresentativeVersion(request: unknown) {
@@ -12259,8 +12259,7 @@ export async function publishRepresentativeVersion(request: unknown) {
   const checked = live?.activeVersion ? await refreshPinnedSkillPublication({
     representativeId: live.id, ownerId: input.ownerId, snapshot: live.activeVersion.snapshot,
   }) : await refreshSkillPublication(input.representativeSlug, input.ownerId);
-  const version = await runWithPrismaWriteConflictRetry(() => prisma.$transaction(async (tx) => {
-    const target = await lockPublication(tx, input);
+  return publicationTransaction(input, async (tx, target) => {
     const replay = await priorPublication(tx, input, target.id);
     if (replay) return replay;
     const { representative, plan } = await prepareRepresentativePublication(tx, input, target);
@@ -12355,8 +12354,7 @@ export async function publishRepresentativeVersion(request: unknown) {
     });
     assertSkillVerdictsStillFresh();
     return version;
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), { retryDelayMs: 50 });
-  return version;
+  });
 }
 
 export { activateRepresentativeVersion, previewRepresentativeRestore, listRepresentativeRevisions } from "./workspace/restore";

@@ -10513,15 +10513,17 @@ export async function editConversationMessage(input: {
     if (runReference && !run) {
       throw new Error("Generation run not found.");
     }
-    const activeOutboxes = run
+    const sourceEvents = run
       ? await tx.outboxEvent.findMany({
           where: {
             aggregateType: "generation_run",
             aggregateId: run.id,
             eventType: generationRequests,
-            status: { in: [...activeGenerationOutboxStatuses] },
+            // A waiting run may already have delivered the approval notice.
+            status: { in: run.status === GenerationRunStatus.WAITING_APPROVAL
+              ? [...activeGenerationOutboxStatuses, "PROCESSED"] : [...activeGenerationOutboxStatuses] },
           },
-          select: { eventType: true, payload: true },
+          select: { conversationId: true, status: true, eventType: true, payload: true },
         })
       : [];
     const humanControlsConversation =
@@ -10531,15 +10533,23 @@ export async function editConversationMessage(input: {
       ? "update_only"
       : run.status === GenerationRunStatus.WAITING_HUMAN
         ? "update_only"
-        : run.status === GenerationRunStatus.FAILED && activeOutboxes.length > 0
+        : run.status === GenerationRunStatus.FAILED && sourceEvents.length > 0
           ? "cancel_and_requeue"
           : resolveMessageEditAction(generationStateMap[run.status]);
     const replacing = run && (action === "replace_queued_run" || action === "cancel_and_requeue");
     let replacementPin = run?.workspaceSnapshotId ?? null;
     if (replacing && run.representativeVersion?.workspaceVersion) {
+      const [source] = sourceEvents;
       if (run.conversationId !== message.conversationId || run.inputMessageId !== message.id ||
-          activeOutboxes.length !== 1 || !matchesReplacementSource(activeOutboxes[0]!, run)) {
-        throw new InvalidWorkspacePin();
+          sourceEvents.length !== 1 || !source || source.conversationId !== run.conversationId ||
+          !matchesReplacementSource(source, run)) throw new InvalidWorkspacePin();
+      if (source.status === "PROCESSED") {
+        const approval = await tx.approvalRequest.findFirst({
+          where: { generationRunId: run.id, representativeId: message.conversation.representativeId,
+            conversationId: message.conversationId, status: "PENDING" },
+          select: { id: true },
+        });
+        if (!approval) throw new InvalidWorkspacePin();
       }
       replacementPin = await pinForGeneration(tx, {
         representativeId: message.conversation.representativeId,

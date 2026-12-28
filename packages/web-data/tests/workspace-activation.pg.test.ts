@@ -414,6 +414,11 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     await expect(revise("Wrong event")).rejects.toThrow("Invalid workspace snapshot");
     expect(await prisma.message.findUniqueOrThrow({ where: { id: old.inputMessageId } })).toMatchObject({ text: inbound.text });
     await prisma.outboxEvent.update({ where: { id: originalEvent.id }, data: { payload: originalEvent.payload! } });
+    const unrelated = await newChat(target);
+    await prisma.outboxEvent.update({ where: { id: originalEvent.id }, data: { conversationId: unrelated.conversationId } });
+    await expect(revise("Wrong conversation")).rejects.toThrow("Invalid workspace snapshot");
+    expect(await prisma.generationRun.findUniqueOrThrow({ where: { id: old.id } })).toMatchObject({ status: "QUEUED" });
+    await prisma.outboxEvent.update({ where: { id: originalEvent.id }, data: { conversationId: old.conversationId } });
     let prior = old;
     for (const text of ["Revised", "Corrected again"]) {
       await revise(text);
@@ -446,6 +451,33 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     } })).rejects.toThrow("workspace execution reference required");
     expect((await readExecution(prisma, { ...target, snapshotId: baseline.publishedId })).prompt).not.toContain("NEW_RULE");
     expect(await prisma.representativeVersion.count({ where: { representativeId: t.representativeId } })).toBe(2);
+  });
+
+  it("accepts the processed original event only for a waiting run with its own pending approval", async () => {
+    const t = await setup("[开]\n# Tone\nFirst");
+    const inbound = await newChat(t);
+    const { conversationId, representativeSlug } = inbound;
+    const { message, run } = await acceptInboundConversationMessage(inbound);
+    const revise = () => editConversationMessage({
+      conversationId, representativeSlug, messageId: message.id, text: "Revised", editedBy: "user",
+    });
+    const event = await prisma.outboxEvent.update({
+      where: { idempotencyKey: "generation.requested:" + run!.id },
+      data: { status: "PROCESSED", processedAt: new Date() },
+    });
+    await expect(revise()).rejects.toThrow("Invalid workspace snapshot");
+    await prisma.generationRun.update({ where: { id: run!.id }, data: { status: "WAITING_APPROVAL" } });
+    await prisma.conversation.update({ where: { id: conversationId }, data: { state: "WAITING_APPROVAL" } });
+    await expect(revise()).rejects.toThrow("Invalid workspace snapshot");
+    const approval = await prisma.approvalRequest.create({ data: {
+      representativeId: t.representativeId, conversationId, generationRunId: run!.id,
+      reason: "test", requestedActionSummary: "test", riskSummary: "test",
+    } });
+    expect((await revise()).action).toBe("cancel_and_requeue");
+    expect(await prisma.approvalRequest.findUniqueOrThrow({ where: { id: approval.id } })).toMatchObject({ status: "REJECTED" });
+    expect(await prisma.outboxEvent.findUniqueOrThrow({ where: { id: event.id } })).toEqual(event);
+    expect(await prisma.generationRun.findMany({ where: { inputMessageId: message.id, status: "QUEUED" } }))
+      .toMatchObject([{ workspaceSnapshotId: run!.workspaceSnapshotId }]);
   });
 
   it("keeps an existing version on the legacy queue after historical backfill", async () => {

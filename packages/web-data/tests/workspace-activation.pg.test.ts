@@ -404,6 +404,33 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
       mapping: { workspaceVersion: { versionId: version.id } },
       retry: { conversationId: old.conversationId, messageId: old.inputMessageId } }));
     expect(retryPin).toBe(baseline.publishedId);
+    const revise = (text: string) => editConversationMessage({
+      conversationId: old.conversationId, representativeSlug: t.slug, messageId: old.inputMessageId, text, editedBy: "user",
+    });
+    const originalEvent = await prisma.outboxEvent.findUniqueOrThrow({
+      where: { idempotencyKey: "generation.requested:" + old.id },
+    });
+    await prisma.outboxEvent.update({ where: { id: originalEvent.id }, data: { payload: { runId: next.id } } });
+    await expect(revise("Wrong event")).rejects.toThrow("Invalid workspace snapshot");
+    expect(await prisma.message.findUniqueOrThrow({ where: { id: old.inputMessageId } })).toMatchObject({ text: inbound.text });
+    await prisma.outboxEvent.update({ where: { id: originalEvent.id }, data: { payload: originalEvent.payload! } });
+    let prior = old;
+    for (const text of ["Revised", "Corrected again"]) {
+      await revise(text);
+      expect(await prisma.outboxEvent.findUniqueOrThrow({
+        where: { idempotencyKey: "generation.requested:" + prior.id },
+      })).toMatchObject({ status: "PROCESSED" });
+      const pending = await prisma.generationRun.findMany({
+        where: { inputMessageId: old.inputMessageId, status: "QUEUED" },
+      });
+      expect(pending).toHaveLength(1);
+      prior = pending[0]!;
+      expect(prior.workspaceSnapshotId).toBe(baseline.publishedId);
+      expect(await prisma.outboxEvent.findUniqueOrThrow({
+        where: { idempotencyKey: "generation.requested:" + prior.id },
+      })).toMatchObject({ eventType: "generation.workspace.requested",
+        payload: { runId: prior.id, messageId: old.inputMessageId, workspaceSnapshotId: baseline.publishedId } });
+    }
     const { previewRepresentativeRestore, activateRepresentativeVersion } = await import("../src/workspace/restore");
     const original = { ownerId: t.ownerId, representativeSlug: t.slug, versionId: version.id };
     const review = await previewRepresentativeRestore(original);
@@ -593,6 +620,29 @@ describe.runIf(process.env.DELEGATE_WORKSPACE_PG_TEST === "1")("workspace activa
     const before = await counters(a);
     expect(await changeSharedInstructions(a, input)).toEqual(result);
     expect(await counters(a)).toEqual(before);
+  });
+
+  it("applies only the selected remainder and rejects the whole subset if a slug is invalid", async () => {
+    const a = await setup("[开]", true, "[开]");
+    const b = await setup("[开]", true, "", a.ownerId);
+    const { revisionId } = await edit(a, "owner", "[开]\n# Shipping\n30 days");
+    const plan = await changeSharedInstructions(a, { action: "impact", revisionId });
+    if (plan.action !== "impact" || !plan.batchId) throw Error("Missing preview");
+    const apply = (selection: unknown) => changeSharedInstructions(a, { action: "apply", batchId: plan.batchId, selection });
+    for (const slugs of [[], [b.slug, b.slug], [b.slug, "not-in-preview"]]) {
+      await expect(apply({ slugs })).rejects.toThrow();
+    }
+    const prompt = async (t: Target) => (await currentExecution(prisma, t)).prompt;
+    expect(await prompt(b)).not.toContain("30 days");
+    const result = await apply({ slugs: [b.slug] });
+    expect(result.items).toEqual([{ slug: b.slug, status: "applied" }]);
+    expect(await prompt(b)).toContain("30 days");
+    expect(await prompt(a)).not.toContain("30 days");
+    const count = await counters(b);
+    expect(await apply({ slugs: [b.slug] })).toEqual(result);
+    await apply({ slug: a.slug });
+    expect(await counters(b)).toEqual(count);
+    expect(await prompt(a)).toContain("30 days");
   });
 
   it("batches only effective shared changes and retries one conflict without applying private drafts", async () => {

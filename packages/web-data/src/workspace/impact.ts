@@ -19,7 +19,7 @@ const uuid = z.string().uuid();
 const command = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("impact"), revisionId: id, installId: id.optional() }),
   z.strictObject({ action: z.literal("apply"), batchId: uuid, selection: z.union([
-    z.literal("all"), z.strictObject({ slug: id }),
+    z.literal("all"), z.strictObject({ slug: id }), z.strictObject({ slugs: z.array(id).min(1) }),
   ]) }),
 ]);
 const item = z.strictObject({ slug: id, versionId: id, previewId: uuid, operationId: uuid });
@@ -183,8 +183,11 @@ export async function changeSharedInstructions(target: Target, payload: unknown)
     const record = await tx.workspaceReceipt.findUnique({ where: { ownerId_operationId: batchKey(target.ownerId, batchId) } });
     const batch = stored.safeParse(record?.result);
     if (!record || !batch.success || batch.data.anchor !== anchor || digest(batch.data) !== record.requestDigest) conflict();
-    const matches = batch.data.items.filter(row => selection === "all" || row.slug === selection.slug);
-    if (!matches.length) conflict();
+    if (selection === "all") return batch.data.items;
+    const slugs = "slug" in selection ? [selection.slug] : selection.slugs;
+    const selected = new Set(slugs);
+    const matches = batch.data.items.filter(row => selected.has(row.slug));
+    if (selected.size !== slugs.length || matches.length !== selected.size) conflict();
     return matches;
   });
   // Each commit checks the target's current authority and version independently.

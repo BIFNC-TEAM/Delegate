@@ -14,13 +14,26 @@ export function generationEvent(snapshotId: string | null) {
 type Run = { id: string; conversationId: string; inputMessageId: string; workspaceSnapshotId: string | null };
 export function matchesEnqueueRecord(event: { eventType: string; payload: Prisma.JsonValue }, run: Run) {
   if (!run.workspaceSnapshotId) return event.eventType !== pinnedEvent;
+  return matchesReplacementSource(event, run);
+}
+
+// Before creating a replacement also verify the original implicit legacy event.
+// This does not change the old worker's claim protocol.
+export function matchesReplacementSource(event: { eventType: string; payload: Prisma.JsonValue }, run: Run) {
   const body = event.payload;
-  return event.eventType === pinnedEvent && !!body && typeof body === "object" && !Array.isArray(body)
+  return event.eventType === generationEvent(run.workspaceSnapshotId) && !!body && typeof body === "object" && !Array.isArray(body)
     && body.runId === run.id && body.conversationId === run.conversationId
-    && body.messageId === run.inputMessageId && body.workspaceSnapshotId === run.workspaceSnapshotId;
+    && body.messageId === run.inputMessageId && (body.workspaceSnapshotId ?? null) === run.workspaceSnapshotId;
 }
 
 export const versionMapping = { select: { workspaceVersion: { select: { versionId: true } } } } as const;
+
+// Only untouched, backfilled releases still use the implicit legacy identity.
+export function generationSnapshotId(id: string, format: unknown, confirmation: number) {
+  if (format === "legacy" && confirmation === 0) return null;
+  if (format !== "legacy" && format !== 1) throw new InvalidWorkspacePin();
+  return id;
+}
 
 type Tx = Prisma.TransactionClient;
 type Mapping = { workspaceVersion: { versionId: string } | null };
@@ -30,6 +43,8 @@ type Mapping = { workspaceVersion: { versionId: string } | null };
 export async function pinForGeneration(tx: Tx, input: {
   representativeId: string; versionId: string | null; mapping: Mapping | null;
   retry?: { conversationId: string; messageId: string };
+  // Editing already locked the original run. Null here is an implicit legacy pin.
+  original?: { workspaceSnapshotId: string | null };
 }) {
   const { representativeId, versionId, mapping, retry } = input;
   if (!mapping?.workspaceVersion) return null;
@@ -40,7 +55,7 @@ export async function pinForGeneration(tx: Tx, input: {
   `;
   if (!state) throw new InvalidWorkspacePin();
   const scope = { ownerId: state.ownerId, representativeId, versionId };
-  let snapshotId: string | null = state.currentId;
+  let snapshotId: string | null = input.original ? input.original.workspaceSnapshotId : state.currentId;
   if (retry) {
     const prior = await tx.generationRun.findFirst({
       where: { conversationId: retry.conversationId, inputMessageId: retry.messageId },
@@ -52,14 +67,10 @@ export async function pinForGeneration(tx: Tx, input: {
   }
   // A legacy retry can have no pin. It must never adopt a newer non-legacy prompt.
   const pin = await readWorkspacePin(tx, { ...scope, snapshotId: snapshotId ?? state.publishedId });
-  if ((pin.content as { format: unknown }).format === "legacy") {
-    // After the first activation even restored and retried legacy runs have
-    // an explicit pin. Existing null-pinned work is never rewritten.
-    return state.confirmation > 0 ? pin.id : null;
+  const format = (pin.content as { format: unknown }).format;
+  if (format !== "legacy") {
+    if (!snapshotId) throw new InvalidWorkspacePin();
+    validateExecution(scope, pin);
   }
-  if (!snapshotId) throw new InvalidWorkspacePin();
-  // Reject corrupt instructions before reopening a failed episode, writing a
-  // message or reserving credit. No draft reads or Markdown parsing here.
-  validateExecution(scope, pin);
-  return snapshotId;
+  return generationSnapshotId(pin.id, format, state.confirmation);
 }

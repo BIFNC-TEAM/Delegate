@@ -1,6 +1,6 @@
 import { applyReleasedAccess, readAccessDraft } from "./representative-setup";
 import { verificationFailed } from "./skill-publication-bindings";
-import { generationEvent, generationRequests, matchesEnqueueRecord, pinForGeneration, versionMapping } from "./workspace/generation";
+import { generationEvent, generationRequests, matchesEnqueueRecord, matchesReplacementSource, pinForGeneration, versionMapping } from "./workspace/generation";
 import type { FrozenPatch } from "./workspace/patch-content";
 import { InvalidWorkspacePin, readExecution } from "./workspace/history";
 import { publicSkillSelectionPrefix, stripPublicSkillSelectionPrefix } from "./public-skill-selection";
@@ -10420,7 +10420,7 @@ export async function editConversationMessage(input: {
       include: {
         revisions: { orderBy: { version: "desc" }, take: 1 },
         conversation: {
-          select: { state: true },
+          select: { state: true, representativeId: true },
         },
         channelBinding: {
           select: {
@@ -10505,7 +10505,10 @@ export async function editConversationMessage(input: {
       `;
     }
     const run = runReference
-      ? await tx.generationRun.findUnique({ where: { id: runReference.id } })
+      ? await tx.generationRun.findUnique({
+          where: { id: runReference.id },
+          include: { representativeVersion: versionMapping },
+        })
       : null;
     if (runReference && !run) {
       throw new Error("Generation run not found.");
@@ -10518,7 +10521,7 @@ export async function editConversationMessage(input: {
             eventType: generationRequests,
             status: { in: [...activeGenerationOutboxStatuses] },
           },
-          select: { id: true },
+          select: { eventType: true, payload: true },
         })
       : [];
     const humanControlsConversation =
@@ -10531,6 +10534,18 @@ export async function editConversationMessage(input: {
         : run.status === GenerationRunStatus.FAILED && activeOutboxes.length > 0
           ? "cancel_and_requeue"
           : resolveMessageEditAction(generationStateMap[run.status]);
+    const replacing = run && (action === "replace_queued_run" || action === "cancel_and_requeue");
+    let replacementPin = run?.workspaceSnapshotId ?? null;
+    if (replacing && run.representativeVersion?.workspaceVersion) {
+      if (run.conversationId !== message.conversationId || run.inputMessageId !== message.id ||
+          activeOutboxes.length !== 1 || !matchesReplacementSource(activeOutboxes[0]!, run)) {
+        throw new InvalidWorkspacePin();
+      }
+      replacementPin = await pinForGeneration(tx, {
+        representativeId: message.conversation.representativeId,
+        versionId: run.representativeVersionId, mapping: run.representativeVersion, original: run,
+      });
+    }
     const revision = await tx.messageRevision.create({
       data: {
         messageId: message.id,
@@ -10551,7 +10566,7 @@ export async function editConversationMessage(input: {
       });
     }
 
-    if (run && (action === "replace_queued_run" || action === "cancel_and_requeue")) {
+    if (replacing) {
       const walletReservation = readGenerationWalletReservation(
         run.runtimePolicySnapshot,
       );
@@ -10575,7 +10590,7 @@ export async function editConversationMessage(input: {
           episodeId: message.episodeId,
           inputMessageId: message.id,
           representativeVersionId: run.representativeVersionId,
-          ...(run.workspaceSnapshotId ? { workspaceSnapshotId: run.workspaceSnapshotId } : {}),
+          ...(replacementPin ? { workspaceSnapshotId: replacementPin } : {}),
           status: GenerationRunStatus.QUEUED,
           idempotencyKey: `reply:${message.conversationId}:${message.id}:revision:${revision.version}`,
           // A replacement is a new request; its worker pins the selected runtime.
@@ -10642,9 +10657,9 @@ export async function editConversationMessage(input: {
           conversationId: message.conversationId,
           aggregateType: "generation_run",
           aggregateId: replacement.id,
-          eventType: generationEvent(run.workspaceSnapshotId),
+          eventType: generationEvent(replacementPin),
           payload: { runId: replacement.id, conversationId: message.conversationId, messageId: message.id,
-            ...(run.workspaceSnapshotId ? { workspaceSnapshotId: run.workspaceSnapshotId } : {}) },
+            ...(replacementPin ? { workspaceSnapshotId: replacementPin } : {}) },
           idempotencyKey: `generation.requested:${replacement.id}`,
         },
       });

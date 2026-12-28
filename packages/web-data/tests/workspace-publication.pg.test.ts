@@ -2,10 +2,12 @@ import { bindAtCurrentRevision } from "./workspace-skill-fixture";
 import { createClawHubSkillAdapter, matchClawHubSkillPacks } from "../src/clawhub-skill-adapter";
 import { beginSkillTrial, confirmSkillTrial, finishSkillTrial, loadSkillTrialDraft } from "../src/skill-trial";
 import { generateAgentsMd } from "../src/workspace/agents";
-import { newChat } from "./workspace-activation-fixture";
+import { seedCatalog } from "./workspace-catalog-fixture";
+import { checkPublicClawHubSkillSelection, listPublicClawHubSkillCatalog } from "../src/public-skill-catalog";
+import { edit, newChat } from "./workspace-activation-fixture";
 import { claw, textInstallFixture } from "./workspace-skill-fixture";
 import { getRepresentativeComputePolicyView, disableRepresentativeCompute } from "../src/compute-policy-view";
-import { acceptInboundConversationMessage } from "../src/conversation-platform";
+import { acceptInboundConversationMessage, redactConversationMessage } from "../src/conversation-platform";
 import { getRepresentativeRuntimeAuthoritySnapshot, getRepresentativeRuntimeSetupSnapshot, getRepresentativeSetupSnapshot } from "../src/representative-setup";
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it, vi, afterEach } from "vitest";
@@ -16,7 +18,7 @@ import { createRepresentative, getPublicRepresentativeRuntime, updateRepresentat
 import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
 import { changeSharedInstructions } from "../src/workspace/impact";
 import { readPatch, savePatch } from "../src/workspace/patches";
-import { currentExecution, readExecution } from "../src/workspace/history";
+import { backfillWorkspaceBatch, currentExecution, readExecution } from "../src/workspace/history";
 import { getDefaultSkills, readSkillSetup, setPatchChoice } from "../src/workspace/skill-defaults";
 import { changeLiveInstructions } from "../src/workspace/live";
 
@@ -670,6 +672,47 @@ const verdictEndpoint = () => vi.fn(async (input: Request | URL | string, init?:
 
 describe.skipIf(!enabled)("published skill choices", () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it("agrees on menu identity before activation, after activation and after restoring legacy", async () => {
+    vi.stubGlobal("fetch", verdictEndpoint());
+    const catalog = await seedCatalog(1);
+    const version = await db.representativeVersion.create({ data: {
+      representativeId: catalog.repId, versionNumber: 2, status: "PUBLISHED",
+      snapshot: { ...catalog.snapshot, identity: { displayName: "Catalog" }, publicMode: true, knowledgeAssets: [] },
+    } });
+    await db.representative.update({ where: { id: catalog.repId }, data: { handoffPrompt: "Help", activeVersionId: version.id } });
+    const t = { representativeId: catalog.repId, versionId: version.id, slug: catalog.representativeSlug, ownerId: catalog.ownerId };
+    await backfillWorkspaceBatch(db, { ownerId: t.ownerId, limit: 10 });
+    async function sendChoice(snapshotId: string | null, stale?: string) {
+      const inbound = await newChat(t);
+      const menu = await listPublicClawHubSkillCatalog(catalog, 0);
+      const text = "$" + menu.skills[0]!.choice + " Polish";
+      expect(await checkPublicClawHubSkillSelection(catalog, text)).toBe(true);
+      if (stale) {
+        expect(await checkPublicClawHubSkillSelection(catalog, stale)).toBe(false);
+        await expect(acceptInboundConversationMessage({ ...inbound, text: stale }))
+          .rejects.toMatchObject({ statusCode: 409, message: "skill_selection_unavailable" });
+        expect(await db.message.count({ where: { conversationId: inbound.conversationId } })).toBe(0);
+      }
+      const result = await acceptInboundConversationMessage({ ...inbound, text });
+      expect(result.run?.workspaceSnapshotId).toBe(snapshotId);
+      // Leave no claimable work for the shared database's worker tests.
+      await redactConversationMessage({ ...inbound, messageId: result.message.id });
+      return text;
+    }
+    const initial = await sendChoice(null);
+    const saved = await edit(t, "representative", "[开]\n# Task\nNew", false);
+    const plan = await changeLiveInstructions(t, { action: "preview", mode: "personal", revisionId: saved.revisionId });
+    if (plan.action !== "preview") throw Error("Expected preview");
+    const applied = await changeLiveInstructions(t, { action: "confirm", previewId: plan.previewId,
+      versionId: version.id, operationId: randomUUID() });
+    if (applied.action !== "confirmed") throw Error("Expected confirmation");
+    const updated = await sendChoice(applied.snapshotId, initial);
+    const original = { ownerId: t.ownerId, representativeSlug: t.slug, versionId: version.id };
+    const review = await reviewRestore(original);
+    await restore({ ...original, activatedBy: t.ownerId, operationId: randomUUID(), previewId: review.previewId, snapshotId: review.snapshotId });
+    expect(await sendChoice(review.snapshotId, updated)).not.toBe(initial);
+  });
   it("tries and releases only reviewed knowledge against two superseded packages without affecting the sibling", async () => {
     const { setup, ownerId, target, rep, full, knowledge, command, where, execution, edit } = await fixture();
     await setup();

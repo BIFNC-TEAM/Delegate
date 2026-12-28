@@ -81,12 +81,16 @@ describe("scoped published skill catalog", () => {
   it("binds a public choice to the effective revision without exposing its content", async () => {
     const { skill } = arrange(1)[0]!;
     const first = await listPublicClawHubSkillCatalog(scope, 0);
-    const map = (id: string, format: number | string) => mocks.version.mockResolvedValue({
+    const map = (id: string, format: number | string, confirmation = 0) => mocks.version.mockResolvedValue({
       representativeId: "rep", snapshot: { skills: [skill] },
-      workspaceVersion: { current: { id, content: { format, privateText: "never share" } } },
+      workspaceVersion: { confirmation, current: { id, content: { format, privateText: "never share" } } },
     });
     map("backfill", "legacy");
     expect(await listPublicClawHubSkillCatalog(scope, 0)).toEqual(first);
+    map("backfill", "legacy", 2);
+    const restored = await listPublicClawHubSkillCatalog(scope, 0);
+    expect(restored.snapshotKey).not.toBe(first.snapshotKey);
+    expect(JSON.stringify(restored)).not.toMatch(/backfill|never share/);
     map("private-first", 1);
     const current = await listPublicClawHubSkillCatalog(scope, 0);
     expect(current.snapshotKey).not.toBe(first.snapshotKey);

@@ -14,6 +14,11 @@ const labels = {
   applied: ["已生效", "Applied"],
 };
 
+export function pendingImpact(items: ReadonlyArray<{ slug: string; status: string }>, results: ReadonlyMap<string, unknown>) {
+  const slugs = items.filter(item => item.status === "ready" && !results.has(item.slug)).map(item => item.slug);
+  return { count: slugs.length, selection: results.size ? { slugs } : "all" as const };
+}
+
 export function SharedImpact({ url, revisionId, zh, busy, setBusy, installId }: {
   installId?: string;
   url: string; revisionId: string; zh: boolean; busy: boolean; setBusy: (busy: boolean) => void;
@@ -22,7 +27,7 @@ export function SharedImpact({ url, revisionId, zh, busy, setBusy, installId }: 
   const [results, setResults] = useState(new Map<string, keyof typeof labels>());
   const [error, setError] = useState("");
 
-  async function submit(selection?: "all" | { slug: string }) {
+  async function submit(selection?: "all" | { slug: string } | { slugs: string[] }) {
     if (busy || (selection && !preview?.batchId)) return;
     setBusy(true);
     setError("");
@@ -55,20 +60,23 @@ export function SharedImpact({ url, revisionId, zh, busy, setBusy, installId }: 
         setResults(next);
       } else throw new Error();
     } catch {
+      if (selection && selection !== "all" && "slug" in selection) {
+        setResults(new Map(results).set(selection.slug, "unavailable"));
+      }
       setError(selection
         ? zh ? "未收到完整结果。可重试本次确认，已成功的代表不会重复生效。" : "Response interrupted. Retry safely without reapplying completed changes."
         : zh ? "无法读取影响列表，请重试。" : "Cannot load affected representatives. Please retry.");
     } finally { setBusy(false); }
   }
 
-  const remaining = preview?.items.filter(item => item.status === "ready" && !results.has(item.slug)).length ?? 0;
+  const remaining = pendingImpact(preview?.items ?? [], results);
   return <section className="workspace-preview">
     <div className="workspace-row">
       <button type="button" className="button-secondary" onClick={() => submit()}>
         {preview ? zh ? "刷新影响列表" : "Refresh list" : zh ? "查看受影响的代表" : "Review affected representatives"}
       </button>
-      {preview?.batchId && remaining > 0 && <button type="button" className="button-primary"
-        onClick={() => submit("all")}>{zh ? "全部确认" : "Apply all"} ({remaining})</button>}
+      {preview?.batchId && remaining.count > 0 && <button type="button" className="button-primary"
+        onClick={() => submit(remaining.selection)}>{zh ? "全部确认" : "Apply all"} ({remaining.count})</button>}
     </div>
     <p>{installId ? zh ? "仅更新正在采用该共享补充的代表。各自的补充草稿保持不变。"
       : "Only update representatives using this shared addition. Personal drafts stay untouched."

@@ -1,3 +1,4 @@
+import { pendingImpact } from "../app/dashboard/workspace-impact";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { checkAgentsMd, generateAgentsMd } from "@delegate/web-data/workspace-agents";
@@ -142,4 +143,12 @@ describe("workspace draft editor", () => {
     initial.representative.text = snapshot().representative.text;
     expect(render()).toContain("最近上级");
   });
+});
+
+it("keeps failed confirmations out of the remaining count and submitted targets", () => {
+  const items = ["failed", "done", "pending"].map(slug => ({ slug, status: "ready" }));
+  items.push({ slug: "blocked", status: "blocked" });
+  expect(pendingImpact(items, new Map())).toEqual({ count: 3, selection: "all" });
+  expect(pendingImpact(items, new Map([["failed", "unavailable"], ["done", "applied"]])))
+    .toEqual({ count: 1, selection: { slugs: ["pending"] } });
 });

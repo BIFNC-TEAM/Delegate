@@ -1,3 +1,4 @@
+import { generationSnapshotId } from "./workspace/generation";
 import { createHash } from "node:crypto";
 import { resolveWebConversationSkillVersion } from "./conversation-platform";
 import { indexClawHubPins, inspectClawHubBatch } from "./clawhub-runtime-release";
@@ -14,7 +15,7 @@ async function currentCatalog(scope: Scope) {
     where: { id: representativeVersionId, status: "PUBLISHED", representative: { slug: scope.representativeSlug } },
     select: {
       representativeId: true, snapshot: true,
-      workspaceVersion: { select: { current: { select: { id: true, content: true } } } },
+      workspaceVersion: { select: { confirmation: true, current: { select: { id: true, content: true } } } },
     },
   });
   if (!version) return null;
@@ -22,7 +23,9 @@ async function currentCatalog(scope: Scope) {
   const doc = current?.content;
   const format = doc && typeof doc === "object" && !Array.isArray(doc) ? doc.format : null;
   if (current && format !== "legacy" && format !== 1) return null;
-  const snapshotId = format === 1 ? current?.id : undefined;
+  const snapshotId = current
+    ? generationSnapshotId(current.id, format, version.workspaceVersion!.confirmation) ?? undefined
+    : undefined;
   const { pins, incomplete } = indexClawHubPins(version.snapshot);
   const { authorized, unavailable } = await inspectClawHubBatch(
     { representativeId: version.representativeId, published: true }, [...pins.values()], false,

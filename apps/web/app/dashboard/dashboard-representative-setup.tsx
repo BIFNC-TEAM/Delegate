@@ -730,9 +730,7 @@ export function DashboardRepresentativeSetup({
           saved={snapshot}
           draft={draft}
           linkedIds={savedKnowledgeAssetIds}
-          assets={knowledgeAssets}
-          loadingAssets={knowledgeAssetsLoading}
-          assetReadError={assetReadError}
+
           saving={basicSaving}
           dirty={draftDirty}
           onNavigate={section => {

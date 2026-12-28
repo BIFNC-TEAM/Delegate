@@ -32,6 +32,7 @@ import { RepresentativeId } from "./representative-id";
 import { DraftStatus, WorkbenchNotice } from "./representative-workbench";
 import { PublicationPreview } from "./representative-publication-preview";
 import "./representative-publication.css";
+import { slowFile, useWorkbenchFiles } from "./workbench-files";
 
 type Channels = NonNullable<KnowledgeSettings["channels"]>;
 type Props = {
@@ -40,12 +41,11 @@ type Props = {
   draft: RepresentativeSetupSnapshot;
   saved: RepresentativeSetupSnapshot;
   linkedIds: string[];
-  assets: { id: string; status: string; title: string; originalFileName: string | null }[];
+
   onAdoptFaq:(question:string,answer:string,fingerprint:string)=>void;
   ownerPreview:boolean;
   onReturnToOwner:()=>void;
-  loadingAssets: boolean;
-  assetReadError: string | null;
+
   saving: boolean;
   dirty: boolean;
   onChange: (channels: Channels) => void;
@@ -116,10 +116,13 @@ export function RepresentativePublication(p: Props) {
       ...patch,
     });
   const ids = p.saved.knowledgeSettings?.files.map((f) => f.id) ?? p.linkedIds;
-  const ready = new Set(
-    p.assets.filter((a) => a.status === "ready").map((a) => a.id),
-  );
-  const missing = ids.filter((id) => !ready.has(id)).length;
+  const {assets, loading, readError} = useWorkbenchFiles(p.slug, JSON.stringify(ids));
+  const statusById = new Map(assets.map(file => [file.id, file.status]));
+  const processing = ids.filter(id => statusById.get(id) === "processing").length;
+  const failed = ids.filter(id => !["ready", "processing"].includes(statusById.get(id) ?? "")).length;
+  const missing = processing + failed;
+  const delayed = assets.filter(a => ids.includes(a.id) && slowFile(a)).length;
+  const checkingFiles = ids.length > 0 && (loading || !!readError);
   const basicOk = [p.saved.ownerName, p.saved.name, p.saved.tagline].every(
     (v) => v.trim(),
   );
@@ -131,6 +134,7 @@ export function RepresentativePublication(p: Props) {
     section: RepresentativeSetupSectionId;
     name: string;
     ok: boolean;
+    waiting?: boolean;
     note: string;
   }[] = [
     {
@@ -144,13 +148,16 @@ export function RepresentativePublication(p: Props) {
     {
       section: "knowledge",
       name: "知识与规则",
-      ok: !p.loadingAssets && !p.assetReadError && !missing,
+      ok: !checkingFiles && !missing,
+      waiting: ids.length > 0 && (loading || (!readError && !failed && processing > 0)),
       note:
-        p.assetReadError ||
-        (p.loadingAssets
+        (ids.length && readError) ||
+        (ids.length && loading
           ? "正在检查知识文件…"
-          : missing
-            ? missing + " 份关联文件尚未就绪，请等待解析、重试或移除关联。"
+          : failed
+            ? `${failed} 份文件失败或不可用，请重试或移除关联。${processing ? "另有 " + processing + " 份处理中。" : ""}`
+          : processing
+            ? `已就绪 ${ids.length - processing}/${ids.length}，还有 ${processing} 份处理中。${delayed ? "处理时间较长，可先做其他设置。若持续未完成，请联系管理员检查解析服务。" : "完成后自动更新。"}`
             : ids.length || faqCount
               ? ids.length + " 份文件，" + faqCount + " 条常见问题；下载与边界随版本生效"
               : "暂未添加资料，将依据基本信息提供服务。"),
@@ -158,6 +165,7 @@ export function RepresentativePublication(p: Props) {
     {
       section: "pricing",
       name: "价格",
+      waiting: !price && !priceError,
       ok: !pricing,
       note: pricing || "当前生效设置无权益冲突",
     },
@@ -167,6 +175,7 @@ export function RepresentativePublication(p: Props) {
     rows.push({
       section: "compute",
       name: "任务执行",
+      waiting: !ops && !opsError,
       ok: skills?.complete === true,
       note: skills?.complete
         ? "技能与工具已通过治理检查"
@@ -315,7 +324,7 @@ export function RepresentativePublication(p: Props) {
         </header>
         <div className="d-panel-body">
           <fieldset
-            disabled={p.saving || p.loadingAssets}
+            disabled={p.saving || loading}
             className="d-basic-fieldset d-grid2"
           >
             <div>
@@ -385,11 +394,11 @@ export function RepresentativePublication(p: Props) {
             </WorkbenchNotice>
           )}
           {rows.map((row) => (
-            <div className="d-check-row" key={row.section}>
+            <div className="d-check-row" key={row.section} data-state={row.ok ? "ready" : row.waiting ? "pending" : "failed"}>
               {row.ok ? <CircleCheck /> : <CircleAlert />}
               <div>
                 <strong>{row.name}</strong>
-                <p className="d-muted d-small">{row.note}</p>
+                <p role="status" className="d-muted d-small">{row.note}</p>
               </div>
               <button
                 type="button"
@@ -397,7 +406,7 @@ export function RepresentativePublication(p: Props) {
                 disabled={p.saving}
                 onClick={() => p.onNavigate(row.section)}
               >
-                {row.ok ? "查看" : "去完善"}
+                  {row.ok || row.waiting ? "查看" : "去完善"}
               </button>
             </div>
           ))}
@@ -448,7 +457,7 @@ export function RepresentativePublication(p: Props) {
         <div className="d-row">
           <button
             className="d-button"
-            disabled={!p.dirty || p.saving || p.loadingAssets}
+            disabled={!p.dirty || p.saving || loading}
             onClick={p.onSave}
           >
             {p.saving ? "正在保存…" : "保存草稿"}
@@ -572,7 +581,7 @@ export function RepresentativePublication(p: Props) {
         <PublicationPreview
           published={published}
           version={version}
-          assets={p.assets} linkedIds={p.linkedIds} representativeBaseUrl={p.representativeBaseUrl} ownerPreview={p.ownerPreview} onAdoptFaq={(q,a,f)=>{closeModal();p.onAdoptFaq(q,a,f)}}
+          assets={assets} linkedIds={p.linkedIds} representativeBaseUrl={p.representativeBaseUrl} ownerPreview={p.ownerPreview} onAdoptFaq={(q,a,f)=>{closeModal();p.onAdoptFaq(q,a,f)}}
           draft={p.draft}
           dirty={p.dirty}
           catalog={price}

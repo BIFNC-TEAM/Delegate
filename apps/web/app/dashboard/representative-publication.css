@@ -1548,3 +1548,10 @@
     min-height:34px;
   }
 }
+
+.representative-workbench .d-publication .d-check-row[data-state="pending"] > svg {
+  color: color-mix(in srgb, #d97706 77%, var(--d-muted));
+}
+.representative-workbench .d-publication .d-check-row[data-state="failed"] > svg {
+  color: color-mix(in srgb, #dc2626 72%, var(--d-muted));
+}

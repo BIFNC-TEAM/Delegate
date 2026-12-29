@@ -256,6 +256,29 @@ export async function resolveKnowledgeLibraryOwnerId(
   return representative.ownerId;
 }
 
+// Poll only the file badges and the last completed processing milestone.
+// File contents, storage keys and the full processing history stay on the server.
+export async function listWorkbenchKnowledgeFiles(ownerId?: string | null) {
+  if (shouldUseDemoKnowledge(ownerId)) {
+    return (await listKnowledgeAssets(ownerId)).map(({id, title, originalFileName, kind, status, processingError, processingLogs}) =>
+      ({id, title, originalFileName, kind, status, processingError, stage: processingLogs.at(-1)?.stage}));
+  }
+  const rows = await prisma.knowledgeAsset.findMany({
+    where: { ownerId: requireOwnerId(ownerId), archivedAt: null, status: { not: KnowledgeAssetStatus.ARCHIVED } },
+    orderBy: [{createdAt: "desc"}, {id: "asc"}],
+    select: {
+      id: true, title: true, originalFileName: true, kind: true, status: true, processingError: true,
+      processingLogs: { orderBy: {createdAt: "desc"}, take: 1, select: {stage: true, createdAt: true} },
+    },
+  });
+  return rows.map(({processingLogs, kind, status, ...file}) => ({
+    ...file, kind: fromAssetKind(kind), status: fromAssetStatus(status), stage: processingLogs[0]?.stage,
+    ...(status === KnowledgeAssetStatus.PROCESSING && processingLogs[0] ? {
+      stageMinutes: Math.max(0, Math.floor((Date.now() - processingLogs[0].createdAt.getTime()) / 60_000)),
+    } : {}),
+  }));
+}
+
 export async function listKnowledgeAssets(
   ownerId?: string | null,
   filters: KnowledgeAssetListFilters = {},
@@ -373,109 +396,132 @@ export async function setRepresentativeKnowledgeAssetBindings(
   if (!representative) throw new KnowledgeLibraryError("Representative not found.", 404);
 
   const changedAssetIds = await prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(72819413, hashtext(${representative.id}))`;
-    const priorLinks = await tx.knowledgeAssetRepresentative.findMany({
-      where: { representativeId: representative.id }, select: { assetId: true },
-    });
-    const affected = [...new Set([...selectedAssetIds, ...priorLinks.map(({ assetId }) => assetId)])];
-    await lockKnowledgeAssetRows(tx, scopedOwnerId, affected);
-    const selectedAssets = await tx.knowledgeAsset.findMany({
-      where: {
-        id: { in: selectedAssetIds },
-        ownerId: scopedOwnerId,
-        status: { not: KnowledgeAssetStatus.ARCHIVED },
-      },
-      select: { id: true, title: true, status: true, visibility: true },
-    });
-    if (selectedAssets.length !== selectedAssetIds.length) {
-      throw new KnowledgeLibraryError("Knowledge asset not found or archived.", 404);
-    }
-    const existingLinks = await tx.knowledgeAssetRepresentative.findMany({
-      where: { representativeId: representative.id, assetId: { in: affected } },
-      select: { assetId: true, enabled: true, reviewStatus: true },
-    });
-    const approvedIds = new Set(existingLinks.filter((link) => link.enabled
-      && link.reviewStatus === KnowledgeAssetReviewStatus.APPROVED).map((link) => link.assetId));
-    const additions = selectedAssets.filter((asset) => !approvedIds.has(asset.id));
-    const unavailable = additions.find((asset) => asset.status !== KnowledgeAssetStatus.READY);
-    if (unavailable) {
-      throw new KnowledgeLibraryError(`知识“${unavailable.title}”尚未处理完成，暂时不能关联。`, 409);
-    }
-    const selectedSet = new Set(selectedAssetIds);
-    const removedLinks = existingLinks.filter((link) => !selectedSet.has(link.assetId));
-    const removedAssetIds = removedLinks.filter((link) => link.enabled).map(({ assetId }) => assetId);
-    const changed = [...additions.map((asset) => asset.id), ...removedAssetIds];
-    if (removedLinks.length) await tx.knowledgeAssetRepresentative.deleteMany({
-      where: {
-        representativeId: representative.id,
-        assetId: { in: removedLinks.map(({ assetId }) => assetId) },
-      },
-    });
-    for (const asset of additions) {
-      await tx.knowledgeAssetRepresentative.upsert({
-        where: {
-          assetId_representativeId: {
-            assetId: asset.id,
-            representativeId: representative.id,
-          },
-        },
-        create: {
-          assetId: asset.id,
-          representativeId: representative.id,
-          usageMode:
-            asset.visibility === KnowledgeAssetVisibility.PUBLIC_MATERIAL
-              ? KnowledgeAssetUsageMode.BOTH
-              : KnowledgeAssetUsageMode.QA_SOURCE,
-          reviewStatus: KnowledgeAssetReviewStatus.APPROVED,
-          enabled: true,
-          priority: 50,
-        },
-        update: {
-          reviewStatus: KnowledgeAssetReviewStatus.APPROVED,
-          enabled: true,
-        },
-      });
-      if (asset.visibility === KnowledgeAssetVisibility.OWNER_ONLY) {
-        await tx.knowledgeAsset.update({
-          where: { id: asset.id },
-          data: { visibility: KnowledgeAssetVisibility.SELECTED_REPRESENTATIVES },
-        });
-      }
-    }
-    for (const assetId of removedAssetIds) {
-      await queueKnowledgeIndexCleanup(tx, {
-        ownerId: scopedOwnerId, assetId, scopeKeys: [`representative:${representative.id}`],
-        legacyUris: [buildRepresentativeKnowledgeUri(representative.slug, assetId)],
-      });
-      const remainingLinks = await tx.knowledgeAssetRepresentative.count({
-        where: { assetId, enabled: true },
-      });
-      if (!remainingLinks) {
-        await tx.knowledgeAsset.updateMany({
-          where: {
-            id: assetId,
-            visibility: KnowledgeAssetVisibility.SELECTED_REPRESENTATIVES,
-          },
-          data: { visibility: KnowledgeAssetVisibility.OWNER_ONLY },
-        });
-      }
-    }
-    if (changed.length) {
-      await tx.knowledgeProcessingLog.createMany({
-        data: changed.map((assetId) => ({
-          assetId,
-          stage: "representative_binding",
-          message: selectedSet.has(assetId)
-            ? "知识已授权给对外代理，等待索引同步。"
-            : "知识已从对外代理撤回，等待索引清理。",
-        })),
-      });
-      for (const assetId of changed) await queueKnowledgeConfigurationRefresh(tx, scopedOwnerId, assetId, true);
-    }
+    const affected = await lockKnowledgeBindings(tx, scopedOwnerId, representative.id, selectedAssetIds);
+    const changed = await syncKnowledgeBindings(tx, scopedOwnerId, representative, selectedAssetIds, affected);
+    await refreshKnowledgeBindings(tx, scopedOwnerId, changed);
     return changed;
   });
-
   return { changedAssetIds, selectedAssetIds };
+}
+
+// Lock in the same order for direct edits and publication, before reading version pins.
+export async function lockKnowledgeBindings(
+  tx: Prisma.TransactionClient, scopedOwnerId: string, representativeId: string, selectedAssetIds: string[],
+) {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(72819413, hashtext(${representativeId}))`;
+  const priorLinks = await tx.knowledgeAssetRepresentative.findMany({
+    where: { representativeId }, select: { assetId: true },
+  });
+  const affected = [...new Set([...selectedAssetIds, ...priorLinks.map(({ assetId }) => assetId)])];
+  await lockKnowledgeAssetRows(tx, scopedOwnerId, affected);
+  return affected;
+}
+
+export async function syncKnowledgeBindings(
+  tx: Prisma.TransactionClient, scopedOwnerId: string, representative: { id: string; slug: string },
+  selectedAssetIds: string[], affected: string[], qaOnly = false,
+) {
+  const selectedAssets = await tx.knowledgeAsset.findMany({
+    where: {
+      id: { in: selectedAssetIds },
+      ownerId: scopedOwnerId,
+      status: { not: KnowledgeAssetStatus.ARCHIVED },
+    },
+    select: { id: true, title: true, status: true, visibility: true },
+  });
+  if (selectedAssets.length !== selectedAssetIds.length) {
+    throw new KnowledgeLibraryError("Knowledge asset not found or archived.", 404);
+  }
+  const existingLinks = await tx.knowledgeAssetRepresentative.findMany({
+    where: { representativeId: representative.id, assetId: { in: affected } },
+    select: { assetId: true, enabled: true, reviewStatus: true, usageMode: true },
+  });
+  const approvedIds = new Set(existingLinks.filter((link) => link.enabled
+    && (!qaOnly || link.usageMode === KnowledgeAssetUsageMode.QA_SOURCE)
+    && link.reviewStatus === KnowledgeAssetReviewStatus.APPROVED).map((link) => link.assetId));
+  const additions = selectedAssets.filter((asset) => !approvedIds.has(asset.id));
+  const unavailable = additions.find((asset) => asset.status !== KnowledgeAssetStatus.READY);
+  if (unavailable) {
+    throw new KnowledgeLibraryError(`知识“${unavailable.title}”尚未处理完成，暂时不能关联。`, 409);
+  }
+  const selectedSet = new Set(selectedAssetIds);
+  const removedLinks = existingLinks.filter((link) => !selectedSet.has(link.assetId));
+  const removedAssetIds = removedLinks.filter((link) => link.enabled).map(({ assetId }) => assetId);
+  const changed = [...additions.map((asset) => asset.id), ...removedAssetIds];
+  if (removedLinks.length) await tx.knowledgeAssetRepresentative.deleteMany({
+    where: {
+      representativeId: representative.id,
+      assetId: { in: removedLinks.map(({ assetId }) => assetId) },
+    },
+  });
+  for (const asset of additions) {
+    await tx.knowledgeAssetRepresentative.upsert({
+      where: {
+        assetId_representativeId: {
+          assetId: asset.id,
+          representativeId: representative.id,
+        },
+      },
+      create: {
+        assetId: asset.id,
+        representativeId: representative.id,
+        usageMode:
+          !qaOnly && asset.visibility === KnowledgeAssetVisibility.PUBLIC_MATERIAL
+            ? KnowledgeAssetUsageMode.BOTH
+            : KnowledgeAssetUsageMode.QA_SOURCE,
+        reviewStatus: KnowledgeAssetReviewStatus.APPROVED,
+        enabled: true,
+        priority: 50,
+      },
+      update: {
+        ...(qaOnly ? { usageMode: KnowledgeAssetUsageMode.QA_SOURCE } : {}),
+        reviewStatus: KnowledgeAssetReviewStatus.APPROVED,
+        enabled: true,
+      },
+    });
+    if (asset.visibility === KnowledgeAssetVisibility.OWNER_ONLY) {
+      await tx.knowledgeAsset.update({
+        where: { id: asset.id },
+        data: { visibility: KnowledgeAssetVisibility.SELECTED_REPRESENTATIVES },
+      });
+    }
+  }
+  for (const assetId of removedAssetIds) {
+    await queueKnowledgeIndexCleanup(tx, {
+      ownerId: scopedOwnerId, assetId, scopeKeys: [`representative:${representative.id}`],
+      legacyUris: [buildRepresentativeKnowledgeUri(representative.slug, assetId)],
+    });
+    const remainingLinks = await tx.knowledgeAssetRepresentative.count({
+      where: { assetId, enabled: true },
+    });
+    if (!remainingLinks) {
+      await tx.knowledgeAsset.updateMany({
+        where: {
+          id: assetId,
+          visibility: KnowledgeAssetVisibility.SELECTED_REPRESENTATIVES,
+        },
+        data: { visibility: KnowledgeAssetVisibility.OWNER_ONLY },
+      });
+    }
+  }
+  if (changed.length) {
+    await tx.knowledgeProcessingLog.createMany({
+      data: changed.map((assetId) => ({
+        assetId,
+        stage: "representative_binding",
+        message: selectedSet.has(assetId)
+          ? "知识已授权给对外代理，等待索引同步。"
+          : "知识已从对外代理撤回，等待索引清理。",
+      })),
+    });
+  }
+  return changed;
+}
+
+export async function refreshKnowledgeBindings(
+  tx: Prisma.TransactionClient, ownerId: string, changed: string[],
+) {
+  for (const assetId of changed) await queueKnowledgeConfigurationRefresh(tx, ownerId, assetId, true);
 }
 
 export async function getKnowledgeAsset(
@@ -981,16 +1027,15 @@ async function queueKnowledgeConfigurationRefresh(
     ? await tx.knowledgeIngestionJob.findUnique({ where: { assetId }, select: { checkpoint: true } })
     : null;
   const checkpoint = existing?.checkpoint as IngestionCheckpoint | undefined;
-  const workspace = reuseWorkspace && asset.extractedText && asset.checksum && await tx.knowledgeIndexScope.findFirst({
-    where: { assetId, version: asset.processingVersion, checksum: asset.checksum, scopeKey: "workspace", status: "succeeded" },
-    select: { id: true },
-  });
+  // Binding-only changes never create a new content version, including older
+  // assets with no workspace scope yet. The index step builds any missing scopes.
+  const reuseText = reuseWorkspace && asset.extractedText && asset.checksum;
   const next = {
     status: "pending",
     checkpoint: {
       indexProtocol: "scoped",
       ...(checkpoint?.replacement && !checkpoint.replacementApplied ? { replacement: checkpoint.replacement }
-        : workspace ? { extracted: "yes" } : {}),
+        : reuseText ? { extracted: "yes" } : {}),
     },
     attempts: 0,
     availableAt: new Date(), leaseToken: null, leaseExpiresAt: null, error: null,
@@ -1363,7 +1408,7 @@ export async function extractKnowledgeFile(input: {
   throw new KnowledgeLibraryError(`不支持 ${kind} 类型的知识文件。`, 422);
 }
 
-async function extractDocxTextLocally(bytes: Uint8Array): Promise<string> {
+export async function extractDocxTextLocally(bytes: Uint8Array): Promise<string> {
   try {
     const zip = await JSZip.loadAsync(bytes);
     const documentXml = await zip.file("word/document.xml")?.async("string");
@@ -1375,13 +1420,13 @@ async function extractDocxTextLocally(bytes: Uint8Array): Promise<string> {
   }
 }
 
-async function extractPdfTextLocally(bytes: Uint8Array): Promise<string> {
+export async function extractPdfTextLocally(bytes: Uint8Array, first?: number): Promise<string> {
   // pdfjs-dist publishes this runtime worker without a declaration file.
   // @ts-expect-error The worker initializes globalThis.pdfjsWorker for Node.
   await import("pdfjs-dist/legacy/build/pdf.worker.mjs");
   const parser = new PDFParse({ data: bytes });
   try {
-    const result = await parser.getText({ pageJoiner: "" });
+    const result = await parser.getText({ pageJoiner: "", ...(first ? { first } : {}) });
     return normalizeExtractedText(
       result.pages.map((page) => page.text).join("\n\n"),
     );

@@ -11,6 +11,7 @@ import type { PiArtifact, PiCapabilityResult, PiSource } from "../pi/types";
 import { PI_THINKING_ANSWER_RESERVE_TOKENS, v2BudgetSchema, v2ModelProfile } from "./config";
 import { bounded, byteLength, fingerprint, safeError, Semaphore, truncateUtf8 } from "./guards";
 import { readPlatformSystemPrompt } from "./platform-system";
+import { KNOWLEDGE_ANSWER_INSTRUCTIONS } from "./prompt";
 import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type CitationDiagnostics, type CitationParseResult } from "./citations";
 import { REWRITE_FEEDBACK, unsupportedRewriteClaim } from "./rewrite";
 import { observeSkillDenial } from "./skill-denial";
@@ -199,7 +200,9 @@ export class DelegateAgentV2 {
       completedToolResultsThisRequest: calls.filter(call => call.attempts > 0).map(call => ({
         tool: call.toolName, status: call.status, sourceCount: (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length,
       })),
-      attachments: input.context.attachments, remainingBudget: { ...budgetSummary(), finalAnswerOnly: short || finalMode || citationRecoveryUsed || rewriteRecovery } })}\n${input.instructions ?? ""}${automaticSkillQuery === undefined ? "" : `\n${INITIAL_SKILL_DIRECTORY_INSTRUCTIONS}`}${hasMethod ? `\n${FIXED_SKILL_METHOD_INSTRUCTIONS}` : ""}${short ? `\n${SHORT_ANSWER_INSTRUCTIONS}` : ""}`;
+      attachments: input.context.attachments, remainingBudget: { ...budgetSummary(), finalAnswerOnly: short || finalMode || citationRecoveryUsed || rewriteRecovery } })}\n${input.instructions ?? ""}${automaticSkillQuery === undefined ? "" : `\n${INITIAL_SKILL_DIRECTORY_INSTRUCTIONS}`}${hasMethod ? `\n${FIXED_SKILL_METHOD_INSTRUCTIONS}` : ""}${calls.some(call =>
+        call.toolName === "retrieve_authorized_knowledge" && (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length > 0
+      ) ? `\n${KNOWLEDGE_ANSWER_INSTRUCTIONS}` : ""}${short ? `\n${SHORT_ANSWER_INSTRUCTIONS}` : ""}`;
     const authorizeBoundary = async <T>(boundary: Parameters<V2RunInput["authorize"]>[0], check: () => Promise<T>, tool?: V2Tool): Promise<T> => {
       try {
         localTraceEvent("authorization.started", { boundary, tool: tool?.name });
@@ -371,8 +374,8 @@ export class DelegateAgentV2 {
     }
     const wrap = (tool: V2Tool): AgentTool<any> => ({
       name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters,
-      executionMode: tool.effect === "read" ? "parallel" : "sequential",
-      replay: tool.effect === "read" ? "safe" : "never",
+      executionMode: tool.effect === "read" && tool.executionMode !== "sequential" ? "parallel" : "sequential",
+      replay: tool.effect === "read" && tool.replay !== "never" ? "safe" : "never",
       execute: async (callId, args) => semaphore.run(signal, async () => {
         if (clarification || stopped || citationRecoveryUsed || rewriteRecovery) throw new V2Error(stopped === "permission_denied" ? "permission_denied" : "budget_exhausted");
         if (tool.effect === "unknown") throw new V2Error("permission_denied");
@@ -447,7 +450,7 @@ export class DelegateAgentV2 {
                 if (error instanceof V2RecoverableToolError && error.disposition !== "read_failed") writes.delete(key);
                 else stopped = "unknown_effect";
               }
-              if (tool.effect !== "read" || !(error instanceof V2Error) || error.code !== "transient" || attempt >= budget.readRetries) throw error;
+              if (tool.effect !== "read" || tool.replay === "never" || !(error instanceof V2Error) || error.code !== "transient" || attempt >= budget.readRetries) throw error;
               // Retry only a host-classified transient failure. All attempts share the deadline/budget.
             }
           }

@@ -1,3 +1,9 @@
+import { isDeepStrictEqual } from "node:util";
+import { knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
+import { getOwnerRepresentativeBillingCatalog } from "../owner-billing-products";
+import { lockKnowledgeBindings, refreshKnowledgeBindings, syncKnowledgeBindings } from "../knowledge-library";
+import { pricingIssue } from "../workbench-price-check";
+import { workbenchGroupActivation, workbenchPublicationRestriction, WorkbenchPublicationConflict } from "../workbench-publication";
 import { mergedAgentsText } from "./agents-merge";
 import { createHash, randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
@@ -154,6 +160,41 @@ async function plan(tx: Tx, scope: VersionScope, input: Request) {
   if (!state || state.version.status !== "PUBLISHED") conflict();
   const snapshot = record(state.version.snapshot);
   const current = record(rep.activeVersion.snapshot);
+  const workbench = rep.id.startsWith("onboarding-") || !!snapshot.knowledgeSettings;
+  let bindings;
+  let groupActivation;
+  let catalog;
+  if (workbench) {
+    const restriction = workbenchPublicationRestriction();
+    if (restriction) throw new WorkbenchPublicationConflict(restriction);
+    const settings = knowledgeSettingsSchema.safeParse(snapshot.knowledgeSettings);
+    if (!settings.success || typeof snapshot.publicMode !== "boolean" ||
+        !Object.hasOwn(workbenchGroupActivation, String(snapshot.groupActivation))) {
+      throw new WorkbenchPublicationConflict("此版本缺少有效的渠道配置。");
+    }
+    groupActivation = workbenchGroupActivation[snapshot.groupActivation as keyof typeof workbenchGroupActivation];
+    const knowledge = record(snapshot.knowledge as Prisma.JsonValue);
+    if (!isDeepStrictEqual(knowledge.serviceBoundaries, { version: 1, boundaries: settings.data.boundaries }))
+      throw new WorkbenchPublicationConflict("此版本缺少匹配的服务边界，请重新发布。");
+    const pins = new Set(z.array(asset).parse(snapshot.knowledgeAssets).map(pin => pin.assetId));
+    if (pins.size !== settings.data.files.length || settings.data.files.some(file => !pins.has(file.id)))
+      throw new RestoreUnavailable("asset");
+    if (versionId !== rep.activeVersionId) {
+      const selected = [...pins];
+      // Recheck the exact live grants below under the same locks as a binding edit.
+      const affected = await lockKnowledgeBindings(tx, ownerId, representativeId, selected);
+      // Review also covers links that this switch would remove. Direct edits
+      // to those grants do not necessarily advance the workspace sequence.
+      const reviewed = await tx.knowledgeAssetRepresentative.findMany({
+        where: { representativeId }, orderBy: { assetId: "asc" },
+        select: { id: true, assetId: true, enabled: true, reviewStatus: true, usageMode: true },
+      });
+      bindings = { selected, affected, reviewed };
+    }
+    catalog = await getOwnerRepresentativeBillingCatalog(input, tx);
+    const issue = pricingIssue(catalog);
+    if (issue) throw new WorkbenchPublicationConflict(issue);
+  }
   const switching = versionId !== rep.activeVersionId;
   if (switching && (((!current.publicMode || !rep.publicMode) && snapshot.publicMode) ||
       (!rep.computeEnabled && record(snapshot.compute as Prisma.JsonValue).enabled) ||
@@ -170,10 +211,11 @@ async function plan(tx: Tx, scope: VersionScope, input: Request) {
     state.basisId !== pin.basisId ? "basis" : "none";
   const revision = result.parse({ id: versionId, representativeId, snapshotId, versionNumber: state.version.versionNumber, change });
   const reviewDigest = digest(["restore:preview", scope, snapshotId, pin.basisId, rep.activeVersionId, rep.publicationSequence,
-    rep.workspaceSequence, rep.workspaceAuthoritySequence, rep.computeEnabled, rep.publicMode, rep.activeVersion.workspaceVersion, state.currentId, state.confirmation, state.basisId, grants]);
+    rep.workspaceSequence, rep.workspaceAuthoritySequence, rep.computeEnabled, rep.publicMode, rep.activeVersion.workspaceVersion, state.currentId, state.confirmation, state.basisId, grants,
+    ...(catalog ? [catalog] : []), ...(bindings ? [bindings.reviewed] : [])]);
   const validation = { ownerId, representativeId, snapshot, pinned: true, agentsPrompt: composition?.prompt ?? "",
     skillPatches: new Map(patches.map(p => [p.source === "builtin" ? p.skillPackId : p.releaseId, patchSuffix(p.layers)])) };
-  return { state, rep, revision, reviewDigest, basisId: pin.basisId, validation, composition };
+  return { state, rep, revision, reviewDigest, workbench, bindings, groupActivation, basisId: pin.basisId, validation, composition };
 }
 
 export async function previewRepresentativeRestore(request: unknown) {
@@ -241,14 +283,24 @@ export async function activateRepresentativeVersion(request: unknown) {
       });
       if (moved.count !== 1) conflict();
       if (revision.change === "version") {
+        if (p.bindings) {
+          // assetGrants has already rejected every missing or revoked pin. Only
+          // remove surplus links, without converting the usage of retained ones.
+          const changed = await syncKnowledgeBindings(tx, ownerId, { id: rep.id, slug: representativeSlug },
+            p.bindings.selected, p.bindings.affected);
+          await refreshKnowledgeBindings(tx, ownerId, changed);
+        }
         await applyReleasedAccess(tx, rep.id, ownerId, p.validation.snapshot, true);
-        const syncJob = await tx.representativeContextSync.create({ data: {
+        // A restore has no new owner consent for a workbench sync. Keep the
+        // version-specific authorization flow separate from switching access.
+        const syncJob = p.workbench ? null : await tx.representativeContextSync.create({ data: {
           representativeId: rep.id, requestedVersionId: versionId, trigger: "activate", requestedByOwnerId: ownerId,
           status: "queued", itemCount: 0, attemptCount: 0, availableAt: new Date(), startedAt: new Date(),
         } });
         await tx.representative.update({ where: { id: rep.id, ownerId }, data: {
-          activeVersionId: versionId, workspaceSequence: { increment: 1 }, openvikingLastSyncJobId: syncJob.id,
-          openvikingLastSyncStatus: "queued", openvikingLastSyncError: null,
+          activeVersionId: versionId, workspaceSequence: { increment: 1 }, openvikingLastSyncJobId: syncJob?.id ?? null,
+          ...(p.groupActivation ? { groupActivation: p.groupActivation, openvikingLastSyncItemCount: 0 } : {}),
+          openvikingLastSyncStatus: syncJob ? "queued" : "disabled", openvikingLastSyncError: null,
         } });
       } else if (revision.change === "runtime") {
         await tx.representative.update({ where: { id: rep.id, ownerId }, data: { workspaceSequence: { increment: 1 } } });

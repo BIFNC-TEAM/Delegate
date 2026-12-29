@@ -1332,17 +1332,19 @@ function BillingProductEditor({
   );
 }
 
-function PriceFields({
+export function PriceFields({
   editor,
   fieldErrors,
   locale,
   onChange,
   revenuePolicy,
+  workbench = false,
 }: {
   editor: Extract<ProductEditor, { mode: "create" | "price" }>;
   fieldErrors: Record<string, string[]>;
   locale: Locale;
   onChange: (value: ProductEditor) => void;
+  workbench?: boolean;
   revenuePolicy: OwnerBillingCatalog["revenueSharePolicy"];
 }) {
   const zh = locale === "zh";
@@ -1369,7 +1371,7 @@ function PriceFields({
           <label>
             <span>{zh ? "包含服务额度" : "Included credits"}</span>
             <input aria-describedby={errors.entitlementUnits ? fieldErrorId("product-entitlement-units") : undefined} aria-invalid={Boolean(errors.entitlementUnits)} max={10_000_000} min={1} onChange={(event) => changePrice({ entitlementUnits: Number(event.target.value || 0) })} type="number" value={price.entitlementUnits} />
-            <small>{zh ? "金额与额度可使用任意正整数比例。" : "Any positive price-to-credit ratio is allowed."}</small>
+            {!workbench && <small>{zh ? "金额与额度可使用任意正整数比例。" : "Any positive price-to-credit ratio is allowed."}</small>}
             <FieldError id={fieldErrorId("product-entitlement-units")} message={errors.entitlementUnits} />
           </label>
           <label>
@@ -1423,11 +1425,11 @@ function PriceFields({
         </div>
       )}
 
-      <div className="representative-billing-editor-summary">
+      {!workbench && <div className="representative-billing-editor-summary">
         <span>{zh ? "将发布" : "Will publish"}</span>
         <strong>{formatCny(price.amountMinor, locale)}{editor.productKind === "SERVICE_PACKAGE" ? ` · ${formatInteger(price.entitlementUnits, locale)} ${zh ? "额度" : "credits"}` : ""}</strong>
         <small>Creator {revenuePolicy ? revenuePolicy.creatorRevenueShareBps / 100 : "—"}% · Platform {revenuePolicy ? revenuePolicy.platformRevenueShareBps / 100 : "—"}% · {zh ? "平台政策只读" : "read-only platform policy"}</small>
-      </div>
+      </div>}
     </>
   );
 }
@@ -1453,7 +1455,7 @@ function fieldErrorId(field: string) {
   return `representative-commerce-${field}-error`;
 }
 
-function defaultPriceTerms(kind: ProductKind): PriceTerms {
+export function defaultPriceTerms(kind: ProductKind): PriceTerms {
   return {
     amountMinor: kind === "TIP" ? 100 : 1_000,
     entitlementUnits: kind === "TIP" ? 0 : 100_000,
@@ -1464,7 +1466,7 @@ function defaultPriceTerms(kind: ProductKind): PriceTerms {
   };
 }
 
-function pricePayload(kind: ProductKind, price: PriceTerms) {
+export function pricePayload(kind: ProductKind, price: PriceTerms) {
   if (kind === "TIP") return { amountMinor: price.amountMinor };
   if (price.handoffAllowance === "NONE") {
     return {
@@ -1546,7 +1548,7 @@ function commerceSettingsChanged(current: CommerceSettings, next: CommerceSettin
     || (next.accessMode === "TRIAL_THEN_CREDITS" && current.freeReplyLimit !== next.freeReplyLimit);
 }
 
-function commerceSettingsPatch(
+export function commerceSettingsPatch(
   current: CommerceSettings,
   next: CommerceSettings,
 ) {
@@ -1587,7 +1589,7 @@ function yuanToMinor(value: string) {
   return Number.isFinite(amount) ? Math.round(amount * 100) : 0;
 }
 
-async function readResponse<T>(response: Response): Promise<T> {
+export async function readResponse<T>(response: Response): Promise<T> {
   const payload = await response.json().catch(() => null) as {
     error?: unknown;
     fieldErrors?: unknown;
@@ -1615,9 +1617,11 @@ function requestFailure(error: unknown, zh: boolean): RequestFailure {
   };
 }
 
-function localizedError(error: unknown, zh: boolean) {
+export function localizedError(error: unknown, zh: boolean) {
   const message = error instanceof Error ? error.message : "";
   if (!zh) return message || "The commerce request failed. Refresh and retry.";
+  if (message.includes("Authentication required")) return "请先登录，再查看价格配置。";
+  if (message.includes("Paid handoff cannot be disabled")) return "仍有在售或尚未履行的付费人工权益。";
   if (message.includes("Archive every active service package")) return "切换为永久免费前，请先归档全部销售中的服务套餐。";
   if (message.includes("Archive every active tip option")) return "关闭打赏前，请先归档全部销售中的打赏档位。";
   if (message.includes("Free representatives cannot publish")) return "永久免费模式不能发布服务套餐。";

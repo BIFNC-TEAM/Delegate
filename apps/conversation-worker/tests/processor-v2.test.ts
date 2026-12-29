@@ -8,27 +8,28 @@ import { localTraceEvent, withLocalTrace } from "@delegate/runtime/local-trace";
 import { DelegateAgentV2, readPlatformSystemPrompt, V2_SYSTEM_PROMPT, type V2RunInput } from "@delegate/model-runtime/v2";
 import { preparePlatformSystemRelease } from "../../../packages/model-runtime/src/v2/platform-system";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "../../../packages/model-runtime/tests/faux-source-fixture";
-const mocks = vi.hoisted(() => ({ publicRuntime: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
+const mocks = vi.hoisted(() => ({ publicRuntime: vi.fn(), registered: vi.fn(), recall: vi.fn(), register: vi.fn(), binding: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
 vi.mock("@delegate/model-runtime/v2", async original => ({ ...await original<typeof import("@delegate/model-runtime/v2")>(),
-  createV2ModelBindingFromEnv: vi.fn(() => ({ ok: true, binding: { provider: "faux", modelId: "faux", model: { api: "faux" } } })),
-  delegateAgentV2: { run: mocks.run } }));
+  createV2ModelBindingFromEnv: mocks.binding, delegateAgentV2: { run: mocks.run } }));
 vi.mock("@delegate/web-data", async () => ({
   serviceRequestMessageBinding: mocks.serviceBinding, prepareInitialRequestTool: mocks.servicePrepare, publishConfirmedInitial: mocks.servicePublish, requestServiceHandoffs: mocks.serviceHandoff,
   suggestedActionsForError: (await import("../../../packages/web-data/src/public-agent-presentation")).suggestedActionsForError,
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
+  hasRegisteredServiceVisitor: mocks.registered,
   readPublishedServiceBoundaries: mocks.serviceRules, executeServiceRequestOperation: mocks.serviceExecute, queryServiceRequestOperation: mocks.serviceQuery, readServiceRequestLimit: () => 5,
   getPublicRepresentativeRuntime: mocks.publicRuntime,
   hasClawHubSkillContent: (await import("../../../packages/web-data/src/clawhub-skill-adapter")).hasClawHubSkillContent,
   parseClawHubSkillSelection: (await import("../../../packages/web-data/src/clawhub-skill-adapter")).parseClawHubSkillSelection,
   recordRepresentativeSkillDiagnostic: vi.fn(async () => undefined),
   buildRepresentativeRuntimeProfile: () => ({ contract: { freeReplyLimit: 2 } }), buildSandboxAttachmentPath: () => "/attachments/a",
-  createAgentContextAuthorization: mocks.contextAuthorization,
+  createAgentContextAuthorization: mocks.contextAuthorization, recallRepresentativeContext: mocks.recall,
   loadSafeCitationHistory: mocks.safeHistory, allocateEpisodeCitationSource: mocks.allocate,
   readInterruptedV2Generation: vi.fn(async () => null),
   authorizeGenerationRunFreeUsage: mocks.authorizeUsage, reserveGenerationConversationWalletUsage: async () => false,
   completeInlineGenerationRun: mocks.complete, getRepresentativeRuntimeAuthoritySnapshot: mocks.authority,
+  createGenerationAttachmentReader: () => vi.fn(),
   loadGenerationRecentTurns: mocks.history, loadGenerationV2Task: mocks.prior,
   projectPublicAnswerSources: (sources: unknown) => sources, readPublicExecution: () => [], updateGenerationPiProgress: async () => undefined, updateGenerationPiStream: mocks.stream,
 }));
@@ -38,10 +39,13 @@ const makeHost = () => ({ config: {}, item: { runId: "run", conversationId: "con
   setup: { id: "rep", ownerName: "Owner", name: "Test", tagline: "Assistant", tone: "concise", languages: ["zh-CN", "en"], skillPacks: [], knowledgePack: { faq: [], materials: [], policies: [] }, compute: { enabled: true } }, leaseGuard: { confirmOwned: vi.fn(async () => undefined) }, workLease: { outboxId: "outbox", leaseAttempt: 1 } });
 const usage = { modelTurns: 1, toolCalls: 0, attempts: 0, tokens: 10, inputTokens: 8, outputTokens: 2, costUsd: 0, activeMs: 5 };
 beforeEach(() => {
+  mocks.recall.mockResolvedValue({ items: [] });
+  mocks.binding.mockReturnValue({ ok: true, binding: { provider: "faux", modelId: "faux", model: { api: "faux" } } });
   vi.mocked(readInterruptedV2Generation).mockResolvedValue(null);
   mocks.serviceBinding.mockResolvedValue(null);
   mocks.servicePrepare.mockResolvedValue({ status: "draft" });
   mocks.servicePublish.mockResolvedValue({ results: [] });
+  mocks.registered.mockResolvedValue(false);
   mocks.serviceRules.mockResolvedValue(null);
   mocks.serviceQuery.mockResolvedValue(undefined);
   vi.clearAllMocks(); mocks.adapters.mockReturnValue({}); mocks.prior.mockResolvedValue(null); mocks.authorizeUsage.mockResolvedValue(false);
@@ -49,7 +53,7 @@ beforeEach(() => {
   mocks.history.mockResolvedValue([]);
   mocks.safeHistory.mockResolvedValue({ messages: [], proof: { version: 1, byteBudget: 20000, transcriptHash: "a".repeat(64), pairs: [] } });
   mocks.allocate.mockResolvedValue("1");
-  mocks.contextAuthorization.mockResolvedValue({ check: mocks.gate, reviewPublicKnowledgeBatch: vi.fn(async (itemIds: string[]) => itemIds),
+  mocks.contextAuthorization.mockResolvedValue({ check: mocks.gate, registerKnowledge: mocks.register, reviewPublicKnowledgeBatch: vi.fn(async (itemIds: string[]) => itemIds),
     preparePublicKnowledgeDispatch: vi.fn(async (eligible: string[], prepare: (ids: string[]) => { accepted: boolean }) =>
       ({ eligible, prepared: prepare(eligible) })), registerToolResult: vi.fn(), registerDerivedHistory: mocks.registerHistory,
     hasHistoricalPublicKnowledge: vi.fn(async () => false) });
@@ -422,6 +426,89 @@ describe("V2 worker integration", () => {
     expect(mocks.complete.mock.calls[0]?.[0]).toMatchObject({ suggestedActions: [], replyText: "answer" });
   });
 
+  it("rejects an invented turnaround when the agent skipped its published guide", async () => {
+    const host = makeHost();
+    Object.assign(host.setup, {id: "onboarding-test"});
+    Object.assign(host.item, {representativeSlug:"1234567", userText:"介绍维修流程"});
+    mocks.adapters.mockReturnValue({knowledge:{retrieve:vi.fn()}});
+    mocks.authority.mockResolvedValue({compute:{enabled:false,capabilityModes:{}},knowledgeResources:[{title:"维修手册"}]});
+    const result = await mocks.run.getMockImplementation()!();
+    mocks.run.mockResolvedValueOnce({...result, text:"检测确认后3个工作日内完成维修。"});
+    await processV2ConversationTurn(host as any);
+    expect(mocks.complete.mock.calls[0]![0].replyText).toContain("暂时无法核实");
+  });
+  it("binds authorized style memory without publishing or citing private sources", async () => {
+    const host = makeHost();
+    Object.assign(host.setup, {id: "onboarding-test"});
+    Object.assign(host.item, {representativeSlug: "1234567"});
+    mocks.recall.mockResolvedValueOnce({ memoryUseRunId: "use", items: [
+      { memoryUseItemId: "private", internalSource: {sourceKind:"CONTACT_MEMORY"}, content:"reply_length=concise", uri: "private-path" },
+      { memoryUseItemId: "bad", internalSource: {sourceKind:"PUBLIC_KNOWLEDGE"}, content:"excluded-public" },
+    ] });
+    await processV2ConversationTurn(host as any);
+    expect(mocks.register).toHaveBeenCalledWith("use", ["private"]);
+    const prompt = mocks.run.mock.calls[0]![0].instructions;
+    expect(prompt).toContain("reply_length=concise");
+    expect(prompt).not.toContain("private-path");
+    expect(prompt).not.toContain("excluded-public");
+    expect(mocks.complete.mock.calls[0]![0].memoryUse).toMatchObject({injectedItemIds:["private"], citedItemIds:[]});
+  });
+  it("leaves original file download decisions to the visitor UI even without a model-visible URL", async () => {
+    const host = makeHost();
+    Object.assign(host.setup, { id: "onboarding-test" });
+    Object.assign(host.item, { representativeSlug: "1234567", userText: "请给我维修手册原件" });
+    await processV2ConversationTurn(host as any);
+    const { instructions, tools } = mocks.run.mock.calls[0]![0];
+    expect(instructions).toContain("Never invent a URL or infer download availability");
+    expect(instructions).toContain("Do not infer that the document is absent");
+    expect(instructions).toContain("如有下载按钮即可下载原件");
+    expect(tools.map((tool: { name: string }) => tool.name)).not.toContain("format_reply_as_file");
+  });
+
+  it("retains the pinned workspace while handling a workbench visitor's uploaded file", async () => {
+    const host = makeHost();
+    const compute = { enabled: false, capabilityModes: { read: "allow" } };
+    Object.assign(host.setup, { id: "onboarding-test", tagline: "LIVE_CARD", tone: "LIVE_TONE", compute });
+    Object.assign(host.item, {
+      representativeSlug: "1234567", userText: "请整理这份文件并生成可下载的 TXT 文件",
+      inputAttachments: [{ id: "a", fileName: "a.txt", mimeType: "text/plain", sizeBytes: 2 }],
+      workspaceExecution: { snapshotId: "pinned", prompt: "PINNED_FILE_INSTRUCTIONS", patches: [] },
+    });
+    mocks.authority.mockResolvedValue({ representativeVersionId: host.item.representativeVersionId, compute });
+    await processV2ConversationTurn(host as any);
+    const { instructions, tools } = mocks.run.mock.calls[0]![0] as V2RunInput;
+    expect(instructions).toContain("PINNED_FILE_INSTRUCTIONS");
+    expect(instructions).not.toMatch(/LIVE_CARD|LIVE_TONE|publishedRole/);
+    const names = tools.map(tool => tool.name);
+    expect(names).toEqual(expect.arrayContaining(["read_message_attachment", "format_reply_as_file"]));
+    expect(names).not.toContain("execute_in_sandbox");
+    expect(mocks.recall).not.toHaveBeenCalled();
+  });
+
+  it.each(["allow", "ask", "deny"])("respects current attachment read permission %s without enabling execution", async read => {
+    const host = makeHost();
+    Object.assign(host.setup, { id: "onboarding-test", compute: { enabled: false, capabilityModes: { read: "allow" } } });
+    Object.assign(host.item, { representativeSlug: "1234567", inputAttachments: [{ id: "a", fileName: "a.txt", mimeType: "text/plain", sizeBytes: 2 }] });
+    mocks.authority.mockResolvedValue({ compute: { enabled: false, capabilityModes: { read } } });
+    mocks.adapters.mockReturnValue({});
+    await processV2ConversationTurn(host as any);
+    const names = mocks.run.mock.calls[0]![0].tools.map((tool: { name: string }) => tool.name);
+    expect(names.includes("read_message_attachment")).toBe(read === "allow");
+    expect(names).not.toContain("execute_in_sandbox");
+    expect(names).not.toContain("format_reply_as_file");
+  });
+
+  it.each(["completed", "failed", "waiting_user"])("exports only an approved final answer (%s)", async status => {
+    const host = makeHost();
+    host.setup.id = "onboarding-test";
+    Object.assign(host.item, { representativeSlug: "1234567", userText: "请生成可下载的 TXT 文件" });
+    const result = await mocks.run();
+    mocks.run.mockClear();
+    mocks.run.mockResolvedValueOnce({ ...result, status, calls: [{ toolName: "format_reply_as_file", status: "ok" }] });
+    mocks.adapters.mockReturnValue({});
+    await processV2ConversationTurn(host as any);
+    expect(mocks.complete.mock.calls[0]![0].replyFile).toEqual(status === "completed" ? { slug: "1234567", format: "txt" } : undefined);
+  });
   it.each(["web", "telegram", "matrix"])("does not bill only the context-limit notice on %s", async channel => {
     const normalResult = await mocks.run();
     mocks.run.mockClear();
@@ -728,6 +815,51 @@ describe("V2 worker integration", () => {
     await expect(authorize("tool", { name: "browse_in_sandbox", effect: "read" })).resolves.toBeUndefined();
     expect(mocks.gate).toHaveBeenCalledWith("tool");
   });
+  it("stops the live V2 loop after one persisted technical approval, without posting a model reply", async () => {
+    const host = makeHost() as any;
+    host.setup.id = "onboarding-test";
+    host.item.representativeSlug = "7654321";
+    host.item.userText = "请用沙盒 Python 计算 104、218、690 的总和并输出为 result.csv";
+    const capabilityModes = { exec: "ask", write: "ask", browser: "ask", mcp: "ask", read: "allow" };
+    host.setup.compute.capabilityModes = capabilityModes;
+    mocks.authority.mockResolvedValue({ representativeVersionId: "version", compute: { enabled: true, capabilityModes } });
+    const executed = vi.fn(async () => {
+      const options = mocks.adapters.mock.calls[0]![0];
+      expect(options.v2Approval).toBe(true);
+      options.onPendingApproval("server-action");
+      return { status: "pending_approval", text: "waiting" };
+    });
+    mocks.adapters.mockReturnValue({ sandbox: { execute: executed, browse: vi.fn() } });
+    const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+    const args = { language: "python", code: "print(1012)", attachmentIds: [], expectedOutputs: ["result.csv"] };
+    faux.setResponses([fauxAssistantMessage([fauxToolCall("execute_in_sandbox", args),
+      fauxToolCall("execute_in_sandbox", { ...args, code: "print(123)" })], { stopReason: "toolUse" })]);
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const stream = vi.fn(models.streamSimple.bind(models));
+    const model = { provider: faux.provider.id, modelId: "faux", model: { ...faux.getModel(), maxTokens: 280 }, streamFn: stream };
+    mocks.run.mockImplementationOnce((input: V2RunInput) => new DelegateAgentV2().run({ ...input, model }));
+    await expect(processV2ConversationTurn(host)).resolves.toMatchObject({ status: "waiting_approval" });
+    expect(executed).toHaveBeenCalledOnce();
+    expect(stream).toHaveBeenCalledOnce();
+    expect(mocks.complete).not.toHaveBeenCalled();
+    expect(mocks.deliver).not.toHaveBeenCalled();
+  });
+  it.each(["exec", "write", "read"])("keeps %s denial in force when the V2 approval bridge is available", async blocked => {
+    const host = makeHost() as any;
+    host.setup.id = "onboarding-test";
+    host.item.representativeSlug = "7654321";
+    host.item.inputAttachments = [{ id: "test", fileName: "input.csv", mimeType: "text/csv", sizeBytes: 3 }];
+    const capabilityModes = { exec: "ask", write: "ask", read: "ask", browser: "ask", mcp: "ask", [blocked]: "deny" };
+    host.setup.compute.capabilityModes = capabilityModes;
+    mocks.authority.mockResolvedValue({ representativeVersionId: "version", compute: { enabled: true, capabilityModes } });
+    mocks.adapters.mockReturnValue({ sandbox: { execute: vi.fn(), browse: vi.fn() } });
+    await processV2ConversationTurn(host);
+    const { tools, authorize } = mocks.run.mock.calls[0]![0];
+    expect(tools.map((tool: any) => tool.name)).not.toContain("execute_in_sandbox");
+    expect(tools.find((tool: any) => tool.name === "browse_in_sandbox")).toMatchObject({ effect: "read", replay: "never", executionMode: "sequential" });
+    await expect(authorize("tool", { name: "execute_in_sandbox", effect: "write" })).rejects.toThrow("permission_denied");
+  });
   const modes = ["allow", "ask", "deny"] as const;
   it.each(modes.flatMap(exec => modes.flatMap(write => modes.map(browser => ({ exec, write, browser })))))
     ("exposes and authorizes sandbox tools consistently for %j", async capabilityModes => {
@@ -833,6 +965,169 @@ it("binds service tools to the published version and host input message rather t
   await tool.execute("submit", { overflow: false, items: [] }, new AbortController().signal, {});
   expect(mocks.servicePrepare.mock.calls[0]![1]).toBe("message");
   expect(mocks.servicePrepare.mock.calls[0]![0].actor.role).toBe("visitor");
+});
+
+it("uses the actual handoff receipt when another conversation is already active", async () => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.serviceHandoff.mockResolvedValueOnce({ results: [{ status: "active_request_exists", handoffId: null }] });
+  const result = await mocks.run();
+  mocks.run.mockImplementationOnce(async args => {
+    await args.tools.find((t: {name: string}) => t.name === "request_service_handoff").execute("call", {});
+    return { ...result, text: "请到服务与订单查看 handoff_human_1。",
+      calls: [{ toolName: "request_service_handoff", status: "ok" }] };
+  });
+  const host = makeHost();
+  host.item.userText = "帮我转人工";
+  await processV2ConversationTurn(host as never);
+  expect(mocks.complete.mock.calls.at(-1)![0].replyText).toContain("另一段会话");
+});
+
+it.each([
+  ["整机保修2年，客服电话400-xxx-xxxx。", false],
+  ["提交维修申请后会自动触发备用设备借用流程。", false],
+  ["可以先从每天散步开始，根据体力逐渐增加时间。", true],
+  ["可以用定时器自动触发提醒。", true],
+  ["暂时无法核实保修期限。", true],
+] as const)("checks claims after an empty knowledge lookup: %s", async (text, keep) => {
+  const result = await mocks.run();
+  mocks.run.mockImplementationOnce(async () => {
+    mocks.adapters.mock.calls[0]![0].onMemoryUse(undefined, []);
+    return { ...result, text, calls: [{ toolName: "retrieve_authorized_knowledge", status: "error" }] };
+  });
+  const host = makeHost();
+  host.item.userText = "请帮我了解一下";
+  await processV2ConversationTurn(host as never);
+  expect(mocks.complete.mock.calls.at(-1)![0].replyText).toBe(keep ? text : "暂时无法核实这项具体服务政策。");
+});
+
+it.each([true, false])("delivers the exact published featured answer with model enabled=%s", async enabled => {
+  if (!enabled) mocks.binding.mockReturnValue({ ok: false, state: "disabled", reason: "model disabled" });
+  const host = makeHost();
+  host.setup.id = "onboarding-test";
+  Object.assign(host.item, { representativeSlug: "1234567", userText: "维修要多久？" });
+  mocks.authority.mockResolvedValue({
+    representativeVersionId: "version", knowledgeResources: [],
+    featuredAnswers: [{ title: "维修要多久？", summary: "七天。" }],
+  });
+  await processV2ConversationTurn(host as never);
+  expect(mocks.run).not.toHaveBeenCalled();
+  expect(mocks.gate).toHaveBeenCalledWith("release");
+  expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+    replyText: "七天。", countUsage: true, deliveryKind: "answer",
+    runtimeOutcome: expect.objectContaining({ modelRuntimeState: enabled ? "ready" : "disabled" }),
+  }));
+});
+
+it.each(["revoked", "quota", "attachment", "stale"] as const)(
+  "enforces %s checks for featured questions without a model", async scenario => {
+    const host = makeHost();
+    host.setup.id = "onboarding-test";
+    Object.assign(host.item, {
+      representativeSlug: "1234567", userText: "维修要多久？",
+      ...(scenario === "quota" ? { accessMode: "TRIAL_THEN_CREDITS", audienceIdentityId: null } : {}),
+      ...(scenario === "attachment" ? { inputAttachments: [{ id: "file" }] } : {}),
+    });
+    mocks.binding.mockReturnValue({ ok: false, state: "disabled", reason: "model disabled" });
+    mocks.authority.mockResolvedValue({
+      representativeVersionId: scenario === "stale" ? "old" : "version",
+      knowledgeResources: [], featuredAnswers: [{ title: "维修要多久？", summary: "七天。" }],
+    });
+    if (scenario === "quota") {
+      await processV2ConversationTurn(host as never);
+      expect(mocks.authorizeUsage).toHaveBeenCalledOnce();
+      expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+        countUsage: false, replyText: expect.stringContaining("没有可用服务额度"),
+      }));
+    } else {
+      if (scenario === "revoked") mocks.gate.mockRejectedValueOnce(new Error("release revoked"));
+      await expect(processV2ConversationTurn(host as never)).rejects.toThrow(
+        scenario === "revoked" ? "release revoked" : "model disabled",
+      );
+      expect(mocks.complete).not.toHaveBeenCalled();
+    }
+    expect(mocks.run).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps unrelated questions blocked when the model is disabled", async () => {
+  const host = makeHost();
+  host.setup.id = "onboarding-test";
+  Object.assign(host.item, { representativeSlug: "1234567", userText: "维修要多久？能加急吗？" });
+  mocks.binding.mockReturnValue({ ok: false, state: "disabled", reason: "model disabled" });
+  mocks.authority.mockResolvedValue({ representativeVersionId: "version",
+    featuredAnswers: [{ title: "维修要多久？", summary: "七天。" }] });
+  await expect(processV2ConversationTurn(host as never)).rejects.toThrow("model disabled");
+  expect(mocks.run).not.toHaveBeenCalled();
+  expect(mocks.complete).not.toHaveBeenCalled();
+  expect(mocks.authorizeUsage).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["another version", "old", "维修要多久？"],
+  ["a related question", "version", "维修要多久？能加急吗？"],
+])("does not use a featured response for %s", async (_, representativeVersionId, userText) => {
+  const host = makeHost();
+  host.setup.id = "onboarding-test";
+  Object.assign(host.item, { representativeSlug: "1234567", userText });
+  mocks.authority.mockResolvedValue({
+    representativeVersionId, knowledgeResources: [],
+    featuredAnswers: [{ title: "维修要多久？", summary: "七天。" }],
+  });
+  await processV2ConversationTurn(host as never);
+  expect(mocks.run).toHaveBeenCalledOnce();
+});
+
+it("does not invent phone numbers when lookup fails before any ledger result", async () => {
+  const result = await mocks.run();
+  mocks.run.mockResolvedValueOnce({ ...result, text: "拨打400-800-1797客服热线",
+    calls: [{ toolName: "retrieve_authorized_knowledge", status: "error" }] });
+  const host = makeHost();
+  host.item.userText = "维修要多久？";
+  await processV2ConversationTurn(host as never);
+  expect(mocks.complete.mock.calls.at(-1)![0].replyText).not.toContain("400-800");
+});
+
+it.each(["draft", "clarifying"])("only renders confirmation instructions for a saved web draft (%s)", async status => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.servicePrepare.mockResolvedValueOnce({ id: "draft", mode: "initial", status, payload: { items: [] } });
+  const result = await mocks.run();
+  const text = status === "draft" ? "点击确认预约，负责人将在24小时内确认。" : "我们将为您预留会议室。";
+  mocks.run.mockImplementationOnce(async args => {
+    await args.tools.find((tool: { name: string }) => tool.name === "prepare_service_requests").execute("call", {});
+    return { ...result, text };
+  });
+  const host = makeHost();
+  host.item.userText = "下周三约会议";
+  await processV2ConversationTurn(host as never);
+  const reply = mocks.complete.mock.calls.at(-1)![0].replyText;
+  if (status === "clarifying") {
+    expect(reply).toContain("补充信息");
+    expect(reply).not.toMatch(/会议室|确认并发送/);
+  }
+  else {
+    expect(reply).toContain("确认并发送申请");
+    expect(reply).not.toMatch(/确认预约|24小时/);
+  }
+});
+
+it("separates a multi-unit quote from a login failure when the model flags overflow", async () => {
+  const { ServiceRequestError } = await import("../../../packages/web-data/src/service-request-contract");
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.servicePrepare.mockRejectedValueOnce(new ServiceRequestError("too_many_requests", 422));
+  const result = await mocks.run();
+  mocks.run.mockImplementationOnce(async args => {
+    const prepare = args.tools.find((tool: { name: string }) => tool.name === "prepare_service_requests");
+    await expect(prepare.execute("call", { overflow: true, items: [{ content: "十盏灯八折" }] }))
+      .rejects.toMatchObject({ disposition: "not_dispatched", feedback: expect.stringContaining("ONE request") });
+    const text = "当前申请需要登录验证身份后才能提交。";
+    expect(args.finalFeedback(text)).toContain("did not require login");
+    return { ...result, text };
+  });
+  await processV2ConversationTurn(makeHost() as any);
+  const response = mocks.complete.mock.calls.at(-1)![0];
+  expect(response.replyText).toContain("5 件独立事项");
+  expect(response.replyText).not.toContain("登录");
+  expect(response.suggestedActions).not.toContainEqual({ type: "login" });
 });
 
 it("attaches host login suggestions without adding them to the model history", async () => {
@@ -1096,4 +1391,34 @@ describe("trusted confirmations independent of the task's service catalog", () =
     expect(mocks.servicePublish).toHaveBeenCalledTimes(2); expect(mocks.run).not.toHaveBeenCalled();
     expect(mocks.complete.mock.calls.map(call => call[0].replyText)).toEqual([expect.stringContaining("申请编号：formal-request"), expect.stringContaining("申请编号：formal-request")]);
   });
+});
+
+it("rechecks the current web visitor and rejects stale handoff login advice after sign-in", async () => {
+  mocks.registered.mockResolvedValue(true);
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  const result = await mocks.run();
+  mocks.run.mockImplementationOnce(async args => {
+    const text = "需要登录Delegate账户才能提交人工服务请求，请完成身份验证后再次尝试。";
+    expect(args.instructions).toContain("current visitor is signed in");
+    expect(args.finalFeedback(text)).toContain("already signed in");
+    return { ...result, text };
+  });
+  await processV2ConversationTurn(makeHost() as any);
+  expect(mocks.registered).toHaveBeenCalledWith("audience");
+  expect(mocks.complete.mock.calls.at(-1)![0].replyText).toContain("你已登录");
+});
+
+it("uses the entitlement receipt instead of promising automatic handoff", async () => {
+  mocks.registered.mockResolvedValue(true);
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  mocks.serviceHandoff.mockResolvedValueOnce({ results: [{ status: "entitlement_required", handoffId: null }] });
+  const result = await mocks.run();
+  mocks.run.mockImplementationOnce(async args => {
+    await args.tools.find((t: {name: string}) => t.name === "request_service_handoff").execute("call", {});
+    return { ...result, text: "系统将自动安排对接。", calls: [{ toolName: "request_service_handoff", status: "ok" }] };
+  });
+  const host = makeHost();
+  host.item.userText = "帮我转人工";
+  await processV2ConversationTurn(host as never);
+  expect(mocks.complete.mock.calls.at(-1)![0].replyText).toContain("本次未转接");
 });

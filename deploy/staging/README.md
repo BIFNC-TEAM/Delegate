@@ -94,6 +94,24 @@ Redeploy the stack after updating that file. Each deployment idempotently
 migrates the two application callback origins and any Delegate webhook URL
 from the retired `bonary.xyz` origins. SMTP is intentionally deferred.
 
+## Representative workbench rollout
+
+The release copies the publisher's root `.env` to the server as the input to
+`prepare-env.mjs`. Set `DELEGATE_WORKBENCH_PUBLICATION=true` in the approved
+release source only when ready to allow new workbench publications and version
+activations. The generated `dashboard.env` defaults to false. Verify the
+effective value on Dashboard after deployment. Closing this switch blocks
+future publications and activations. Existing published pages stay live.
+
+Allow additional space and downtime for both database dumps before migration.
+With application writers stopped, the script now saves Delegate and Logto to
+`$STATE_ROOT/backups/before-<UTC timestamp>-<suffix>/` before seeding or
+migrating. Record the exact directory printed for this release. A dump failure
+stops the deployment before migration and can leave services scaled to zero.
+Check both dump files and bring the previous release back if necessary. The
+existing timestamp-only backup is taken after deployment. Retain the matching
+release, configuration and object-store recovery point separately.
+
 ## Rollback
 
 Each release is stored under `/home/ubuntu/delegate/releases/<release-id>` and

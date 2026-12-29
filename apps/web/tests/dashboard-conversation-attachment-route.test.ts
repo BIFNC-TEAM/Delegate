@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   dashboardAuthErrorResponse: vi.fn(),
   getOwnerConversationAttachmentDownload: vi.fn(),
-  requireDashboardRepresentativeAccess: vi.fn(),
+  requireDashboardInboxAccess: vi.fn(),
 }));
 
 vi.mock("@delegate/web-data", () => ({
@@ -12,8 +12,8 @@ vi.mock("@delegate/web-data", () => ({
 }));
 vi.mock("../app/api/dashboard/auth", () => ({
   dashboardAuthErrorResponse: mocks.dashboardAuthErrorResponse,
-  requireDashboardRepresentativeAccess:
-    mocks.requireDashboardRepresentativeAccess,
+  requireDashboardInboxAccess:
+    mocks.requireDashboardInboxAccess,
 }));
 
 import { GET } from "../app/api/dashboard/representatives/[slug]/conversations/[conversationId]/attachments/[attachmentId]/route";
@@ -21,7 +21,7 @@ import { GET } from "../app/api/dashboard/representatives/[slug]/conversations/[
 describe("Owner conversation attachment download route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.requireDashboardRepresentativeAccess.mockResolvedValue({
+    mocks.requireDashboardInboxAccess.mockResolvedValue({
       ownerId: "owner-1",
     });
     mocks.dashboardAuthErrorResponse.mockReturnValue(null);

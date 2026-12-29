@@ -1,10 +1,14 @@
 import { NextResponse } from "next/server";
 import { agentBehaviorSchema } from "@delegate/domain";
+import { ownerChangeSchema, channelDraftSchema, knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
+import { z } from "zod";
 
 import {
+  applyOwnerDialogChange,
   assertOwnerCanManageSkills,
   getRepresentativeSetupSnapshot,
   RepresentativeSetupConflictError,
+  saveRepresentativeChannelDraft,
   updateRepresentativeSetup,
 } from "@delegate/web-data";
 
@@ -58,7 +62,33 @@ export async function PATCH(
     if (!session?.ownerId) return NextResponse.json({ error: "Sign in to save setup." }, { status: 401 });
     await assertOwnerCanManageSkills(session.ownerId);
     const body = (await request.json()) as Record<string, unknown>;
-    if (!body || (body.slug !== undefined && body.slug !== slug) || typeof body.operationId !== "string" || !Number.isSafeInteger(body.knowledgePackRevision)
+    if (!body || Array.isArray(body) || typeof body !== "object" || (body.slug !== undefined && body.slug !== slug)) {
+      return NextResponse.json({ error: "Reload the saved draft and review your edits before saving.", code: "setup_invalid" }, { status: 400 });
+    }
+    if (body.section === "owner-dialog") {
+      return NextResponse.json(
+        await applyOwnerDialogChange({
+          slug,
+          ownerId: session.ownerId,
+          change: ownerChangeSchema.parse(body.change),
+          revision: z
+            .number()
+            .int()
+            .nonnegative()
+            .parse(body.knowledgePackRevision),
+          activeVersion: z
+            .number()
+            .int()
+            .nonnegative()
+            .parse(body.activeVersion),
+        }),
+      );
+    }
+    if (body.section === "publication") {
+      const revision = z.number().int().nonnegative().parse(body.knowledgePackRevision);
+      return NextResponse.json(await saveRepresentativeChannelDraft(slug, revision, channelDraftSchema.parse(body.channels), session.ownerId));
+    }
+    if (typeof body.operationId !== "string" || !Number.isSafeInteger(body.knowledgePackRevision)
       || typeof body.publicMode !== "boolean" || !body.compute || typeof body.compute !== "object"
       || typeof (body.compute as Record<string, unknown>).enabled !== "boolean") {
       return NextResponse.json({ error: "Reload the saved draft and review your edits before saving.", code: "setup_invalid" }, { status: 400 });
@@ -69,6 +99,8 @@ export async function PATCH(
       syncOpenViking: false,
       changedBy: session.ownerId,
       input: {
+        ...(body.knowledgeSettings !== undefined ? {knowledgeSettings:knowledgeSettingsSchema.parse(body.knowledgeSettings)} : {}),
+        ...(body.avatarUrl !== undefined ? {avatarUrl:z.string().max(2048).nullable().parse(body.avatarUrl)} : {}),
         knowledgePackRevision:
           typeof body.knowledgePackRevision === "number"
             ? body.knowledgePackRevision

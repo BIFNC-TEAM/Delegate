@@ -1,0 +1,188 @@
+/* The payment inspector is portalled outside #visitor-service. Limit the
+   prototype palette to that dialog and leave the legacy binding panel alone. */
+.representative-profile-modal:has([data-public-checkout]) {
+  --marketing-ink: #15171c;
+  --marketing-soft: #6e7480;
+  --marketing-line: #e5e7ec;
+  --marketing-green: #2463eb;
+  --marketing-green-strong: #1249c7;
+  --marketing-green-soft: #edf3ff;
+  --accent: #2463eb;
+  --accent-ink: #1249c7;
+  font: 14px/1.6 Inter, "Microsoft YaHei", "PingFang SC", sans-serif;
+  padding: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.representative-profile-modal:has([data-public-checkout]) .representative-profile-modal-card {
+  width: min(480px, 100%);
+  max-height: min(820px, calc(100dvh - 24px));
+  border-radius: 16px;
+}
+.representative-profile-modal:has([data-public-checkout]) .representative-profile-modal-workspace {
+  padding: 18px 24px;
+  scrollbar-width: thin;
+  overflow-wrap: anywhere;
+}
+.representative-profile-modal:has([data-public-checkout]) .representative-profile-modal-card > header {
+  padding: 18px 24px;
+}
+.representative-profile-modal:has([data-public-checkout]) .panel-title {
+  color: var(--marketing-soft);
+  letter-spacing: normal;
+  font-size: 12px;
+}
+.representative-profile-modal:has([data-public-checkout]) h2 {
+  font-size: 18px;
+  color: var(--marketing-ink);
+}
+.representative-profile-modal:has([data-public-checkout]) :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.representative-profile-modal [data-public-checkout] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  font-size: 13px;
+  gap: 12px;
+}
+[data-public-checkout] .checkout-recipient,
+[data-public-checkout] .checkout-login,
+[data-public-checkout] .checkout-summary span,
+[data-public-checkout] .checkout-method {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+[data-public-checkout] .checkout-recipient,
+[data-public-checkout] .checkout-login {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  color: var(--marketing-soft);
+  font-size: 12px;
+}
+[data-public-checkout] .checkout-recipient strong {
+  color: var(--marketing-ink);
+}
+[data-public-checkout] .checkout-recipient button {
+  color: var(--accent);
+  background: transparent;
+  font: inherit;
+  border: none;
+  cursor: pointer;
+  padding: 4px;
+}
+[data-public-checkout] .checkout-login p {
+  margin: 0;
+}
+[data-public-checkout] .checkout-summary {
+  display: grid;
+  padding: 17px 18px;
+  gap: 6px;
+  border: 1px solid #e1e8f5;
+  border-radius: 12px;
+  color: #374151;
+  background: #f8faff;
+}
+[data-public-checkout] .checkout-summary b {
+  font-size: 26px;
+  font-weight: 650;
+  color: var(--marketing-ink);
+  font-variant-numeric: tabular-nums;
+}
+[data-public-checkout] .checkout-summary small {
+  font-size: 12px;
+  color: var(--marketing-soft);
+}
+[data-public-checkout] .checkout-summary svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+[data-public-checkout] .checkout-method {
+  padding: 12px;
+  border: 2px solid var(--accent);
+  border-radius: 11px;
+  background: #f5f8ff;
+}
+[data-public-checkout] .checkout-method svg:first-child {
+  box-sizing: border-box;
+  padding: 5px;
+  width: 28px;
+  height: 28px;
+  color: white;
+  background: #12b26a;
+  border-radius: 7px;
+}
+[data-public-checkout] .checkout-method svg:last-child {
+  margin-left: auto;
+  width: 18px;
+  color: var(--accent);
+}
+.representative-profile-modal [data-public-checkout] .status-banner {
+  padding: 12px 14px;
+  font-size: 13px;
+  border-radius: 10px;
+}
+.representative-profile-modal [data-public-checkout] .status-banner p {
+  margin-block: 4px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.representative-profile-modal [data-public-checkout] .representative-commerce-options {
+  grid-template-columns: repeat(auto-fit, minmax(min(168px, 100%), 1fr));
+}
+.representative-profile-modal [data-public-checkout] .representative-commerce-option {
+  min-width: 0;
+  min-height: auto;
+  gap: 6px;
+  padding: 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  color: var(--marketing-ink);
+}
+.representative-profile-modal [data-public-checkout] .representative-commerce-option.is-selected {
+  border-color: var(--accent);
+  background: #f8faff;
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.representative-profile-modal [data-public-checkout] .chip {
+  font: inherit;
+  white-space: normal;
+}
+.representative-profile-modal [data-public-checkout] :is(.button-primary,.button-secondary) {
+  font-weight: 550;
+  min-height: 44px;
+  border-radius: 9px;
+  white-space: normal;
+  text-align: center;
+}
+.representative-profile-modal [data-public-checkout] .representative-wechat-checkout {
+  display: grid;
+  gap: 12px;
+  margin-block: 12px;
+  text-align: center;
+}
+[data-public-checkout] .representative-wechat-checkout svg {
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+}
+[data-public-checkout] .representative-wechat-checkout .button-row {
+  justify-content: center;
+  flex-wrap: wrap;
+}
+[data-public-checkout] .footer-note summary {
+  cursor: pointer;
+}
+@media (max-width: 520px) {
+  .representative-profile-modal:has([data-public-checkout]) .representative-profile-modal-workspace,
+  .representative-profile-modal:has([data-public-checkout]) .representative-profile-modal-card > header {
+    padding: 14px 16px;
+  }
+  [data-public-checkout] .checkout-login a {
+    width: 100%;
+  }
+  [data-public-checkout] .checkout-recipient button {
+    min-height: 44px;
+  }
+}

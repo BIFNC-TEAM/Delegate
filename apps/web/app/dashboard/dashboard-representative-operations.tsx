@@ -1,7 +1,7 @@
 "use client";
 
 import { usePathname, useSearchParams } from "next/navigation";
-import { useEffect, useRef, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 
 import type {
   previewRepresentativeVersion,
@@ -12,6 +12,7 @@ import type {
 } from "@delegate/web-data";
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
 
+import { PublicationDetails } from "./publication-details";
 import { InstructionTrial } from "./workspace-trial";
 import { DashboardRepresentativeDirectory } from "./dashboard-representative-directory";
 import {
@@ -21,10 +22,12 @@ import {
 import {
   commitRepresentativeSectionNavigation,
   planRepresentativeSectionNavigation,
+  resolveRepresentativeSection,
   type RepresentativeSection,
 } from "./representative-section-navigation";
 import { formatVersionDateTime } from "./dashboard-time";
 
+import { ownerDialogSessions } from "./representative-owner-dialog";
 type RevisionResult = Awaited<ReturnType<typeof listRepresentativeRevisions>>[number];
 type Revision = Omit<RevisionResult, "createdAt"> & { createdAt: string };
 const revisionSources = {
@@ -47,6 +50,7 @@ function capacityMessage(zh: boolean, source?: string) {
 }
 
 export function DashboardRepresentativeOperations({
+  ownerId,
   accountLabel,
   activeSlug,
   initialSnapshot,
@@ -54,6 +58,7 @@ export function DashboardRepresentativeOperations({
   representativeBaseUrl,
   representatives,
 }: {
+  ownerId: string;
   accountLabel: string;
   activeSlug: string;
   initialSnapshot: RepresentativeOperationsSnapshot | null;
@@ -61,6 +66,7 @@ export function DashboardRepresentativeOperations({
   representativeBaseUrl: string;
   representatives: RepresentativeDirectoryItem[];
 }) {
+  const ownerSessions = useMemo(() => ownerDialogSessions(ownerId), [ownerId]);
   const zh = locale === "zh";
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -74,7 +80,10 @@ export function DashboardRepresentativeOperations({
   const [isPending, startTransition] = useTransition();
   const completed = snapshot?.readiness.filter((item) => item.complete).length ?? 0;
   const readyToPublish = Boolean(snapshot && completed === snapshot.readiness.length);
-  const requestedSection = parseRepresentativeSection(searchParams.get("repSection"));
+  const requestedSection = resolveRepresentativeSection(
+    searchParams.get("repSection"),
+    initialSnapshot?.representative.id.startsWith("onboarding-") ?? false,
+  );
   const activeSection: RepresentativeSection = snapshot
     ? requestedSection
     : "directory";
@@ -121,9 +130,6 @@ export function DashboardRepresentativeOperations({
     }
   }
 
-  const fileStates = zh
-    ? { unselected: "未选用", off: "已选用，文件关闭", on: "已启用", empty: "已启用，内容为空" }
-    : { unselected: "Not selected", off: "Selected, file off", on: "On", empty: "On, empty" };
   const knowledgeSummary = "Public knowledge update.";
   function publishVersion(mode: Review["mode"], confirmation?: Review, latestOwner = false) {
     if (confirmation && confirmation.slug !== activeSlug) return;
@@ -250,6 +256,8 @@ export function DashboardRepresentativeOperations({
     });
   }
 
+  const prototypeView = activeSection === "directory" || (activeSection === "setup" && snapshot?.representative.id.startsWith("onboarding-"));
+
   const sectionNavigation = (
     <nav aria-label={zh ? "对外代理模块" : "Digital representative workspace"} className="representative-section-tabs">
       <button className={activeSection === "directory" ? "is-active" : undefined} onClick={() => navigateSection("directory")} type="button">
@@ -266,15 +274,7 @@ export function DashboardRepresentativeOperations({
 
   return (
     <>
-      {activeSection === "directory" ? (
-        <RepresentativeWorkspaceHeader
-          actionLabel={zh ? "配置当前代表" : "Configure active representative"}
-          canAct={Boolean(snapshot)}
-          onAction={() => navigateSection("setup")}
-          summary={zh ? "创建多个对外代理，并为每个代表维护独立的身份、知识、价格与发布版本。" : "Create multiple representatives with independent identity, knowledge, pricing, and release history."}
-          title={zh ? "管理工作区里的全部对外代理。" : "Manage every representative in this workspace."}
-        />
-      ) : activeSection === "setup" && snapshot ? (
+      {prototypeView ? null : activeSection === "setup" && snapshot ? (
         <RepresentativeWorkspaceHeader
           actionLabel={zh ? "查看发布检查" : "Review publish readiness"}
           canAct
@@ -318,42 +318,8 @@ export function DashboardRepresentativeOperations({
         <h3>{review.mode === "knowledge" ? zh ? "仅更新公开知识" : "Update public knowledge only" : zh ? "确认完整发布" : "Review full publication"}</h3>
         <p>{review.mode === "knowledge" ? zh ? "保留线上指令、技能、补充和权限。其他草稿不生效。" : "Keep live instructions, skills, additions and permissions."
           : zh ? "将采用以下指令、技能和已保存的发布配置。试用可选。" : "Publish saved settings with these instructions and skills. Trials are optional."}</p>
-        {review.access && <p>{zh ? "发布后" : "After publication"} · Web {review.access.publicMode ? zh ? "公开" : "public" : zh ? "关闭" : "private"}
-          {" · "}{zh ? "计算" : "Compute"} {review.access.compute ? zh ? "启用" : "enabled" : zh ? "关闭" : "disabled"}</p>}
-        <p>{zh ? "同一设置优先采用代表的要求，同层中已选技能的补充优先。" :
-          "Representative instructions take priority. Within a level, selected skill additions take priority."}</p>
-        <p>Owner · {fileStates[review.files.owner]}　{zh ? "本代表" : "Representative"} · {fileStates[review.files.representative]}</p>
-        {(review.newerOwner || review.latestOwner) && <p>
-          {review.latestOwner ? zh ? "本次采用最新 Owner 文件。" : "Using the latest Owner file."
-            : zh ? "本次沿用已确认的 Owner 文件。另有新版。" : "Using the confirmed Owner file. A newer draft is available."}
-          <button type="button" className="button-secondary" disabled={isPending}
-            onClick={() => publishVersion("full", undefined, !review.latestOwner)}>
-            {review.latestOwner ? zh ? "改回已确认版" : "Review confirmed file"
-              : zh ? "改用最新文件并重新预览" : "Review with latest file"}
-          </button>
-        </p>}
-        <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{review.text || (zh ? "没有生效的指令正文" : "No active instruction text")}</pre>
-        {review.skills.map(skill => <div key={skill.slug}><strong>{skill.slug} · {skill.version}</strong>
-          {skill.selection && <p>{zh ? "技能补充" : "Skill additions"} · {(["owner", "representative"] as const).map(scope => {
-            const name = scope === "owner" ? "Owner" : zh ? "本代表" : "Representative";
-            const state = !skill.selection?.[scope] ? "unselected" : skill.additions.some(a => a.scope === scope) ? "on" : "empty";
-            return name + " " + fileStates[state];
-          }).join(" · ")}</p>}
-          {skill.comparison && <>
-            <p>{zh ? "上次采用" : "Previously adopted"} · v{skill.comparison.number} · {skill.comparison.version}</p>
-            {skill.comparison.layers.map(layer => <p key={layer.scope} style={{ whiteSpace: "pre-wrap" }}>
-              {layer.scope === "owner" ? "Owner" : zh ? "本代表" : "Representative"} · {layer.text}</p>)}
-            <p>{zh ? "本次发布" : "This release"} · {skill.version}</p>
-            {!skill.additions.length && <p>{zh ? "无补充正文" : "No additions"}</p>}
-          </>}
-          {skill.additions.map(layer => <p key={layer.scope} style={{ whiteSpace: "pre-wrap" }}>
-            {layer.scope === "owner" ? "Owner" : zh ? "本代表" : "Representative"} · {layer.text}</p>)}</div>)}
-        {review.skipped.map((item, i) => <p key={i}>{zh ? "未加入" : "Skipped"} · {item.displayName} · {item.reason}</p>)}
-        <details open={review.mode === "knowledge"}>
-          <summary>{zh ? "公开问答、资料和资产变更" : "Public FAQs, materials and assets"}</summary>
-          {review.before && <KnowledgeReview data={review.before} label={zh ? "目前线上" : "Current"} zh={zh} />}
-          <KnowledgeReview data={review.after} label={zh ? "发布后" : "After publication"} zh={zh} />
-        </details>
+        <PublicationDetails review={review} zh={zh} isPending={isPending}
+          onOwnerChange={latest => publishVersion("full", undefined, latest)} />
         {review.mode === "knowledge" && <InstructionTrial key={review.previewId} zh={zh}
           url={`/api/dashboard/representatives/` + encodeURIComponent(activeSlug) + "/workspace"}
           previewId={review.previewId} changeSummary={knowledgeSummary} />}
@@ -365,10 +331,11 @@ export function DashboardRepresentativeOperations({
             {zh ? "取消" : "Cancel"}</button>
         </div>
       </section>}
-      {sectionNavigation}
+      {!prototypeView ? sectionNavigation : null}
 
       <div className="representative-section-panel" hidden={activeSection !== "directory"}>
         <DashboardRepresentativeDirectory
+          ownerId={ownerId}
           activeSlug={activeSlug}
           initialOwnerName={accountLabel}
           initialRepresentatives={representatives}
@@ -381,13 +348,24 @@ export function DashboardRepresentativeOperations({
         <>
           <div className="representative-section-panel" hidden={activeSection !== "setup"}>
             <DashboardRepresentativeSetup
+              onReviewHistory={() => navigateSection("operations")}
+              onPublished={() => {
+                setReview(undefined);
+                setHistory(undefined);
+                void refreshOperations(true);
+              }}
               releaseEpoch={releaseEpoch}
               onSaved={() => {
                 setReview(undefined);
                 setHistory(undefined);
                 void refreshOperations(false);
               }}
-              initialSection={requestedSetupSection}
+              key={ownerId + ":" + activeSlug}
+              ownerSessions={ownerSessions}
+              operations={snapshot}
+              representativeBaseUrl={representativeBaseUrl}
+              activeVersion={snapshot.representative.activeVersion}
+              initialSection={requestedSetupSection === "publication" && !snapshot.representative.id.startsWith("onboarding-") ? "basics" : requestedSetupSection}
               locale={locale}
               representativeSlug={activeSlug}
             />
@@ -542,15 +520,9 @@ const readinessSetupSection: Record<string, RepresentativeSetupSectionId> = {
   skills: "compute",
 };
 
-function parseRepresentativeSection(value: string | null): RepresentativeSection {
-  return value === "directory" || value === "setup" || value === "operations"
-    ? value
-    : "operations";
-}
-
 function parseSetupSection(value: string | null): RepresentativeSetupSectionId {
   if (value === "contract") return "pricing";
-  return value === "pricing" || value === "knowledge" || value === "compute" || value === "memory"
+  return value === "publication" || value === "pricing" || value === "knowledge" || value === "compute" || value === "memory"
     ? value
     : "basics";
 }
@@ -619,17 +591,4 @@ function localizeReadinessDetail(id: string, fallback: string, complete: boolean
 
 function buildChannelsHref(representativeSlug: string, locale: Locale) {
   return `/dashboard?rep=${encodeURIComponent(representativeSlug)}&view=channels&lang=${locale}`;
-}
-
-function KnowledgeReview({ data, label, zh }: { data: Review["after"]; label: string; zh: boolean }) {
-  const names = zh ? ["常见问答", "公开资料", "知识资产"] : ["FAQs", "Materials", "Assets"];
-  return <div><strong>{label}</strong>
-    {[data.faq, data.materials, data.knowledgeAssets].map((list, index) => <details key={index}>
-      <summary>{names[index]} · {list.length}</summary>
-      {list.map((item, n) => <div key={n} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
-        {typeof item === "object" && item ? Object.entries(item).map(([k, v]) =>
-          <p key={k}>{k} · {typeof v === "string" ? v : JSON.stringify(v)}</p>) : String(item)}
-      </div>)}
-    </details>)}
-  </div>;
 }

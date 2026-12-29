@@ -271,6 +271,47 @@ describe("public chat memory disclosure boundary", () => {
     }
   });
 
+  describe("workbench message length", () => {
+    const selection = "$@author/polish~" + "1".repeat(64) + " ";
+    const post = (message: string) => postPublicChat(
+      publicChatRequest(currentDisclosure, message),
+      { params: Promise.resolve({ slug: "1234567" }) },
+    );
+
+    it.each(["", selection, "$@author/polish\r\n"])("accepts 2000 characters with prefix %j and preserves the wire message", async prefix => {
+      const message = prefix + "问".repeat(2000);
+      if (prefix) mocks.checkPublicClawHubSkillSelection.mockResolvedValueOnce(true);
+      const response = await post(message);
+      expect(response.status).toBe(202);
+      if (prefix) expect(mocks.checkPublicClawHubSkillSelection).toHaveBeenCalledWith(expect.anything(), message);
+      expect(mocks.acceptInboundConversationMessage).toHaveBeenCalledWith(expect.objectContaining({ text: message }));
+    });
+
+    it.each(["", selection])("rejects 2001 characters with prefix %j before accessing visitor data", async prefix => {
+      const response = await post(prefix + "问".repeat(2001));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ code: "message_too_long" });
+      expectNoPostDisclosureSideEffects();
+    });
+
+    it("does not exempt malformed choices or unbounded separator padding from the limit", async () => {
+      for (const prefix of ["$@author/polish~bad ", selection + " ".repeat(2000)]) {
+        const response = await post(prefix + "问".repeat(2000));
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ code: "message_too_long" });
+      }
+      expectNoPostDisclosureSideEffects();
+    });
+
+    it("still rejects an unavailable skill even when its prompt fits the limit", async () => {
+      mocks.checkPublicClawHubSkillSelection.mockResolvedValueOnce(false);
+      const response = await post(selection + "问".repeat(2000));
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "skill_selection_unavailable" });
+      expect(mocks.acceptInboundConversationMessage).not.toHaveBeenCalled();
+    });
+  });
+
   it("asks for a refresh if the skill choice changes after preflight", async () => {
     const { ConversationIngressValidationError } = await import("@delegate/web-data");
     mocks.checkPublicClawHubSkillSelection.mockResolvedValueOnce(true);
@@ -353,6 +394,31 @@ describe("public chat memory disclosure boundary", () => {
       }),
     );
     expect(mocks.deleteArtifactObject).not.toHaveBeenCalled();
+  });
+
+  it("cleans only the retry upload when replaying an accepted message", async () => {
+    vi.stubEnv("DATABASE_URL", "postgresql://delegate.test/delegate");
+    const send = () => {
+      const form = new FormData();
+      form.set("message", "请查看附件");
+      form.set("clientMessageId", "retry-with-file");
+      form.set("memoryDisclosure", JSON.stringify({
+        policyRevision: currentDisclosure.policyRevision, fingerprint: currentDisclosure.fingerprint,
+      }));
+      form.append("attachments", new File(["same file"], "notes.txt", { type: "text/plain" }));
+      return postPublicChat(new Request("http://localhost/reps/delegate/chat", {
+        method: "POST", body: form,
+      }), { params: Promise.resolve({ slug: "delegate" }) });
+    };
+    expect((await send()).status).toBe(202);
+    mocks.acceptInboundConversationMessage.mockResolvedValueOnce({
+      heldForOperator: false, run: { id: "run-1" }, message: { id: "message-1" }, replayed: true,
+    });
+    expect((await send()).status).toBe(202);
+    const first = mocks.writeArtifactObject.mock.calls[0]![0].objectKey;
+    const second = mocks.writeArtifactObject.mock.calls[1]![0].objectKey;
+    expect(second).not.toBe(first);
+    expect(mocks.deleteArtifactObject).toHaveBeenCalledExactlyOnceWith(second);
   });
 
   it("rejects a network burst before minting an anonymous principal", async () => {

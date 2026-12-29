@@ -4,6 +4,7 @@ import { prisma } from "./prisma";
 import { readLogtoAccountCenterUrl } from "./owner-settings";
 
 export type OwnerIdentityProfile = {
+  username?: string;
   avatar: string | null;
   avatarCleanupPending?: boolean;
   phone: string | null;
@@ -25,6 +26,7 @@ export function serializeIdentityProfile(user: Record<string, unknown>, manageme
   const identities = user.identities && typeof user.identities === "object" && !Array.isArray(user.identities) ? user.identities as Record<string, unknown> : {};
   const center = managementUrl ? new URL(managementUrl) : null;
   return {
+    ...(typeof user.username === "string" && user.username ? {username:user.username}:{}),
     avatar: safeAvatar(user.avatar),
     phone: typeof user.primaryPhone === "string" && user.primaryPhone ? user.primaryPhone : null,
     email: typeof user.primaryEmail === "string" && user.primaryEmail ? user.primaryEmail : null,

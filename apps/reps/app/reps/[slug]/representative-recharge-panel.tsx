@@ -7,6 +7,8 @@ import {
   useState,
 } from "react";
 import { QRCodeSVG } from "qrcode.react";
+import { CheckCircle2, Layers2, MessagesSquare, UserRound } from "lucide-react";
+import "./visitor-checkout.css";
 
 import { pickCopy, type Locale } from "@delegate/web-ui";
 
@@ -14,6 +16,7 @@ import {
   getCheckoutSecondsRemaining,
   getPublicRechargeStatusPresentation,
   getWeChatPaymentPollDelayMs,
+  publicCheckoutTerms,
   publishPublicWalletUpdate,
   selectCurrentPublicWalletActivity,
   type PublicCommerceProduct,
@@ -21,6 +24,7 @@ import {
   type PublicRechargeStatusTone,
   type PublicWalletStateSnapshot,
 } from "./public-wallet-client";
+import { buildPublicAudienceLoginHref, buildPublicAudienceReturnTo } from "./public-auth";
 import { REPRESENTATIVE_PROFILE_SECTION_OPEN_EVENT } from "./representative-profile-rail-events";
 
 type RechargeOrderSnapshot = {
@@ -93,6 +97,10 @@ export function RepresentativeRechargePanel({
   collectionEnabled,
   continuationChannel,
   initialCommerceProducts,
+  representativeName,
+  checkoutScope,
+  fromPlaza,
+  requestedOffer,
   loginHref,
   representativeSlug,
   locale,
@@ -103,6 +111,10 @@ export function RepresentativeRechargePanel({
   collectionEnabled: boolean;
   continuationChannel?: "telegram";
   initialCommerceProducts: PublicCommerceProduct[];
+  representativeName: string;
+  checkoutScope: string | null;
+  fromPlaza: boolean;
+  requestedOffer?: string;
   loginHref: string;
   representativeSlug: string;
   locale: Locale;
@@ -119,7 +131,7 @@ export function RepresentativeRechargePanel({
   >(initialVisibleProducts);
   const [selectedPriceVersionId, setSelectedPriceVersionId] =
     useState<string | null>(
-      pickDefaultCommerceProduct(initialVisibleProducts)?.priceVersionId
+      requestedOffer ?? pickDefaultCommerceProduct(initialVisibleProducts)?.priceVersionId
         ?? null,
     );
   const [order, setOrder] = useState<RechargeOrderSnapshot | null>(null);
@@ -132,6 +144,8 @@ export function RepresentativeRechargePanel({
     useState<string | null>(null);
   const [isRestoring, setIsRestoring] = useState(true);
   const [isCheckoutUrlCopied, setIsCheckoutUrlCopied] = useState(false);
+  const [confirmedOrderId, setConfirmedOrderId] = useState<string | null>(null);
+  const [choosing, setChoosing] = useState(!requestedOffer);
   const [checkoutClockMs, setCheckoutClockMs] = useState(() => Date.now());
   const [paymentNotice, setPaymentNotice] =
     useState<PaymentNotice | null>(null);
@@ -146,6 +160,17 @@ export function RepresentativeRechargePanel({
     commerceProducts.find(
       (product) => product.priceVersionId === selectedPriceVersionId,
     ) ?? null;
+  const selectionChanged = selectedPriceVersionId !== null && !selectedProduct;
+  function purchaseTarget(product: PublicCommerceProduct) {
+    return {
+      source: continuationChannel ?? (fromPlaza ? "plaza" : "checkout"),
+      offer: product.priceVersionId,
+      section: product.kind === "TIP" ? "tips" : "services",
+    } as const;
+  }
+  const checkoutLoginHref = selectedProduct
+    ? buildPublicAudienceLoginHref(representativeSlug, locale, purchaseTarget(selectedProduct))
+    : loginHref;
   const serviceProducts = commerceProducts.filter(
     (product) => product.kind === "SERVICE_PACKAGE",
   );
@@ -215,6 +240,7 @@ export function RepresentativeRechargePanel({
 
   const rechargeReady =
     audienceAuthenticated
+    && Boolean(checkoutScope && walletState && selectedProduct)
     && (
       !requiresTelegramBinding
       || telegramBindingStatus === "ready"
@@ -244,17 +270,21 @@ export function RepresentativeRechargePanel({
     );
   const hasActivePendingCheckout =
     isWeChatOrder
+    && paymentAvailability !== "unavailable"
     && order?.status === "requires_payment"
     && order.checkoutUrl?.startsWith("weixin://wxpay/") === true
-    && !checkoutExpired;
+    && checkoutRemainingSeconds !== null && !checkoutExpired;
   const hasPendingWeChatOrder =
     isWeChatOrder && order?.status === "requires_payment";
   const hasRecoveringWeChatOrder =
     isWeChatOrder && order?.status === "created";
   const hasActiveWeChatOrder =
     hasRecoveringWeChatOrder || hasPendingWeChatOrder;
+  const showOptions = !hasActiveWeChatOrder && !paymentResultConfirmed
+    && !isRestoring && (choosing || !selectedProduct);
   const showWeChatCheckout =
     hasActivePendingCheckout
+    && confirmedOrderId === order?.id
     && !paymentResultConfirmed
     && !checkoutRequiresManualAction;
   const weChatDisclosureKind =
@@ -297,31 +327,8 @@ export function RepresentativeRechargePanel({
       activity.order?.productKind === "TIP"
       && activity.order.status === "paid",
     );
-    setSelectedPriceVersionId((current) => {
-      if (
-        current
-        && visibleProducts.some(
-          (product) => product.priceVersionId === current,
-        )
-      ) {
-        return current;
-      }
-      if (
-        activity.order
-        && visibleProducts.some(
-          (product) =>
-            product.priceVersionId
-            === activity.order?.billingPriceVersionId,
-        )
-      ) {
-        return activity.order.billingPriceVersionId;
-      }
-      const preferred = pickDefaultCommerceProduct(
-        visibleProducts,
-        snapshot.commerceSettings.accessMode,
-      );
-      return preferred?.priceVersionId ?? null;
-    });
+    // A missing version stays unselected. An earlier order or recommended
+    // product must not replace the visitor's choice before sign-in.
     if (
       (
         activity.order?.status === "created"
@@ -365,20 +372,23 @@ export function RepresentativeRechargePanel({
   const refreshWalletState = useCallback(async (
     signal?: AbortSignal,
   ) => {
+    if (!checkoutScope) throw new Error(t.loadError);
     const response = await fetch(
       `/reps/${representativeSlug}/recharge?currency=CNY`,
       {
         cache: "no-store",
-        headers: { Accept: "application/json" },
-        ...(signal ? { signal } : {}),
+        headers: { Accept: "application/json", "X-Delegate-Checkout-Scope": checkoutScope },
+        signal: boundedSignal(signal),
       },
     );
     if (!response.ok) {
       throw new Error(await extractError(response));
     }
     const snapshot = (await response.json()) as PublicWalletStateSnapshot;
+    if (signal?.aborted) return;
     applyWalletState(snapshot);
-  }, [applyWalletState, representativeSlug]);
+    return selectCurrentPublicWalletActivity(snapshot).order;
+  }, [applyWalletState, representativeSlug, checkoutScope, t.loadError]);
 
   useEffect(() => {
     if (!audienceAuthenticated) {
@@ -460,9 +470,14 @@ export function RepresentativeRechargePanel({
       if (stopped || !isPageReady()) {
         return;
       }
+      if (attempt >= 90) {
+        stopped = true;
+        setPaymentNotice({ kind: "expired-unconfirmed", message: t.outcomeUnknown, tone: "warning" });
+        return;
+      }
       const delay = getWeChatPaymentPollDelayMs(attempt);
       attempt += 1;
-      const remainingMs = checkoutExpiresAt
+      const remainingMs = checkoutExpiresAt && Number.isFinite(Date.parse(checkoutExpiresAt))
         ? Math.max(0, Date.parse(checkoutExpiresAt) - Date.now())
         : null;
       timer = window.setTimeout(
@@ -495,13 +510,16 @@ export function RepresentativeRechargePanel({
           {
             method: "POST",
             cache: "no-store",
-            headers: { Accept: "application/json" },
-            signal: controller.signal,
+            headers: {
+              Accept: "application/json",
+              "X-Delegate-Checkout-Scope": checkoutScope ?? "",
+            },
+            signal: boundedSignal(controller.signal),
           },
         );
         if (!response.ok) {
           const message = await extractError(response);
-          if (response.status === 401) {
+          if (response.status === 401 || response.status === 404) {
             stopped = true;
             setPaymentNotice({
               kind: "auth",
@@ -545,6 +563,7 @@ export function RepresentativeRechargePanel({
           return;
         }
         const result = (await response.json()) as WeChatPaymentStatus;
+        if (stopped || controller.signal.aborted) return;
         if (result.status === "paid") {
           stopped = true;
           clearTimer();
@@ -555,7 +574,12 @@ export function RepresentativeRechargePanel({
           });
           walletRefreshController = new AbortController();
           try {
-            await refreshWalletState(walletRefreshController.signal);
+            const current = await refreshWalletState(walletRefreshController.signal);
+            if (walletRefreshController.signal.aborted) return;
+            if (current?.id !== orderId || current.status !== "paid") {
+              setPaymentNotice(null);
+              return;
+            }
             setPaymentNotice({
               kind: "paid",
               message: t.wechatPaid(order.productKind),
@@ -630,6 +654,9 @@ export function RepresentativeRechargePanel({
           });
           schedule();
           return;
+        }
+        if (!["failed", "closed", "refunded"].includes(result.status)) {
+          throw new Error(t.wechatStatusRetry);
         }
         stopped = true;
         const terminalStatus: PublicRechargeOrderStatus =
@@ -718,6 +745,7 @@ export function RepresentativeRechargePanel({
     order?.provider,
     order?.status,
     paymentStatusRetryNonce,
+    checkoutScope,
     paymentAvailability,
     refreshWalletState,
     representativeSlug,
@@ -729,6 +757,7 @@ export function RepresentativeRechargePanel({
     t.wechatExpiredUnconfirmed,
     t.wechatManualReview,
     t.wechatOffline,
+    t.outcomeUnknown,
     t.wechatPaid,
     t.wechatPaidRefreshFailed,
     t.wechatPaidRefreshing,
@@ -771,7 +800,8 @@ export function RepresentativeRechargePanel({
     try {
       await refreshWalletState();
     } catch {
-      setError(t.refreshError);
+      setWalletState(null);
+      setError(t.outcomeUnknown);
     }
   }
 
@@ -783,6 +813,7 @@ export function RepresentativeRechargePanel({
       || paymentResultConfirmed
       || checkoutRequiresManualAction
       || !selectedPriceVersionId
+      || !selectedProduct || !walletState || !checkoutScope || isRestoring
       || !beginMutation("create")
     ) {
       return;
@@ -801,11 +832,14 @@ export function RepresentativeRechargePanel({
     void (async () => {
         const response = await fetch(`/reps/${representativeSlug}/recharge`, {
           method: "POST",
+          signal: boundedSignal(),
           headers: {
             "Content-Type": "application/json",
+            "X-Delegate-Checkout-Scope": checkoutScope,
           },
           body: JSON.stringify({
             billingPriceVersionId: intent.priceVersionId,
+            checkoutTerms: publicCheckoutTerms(selectedProduct, walletState.commerceSettings),
             idempotencyKey: intent.idempotencyKey,
             ...(continuationChannel
               && selectedProduct?.kind === "SERVICE_PACKAGE"
@@ -816,6 +850,7 @@ export function RepresentativeRechargePanel({
 
         const payload = (await response.json().catch(() => null)) as {
           rechargeOrder?: RechargeOrderSnapshot;
+          reused?: boolean;
           code?: string;
           error?: string;
         } | null;
@@ -826,9 +861,7 @@ export function RepresentativeRechargePanel({
             && payload.rechargeOrder
           ) {
             setOrder(payload.rechargeOrder);
-            setSelectedPriceVersionId(
-              payload.rechargeOrder.billingPriceVersionId,
-            );
+            setConfirmedOrderId(null);
             setCheckoutClockMs(Date.now());
             setPaymentNotice({
               kind: "checking",
@@ -839,27 +872,43 @@ export function RepresentativeRechargePanel({
               tone: "warning",
             });
           }
-          throw new Error(
-            payload?.error ?? response.statusText,
-          );
+          if (response.status === 401 || payload?.code === "checkout_account_changed") {
+            setWalletState(null);
+            setPaymentNotice({ kind: "auth", message: t.wechatAuthExpired, tone: "error" });
+          } else if (/^(checkout_terms_changed|commerce_product_|service_package_)/.test(payload?.code ?? "")) {
+            setSelectedPriceVersionId("");
+            rechargeIntentRef.current = null;
+            await restoreAfterMutation();
+          } else if (!payload?.rechargeOrder && (response.status >= 500 || response.status === 429)) {
+            await restoreAfterMutation();
+          }
+          throw new Error(payload?.error ?? response.statusText);
         }
-        if (!payload?.rechargeOrder) {
+        if (!payload?.rechargeOrder || payload.rechargeOrder.billingPriceVersionId !== intent.priceVersionId
+          || payload.rechargeOrder.amountCents !== selectedProduct.amountCents
+          || payload.rechargeOrder.currency !== selectedProduct.currency) {
+          await restoreAfterMutation();
           throw new Error(t.createError);
         }
         setOrder(payload.rechargeOrder);
-        setSelectedPriceVersionId(
-          payload.rechargeOrder.billingPriceVersionId,
-        );
+        setConfirmedOrderId(payload.reused ? null : payload.rechargeOrder.id);
         setCheckoutClockMs(Date.now());
         setIsCheckoutUrlCopied(false);
         setPurchase(null);
         setTipCompleted(false);
         setReversal(null);
         rechargeIntentRef.current = null;
-        await restoreAfterMutation();
+        if (payload.rechargeOrder.status === "paid" || payload.rechargeOrder.status === "refunded") {
+          await restoreAfterMutation();
+        }
       })()
-      .catch((nextError: unknown) => {
-        setError(nextError instanceof Error ? nextError.message : t.createError);
+      .catch(async (nextError: unknown) => {
+        if (nextError instanceof TypeError || (nextError instanceof Error && nextError.name === "TimeoutError")) {
+          setError(t.outcomeUnknown);
+          await restoreAfterMutation();
+        } else {
+          setError(nextError instanceof Error ? nextError.message : t.createError);
+        }
       })
       .finally(endMutation);
   }
@@ -871,7 +920,11 @@ export function RepresentativeRechargePanel({
       tone: "success",
     });
     void refreshWalletState()
-      .then(() => {
+      .then(current => {
+        if (!current || current.id !== order?.id || current.status !== "paid") {
+          setPaymentNotice(null);
+          return;
+        }
         setPaymentNotice({
           kind: "paid",
           message: t.wechatPaid(order?.productKind ?? null),
@@ -937,7 +990,14 @@ export function RepresentativeRechargePanel({
         ? "error"
         : orderPresentation?.tone ?? "neutral";
   function selectCommerceProduct(product: PublicCommerceProduct) {
+    if (window.location.pathname === `/reps/${representativeSlug}`) {
+      window.history.replaceState(null, "", buildPublicAudienceReturnTo(
+        representativeSlug, locale, purchaseTarget(product),
+      ));
+    }
     setSelectedPriceVersionId(product.priceVersionId);
+    setChoosing(false);
+    setError(null);
     setTipCompleted(false);
     if (
       rechargeIntentRef.current
@@ -948,10 +1008,18 @@ export function RepresentativeRechargePanel({
   }
 
   return (
-    <div className="setup-stack">
-      <p className="footer-note">
-        {productKindFilter === "TIP" ? t.tipIdentityNote : t.identityNote}
-      </p>
+    <div className="setup-stack" data-public-checkout="">
+      {!hasActiveWeChatOrder && !paymentResultConfirmed && (
+        <div className="checkout-recipient">
+          <span>{t.recipient} <strong>{representativeName}</strong></span>
+          {commerceProducts.length > 1 && selectedProduct && !isRestoring && (
+            <button type="button" aria-expanded={showOptions} disabled={isMutating}
+              onClick={() => setChoosing(value => !value)}>
+              {showOptions ? t.collapse : t.chooseAnother}
+            </button>
+          )}
+        </div>
+      )}
 
       {paymentAvailability !== "ready" ? (
         <div className="status-banner status-warning" role="status">
@@ -968,15 +1036,7 @@ export function RepresentativeRechargePanel({
         </div>
       ) : null}
 
-      {!audienceAuthenticated ? (
-        <div className="status-banner">
-          <strong>{t.loginRequiredTitle}</strong>
-          <p>{t.loginRequiredDetail}</p>
-          <a className="button-secondary" href={loginHref}>
-            {t.loginAction}
-          </a>
-        </div>
-      ) : null}
+      {selectionChanged && <p className="status-banner status-warning" role="alert">{t.selectionChanged}</p>}
 
       {requiresTelegramBinding && audienceAuthenticated ? (
         <div
@@ -1032,7 +1092,7 @@ export function RepresentativeRechargePanel({
         <div className="status-banner" role="status">
           <strong>{t.restoring}</strong>
         </div>
-      ) : audienceAuthenticated && walletState && productKindFilter === "TIP" ? (
+      ) : hasActiveWeChatOrder ? null : audienceAuthenticated && walletState && productKindFilter === "TIP" ? (
         <div className="status-banner" role="status">
           <strong>{t.tipRecordTitle}</strong>
           <p>{t.tipRecordSummary(
@@ -1062,7 +1122,7 @@ export function RepresentativeRechargePanel({
         </div>
       ) : null}
 
-      {(!audienceAuthenticated || !isRestoring) && serviceProducts.length > 0 ? (
+      {showOptions && serviceProducts.length > 0 ? (
         <section className="representative-commerce-group" aria-labelledby="representative-service-products-title">
           <div className="representative-commerce-group-heading">
             <strong id="representative-service-products-title">{t.servicePackagesTitle}</strong>
@@ -1099,7 +1159,7 @@ export function RepresentativeRechargePanel({
         </section>
       ) : null}
 
-      {(!audienceAuthenticated || !isRestoring) && tipProducts.length > 0 ? (
+      {showOptions && tipProducts.length > 0 ? (
         <section className="representative-commerce-group is-tip" aria-labelledby="representative-tip-products-title">
           <div className="representative-commerce-group-heading">
             <strong id="representative-tip-products-title">{t.tipProductsTitle}</strong>
@@ -1130,8 +1190,34 @@ export function RepresentativeRechargePanel({
         </section>
       ) : null}
 
+      {!isRestoring && !hasActiveWeChatOrder && !paymentResultConfirmed && selectedProduct && (
+        <>
+          <section className="checkout-summary" role="status">
+            <strong>{selectedProduct.name}</strong>
+            <b>{formatMoney(selectedProduct.amountCents, selectedProduct.currency)}</b>
+            {selectedProduct.description && <span>{selectedProduct.description}</span>}
+            {selectedProduct.kind === "TIP" ? t.tipPolicy : (
+              <>
+                <span><Layers2 />{t.packageUnits(selectedProduct.entitlementUnits, selectedProduct.unitName)}</span>
+                <span><UserRound />{selectedProduct.handoffAllowance === "NONE" ? t.noHandoff : t.handoffBenefit(selectedProduct)}</span>
+                <small>{t.packagePolicy(selectedProduct.refundPolicy, selectedProduct.expiryPolicy)}</small>
+              </>
+            )}
+          </section>
+          <div className="checkout-method"><MessagesSquare />{t.paymentMethod}<CheckCircle2 /></div>
+        </>
+      )}
+      {!audienceAuthenticated && !selectionChanged ? (
+        <div className="checkout-login">
+          <p>{t.loginRequiredDetail}</p>
+          <a className="button-primary" href={checkoutLoginHref}>
+            {t.loginAction}
+          </a>
+        </div>
+      ) : null}
+
       {audienceAuthenticated
-        && (commerceProducts.length > 0 || hasActiveWeChatOrder) ? (
+        && !hasActiveWeChatOrder && !paymentResultConfirmed && commerceProducts.length > 0 ? (
           <button
             className="button-primary button-block"
             disabled={
@@ -1180,7 +1266,7 @@ export function RepresentativeRechargePanel({
         <div
           className={`status-banner ${statusToneClassName(orderTone)}`}
         >
-          <strong>{t.latestOrder}</strong>
+          <strong>{t.latestOrder} · {representativeName}</strong>
           <p>
             {order.productName ?? t.legacyCommerceProduct}
             {" · "}
@@ -1198,6 +1284,16 @@ export function RepresentativeRechargePanel({
               ? t.packageUnits(order.entitlementUnits, order.unitName)
               : t.legacyOrderTerms}
           </p>
+          {order.productKind === "SERVICE_PACKAGE" && order.handoffAllowance && (
+            <p>{order.handoffAllowance === "NONE" ? t.noHandoff : t.handoffBenefit(order)}</p>
+          )}
+          {hasActiveWeChatOrder && <p>{t.closeNotCancel}</p>}
+          {hasActivePendingCheckout && !checkoutRequiresManualAction && !paymentResultConfirmed
+            && confirmedOrderId !== order.id && (
+              <button className="button-secondary" type="button" onClick={() => setConfirmedOrderId(order.id)}>
+                {t.resumeCheckout} · {formatMoney(order.amountCents, order.currency)}
+              </button>
+            )}
           {order.status === "requires_payment"
             && showWeChatCheckout
             && order.checkoutUrl ? (
@@ -1291,7 +1387,7 @@ export function RepresentativeRechargePanel({
         >
           <strong>{paymentNotice.message}</strong>
           {paymentNotice.kind === "auth" ? (
-            <a className="button-secondary" href={loginHref}>
+            <a className="button-secondary" href={checkoutLoginHref}>
               {t.loginAction}
             </a>
           ) : null}
@@ -1320,12 +1416,26 @@ export function RepresentativeRechargePanel({
         </div>
       ) : null}
 
-      {error ? <div className="status-banner status-error" role="alert">{error}</div> : null}
-      <p className="footer-note">
-        {t.wechatDisclaimer(weChatDisclosureKind)}
-      </p>
+      {error ? <div className="status-banner status-error" role="alert">
+        {error}
+        {audienceAuthenticated && !walletState && !isRestoring && (
+          <button className="button-secondary" type="button" onClick={() => window.location.reload()}>
+            {t.refreshWalletAction}
+          </button>
+        )}
+      </div> : null}
+      <details className="footer-note">
+        <summary>{t.paymentNotes}</summary>
+        <p>{productKindFilter === "TIP" ? t.tipIdentityNote : t.identityNote}</p>
+        <p>{t.wechatDisclaimer(weChatDisclosureKind)}</p>
+      </details>
     </div>
   );
+}
+
+function boundedSignal(signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(20_000);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 async function extractError(response: Response): Promise<string> {
@@ -1364,7 +1474,7 @@ function randomId(): string {
 }
 
 function formatMoney(cents: number, currency: string): string {
-  return `${currency} ${(cents / 100).toFixed(2)}`;
+  return `${currency === "CNY" ? "¥" : currency + " "}${(cents / 100).toFixed(2)}`;
 }
 
 function formatCountdown(seconds: number): string {
@@ -1393,6 +1503,16 @@ function isAbortError(error: unknown): boolean {
 
 const copy = {
   zh: {
+    recipient: "对外代理",
+    chooseAnother: "更换选项",
+    collapse: "收起",
+    paymentNotes: "支付与权益说明",
+    noHandoff: "不含人工接管",
+    paymentMethod: "微信支付",
+    selectionChanged: "所选套餐或打赏档位已变更或下架，请核对价格和权益后重新选择。",
+    closeNotCancel: "此订单按下单时的价格和权益处理。关闭窗口不会取消订单，请勿重复付款。",
+    resumeCheckout: "继续支付这笔订单",
+    outcomeUnknown: "网络中断，订单结果暂未确认。请先刷新订单状态，避免重复支付。",
     identityNote: "服务套餐和自愿支持都会记入当前已登录的 Delegate 账户。套餐额度与人工权益仅适用于当前对外代理；打赏不赠送额度或人工权益。",
     tipIdentityNote: "打赏会记入当前已登录的 Delegate 账户，仅用于表达自愿支持；不赠送服务额度、响应优先级或人工权益，支付确认后不可退款。",
     tipRecordTitle: "支持记录",
@@ -1407,7 +1527,7 @@ const copy = {
     recordSummary: (orders: number, purchases: number, refunds: number) =>
       `最近记录：${orders} 笔订单 · ${purchases} 次额度发放 · ${refunds} 笔退款`,
     loginRequiredTitle: "请先登录 Delegate 账户",
-    loginRequiredDetail: "服务与支持订单会记入已登录账户，不会记入临时浏览器身份；只有服务套餐会增加额度或人工权益。",
+    loginRequiredDetail: "登录后请再次核对所选内容，不会自动下单。",
     loginAction: "登录 / 注册",
     telegramBindingRequiredTitle: "请先绑定当前 Telegram 账户",
     telegramBindingRequiredDetail: "在上方“跨渠道身份”生成 /bind 命令，发送给当前 Bot 后再回来检查。",
@@ -1426,7 +1546,7 @@ const copy = {
       `${units} ${unitName === "credit" ? "服务额度" : unitName || "服务额度"}`,
     packagePolicy: (refundPolicy: string, expiryPolicy: string) =>
       `${refundPolicy === "FULL_WHEN_UNUSED" ? "完全未使用时可申请全额退款" : "按商品退款规则处理"} · ${expiryPolicy === "NEVER_EXPIRES" ? "长期有效" : "按商品有效期使用"}`,
-    handoffBenefit: (product: Extract<PublicCommerceProduct, { kind: "SERVICE_PACKAGE" }>) => {
+    handoffBenefit: (product: Pick<RechargeOrderSnapshot, "handoffAllowance" | "handoffServiceLevel" | "handoffUnits" | "handoffValidityDays">) => {
       const allowance = product.handoffAllowance === "UNLIMITED"
         ? "不限次人工"
         : `${product.handoffUnits ?? 0} 次人工`;
@@ -1445,8 +1565,8 @@ const copy = {
     wechatExpiryConfirmationAction: "正在确认到期订单",
     wechatRecoveringAction: "正在安全恢复微信支付订单",
     wechatPendingAction: "请完成当前待支付订单",
-    wechatRecoveringPreventsDuplicate: "正在确认上一次微信下单结果。二维码生成后会自动显示；为避免生成两笔可支付订单，请勿重复创建。",
-    wechatPendingPreventsDuplicate: "当前二维码仍在有效期内。为避免重复扣款，请先完成或等待该订单关闭。",
+    wechatRecoveringPreventsDuplicate: "正在确认上一次微信下单结果，请勿重复创建。",
+    wechatPendingPreventsDuplicate: "请先完成当前订单，或等待订单关闭。",
     wechatExpiredPreventsDuplicate: "当前二维码已过期，但旧订单尚未由微信确认关闭。系统会继续查询并安全关单；关闭前请勿创建第二笔订单。",
     creating: "处理中...",
     createError: "创建商品订单失败。",
@@ -1494,6 +1614,16 @@ const copy = {
     wechatDisclaimer: (kind: "SERVICE_PACKAGE" | "TIP" | null) => kind === "TIP" ? "当前使用微信 Native 支付。Delegate 只保存订单和验签后的最小支付凭据，不接触微信支付密码；自愿支持不赠送服务权益，支付确认后不可退款。" : "当前使用微信 Native 支付。Delegate 只保存订单和验签后的最小支付凭据，不接触微信支付密码；支付成功后会发放当前对外代理专属服务权益，退款按所购套餐规则处理。",
   },
   en: {
+    recipient: "Representative",
+    chooseAnother: "Change selection",
+    collapse: "Collapse",
+    paymentNotes: "Payment and benefits",
+    noHandoff: "No human support",
+    paymentMethod: "WeChat Pay",
+    selectionChanged: "The selected plan or tip has changed or is no longer available. Review the terms and choose again.",
+    closeNotCancel: "The original order terms apply. Closing this window does not cancel the order. Do not pay twice.",
+    resumeCheckout: "Continue this order",
+    outcomeUnknown: "Connection lost. Refresh the order status before retrying to avoid duplicate payments.",
     identityNote: "Service packages and voluntary support are recorded on the signed-in Delegate account. Package credits and human-help entitlements apply only to this representative; tips include neither.",
     tipIdentityNote: "Tips are recorded on the signed-in Delegate account as voluntary support only. They add no service credits, response priority, or human-help entitlements and are non-refundable once confirmed.",
     tipRecordTitle: "Support history",
@@ -1533,7 +1663,7 @@ const copy = {
       }`,
     packagePolicy: (refundPolicy: string, expiryPolicy: string) =>
       `${refundPolicy === "FULL_WHEN_UNUSED" ? "Full refund available while completely unused" : "Product refund policy applies"} · ${expiryPolicy === "NEVER_EXPIRES" ? "Does not expire" : "Product expiry policy applies"}`,
-    handoffBenefit: (product: Extract<PublicCommerceProduct, { kind: "SERVICE_PACKAGE" }>) => {
+    handoffBenefit: (product: Pick<RechargeOrderSnapshot, "handoffAllowance" | "handoffServiceLevel" | "handoffUnits" | "handoffValidityDays">) => {
       const allowance = product.handoffAllowance === "UNLIMITED"
         ? "Unlimited human help"
         : `${product.handoffUnits ?? 0} human takeover${product.handoffUnits === 1 ? "" : "s"}`;
@@ -1552,8 +1682,8 @@ const copy = {
     wechatExpiryConfirmationAction: "Confirming expired order",
     wechatRecoveringAction: "Recovering WeChat Pay order",
     wechatPendingAction: "Complete the pending payment first",
-    wechatRecoveringPreventsDuplicate: "The previous WeChat Pay creation is being verified. Its QR will appear automatically; do not create another payable order.",
-    wechatPendingPreventsDuplicate: "This QR code is still valid. Complete it or wait for the order to close before creating another, avoiding a duplicate charge.",
+    wechatRecoveringPreventsDuplicate: "Checking your previous WeChat Pay order. Do not place another one.",
+    wechatPendingPreventsDuplicate: "Complete this order or wait for it to close.",
     wechatExpiredPreventsDuplicate: "This QR code expired, but WeChat has not confirmed the old order closed. Checks and safe closure will continue; do not create a second order yet.",
     creating: "Working...",
     createError: "Failed to create the order.",

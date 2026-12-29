@@ -11,6 +11,7 @@ vi.mock("../app/api/dashboard/auth", () => ({
 }));
 vi.mock("@delegate/web-data", () => ({
   assertOwnerCanManageSkills: async () => {},
+  WorkbenchPublicationConflict: class extends Error {},
   previewRepresentativeVersion: run, publishRepresentativeVersion: run,
   previewRepresentativeRestore: run, activateRepresentativeVersion: run,
 }));

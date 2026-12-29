@@ -23,9 +23,15 @@ export async function beginRepresentativeCreation(
   input: Omit<RepresentativeCreateInput, "ownerName">,
 ) {
   const key = { ownerId, operationId: z.string().uuid().parse(operationId).toLowerCase() };
-  const requestDigest = createHash("sha256").update(JSON.stringify([
-    "representative.create", input.representativeName, input.slug, input.tagline,
-  ])).digest("hex");
+  // Keep legacy receipts stable. A wizard's current screen is not part of its
+  // content, and the request UUID is already bound to the receipt key.
+  const draft = input.onboarding;
+  if (draft && draft.requestId.toLowerCase() !== key.operationId) throw new RepresentativeCreationConflictError();
+  const requestDigest = createHash("sha256").update(JSON.stringify(draft
+    ? ["representative.onboarding", draft.version, draft.fields, draft.customField,
+        draft.name, draft.services, draft.tone, draft.avatarUrl]
+    : ["representative.create", input.representativeName, input.slug, input.tagline]
+  )).digest("hex");
 
   // The draft editor shares this receipt namespace, including for the first write.
   const lock = "workspace:edit:" + ownerId;

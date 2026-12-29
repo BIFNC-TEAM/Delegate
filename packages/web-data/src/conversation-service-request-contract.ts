@@ -87,7 +87,7 @@ export function requestInteractionDisplayText(text: string, interaction: Request
     if (preparation.revision !== interaction.revision) return "这份草稿已更新，请查看最新版本。";
   }
   if (interaction?.type === "request" && request?.direction === "visitor_to_owner") return request.parentId
-    ? "补充后的申请已提交给 owner，提交步骤已完成，无需再次确认。"
-    : "申请已提交给 owner，提交步骤已完成，无需再次确认。";
+    ? "补充后的申请已提交给创建者，提交步骤已完成，无需再次确认。"
+    : "申请已提交给创建者，提交步骤已完成，无需再次确认。";
   return text;
 }

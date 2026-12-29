@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 const panelSource = readFileSync(
   resolve(__dirname, "../app/reps/[slug]/representative-chat-panel.tsx"),
   "utf8",
-);
+).replace(/\r\n/g, "\n");
 
 describe("public chat presentation", () => {
   it("keeps the responder label tied to authoritative conversation state", () => {
@@ -95,11 +95,14 @@ describe("public chat presentation", () => {
 
   it("uses a keyboard-friendly structured composer", () => {
     expect(panelSource).toContain(
-      'className="representative-chat-form representative-chat-composer"',
+      'className={service ? "d-public-compose d-public-form" : "representative-chat-form representative-chat-composer"}',
     );
-    expect(panelSource).toContain('className="representative-chat-composer-body"');
+    expect(panelSource).toContain('className={service ? undefined : "representative-chat-composer-body"}');
     expect(panelSource).toContain("event.nativeEvent.isComposing");
-    expect(panelSource).toContain("if ((!text && !csvPending) || busy || hydrating || files.busy) return");
+    expect(panelSource).toContain("const attachmentsOnly = service ? submittedAttachments.length > 0 : csvPending");
+    expect(panelSource).toContain("if ((!text && !attachmentsOnly) || busy || hydrating || files.busy) return");
+    expect(panelSource).toContain("const submittedAttachments = shortcut ? [] : [...pendingAttachments]");
+    expect(panelSource).toContain("if (!shortcut && props.audienceAuthenticated)");
     expect(panelSource).toContain("(!input.trim() && !csvPending)");
     expect(panelSource.indexOf("files.compose(text, pendingAttachments)")).toBeGreaterThan(0);
     expect(panelSource.indexOf("files.compose(text, pendingAttachments)")).toBeLessThan(
@@ -159,7 +162,7 @@ describe("public chat presentation", () => {
     expect(panelSource).toContain('messages[0]?.id === "welcome"');
     expect(panelSource).toContain("faqQuestions.length > 0");
     expect(panelSource).toContain("onClick={() => sendFaqQuestion(question)}");
-    expect(panelSource).toContain("void submitMessage(question)");
+    expect(panelSource).toContain("void submitMessage(question, true)");
     expect(panelSource).toContain("void submitMessage(input)");
     expect(panelSource).not.toContain('starters: [');
   });

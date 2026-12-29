@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import "./service-request-controls.css";
 import { formatHtmlLang, type Locale } from "./locale";
 import { requestConversationDisplay, requestConversationCanonical, type RequestViewer } from "./service-request-speakers";
@@ -14,44 +14,42 @@ const copy = {
     option: "选项",
     removeOption: "删除选项",
     version: "版本",
-    answerFailed: "答案已保存，但代表尚未完成整理。可以重试，无需再次回答。",
-    answerHeld: "答案已保存，当前由人工接待。恢复 AI 接待后可以重试整理。",
-    answerSaved: "补充信息已保存，等待代表整理下一步。",
+    answerFailed: "已保存你的回答。可以重试，无需重新填写。",
+    answerHeld: "已保存你的回答。恢复 AI 接待后可以继续整理。",
+    answerSaved: "对外代理正在整理你的申请。",
     retryPreparation: "重试整理",
     cancelPreparation: "取消准备",
     moreNeeded: "代表需要你补充信息 · 尚未创建申请",
-    answerWaiting: "答案已保存，等待代表整理下一步。",
     required: "（必填）",
     optional: "（可选）",
     answerPlaceholder: "可以先选择，再补充具体信息；也可以直接填写答案",
     choiceHint: "选择选项不会自动发送，填写完成后点击提交。",
     submitDetails: "提交补充信息",
-    preview: "发送前预览",
     reviewDraft: "检查申请草稿",
     reviewFollowUp: "检查补问草稿",
     reviewUpdated: "检查补充后的申请",
     notSent: "尚未发送",
-    replyOptions: "提供给对方的回复选项",
-    reserved: "系统保留",
+    replyOptions: "对方可选的回复",
+    reserved: "固定选项", back: "返回预览", discard: "放弃修改", placeholder: "输入回复选项",
     remove: "移除",
-    addOption: "＋ 添加普通选项",
+    addOption: "＋ 添加选项",
     cancelDraft: "取消草稿",
-    saveDraft: "保存修改，再检查确认",
-    unsavedDraft: "当前修改尚未保存，保存后再确认发送。",
+    saveDraft: "保存修改",
+    unsavedDraft: "保存后仍需确认发送。",
     submitting: "已确认，正在提交申请…",
     working: "正在处理…",
     confirm: "确认并发送申请",
-    ownerQuestion: "owner需要你补充信息",
+    ownerQuestion: "创建者需要你补充信息",
     submitted: "已提交的申请",
-    visitorToOwner: "访客 → owner",
-    ownerToVisitor: "owner → 访客",
+    visitorToOwner: "访客 → 创建者",
+    ownerToVisitor: "创建者 → 访客",
     previous: "← 上一条申请",
     next: "查看后继申请 →",
     savedReply: "已保存的实际回复",
     waitingForReply: "等待对方回复。",
     historyOnly: "此项已处理，仅供查看历史。",
     chooseReply: "选择你的回复",
-    answerOwner: "回答 owner 的问题",
+    answerOwner: "回答创建者的问题",
     askVisitor: "请填写需要访客补充的问题",
     enterDetails: "请填写你的补充信息",
     generateDraft: "生成草稿，检查后发送",
@@ -69,23 +67,21 @@ const copy = {
     retryPreparation: "Retry preparation",
     cancelPreparation: "Cancel preparation",
     moreNeeded: "More information is needed · No request created",
-    answerWaiting: "Answer saved. The representative is preparing the next step.",
     required: " (required)",
     optional: " (optional)",
     answerPlaceholder: "Choose an answer and add details, or enter an answer directly",
     choiceHint: "Choosing an option does not send it. Submit when you are ready.",
     submitDetails: "Submit additional information",
-    preview: "Preview before sending",
     reviewDraft: "Review request draft",
     reviewFollowUp: "Review follow-up draft",
     reviewUpdated: "Review updated request",
     notSent: "Not sent",
     replyOptions: "Reply options for the recipient",
-    reserved: "Reserved",
+    reserved: "Fixed options", back: "Back to preview", discard: "Discard edits", placeholder: "Enter a reply option",
     remove: "Remove",
     addOption: "+ Add an option",
     cancelDraft: "Cancel draft",
-    saveDraft: "Save changes for review",
+    saveDraft: "Save changes",
     unsavedDraft: "Save your changes before confirming and sending.",
     submitting: "Confirmed. Submitting request…",
     working: "Working…",
@@ -139,7 +135,49 @@ export function clarificationAnswer(p: Preparation, selectedId: string, text: st
   return { operation: "clarify", id: p.id, revision: p.revision, ...(choice ? { selectedOptionId: choice.id } : {}), ...(text.trim() ? { text: text.trim() } : {}) };
 }
 
-export function PreparationEditor({ preparation: p, busy, perform, embedded = false, role = "visitor", locale = "zh" }: { preparation: Preparation; busy: boolean; perform: Perform; embedded?: boolean; role?: RequestViewer; locale?: Locale }) {
+type ReplyOption = Pick<Option, "id" | "label">;
+const fixed = (option: ReplyOption) => option.id === "reject" || option.id === "other";
+
+export function ReplyOptions({ title, options, disabled, onChange, locale }: {
+  title: string; options: ReplyOption[]; disabled: boolean; onChange: (next: ReplyOption[]) => void; locale: Locale;
+}) {
+  const t = copy[locale];
+  const editable = options.filter(o => !fixed(o));
+  const reserved = options.filter(fixed);
+  const focusNew = useRef(false);
+  const lastInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (focusNew.current) lastInput.current?.focus();
+    focusNew.current = false;
+  }, [editable.length]);
+  return <div className="sr-options" role="group" aria-label={title}>
+    <div className="sr-options-title">
+      <span>{title}</span>
+      <button type="button" className="sr-add" disabled={disabled || editable.length >= 10}
+        onClick={() => {
+          focusNew.current = true;
+          onChange([...editable, { id: "custom-" + key().slice(0, 8), label: "" }, ...reserved]);
+        }}>{t.addOption}</button>
+    </div>
+    {editable.map((option, i) => <div className="sr-option-edit" key={option.id}>
+      <input aria-label={t.option + " " + (i + 1)} value={option.label}
+        ref={i === editable.length - 1 ? lastInput : undefined} placeholder={t.placeholder}
+        disabled={disabled} required maxLength={500}
+        onChange={e => onChange(options.map(o => o === option ? { ...o, label: e.target.value } : o))} />
+      <button type="button" className="sr-remove" title={t.remove}
+        aria-label={t.removeOption + " " + (option.label || i + 1)} disabled={disabled}
+        onClick={() => onChange(options.filter(o => o !== option))}>
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M6 6l12 12M6 18 18 6"/></svg>
+      </button>
+    </div>)}
+    {reserved.length > 0 && <div className="sr-fixed">
+      <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="4" y="10" width="16" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+      {t.reserved}{reserved.map(o => <span key={o.id}>{requestOptionLabel(o, locale)}</span>)}
+    </div>}
+  </div>;
+}
+
+export function PreparationEditor({ onBack, preparation: p, busy, perform, embedded = false, role = "visitor", locale = "zh" }: { onBack?: (() => void) | undefined; preparation: Preparation; busy: boolean; perform: Perform; embedded?: boolean; role?: RequestViewer; locale?: Locale }) {
   const t = copy[locale];
   const [items, setItems] = useState(p.payload.items.map(item => ({ content: requestConversationDisplay(item.content, role, p), options: item.options.map(({ id, label }) => ({ id, label })) })));
   const [text, setText] = useState("");
@@ -149,40 +187,51 @@ export function PreparationEditor({ preparation: p, busy, perform, embedded = fa
   const answer = clarificationAnswer(p, selectedChoiceId, text);
   const dirty = JSON.stringify(items) !== JSON.stringify(p.payload.items.map(item => ({ content: requestConversationDisplay(item.content, role, p), options: item.options.map(({ id, label }) => ({ id, label })) })));
   const waiting = Boolean(p.payload.awaitingAgent);
-  if (p.status === "clarifying" && waiting) return <section className={embedded ? "sr-inline-card" : "sr-panel"}>
+  if (p.status === "clarifying" && waiting) return <section className={embedded ? "sr-inline-card sr-waiting" : "sr-panel sr-waiting"}>
     <p role={p.clarificationState === "failed" ? "alert" : "status"}>{p.clarificationState === "failed" ? t.answerFailed : p.clarificationState === "held" ? t.answerHeld : t.answerSaved}</p>
-    <div className="sr-actions">{p.clarificationState === "failed" && <button type="button" disabled={busy} onClick={() => void perform({ operation: "retry_clarification", id: p.id, revision: p.revision })}>{t.retryPreparation}</button>}<button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelPreparation}</button></div>
+    <div className="sr-actions sr-footer">{p.clarificationState === "failed" && <button type="button" className="sr-primary" disabled={busy} onClick={() => void perform({ operation: "retry_clarification", id: p.id, revision: p.revision })}>{t.retryPreparation}</button>}<button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelPreparation}</button></div>
   </section>;
   if (p.status === "clarifying") return <section className={`${embedded ? "sr-inline-card" : "sr-panel"} sr-clarification`}>
     <span className="sr-eyebrow">{t.moreNeeded}</span><h2>{p.payload.question}</h2>
-    {waiting && <p role="status">{t.answerWaiting}</p>}
-    <div className="sr-actions" role="group" aria-label={t.chooseAnswer}>{p.payload.choices?.map(choice => <button type="button" className="sr-choice" aria-pressed={selectedChoiceId === choice.id} disabled={busy || waiting} key={choice.id} onClick={() => { setSelectedChoiceId(choice.id); if (choice.requiresText) answerInput.current?.focus(); }}>{choice.label}</button>)}</div>
+    <div className="sr-actions sr-choices" role="group" aria-label={t.chooseAnswer}>{p.payload.choices?.map(choice => <button type="button" className="sr-choice" aria-pressed={selectedChoiceId === choice.id} disabled={busy || waiting} key={choice.id} onClick={() => { setSelectedChoiceId(choice.id); if (choice.requiresText) answerInput.current?.focus(); }}>{choice.label}</button>)}</div>
     <form onSubmit={e => { e.preventDefault(); if (answer) void perform(answer); }}>
       <label htmlFor={`answer-${p.id}`}>{t.moreInformation}{selectedChoice?.requiresText ? t.required : t.optional}</label>
       <textarea ref={answerInput} id={`answer-${p.id}`} value={text} onChange={e => setText(e.target.value)} maxLength={8000} required={Boolean(selectedChoice?.requiresText)} disabled={busy || waiting} placeholder={selectedChoice?.inputPlaceholder || t.answerPlaceholder} />
       <p className="sr-muted">{t.choiceHint}</p>
-      <button disabled={busy || waiting || !answer}>{t.submitDetails}</button>
+      <div className="sr-actions sr-footer">
       <button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelPreparation}</button>
+      <button className="sr-primary" disabled={busy || waiting || !answer}>{t.submitDetails}</button></div>
     </form>
   </section>;
-  return <section className={`${embedded ? "sr-inline-card" : "sr-panel"} sr-draft`}><div className="sr-section-heading"><div><span className="sr-eyebrow">{t.preview}</span><h2>{p.mode === "initial" ? t.reviewDraft : p.mode === "follow_up" ? t.reviewFollowUp : t.reviewUpdated}</h2></div><span className="sr-status">{role === "owner" ? `${t.version} ${p.revision}` : t.notSent}</span></div>
-    {items.map((item, index) => <div className="sr-draft-item" key={index}><label htmlFor={`content-${p.id}-${index}`}>{t.requestText}{items.length > 1 ? ` ${index + 1}` : ""}</label><textarea disabled={busy || p.confirmationPending} id={`content-${p.id}-${index}`} value={item.content} onChange={e => setItems(items.map((v, i) => i === index ? { ...v, content: e.target.value } : v))} maxLength={8000} /><fieldset><legend>{t.replyOptions}</legend>{item.options.map((option, oi) => <div className="sr-option-edit" key={option.id}><input disabled={busy || p.confirmationPending} aria-label={`${t.option} ${oi + 1}`} value={requestOptionLabel(option, locale)} readOnly={["reject", "other"].includes(option.id)} onChange={e => setItems(items.map((v, i) => i === index ? { ...v, options: v.options.map((o, j) => j === oi ? { ...o, label: e.target.value } : o) } : v))} maxLength={500} />{["reject", "other"].includes(option.id) ? <small>{t.reserved}</small> : <button aria-label={`${t.removeOption} ${option.label}`} disabled={busy || p.confirmationPending} onClick={() => setItems(items.map((v, i) => i === index ? { ...v, options: v.options.filter((_, j) => j !== oi) } : v))}>{t.remove}</button>}</div>)}<button disabled={busy || p.confirmationPending || item.options.filter(o => !["reject", "other"].includes(o.id)).length >= 10} onClick={() => setItems(items.map((v, i) => i === index ? { ...v, options: [...v.options.filter(o => !["reject", "other"].includes(o.id)), { id: `custom-${key().slice(0, 8)}`, label: "" }, ...v.options.filter(o => ["reject", "other"].includes(o.id))] } : v))}>{t.addOption}</button></fieldset></div>)}
-    <div className="sr-actions"><button disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelDraft}</button>{dirty ? <button className="sr-primary" disabled={busy || p.confirmationPending || items.some(i => !i.content.trim() || i.options.some(o => !o.label.trim()))} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: items.map(item => ({ ...item, content: requestConversationCanonical(item.content, role, p) })) })}>{t.saveDraft}</button> : <button className="sr-primary" disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "confirm", id: p.id, revision: p.revision })}>{p.confirmationPending ? t.submitting : busy ? t.working : t.confirm}</button>}</div>
-    {dirty && <p className="sr-muted">{t.unsavedDraft}</p>}
+  return <section className={`${embedded ? "sr-inline-card" : "sr-panel"} sr-draft`}>{!onBack && <div className="sr-section-heading"><h2>{p.mode === "initial" ? t.reviewDraft : p.mode === "follow_up" ? t.reviewFollowUp : t.reviewUpdated}</h2><span className="sr-status">{role === "owner" ? `${t.version} ${p.revision}` : t.notSent}</span></div>}
+    {items.map((item, index) => <div className="sr-draft-item" key={index}><label htmlFor={`content-${p.id}-${index}`}>{t.requestText}{items.length > 1 ? ` ${index + 1}` : ""}</label><textarea disabled={busy || p.confirmationPending} id={`content-${p.id}-${index}`} value={item.content} onChange={e => setItems(items.map((v, i) => i === index ? { ...v, content: e.target.value } : v))} maxLength={8000} />
+      <ReplyOptions title={t.replyOptions} locale={locale} options={item.options}
+        disabled={busy || !!p.confirmationPending}
+        onChange={options => setItems(items.map((v, i) => i === index ? { ...v, options } : v))} />
+    </div>)}
+    <div className="sr-actions sr-footer">
+      <button type="button" className="sr-cancel" disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelDraft}</button>
+      {dirty && <span className="sr-muted">{t.unsavedDraft}</span>}
+      {onBack && <button type="button" disabled={busy} onClick={onBack}>{dirty ? t.discard : t.back}</button>}
+      {dirty ? <button className="sr-primary" disabled={busy || p.confirmationPending || items.some(i => !i.content.trim() || i.options.some(o => !o.label.trim()))} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: items.map(item => ({ ...item, content: requestConversationCanonical(item.content, role, p) })) })}>{t.saveDraft}</button> : !onBack && <button className="sr-primary" disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "confirm", id: p.id, revision: p.revision })}>{p.confirmationPending ? t.submitting : busy ? t.working : t.confirm}</button>}</div>
+
   </section>;
 }
-export function RequestDetail({ row, canAct, role, busy, perform, rows, select, embedded = false, preparations = [], locale = "zh" }: { row: RequestRow; canAct: boolean; role: RequestViewer; busy: boolean; perform: Perform; rows: RequestRow[]; select: (id: string) => void; embedded?: boolean; preparations?: Preparation[]; locale?: Locale }) {
+export function RequestDetail({ compact = false, row, canAct, role, busy, perform, rows, select, embedded = false, preparations = [], locale = "zh" }: { compact?: boolean; row: RequestRow; canAct: boolean; role: RequestViewer; busy: boolean; perform: Perform; rows: RequestRow[]; select: (id: string) => void; embedded?: boolean; preparations?: Preparation[]; locale?: Locale }) {
   const t = copy[locale];
   const [text, setText] = useState(""); const [other, setOther] = useState(false);
   const successor = rows.find(r => r.parentId === row.id);
-  return <article className={embedded ? "sr-inline-detail" : "sr-detail"}><div className="sr-section-heading"><h3>{row.direction === "owner_to_visitor" ? t.ownerQuestion : t.submitted}</h3><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></div>{!embedded && role === "owner" && <code>{row.id}</code>}<p className="sr-request-content">{requestConversationDisplay(row.displayContent ?? row.content, role, row)}</p><p className="sr-muted">{new Date(row.createdAt).toLocaleString(formatHtmlLang(locale))} · {row.direction === "visitor_to_owner" ? t.visitorToOwner : t.ownerToVisitor}</p>
-    <div className="sr-chain">{row.parentId && <button onClick={() => select(row.parentId!)}>{t.previous}</button>}{successor && <button onClick={() => select(successor.id)}>{t.next}</button>}</div>
+  return <article className={embedded ? "sr-inline-detail" : "sr-detail"}>
+    {!compact && <><div className="sr-section-heading"><h3>{row.direction === "owner_to_visitor" ? t.ownerQuestion : t.submitted}</h3><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></div>{!embedded && role === "owner" && <details className="sr-reference"><summary>{locale === "zh" ? "申请编号" : "Request ID"}</summary><code>{row.id}</code></details>}</>}
+    <p className="sr-request-content">{requestConversationDisplay(row.displayContent ?? row.content, role, row)}</p>
+    {!compact && <><p className="sr-muted">{new Date(row.createdAt).toLocaleString(formatHtmlLang(locale))} · {row.direction === "visitor_to_owner" ? t.visitorToOwner : t.ownerToVisitor}</p>
+    <div className="sr-chain">{row.parentId && <button onClick={() => select(row.parentId!)}>{t.previous}</button>}{successor && <button onClick={() => select(successor.id)}>{t.next}</button>}</div></>}
     {row.reply && <div className="sr-reply"><strong>{t.savedReply}</strong><p>{row.reply.selectedOptionLabel ?? requestStatusLabel(row.reply.action ?? "", locale)} {row.reply.text}</p></div>}
     {!canAct && <p className="sr-muted">{row.status === "pending" ? t.waitingForReply : t.historyOnly}</p>}
-    {canAct && preparations.length === 0 && <><h3>{role === "owner" ? t.chooseReply : t.answerOwner}</h3><div className="sr-actions">{row.options.map(option => <button key={option.id} disabled={busy} className={option.action === "accept" ? "sr-primary" : ""} onClick={() => {
+    {canAct && preparations.length === 0 && <>{!compact && <h3>{role === "owner" ? t.chooseReply : t.answerOwner}</h3>}<div className="sr-actions" role="group" aria-label={role === "owner" ? t.chooseReply : t.answerOwner}>{row.options.map(option => <button aria-pressed={option.action === "other" ? other : undefined} data-action={option.action} key={option.id} disabled={busy} className={option.action === "accept" ? "sr-primary" : ""} onClick={() => {
       if (option.action === "other") { setOther(true); return; }
       setOther(false); void perform(["continue"].includes(option.action) ? { operation: "preview", parentId: row.id, selectedOptionId: option.id } : { operation: "select", id: row.id, selectedOptionId: option.id });
-    }}>{requestOptionLabel(option, locale)}</button>)}</div>{other && <form onSubmit={e => { e.preventDefault(); void perform({ operation: "preview", parentId: row.id, selectedOptionId: "other", text }); }}><label htmlFor={`other-${row.id}`}>{role === "owner" ? t.askVisitor : t.enterDetails}</label><textarea id={`other-${row.id}`} value={text} onChange={e => setText(e.target.value)} maxLength={8000} required /><button disabled={busy || !text.trim()} className="sr-primary">{t.generateDraft}</button></form>}</>}
+    }}>{requestOptionLabel(option, locale)}</button>)}</div>{other && <form onSubmit={e => { e.preventDefault(); void perform({ operation: "preview", parentId: row.id, selectedOptionId: "other", text }); }}><label htmlFor={`other-${row.id}`}>{role === "owner" ? t.askVisitor : t.enterDetails}</label><textarea id={`other-${row.id}`} value={text} onChange={e => setText(e.target.value)} maxLength={8000} required /><div className="sr-actions sr-footer"><button disabled={busy || !text.trim()} className="sr-primary">{t.generateDraft}</button></div></form>}</>}
     {preparations.map(p => <PreparationEditor key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={perform} role={role} locale={locale} embedded />)}
   </article>;
 }

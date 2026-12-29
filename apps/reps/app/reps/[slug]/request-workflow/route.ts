@@ -27,10 +27,24 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
       const context = await readWebServiceRequestContext(identity);
       const representative = await prisma.representative.findUniqueOrThrow({ where: { slug }, select: { id: true, activeVersionId: true } });
       const versionId = representative.activeVersionId;
+      // A fresh browser may have no thread yet. Submitted requests belong
+      // to the signed-in visitor and this representative, drafts to the thread.
+      const priorRequest = !context && identity.audienceIdentityId
+        ? await prisma.serviceRequest.findFirst({
+            where: { representativeId: representative.id, audienceIdentityId: identity.audienceIdentityId },
+            select: { contactId: true },
+          })
+        : null;
+      const reader = context?.actor ?? (priorRequest ? {
+        role: "visitor" as const,
+        representativeId: representative.id,
+        audienceIdentityId: identity.audienceIdentityId,
+        contactId: priorRequest.contactId,
+      } : null);
       const [catalog, preparations, requests] = await Promise.all([
         versionId ? publishedRequestCatalog(representative.id, versionId) : { items: [] },
         context ? listPreparations(context) : [],
-        context ? queryWorkflowRequests(context.actor, new URL(request.url).searchParams) : { items: [], nextCursor: null },
+        reader ? queryWorkflowRequests(reader, new URL(request.url).searchParams) : { items: [], nextCursor: null },
       ]);
       result = { conversationId: context?.conversationId ?? null, catalog, preparations, requests };
     } else {

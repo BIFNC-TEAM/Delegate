@@ -29,6 +29,7 @@ vi.mock("../src/prisma", () => ({
 import {
   getConversationDetailSnapshot,
   getRepresentativeOperationsSnapshot,
+  publishedCreatorMatches,
   listConversationInboxSnapshot,
 } from "../src/conversation-platform";
 import {
@@ -52,7 +53,14 @@ describe("owner-scoped representative dashboard reads", () => {
     }
   });
 
-  it("includes ownerId in the representative operations lookup", async () => {
+  it("distinguishes a new nickname from a published one and preserves legacy creator names", () => {
+    const owner = {displayName:"previous", accountDisplayName:"current"};
+    expect(publishedCreatorMatches({identity:{}}, owner)).toBe(false);
+    expect(publishedCreatorMatches({identity:{ownerName:"current"}}, owner)).toBe(true);
+    expect(publishedCreatorMatches({identity:{}}, {...owner, accountDisplayName:null})).toBe(true);
+  });
+
+  it("scopes operations to the owner and reads the published revision even without preview", async () => {
     mocks.findRepresentativeOperations.mockResolvedValueOnce(null);
 
     await expect(
@@ -69,9 +77,12 @@ describe("owner-scoped representative dashboard reads", () => {
           ownerId: "owner-a",
         },
         include: expect.objectContaining({
+          activeVersion: { select: { id: true, versionNumber: true, snapshot: true } },
           owner: {
             select: {
               timezone: true,
+              displayName: true,
+              accountDisplayName: true,
             },
           },
         }),
@@ -133,6 +144,7 @@ describe("owner-scoped representative dashboard reads", () => {
           owner: {
             select: {
               displayName: true,
+              accountDisplayName: true,
             },
           },
         }),

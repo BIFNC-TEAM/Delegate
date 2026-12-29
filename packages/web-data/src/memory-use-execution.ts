@@ -22,6 +22,7 @@ import {
 } from "@prisma/client";
 
 import { prisma } from "./prisma";
+import { currentWorkbenchRetrieval } from "./workbench-retrieval";
 import { hasCurrentMemoryChannelDisclosureForMessage } from "./memory-disclosure";
 import { resolveContactMemorySharingEligibility } from "./memory-extraction";
 import {
@@ -1727,6 +1728,10 @@ async function isCurrentPublicAsset(
   source: PublicProjectionSource,
   options: { lockForAdmission?: true; permitWithdrawal?: true } = {},
 ) {
+  if (run.representativeId.startsWith("onboarding-") && !options.permitWithdrawal &&
+      !await currentWorkbenchRetrieval(tx, run.representativeId, run.representativeVersionId, options.lockForAdmission)) {
+    return false;
+  }
   if (source.sourceKind !== "KNOWLEDGE_ASSET") return true;
   const assetId = source.knowledgeAssetId;
   if (!assetId) return false;

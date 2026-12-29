@@ -1,4 +1,5 @@
 import { cookies, headers } from "next/headers";
+import { featuredQuestions } from "@delegate/domain/representative-knowledge-settings";
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
 
@@ -6,7 +7,9 @@ import {
   AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE,
   AGENT_WALLET_TIP_PRODUCT_CODE,
   getRepresentativePublicDeliverables,
+  listWorkbenchDownloads,
   getPublicRepresentativeRuntime,
+  hasRegisteredServiceVisitor,
   listPublicCommerceProducts,
   prisma,
   preflightWeChatPayRuntime,
@@ -23,6 +26,8 @@ import {
 } from "@delegate/web-ui";
 
 import { RepresentativeAccountMenu } from "./representative-account-menu";
+import { Compass, Info } from "lucide-react";
+import "./visitor-service.css";
 import { RepresentativeChatPanel } from "./representative-chat-panel";
 import { RepresentativeIdentityBindingPanel } from "./representative-identity-binding-panel";
 import { RepresentativeMemorySharingPanel } from "./representative-memory-sharing-panel";
@@ -32,7 +37,9 @@ import { RepresentativeRechargePanel } from "./representative-recharge-panel";
 import {
   buildPublicAudienceLoginHref,
   buildPublicAudienceLogoutHref,
+  validCheckoutOffer,
 } from "./public-auth";
+import { publicCheckoutScope } from "./public-checkout-scope";
 import { getGovernedContextDisclosure } from "./governed-context-disclosure";
 import { resolvePublicAudienceVerifiedAuthContext } from "./public-principal";
 
@@ -61,7 +68,7 @@ export default async function RepresentativePage({
   searchParams,
 }: {
   params: Promise<{ slug: string }>;
-  searchParams?: Promise<{ lang?: string; source?: string }>;
+  searchParams?: Promise<{ lang?: string; source?: string; offer?: string; section?: string }>;
 }) {
   const { slug } = await params;
   const query = searchParams ? await searchParams : undefined;
@@ -79,6 +86,16 @@ export default async function RepresentativePage({
     currentHost,
   });
   const runtime = await getPublicRepresentativeRuntime(slug);
+  const zh = locale === "zh";
+  if (runtime.status !== "available" && /^\d{7}$/.test(slug)) {
+    return <main id="visitor-service" className="d-public-page">
+      <section className="d-plaza-empty">
+        <h2>{zh ? "这个对外代理暂时无法访问" : "This representative is unavailable"}</h2>
+        <p>{zh ? "可能尚未公开、已停止公开，或链接已失效。" : "The link may have expired or the page is no longer public."}</p>
+        <a className="d-button d-primary" href="/plaza">{zh ? "去广场看看" : "Explore representatives"}</a>
+      </section>
+    </main>;
+  }
   if (runtime.status === "paused") {
     return <PausedRepresentativePage locale={locale} siteBaseUrl={siteBaseUrl} />;
   }
@@ -87,6 +104,11 @@ export default async function RepresentativePage({
   }
 
   const representative = runtime.setup;
+  const visitor = representative.id.startsWith("onboarding-") && /^\d{7}$/.test(slug);
+  const dashboard = resolveServiceUrl(process.env.NEXT_PUBLIC_DASHBOARD_URL, "http://localhost:3001", {
+    currentAppDefaultPort: 3002, currentHost,
+  });
+  const workbenchDownloads = await listWorkbenchDownloads(slug);
   const [deliverableSnapshot, commercePresentation] = await Promise.all([
     getRepresentativePublicDeliverables(slug),
     readPublicCommercePresentation(representative.id),
@@ -128,6 +150,8 @@ export default async function RepresentativePage({
       }
     }
   }
+  const serviceAccountMissing = visitor && !!audienceSession
+    && !await hasRegisteredServiceVisitor(audiencePrincipalIdentityId);
   const audienceLoginHref = buildPublicAudienceLoginHref(
     representative.slug,
     locale,
@@ -143,7 +167,20 @@ export default async function RepresentativePage({
         ? "ready" as const
         : "collection_paused" as const;
   const collectionEnabled = paymentAvailability === "ready";
-  const visibleCommerceProducts = commercePresentation.products;
+  const visibleCommerceProducts = commercePresentation.products.filter(product =>
+    !visitor || runtime.accessMode !== "FREE" || product.kind !== "SERVICE_PACKAGE");
+  const isCheckout = telegramRechargeSource || query?.source === "plaza" || query?.source === "checkout";
+  const tipReturn = isCheckout && query?.section === "tips";
+  const requestedOffer = isCheckout && query?.offer !== undefined
+    ? validCheckoutOffer(query.offer) ? query.offer : ""
+    : undefined;
+  const selectedOffer = visibleCommerceProducts.find(product =>
+    product.priceVersionId === requestedOffer
+    && product.kind === (tipReturn ? "TIP" : "SERVICE_PACKAGE"));
+  const staleOffer = requestedOffer !== undefined && !selectedOffer;
+  const checkoutScope = audiencePrincipalIdentityId
+    ? publicCheckoutScope(representative.slug, audiencePrincipalIdentityId)
+    : null;
   const visibleTipProducts = visibleCommerceProducts.filter(
     (product) => product.kind === "TIP",
   );
@@ -161,7 +198,19 @@ export default async function RepresentativePage({
       : false;
   const hasPublicCommerce =
     visibleCommerceProducts.length > 0 || hasRestorableCommerceActivity;
+  const initialSection = !isCheckout || !hasPublicCommerce
+    ? undefined
+    : tipReturn && hasPublicTips ? "tips" as const : "services" as const;
+  const checkoutProps = {
+    checkoutScope,
+    representativeName: representative.name,
+    fromPlaza: query?.source === "plaza",
+    ...(requestedOffer !== undefined
+      ? { requestedOffer: selectedOffer?.priceVersionId ?? "" }
+      : {}),
+  };
   const profileResources = [
+    ...workbenchDownloads.map(item=>({id:item.id,title:item.title,kind:"material" as const,href:item.url})),
     ...representative.knowledgePack.materials.map((item) => ({
       id: item.id,
       title: item.title,
@@ -203,9 +252,16 @@ export default async function RepresentativePage({
   );
 
   return (
-    <main className="marketing-shell representative-shell representative-profile-page localized-shell" data-locale={locale} lang={locale === "zh" ? "zh-CN" : "en"}>
+    <main id={visitor ? "visitor-service" : undefined} className={visitor ? "d-public-page" : "marketing-shell representative-shell representative-profile-page localized-shell"} data-locale={locale} lang={locale === "zh" ? "zh-CN" : "en"}>
       <HashScrollRestorer />
-      <header className="marketing-topbar representative-topbar">
+      <header className={visitor ? "d-public-header" : "marketing-topbar representative-topbar"}>
+        {visitor ? <>
+          <div className="d-brand"><span className="d-logo">D</span><span>Delegate</span><span className="d-public-brand-context">{zh ? "对外代理" : "Representative"}</span></div>
+          <nav aria-label={zh ? "公开页面导航" : "Navigation"}>
+            <a className="d-button d-ghost" href="/plaza"><Compass/>{zh ? "对外代理广场" : "Explore"}</a>
+            <a className="d-button" href={dashboard + "/dashboard?view=representatives&lang=" + locale}>{zh ? "进入工作台" : "Workspace"}</a>
+          </nav>
+        </> : <>
         <div className="marketing-brand">
           <a
             aria-label={t.homeAriaLabel}
@@ -222,6 +278,7 @@ export default async function RepresentativePage({
 
         <span aria-hidden="true" className="representative-topbar-spacer" />
 
+        </>}
         <div className={`marketing-nav-actions${audienceSession ? " is-authenticated" : ""}`}>
           <RepresentativeAccountMenu
             accountInitial={audienceSession
@@ -243,22 +300,32 @@ export default async function RepresentativePage({
 
       <div
         aria-label={t.conversationWorkspaceAriaLabel}
-        className="representative-profile-workspace"
+        className={visitor ? "d-public-workspace" : "representative-profile-workspace"}
         role="region"
       >
+        {staleOffer && !hasPublicCommerce && <p role="alert" className="d-public-input-error">{zh ? "所选套餐或打赏档位已下架，暂无在售选项。" : "This offer is no longer available."}</p>}
         <RepresentativeChatPanel
+          key={`${slug}:${checkoutScope ?? "guest"}`}
+          {...(visitor ? { service: {
+            zh, slug, name: representative.name, owner: representative.ownerName,
+            intro: representative.tagline, avatar: representative.avatarUrl ?? null,
+            handoff: representative.humanInLoop && representative.knowledgeSettings?.boundaries.find(b => b.id === "human")?.action !== "decline",
+            offers: visibleCommerceProducts.filter(o => o.kind === "SERVICE_PACKAGE"),
+          }} : {})}
           audienceAuthenticated={Boolean(audienceSession)}
+          serviceAccountMissing={serviceAccountMissing}
           computeEnabled={representative.compute.enabled}
           accessMode={runtime.accessMode}
-          faqQuestions={representative.knowledgePack.faq.map((item) => item.title)}
+          faqQuestions={representative.knowledgeSettings
+            ? featuredQuestions(representative.knowledgePack.faq, representative.knowledgeSettings.featuredFaqIds).map(item => item.title)
+            : visitor ? [] : representative.knowledgePack.faq.map((item) => item.title)}
+          featuredFaqPersistent={Boolean(representative.knowledgeSettings)}
           freeReplyLimit={representative.contract.freeReplyLimit}
           governedMemoryDisclosure={runtime.governedMemoryDisclosure}
           hasPublicCommerce={hasPublicCommerce}
           hasServicePackages={hasServicePackages}
           humanInLoop={representative.humanInLoop}
-          {...(telegramRechargeSource
-            ? { initialProfileSection: "services" as const }
-            : {})}
+          {...(initialSection ? { initialProfileSection: initialSection } : {})}
           locale={locale}
           ownerName={representative.ownerName}
           representativeName={representative.name}
@@ -266,6 +333,8 @@ export default async function RepresentativePage({
           serviceCreditPurchaseEnabled={hasServicePackages && collectionEnabled}
           profilePanel={(
             <RepresentativeProfileInspector
+              key={JSON.stringify([initialSection, requestedOffer])}
+              visitor={visitor}
               audienceAuthenticated={Boolean(audienceSession)}
               bindingManagement={audienceSession ? (
                 <div className="representative-profile-management-stack">
@@ -281,6 +350,7 @@ export default async function RepresentativePage({
               ) : undefined}
               commerceManagement={hasPublicCommerce ? (
                 <RepresentativeRechargePanel
+                  {...checkoutProps}
                   audienceAuthenticated={Boolean(audienceSession)}
                   collectionEnabled={collectionEnabled}
                   {...(telegramRechargeSource
@@ -295,6 +365,7 @@ export default async function RepresentativePage({
               ) : undefined}
               tipManagement={hasPublicTips ? (
                 <RepresentativeRechargePanel
+                  {...checkoutProps}
                   audienceAuthenticated={Boolean(audienceSession)}
                   collectionEnabled={collectionEnabled}
                   locale={locale}
@@ -305,9 +376,7 @@ export default async function RepresentativePage({
                   representativeSlug={representative.slug}
                 />
               ) : undefined}
-              {...(telegramRechargeSource
-                ? { initialSection: "services" as const }
-                : {})}
+              {...(initialSection ? { initialSection } : {})}
               locale={locale}
               loginHref={audienceLoginHref}
               memoryDisclosure={governedContextDisclosure}
@@ -322,7 +391,8 @@ export default async function RepresentativePage({
         />
       </div>
 
-      <footer className="representative-visitor-footer">
+      <footer className={visitor ? "d-public-demo" : "representative-visitor-footer"}>
+        {visitor && <Info/>}
         <span>{t.footerDisclosure(representative.name)}</span>
         <a href={buildLocalizedHref(`${siteBaseUrl}/`, locale)}>Delegate</a>
       </footer>
@@ -366,6 +436,7 @@ async function hasRestorablePublicCommerceActivity(input: {
     const order = await prisma.rechargeOrder.findFirst({
       where: {
         representativeId: input.representativeId,
+        provider: "WECHAT_PAY",
         productCode: {
           in: [
             AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE,

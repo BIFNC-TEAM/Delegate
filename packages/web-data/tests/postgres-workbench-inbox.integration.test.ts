@@ -1,0 +1,876 @@
+import { publishWorkbenchRelease, restoreWorkbenchRelease } from "./workbench-release-fixture";
+import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
+import { splitKnowledgeVolumes } from "@delegate/domain/knowledge-limits";
+import { extractKnowledgeFile, setRepresentativeKnowledgeAssetBindings } from "../src/knowledge-library";
+import * as knowledgeStorage from "../src/knowledge-storage";
+import { listWorkbenchDownloads, readWorkbenchDownload } from "../src/workbench-download";
+import { randomUUID, createHash } from "node:crypto";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { readPublishedServiceBoundaries, setServiceBoundaryDraft } from "../src/service-requests";
+import { resolveServiceBoundaryAction } from "../src/service-request-contract";
+import { prepareInitialRequestTool, confirmInitialPreparation, publishConfirmedInitial, requestServiceHandoffs } from "../src/service-request-preparations";
+import { executeConversationRequestOperation } from "../src/conversation-service-request-api";
+import { registeredRequestVisitor } from "./c008-postgres-fixture";
+import {
+  archiveOwnerBillingProduct,
+  getOwnerRepresentativeBillingCatalog,
+  publishOwnerBillingPriceVersion,
+  updateOwnerRepresentativeCommerceSettings,
+  type OwnerBillingProduct,
+} from "../src/owner-billing-products";
+import { prisma } from "../src/prisma";
+import { WorkbenchPublicationConflict } from "../src/workbench-publication";
+import { currentWorkbenchRetrieval, workbenchRetrieval } from "../src/workbench-retrieval";
+import { processRepresentativeOpenVikingSyncJob, readPublishedKnowledgeByProjectionInTransaction } from "../src/openviking";
+import { createRepresentative, getPublicRepresentativeRuntime, getRepresentativeRuntimeSetupSnapshot, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
+import {
+  previewRepresentativeVersion, publishRepresentativeVersion, getRepresentativeOperationsSnapshot,
+  previewRepresentativeRestore, activateRepresentativeVersion,
+  assignConversationOperator, returnConversationToAi, completeInboxHandoff, sendOperatorConversationMessage,
+  markConversationRead, findConversationsContainingMessage,
+  acceptInboundConversationMessage, inboxListRevision,
+  getConversationDetailSnapshot,
+  listConversationInboxSnapshot,
+  getPublicConversationHistory,
+} from "../src/conversation-platform";
+import { buildWebConversationThreadId } from "../src/web-audience";
+import {
+  performInboxAction,
+  recordWorkbenchApproval,
+  commercialIntent,
+} from "../src/workbench-inbox-actions";
+
+const enabled = process.env.DELEGATE_INBOX_E2E === "1";
+if (enabled) {
+  const url = new URL(process.env.DATABASE_URL ?? "");
+  if (
+    !["localhost", "127.0.0.1"].includes(url.hostname) ||
+    !url.pathname.endsWith("_test")
+  )
+    throw new Error("isolated_test_database_required");
+}
+it("keeps general and explicitly declined inquiries out of the commercial queue", () => {
+  expect(
+    ["你好", "你们一般多少钱", "我们不打算采购培训"].map(commercialIntent),
+  ).toEqual([null, null, null]);
+  for (const question of [
+    "我们需要团队培训",
+    "你们的产品评审怎么收费？",
+    "我想买房，需要先确认什么？",
+  ])
+    expect(commercialIntent(question)).toBeTruthy();
+});
+describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
+  afterAll(() => prisma.$disconnect());
+  function enableTestIndex() {
+    vi.stubEnv("OPENVIKING_ENABLED", "true");
+    vi.stubEnv("OPENVIKING_RESOURCE_SYNC_ENABLED", "true");
+    vi.stubEnv("OPENVIKING_PROVIDER", "openai");
+    vi.stubEnv("OPENAI_API_KEY", "test-model-key");
+  }
+  async function publish(withFile = false, authorizeKnowledgeSync = false, volumes?: string[], original?: Uint8Array) {
+    const owner = await prisma.owner.create({
+      data: { displayName: "测试委托人" },
+    });
+    const rep = await createRepresentative(
+      {
+        ownerName: owner.displayName,
+        representativeName: "测试代表",
+        onboarding: {
+          version: 1,
+          requestId: randomUUID(),
+          step: 3,
+          fields: ["产品"],
+          customField: "",
+          name: "测试代表",
+          services: "产品评审",
+          tone: 2,
+          avatarUrl: "",
+        },
+      },
+      { ownerId: owner.id },
+    );
+    const text = "Published test document with a reproducible checksum.";
+    const files = withFile ? volumes ?? [text] : [];
+    const assets = await Promise.all(files.map((content, i) => prisma.knowledgeAsset.create({ data: {
+      ownerId: owner.id, status: "READY", title: "测试文档 " + (i+1), kind: "TEXT", extractedText: content,
+      checksum: createHash("sha256").update(content).digest("hex"), processingVersion: 3,
+      ...(original && {
+        sourceObjectBucket: "qa-c018", sourceObjectKey: "original-a",
+        sourceObjectChecksum: knowledgeStorage.checksumKnowledgeSource(original), originalFileName: "report.pdf",
+      }),
+    } })));
+    const asset = assets[0] ?? null;
+    const knowledgeSettings = defaultKnowledgeSettings(assets.map(file => file.id));
+    if (original) knowledgeSettings.files[0]!.allowDownload = true;
+    const staged = asset ? await updateRepresentativeSetup({ changedBy: owner.id, operationId: randomUUID(), representativeSlug: rep.slug,
+      input: { ...rep, knowledgeSettings }, syncOpenViking: false }) : rep;
+    const draft = await saveRepresentativeChannelDraft(rep.slug, staged.knowledgePackRevision,
+      { publicMode: true, groupActivation: "always" }, owner.id);
+    const actor = { role: "owner" as const, ownerId: owner.id, representativeId: rep.id };
+    const rules = { version: 1, boundaries: draft.knowledgeSettings!.boundaries };
+    await setServiceBoundaryDraft(actor, rules);
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    if (withFile) enableTestIndex();
+    const version = await publishWorkbenchRelease({
+      ownerId: owner.id, representativeSlug: rep.slug, publishedBy: owner.id,
+      expectedRevision: draft.knowledgePackRevision + 1, expectedLatestVersion: 0,
+      authorizeKnowledgeSync,
+    }).finally(() => vi.unstubAllEnvs());
+    expect(await readPublishedServiceBoundaries(rep.id, version.id)).toEqual(rules);
+    return { owner, rep, actor, version, rules, asset, assets };
+  }
+  describe("C018 paid handoff on a published representative", () => {
+    async function catalogFixture() {
+      const { owner, rep } = await publish();
+      const scope = { ownerId: owner.id, representativeSlug: rep.slug };
+      const metadata = () => ({ ...scope, requestId: randomUUID(), idempotencyKey: randomUUID() });
+      const read = () => getOwnerRepresentativeBillingCatalog(scope);
+      const initial = await read();
+      expect(initial.representative).toMatchObject({
+        humanInLoop: true, accessMode: "TRIAL_THEN_CREDITS", handoffAccessMode: "PACKAGE_REQUIRED",
+      });
+      const offersHandoff = (p: OwnerBillingProduct) =>
+        p.kind === "SERVICE_PACKAGE" && p.status === "ACTIVE" && !!p.activePriceVersion
+        && p.activePriceVersion.handoffAllowance !== "NONE";
+      const paid = initial.products.filter(offersHandoff);
+      const plain = initial.products.find(p => p.kind === "SERVICE_PACKAGE" && p.status === "ACTIVE"
+        && p.activePriceVersion?.handoffAllowance === "NONE");
+      expect(paid).toHaveLength(1);
+      if (!plain) throw new Error("expected an active AI-only package");
+      const archive = (p: OwnerBillingProduct) => archiveOwnerBillingProduct({
+        ...metadata(), productId: p.id, archive: { expectedRevision: p.revision },
+      });
+      const reprice = (p: OwnerBillingProduct, withHandoff: boolean) => {
+        const active = p.activePriceVersion!;
+        return publishOwnerBillingPriceVersion({
+          ...metadata(), productId: p.id, priceVersion: {
+            expectedRevision: p.revision, expectedActivePriceVersionId: active.id,
+            price: {
+              amountMinor: active.amountMinor, entitlementUnits: active.entitlementUnits,
+              ...(withHandoff ? {
+                handoffAllowance: "LIMITED", handoffUnits: 1,
+                handoffServiceLevel: "STANDARD", handoffValidityDays: 7,
+              } : { handoffAllowance: "NONE" }),
+            },
+          },
+        });
+      };
+      return { read, initial, only: paid[0]!, plain, archive, reprice, offersHandoff, metadata };
+    }
+
+    it.each(["archive", "remove benefit"] as const)(
+      "rejects %s of the last purchasable handoff and rolls back the catalog", async change => {
+        const { initial, read, archive, reprice, only } = await catalogFixture();
+        const result = change === "archive" ? archive(only) : reprice(only, false);
+        await expect(result).rejects.toMatchObject({
+          code: "billing_product_conflict", message: expect.stringContaining("人工"),
+        });
+        expect(await read()).toEqual(initial);
+      },
+    );
+
+    it("allows replacing the last offer after another live package gains handoff", async () => {
+      const { read, archive, reprice, only, plain, offersHandoff } = await catalogFixture();
+      const replacement = await reprice(plain, true);
+      await expect(archive(only)).resolves.toMatchObject({ status: "ARCHIVED" });
+      expect((await read()).products.filter(offersHandoff).map(p => p.id)).toEqual([replacement.id]);
+    });
+
+    it("serializes removing different handoff offers so one remains purchasable", async () => {
+      const { read, archive, reprice, only, plain, offersHandoff } = await catalogFixture();
+      const other = await reprice(plain, true);
+      const results = await Promise.allSettled([archive(only), reprice(other, false)]);
+      expect.soft(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+      expect.soft(results).toContainEqual(expect.objectContaining({
+        status: "rejected", reason: expect.objectContaining({ code: "billing_product_conflict" }),
+      }));
+      expect((await read()).products.filter(offersHandoff)).toHaveLength(1);
+    });
+
+    it("rejects switching to free AI when it would hide all paid handoff offers", async () => {
+      const { read, initial, metadata } = await catalogFixture();
+      await expect(updateOwnerRepresentativeCommerceSettings({
+        ...metadata(), settings: { accessMode: "FREE" },
+      })).rejects.toMatchObject({ code: "billing_product_conflict" });
+      expect(await read()).toEqual(initial);
+    });
+  });
+
+  it("isolates draft channel rules, disables public access and restores the pinned rules", async () => {
+    const { owner, rep, version } = await publish();
+    const target = { representativeSlug: rep.slug, ownerId: owner.id };
+    const read = () => prisma.representative.findUniqueOrThrow({
+      where: { id: rep.id }, select: { groupActivation: true, publicMode: true, activeVersionId: true },
+    });
+    const save = async (publicMode: boolean, groupActivation: "mention_only" | "reply_or_mention") => {
+      const pack = await prisma.knowledgePack.findUniqueOrThrow({ where: { representativeId: rep.id } });
+      return saveRepresentativeChannelDraft(rep.slug, pack.revision, { publicMode, groupActivation }, owner.id);
+    };
+    const release = (revision: number, latest: number) => publishWorkbenchRelease({
+      ...target, publishedBy: owner.id, expectedRevision: revision, expectedLatestVersion: latest,
+    });
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    try {
+      const privateDraft = await save(false, "mention_only");
+      expect(await getPublicRepresentativeRuntime(rep.slug)).toMatchObject({
+        status: "available", setup: { groupActivation: "always" },
+      });
+      const v2 = await release(privateDraft.knowledgePackRevision, 1);
+      expect(await read()).toEqual({ activeVersionId: v2.id, publicMode: false, groupActivation: "MENTION_ONLY" });
+      expect((await getPublicRepresentativeRuntime(rep.slug)).status).not.toBe("available");
+      expect(await getRepresentativeRuntimeSetupSnapshot(rep.slug, v2.id)).toMatchObject({ groupActivation: "mention_only" });
+      const draft = await save(true, "reply_or_mention");
+      expect((await getPublicRepresentativeRuntime(rep.slug)).status).not.toBe("available");
+      await release(draft.knowledgePackRevision, 2);
+      expect(await getPublicRepresentativeRuntime(rep.slug)).toMatchObject({
+        status: "available", setup: { groupActivation: "reply_or_mention" },
+      });
+      await restoreWorkbenchRelease({ ...target, versionId: version.id, activatedBy: owner.id });
+      expect(await read()).toEqual({ activeVersionId: version.id, publicMode: true, groupActivation: "ALWAYS" });
+      expect(await getPublicRepresentativeRuntime(rep.slug)).toMatchObject({
+        status: "available", setup: { groupActivation: "always" },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("rejects an old restore preview when a second window adds a knowledge grant", async () => {
+    const { rep, owner, version } = await publish();
+    const scope = { representativeSlug: rep.slug, ownerId: owner.id };
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    try {
+      const pack = await prisma.knowledgePack.findUniqueOrThrow({ where: { representativeId: rep.id } });
+      await saveRepresentativeChannelDraft(rep.slug, pack.revision, { publicMode: true, groupActivation: "mention_only" }, owner.id);
+      const current = await publishWorkbenchRelease({ ...scope, publishedBy: owner.id });
+      const target = { ...scope, versionId: version.id };
+      const { previewId } = await previewRepresentativeRestore(target);
+      const content = "granted after preview";
+      const added = await prisma.knowledgeAsset.create({ data: {
+        ownerId: owner.id, status: "READY", title: "new", kind: "TEXT", extractedText: content,
+        checksum: createHash("sha256").update(content).digest("hex"), processingVersion: 1,
+      } });
+      await setRepresentativeKnowledgeAssetBindings(owner.id, rep.slug, [added.id]);
+      await expect(activateRepresentativeVersion({ ...target, activatedBy: owner.id, operationId: randomUUID(), previewId }))
+        .rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
+      expect(await prisma.knowledgeAssetRepresentative.count({ where: { representativeId: rep.id, enabled: true } })).toBe(1);
+      expect(await prisma.representative.findUniqueOrThrow({ where: { id: rep.id } })).toMatchObject({ activeVersionId: current.id });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("drops later grants on restore and keeps them out of subsequent FAQ releases", async () => {
+    const { rep, owner, version } = await publish();
+    const scope = { representativeSlug: rep.slug, ownerId: owner.id };
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    try {
+      const content = "second release only";
+      const asset = await prisma.knowledgeAsset.create({ data: {
+        ownerId: owner.id, status: "READY", title: "v2", kind: "TEXT", extractedText: content,
+        checksum: createHash("sha256").update(content).digest("hex"), processingVersion: 1,
+      } });
+      const where = { representativeId: rep.id };
+      const settings = defaultKnowledgeSettings([asset.id]);
+      settings.channels = { publicMode: true, groupActivation: "always" };
+      await prisma.knowledgePack.update({ where, data: { workbenchSettings: settings, revision: { increment: 1 } } });
+      const second = await publishWorkbenchRelease({ ...scope, publishedBy: owner.id });
+      const enabled = () => prisma.knowledgeAssetRepresentative.count({ where: { ...where, enabled: true } });
+      expect(await enabled()).toBe(1);
+      await restoreWorkbenchRelease({ ...scope, versionId: version.id, activatedBy: owner.id });
+      expect(await enabled()).toBe(0);
+      await expect(restoreWorkbenchRelease({ ...scope, versionId: second.id, activatedBy: owner.id }))
+        .rejects.toMatchObject({ reason: "asset" });
+      await prisma.knowledgePack.update({ where, data: {
+        faq: [{ id: randomUUID(), kind: "faq", title: "What changed?", summary: "FAQ only" }],
+        revision: { increment: 1 },
+      } });
+      const request = { ...scope, mode: "knowledge" as const };
+      const { previewId } = await previewRepresentativeVersion(request);
+      const result = await publishRepresentativeVersion({ ...request, previewId, operationId: randomUUID(), publishedBy: owner.id });
+      expect(result.snapshot).toMatchObject({ knowledgeAssets: [], knowledgeSettings: { files: [] } });
+      const operations = await getRepresentativeOperationsSnapshot(scope);
+      expect(operations?.versions).toHaveLength(3);
+      expect(operations?.versions.every(v => v.configuration?.name === rep.name && v.currentSnapshotId)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("keeps a reviewed FAQ correction valid across an unrelated draft rename", async () => {
+    const { rep, owner } = await publish();
+    const request = { representativeSlug: rep.slug, ownerId: owner.id, mode: "knowledge" as const };
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    try {
+      const faq = [{ id: randomUUID(), kind: "faq", title: "New question", summary: "New answer" }];
+      await prisma.knowledgePack.update({ where: { representativeId: rep.id }, data: { faq, revision: { increment: 1 } } });
+      const { previewId } = await previewRepresentativeVersion(request);
+      await prisma.representative.update({ where: { id: rep.id }, data: { displayName: "Unpublished name" } });
+      const result = await publishRepresentativeVersion({ ...request, previewId, operationId: randomUUID(), publishedBy: owner.id });
+      expect(result.snapshot).toMatchObject({ identity: { displayName: rep.name }, knowledge: { faq } });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("preserves the current release when a historical version has a pending document", async () => {
+    const { rep, owner, version, asset } = await publish(true);
+    const target = { ownerId: owner.id, representativeSlug: rep.slug };
+    const activate = () => restoreWorkbenchRelease({ ...target, versionId: version.id, activatedBy: owner.id });
+    const where = { id: asset!.id };
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    try {
+      await prisma.knowledgeAsset.update({ where, data: { status: "READY" } });
+      const pack = await prisma.knowledgePack.findUniqueOrThrow({ where: { representativeId: rep.id } });
+      const draft = await saveRepresentativeChannelDraft(rep.slug, pack.revision,
+        { publicMode: true, groupActivation: "mention_only" }, owner.id);
+      const second = await publishWorkbenchRelease({
+        ...target, publishedBy: owner.id, expectedRevision: draft.knowledgePackRevision, expectedLatestVersion: 1,
+      });
+      await prisma.knowledgeAsset.update({ where, data: { status: "PROCESSING" } });
+      await expect(activate()).rejects.toMatchObject({ reason: "asset" });
+      const unchanged = await prisma.representative.findUniqueOrThrow({ where: { id: rep.id } });
+      expect(unchanged.activeVersionId).toBe(second.id);
+      expect(unchanged.groupActivation).toBe("MENTION_ONLY");
+      await prisma.knowledgeAsset.update({ where, data: { status: "READY" } });
+      await expect(activate()).resolves.toMatchObject({ id: version.id });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("pins the five service defaults and changes custom rules only on the next publication", async () => {
+    const {rep, owner, actor, version, rules} = await publish();
+    const baseline = (await readPublishedServiceBoundaries(rep.id, version.id))!;
+    expect(baseline.boundaries.map(rule => [rule.id,resolveServiceBoundaryAction(baseline,[rule.id])])).toEqual([
+      ["appointment","approve"],["discount","approve"],["scope","approve"],["dispute","handoff"],["human","handoff"],
+    ]);
+    const custom = {id:"late-repair",request:"要求延长海棠灯保修期",action:"decline"};
+    await setServiceBoundaryDraft(actor,{...rules,boundaries:[...rules.boundaries,custom]});
+    expect(await readPublishedServiceBoundaries(rep.id, version.id)).toEqual(baseline);
+    const pack = await prisma.knowledgePack.findUniqueOrThrow({where:{representativeId:rep.id}});
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION","true");
+    const next = await publishWorkbenchRelease({
+      representativeSlug:rep.slug, ownerId:owner.id,publishedBy:owner.id,
+      expectedRevision:pack.revision,expectedLatestVersion:1,
+    }).finally(() => vi.unstubAllEnvs());
+    const current = (await readPublishedServiceBoundaries(rep.id, next.id))!;
+    expect(current.boundaries.at(-1)).toEqual(custom);
+    expect(resolveServiceBoundaryAction(current,["appointment","human",custom.id])).toBe("decline");
+    await setServiceBoundaryDraft(actor,rules);
+    expect(await readPublishedServiceBoundaries(rep.id,next.id)).toEqual(current);
+  });
+  it("publishes without an external release sync when the owner omitted consent", async () => {
+    const { rep, version, asset } = await publish(true);
+    expect(await prisma.representative.findUnique({ where:{ id:rep.id } })).toMatchObject({
+      activeVersionId:version.id, openvikingLastSyncJobId:null, openvikingLastSyncStatus:"disabled",
+    });
+    expect(await prisma.representativeContextSync.count({where:{
+      representativeId:rep.id, requestedVersionId:version.id,
+    }})).toBe(0);
+    expect(await prisma.representativeVersionResource.findFirst({where:{
+      publishedVersionId:version.id, knowledgeAssetId:asset!.id,
+    }})).toMatchObject({contentHash:asset!.checksum});
+  });
+  it("C018 does not transfer download consent to a replacement with the same ID and extracted text", async () => {
+    const a = Buffer.from("PDF A");
+    const b = Buffer.from("PDF B");
+    const { rep, asset } = await publish(true, false, undefined, a);
+    // Publication schedules a binding refresh. Model its completion without an index service.
+    await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: { status: "READY" } });
+    const storage = vi.spyOn(knowledgeStorage, "readKnowledgeSource").mockImplementation(async ({ objectKey }) => ({
+      bytes: objectKey === "original-a" ? a : b, contentType: "application/pdf",
+    }));
+    try {
+      const download = () => readWorkbenchDownload(rep.slug, asset!.id);
+      expect(await listWorkbenchDownloads(rep.slug)).toMatchObject([{ id: asset!.id }]);
+      expect((await download()).bytes).toEqual(a);
+      // Both the object and its database checksum change before a new request.
+      // Verifying against only the current asset row would accept this substitution.
+      await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: {
+        sourceObjectKey: "replacement-b", sourceObjectChecksum: knowledgeStorage.checksumKnowledgeSource(b),
+      } });
+      expect.soft(await listWorkbenchDownloads(rep.slug)).toEqual([]);
+      await expect(download()).rejects.toMatchObject({ statusCode: expect.toBeOneOf([403, 404, 410]) });
+    } finally {
+      storage.mockRestore();
+    }
+  });
+
+  it("pins approved document bytes before starting a binding-only index refresh", async () => {
+    const { rep, version, asset, owner } = await publish(true, true);
+    const assetId = asset!.id;
+    expect(await prisma.knowledgeAssetRepresentative.findFirst({ where: { representativeId: rep.id, assetId } }))
+      .toMatchObject({ enabled: true, reviewStatus: "APPROVED", usageMode: "QA_SOURCE" });
+    expect(await prisma.representativeVersionResource.findFirst({ where: { publishedVersionId: version.id, knowledgeAssetId: assetId } }))
+      .toMatchObject({ safeText: asset!.extractedText, contentHash: asset!.checksum });
+    expect(await prisma.knowledgeIngestionJob.findUnique({ where: { assetId } }))
+      .toMatchObject({ status: "pending", checkpoint: { indexProtocol: "scoped", extracted: "yes" } });
+    expect(await prisma.knowledgeAsset.findUnique({ where: { id: assetId } }))
+      .toMatchObject({ status: "PROCESSING", processingVersion: 3 });
+
+    // Exercise the real BEFORE INSERT guard while the live file is still
+    // indexing. Only the external store is replaced with a receipt here.
+    const job = await prisma.representativeContextSync.findFirstOrThrow({
+      where: { representativeId: rep.id, requestedVersionId: version.id },
+    });
+    expect(job).toMatchObject({trigger:"owner_published_version",requestedByOwnerId:owner.id,status:"queued"});
+    enableTestIndex();
+    const result = await processRepresentativeOpenVikingSyncJob({
+      jobId: job.id,
+      syncDocument: async ({ document }) => ({
+        remoteUri: document.uri,
+        contentHash: createHash("sha256").update(document.content).digest("hex"),
+      }),
+    }).finally(() => vi.unstubAllEnvs());
+    expect(result).toEqual({ processed: true, status: "succeeded" });
+    const projection = await prisma.publicKnowledgeProjectionItem.findFirstOrThrow({
+      where: { publishedVersionId: version.id, knowledgeAssetId: assetId },
+    });
+    expect(projection).toMatchObject({ contentHash: asset!.checksum });
+    const read = () => prisma.$transaction(tx =>
+      readPublishedKnowledgeByProjectionInTransaction(tx, rep.id, version.id, [projection.id]));
+    expect(await read()).toMatchObject([{projectionId:projection.id, text:asset!.extractedText}]);
+    await prisma.knowledgeAssetRepresentative.updateMany({
+      where:{representativeId:rep.id,assetId},data:{enabled:false},
+    });
+    expect(await read()).toEqual([]);
+  });
+  it("keeps partial results private, retries the same job, and never inherits consent on republish", async () => {
+    const {rep,owner,version,asset} = await publish(true,true);
+    const job = await prisma.representativeContextSync.findFirstOrThrow({
+      where:{representativeId:rep.id, requestedVersionId:version.id},
+    });
+    const current = () => prisma.$transaction(tx => currentWorkbenchRetrieval(tx, rep.id, version.id, true));
+    enableTestIndex();
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION","true");
+    try {
+      let calls = 0;
+      const upload = (now:Date) => processRepresentativeOpenVikingSyncJob({jobId:job.id,now,
+        syncDocument: async ({document}) => {
+          if (++calls === 2) throw new Error("temporary test outage");
+          return {remoteUri:document.uri,contentHash:createHash("sha256").update(document.content).digest("hex")};
+        }});
+      expect(await upload(new Date())).toMatchObject({status:"retry_wait"});
+      expect(await current()).toBe(false);
+      const retry = await prisma.representativeContextSync.findUniqueOrThrow({where:{id:job.id}});
+      expect(retry).toMatchObject({itemCount:1,attemptCount:1});
+      expect(await workbenchRetrieval(rep.slug,owner.id,1)).toBeNull();
+      expect(await upload(retry.availableAt)).toMatchObject({status:"succeeded"});
+      expect(await current()).toBe(true);
+      expect(await workbenchRetrieval(rep.slug,owner.id)).toMatchObject({indexed:true,canSync:false});
+      expect(await upload(retry.availableAt)).toMatchObject({processed:false});
+      expect(await prisma.publicKnowledgeProjectionItem.count({where:{publishedVersionId:version.id}})).toBe(5);
+      await prisma.knowledgeAsset.update({where:{id:asset!.id},data:{status:"READY"}});
+      const pack = await prisma.knowledgePack.findUniqueOrThrow({where:{representativeId:rep.id}});
+      const draft = await saveRepresentativeChannelDraft(rep.slug,pack.revision,{publicMode:true,groupActivation:"mention_only"}, owner.id);
+      expect(await current()).toBe(true);
+      const next = {ownerId:owner.id,representativeSlug:rep.slug,publishedBy:owner.id,
+        expectedRevision:draft.knowledgePackRevision,expectedLatestVersion:1};
+      const second = await publishWorkbenchRelease(next);
+      await expect(publishWorkbenchRelease(next)).rejects.toThrow(WorkbenchPublicationConflict);
+      expect(await current()).toBe(false);
+      expect(await workbenchRetrieval(rep.slug,owner.id,1)).toBeNull();
+      expect(await workbenchRetrieval(rep.slug,owner.id)).toMatchObject({version:2,indexed:false,canSync:true});
+      expect(await prisma.representativeContextSync.count({where:{requestedVersionId:second.id}})).toBe(0);
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it("publishes two split volumes and reads the matching tail only from its exact citation", async () => {
+    const tail = "海棠灯寄修编号 HTR-354，时限 12 天，运费 19 元。";
+    const raw = "甲".repeat(1_000_000) + "\n" + "乙".repeat(1_000_000-tail.length) + tail;
+    const parts = splitKnowledgeVolumes(raw);
+    expect(parts).toHaveLength(2);
+    expect(parts.join("") === raw).toBe(true);
+    const volumes = await Promise.all(parts.map(async part =>
+      (await extractKnowledgeFile({bytes:new TextEncoder().encode(part),fileName:"手册.md"})).text));
+    const {rep, version, assets} = await publish(true,true,volumes);
+    const job = await prisma.representativeContextSync.findFirstOrThrow({
+      where:{representativeId:rep.id, requestedVersionId:version.id},
+    });
+    enableTestIndex();
+    const result = await processRepresentativeOpenVikingSyncJob({
+      jobId:job.id,
+      syncDocument: async ({document}) => ({
+        remoteUri:document.uri, contentHash:createHash("sha256").update(document.content).digest("hex"),
+      }),
+    }).finally(() => vi.unstubAllEnvs());
+    expect(result).toMatchObject({status:"succeeded"});
+    const projections = await prisma.publicKnowledgeProjectionItem.findMany({
+      where:{publishedVersionId:version.id,knowledgeAssetId:{in:assets.map(asset => asset.id)}},
+    });
+    expect(projections).toHaveLength(2);
+    const read = (representativeId:string) => prisma.$transaction(tx =>
+      readPublishedKnowledgeByProjectionInTransaction(tx,representativeId,version.id,
+        projections.map(row => row.id),["海棠灯","寄修","时限"]));
+    const replies = await read(rep.id);
+    expect(replies).toHaveLength(2);
+    const found = replies.filter(reply => reply.text.includes("HTR-354"));
+    expect(found).toHaveLength(1);
+    expect(found[0]!.text).toContain(tail);
+    expect(found[0]!.projectionId).toBe(projections.find(item => item.knowledgeAssetId === assets[1]!.id)?.id);
+    expect(await read("onboarding-other")).toEqual([]);
+  }, 40_000);
+
+  it("only shows a handoff with a real receipt and keeps repeated requests in one thread", async () => {
+    const { owner, rep } = await publish();
+    const { context, source, item } = await registeredRequestVisitor(rep);
+    const inbox = () => listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    const handoff = () => requestServiceHandoffs(context, source.id, {
+      overflow: false, items: [{ ...item, summary: "想和本人交流", ruleIds: ["human"] }],
+    });
+    expect((await handoff()).results[0]?.status).toBe("entitlement_required");
+    expect((await inbox())?.pending).toHaveLength(0);
+    await prisma.representative.update({ where: { id: rep.id }, data: { handoffAccessMode: "FREE" } });
+    expect((await handoff()).results[0]?.status).toBe("created");
+    await handoff();
+    expect((await inbox())?.pending).toMatchObject([{ kind: "handoff", reason: "希望与你本人交流" }]);
+  });
+  it("does not transfer to the same operator twice or close an unfinished task on return", async () => {
+    const { owner, rep } = await publish();
+    await prisma.representative.update({ where: { id: rep.id }, data: { handoffAccessMode: "FREE" } });
+    const { context, source, item } = await registeredRequestVisitor(rep);
+    await requestServiceHandoffs(context, source.id, {
+      overflow: false, items: [{ ...item, summary: "请本人处理", ruleIds: ["human"] }],
+    });
+    const receipt = await prisma.handoffRequest.findFirstOrThrow({ where: { representativeId: rep.id } });
+    const conversationId = receipt.conversationId!;
+    const input = { conversationId, representativeSlug: rep.slug, operatorId: owner.id, operatorName: "委托人" };
+    const take = () => assignConversationOperator(input);
+    const release = () => returnConversationToAi(input);
+    const complete = () => completeInboxHandoff(rep.slug, conversationId, receipt.id, owner.id);
+    const snapshot = () => listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    await expect(complete()).rejects.toThrow("请先接管");
+    const [first, second] = await Promise.all([take(), take()]);
+    expect(second.id).toBe(first.id);
+    expect(await prisma.conversationAssignment.count({ where: { conversationId } })).toBe(1);
+    await Promise.all([release(), release()]);
+    expect(await prisma.conversationStateTransition.count({ where: { conversationId, reason: "operator_returned_to_ai" } })).toBe(1);
+    expect((await snapshot())?.pending).toHaveLength(1);
+    await take();
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    expect((await snapshot())?.pending).toHaveLength(1);
+    const stale = await prisma.message.create({ data: {
+      conversationId, senderType: "OPERATOR", senderId: owner.id, text: "上一事项已回复。",
+      clientMessageId: randomUUID(), deliveryStatus: "SENT", createdAt: new Date(receipt.createdAt.getTime() - 1000),
+    } });
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    const waiting = await prisma.message.create({ data: {
+      conversationId, senderType: "OPERATOR", senderId: owner.id, text: "正在确认。",
+      clientMessageId: randomUUID(), deliveryStatus: "QUEUED",
+    } });
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    await prisma.message.update({ where: { id: waiting.id }, data: { deliveryStatus: "FAILED" } });
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    await prisma.message.update({ where: { id: waiting.id }, data: { deliveryStatus: "SENT", senderId: randomUUID() } });
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    await prisma.message.update({ where: { id: waiting.id }, data: { senderId: owner.id, redactedAt: new Date() } });
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    expect(stale.createdAt < receipt.createdAt).toBe(true);
+    const reply = await sendOperatorConversationMessage({ ...input, text: "收到，已安排人工协助。" });
+    expect(reply.deliveryStatus).toBe("SENT");
+    await Promise.all([complete(), complete()]);
+    expect((await snapshot())?.pending).toHaveLength(0);
+    expect((await snapshot())?.handled).toHaveLength(1);
+    expect(await prisma.conversation.findUniqueOrThrow({ where: { id: conversationId } }))
+      .toMatchObject({ state: "HUMAN_ACTIVE", assignedOperatorId: owner.id });
+    await release();
+    await complete(); // An already-completed retry stays idempotent after handback.
+    expect((await snapshot())?.pending).toHaveLength(0);
+  });
+
+  it("C018 excludes an unsubmitted application from owner search, previews and pending counts", async () => {
+    const { owner, rep } = await publish();
+    const { context, source, item } = await registeredRequestVisitor(rep);
+    const marker = "仅草稿" + randomUUID().slice(0, 8);
+    const search = (text: string) => findConversationsContainingMessage(rep.slug, owner.id, text);
+    const inbox = () => listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    const before = await inbox();
+    expect(await search("申请商品a八折")).toEqual([context.conversationId]);
+    expect(await search(marker)).toEqual([]);
+    const prep = await prepareInitialRequestTool(context, source.id, {
+      overflow: false, items: [{ ...item, content: item.content + marker }],
+    });
+    const after = await inbox();
+    expect(after?.pending).toEqual(before?.pending);
+    expect(JSON.stringify(after?.conversations)).not.toContain(marker);
+    expect.soft(await search(marker)).toEqual([]);
+
+    const confirmed = await confirmInitialPreparation(context, { id: prep.id, revision: prep.revision });
+    await publishConfirmedInitial(context, prep.id, confirmed.confirmationMessageId!);
+    expect((await inbox())?.pending).toHaveLength(1);
+    expect(await search(marker)).toEqual([context.conversationId]);
+  });
+
+  it("shows confirmed applications only and delivers the owner decision exactly once", async () => {
+    const { owner, rep, actor, version, rules } = await publish();
+    const { context, source, item } = await registeredRequestVisitor(rep);
+    const inbox = () => listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    const stamp = () => inboxListRevision(rep.slug, owner.id);
+    const live = await readPublishedServiceBoundaries(rep.id, version.id);
+    expect(resolveServiceBoundaryAction(live!, ["discount"])).toBe("approve");
+    await setServiceBoundaryDraft(actor, { ...rules, boundaries: rules.boundaries.map(rule =>
+      rule.id === "discount" ? { ...rule, action: "decline" } : rule) });
+    expect(await readPublishedServiceBoundaries(rep.id, version.id)).toEqual(rules);
+    const prep = await prepareInitialRequestTool(context, source.id, { overflow: false, items: [item] });
+    expect((await inbox())?.pending).toEqual([]);
+    const confirmed = await confirmInitialPreparation(context, { id: prep.id, revision: prep.revision });
+    const before = await stamp();
+    await publishConfirmedInitial(context, prep.id, confirmed.confirmationMessageId!);
+    const submitted = await stamp();
+    expect(submitted).not.toBe(before);
+    const list = await inbox();
+    expect(list?.pending).toHaveLength(1);
+    const task = list!.pending[0]!;
+    expect(task.boundary).toBe("特殊报价与折扣");
+    const request = task.serviceRequest!;
+    const respond = () => executeConversationRequestOperation({ actor, summarize: vi.fn(), generateOptions: vi.fn() },
+      { operation: "select", id: request.id, selectedOptionId: "accept", text: "按申请执行" });
+    await respond();
+    await expect(respond()).rejects.toThrow("state_conflict");
+    expect(await stamp()).not.toBe(submitted);
+    const done = await inbox();
+    expect(done?.pending).toEqual([]);
+    expect(done?.handled).toMatchObject([{ id: task.id, status: "accept", reply: "按申请执行" }]);
+    expect(await prisma.serviceRequestNotification.count({ where: { requestId: request.id } })).toBe(1);
+    expect(await prisma.message.count({ where: { conversationId: context.conversationId, text: { contains: "按申请执行" } } })).toBe(1);
+  });
+  async function fixture() {
+    const {owner, rep, version} = await publish();
+    const { currentId } = await prisma.workspaceVersion.findUniqueOrThrow({
+      where: { versionId: version.id }, select: { currentId: true },
+    });
+    const audienceId = randomUUID(),
+      identity = await prisma.audienceIdentity.create({
+        data: { audienceKey: "web:" + audienceId },
+      });
+    const contact = await prisma.contact.create({
+      data: {
+        representativeId: rep.id,
+        displayName: "来访者",
+        audienceIdentityId: identity.id,
+      },
+    });
+    const chat = await prisma.conversation.create({
+      data: {
+        representativeId: rep.id,
+        contactId: contact.id,
+        audienceIdentityId: identity.id,
+        sourceChannel: "web",
+        channel: "PRIVATE_CHAT",
+        channelThreadId: buildWebConversationThreadId(audienceId),
+        episodes: {
+          create: { sequence: 1, representativeVersionId: version.id, workspaceSnapshotId: currentId },
+        },
+        channelBindings: {
+          create: { kind: "WEB", externalConversationId: randomUUID() },
+        },
+      },
+      include: { episodes: true },
+    });
+    const episodeId = chat.episodes[0]!.id;
+    const act = (a: Parameters<typeof performInboxAction>[3]) =>
+      performInboxAction(rep.slug, chat.id, owner.id, a);
+    const history = () =>
+      getPublicConversationHistory({
+        representativeSlug: rep.slug,
+        audienceIdentityId: identity.id,
+        audienceId,
+      });
+    return { owner, rep, chat, episodeId, act, history };
+  }
+  it("preserves original replies, isolates private suggestions and pins each notice to its revision", async () => {
+    const { owner, rep, chat, episodeId, act, history } = await fixture();
+    const target = await prisma.message.create({
+      data: {
+        conversationId: chat.id,
+        episodeId,
+        senderType: "REPRESENTATIVE",
+        deliveryStatus: "SENT",
+        text: "有效期七天",
+      },
+    });
+    const suggestion = {
+      action: "suggestion" as const,
+      messageId: target.id,
+      revision: 0,
+      requestKey: randomUUID(),
+      text: "",
+      note: "内部建议不要公开",
+    };
+    await act(suggestion);
+    expect(JSON.stringify(await history())).not.toContain(suggestion.note);
+    expect(
+      await prisma.message.count({ where: { conversationId: chat.id } }),
+    ).toBe(1);
+    const fix = {
+      action: "correction" as const,
+      messageId: target.id,
+      revision: 0,
+      requestKey: randomUUID(),
+      text: "有效期三十天",
+      note: "此处已更新",
+    };
+    await expect(
+      performInboxAction(rep.slug, chat.id, "other", fix),
+    ).rejects.toThrow();
+    await expect(act({ ...fix, text: target.text! })).rejects.toThrow();
+    const [a, b] = await Promise.all([act(fix), act(fix)]);
+    expect(a.id).toBe(b.id);
+    await expect(
+      act({ ...fix, text: "过期草稿", requestKey: randomUUID() }),
+    ).rejects.toThrow("刚刚更新");
+    await act({
+      ...fix,
+      revision: 1,
+      text: "有效期六十天",
+      requestKey: randomUUID(),
+    });
+    const pub = await history();
+    expect(pub.messages).toHaveLength(3);
+    expect(pub.messages.find((m) => m.id === target.id)).toMatchObject({
+      text: "有效期六十天",
+      corrected: true,
+    });
+    expect(
+      pub.messages
+        .filter((m) => m.correctionNotice)
+        .map((m) => m.correctionNotice),
+    ).toMatchObject([
+      { sequence: 1, before: "有效期七天", after: "有效期三十天" },
+      { sequence: 2, before: "有效期三十天", after: "有效期六十天" },
+    ]);
+    expect(JSON.stringify(pub)).not.toContain(suggestion.note);
+    const detail = await getConversationDetailSnapshot(
+      rep.slug,
+      chat.id,
+      owner.id,
+    );
+    expect(
+      detail?.messages.find((m) => m.id === target.id)?.feedback,
+    ).toHaveLength(3);
+    expect(
+      (await prisma.message.findUniqueOrThrow({ where: { id: target.id } }))
+        .text,
+    ).toBe("有效期七天");
+    await prisma.message.update({
+      where: { id: target.id },
+      data: { redactedAt: new Date() },
+    });
+    expect(JSON.stringify(await history())).not.toContain("有效期");
+  });
+  it("keeps approvals and commercial leads independent of conversation control", async () => {
+    const { rep, owner, chat, episodeId, act, history } = await fixture();
+    const inbound = (text: string) =>
+      acceptInboundConversationMessage({
+        conversationId: chat.id,
+        representativeSlug: rep.slug,
+        channel: "web",
+        text,
+        clientMessageId: randomUUID(),
+        queueGeneration: false,
+      });
+    const inbox = () => listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    await inbound("普通价格是多少？");
+    const cursor = (await inbox())!.conversations[0]!.readCursor!;
+    await inbound("我们需要团队培训");
+    expect(await findConversationsContainingMessage(rep.slug, owner.id, "普通价格")).toEqual([chat.id]);
+    expect(await findConversationsContainingMessage(rep.slug, randomUUID(), "普通价格")).toEqual([]);
+    const read = (readCursor: string) => markConversationRead({
+      conversationId: chat.id, representativeSlug: rep.slug, operatorId: owner.id, readCursor,
+    });
+    expect((await read(cursor)).readAt).toBeNull();
+    const updated = (await inbox())!;
+    expect(updated.metrics.unread).toBeGreaterThan(0);
+    await read(updated.conversations[0]!.readCursor!);
+    expect((await inbox())?.metrics.unread).toBe(0);
+    const lead = await prisma.lead.findFirstOrThrow({
+      where: { conversationId: chat.id },
+    });
+    expect(lead.evidenceMessageId).toBeTruthy();
+    expect(
+      await prisma.inboxTask.count({ where: { conversationId: chat.id } }),
+    ).toBe(0);
+    const promo = { action: "promote" as const, leadId: lead.id };
+    expect(
+      (await Promise.all([act(promo), act(promo)])).map((r) => r.id)[0],
+    ).toBe((await act(promo)).id);
+    await act({ action: "ignore", leadId: lead.id });
+    expect((await inbox())?.metrics.activeLeads).toBe(0);
+    await act({ action: "restore", leadId: lead.id });
+    expect((await inbox())?.metrics.activeLeads).toBe(1);
+    expect(
+      await prisma.handoffRequest.count({ where: { conversationId: chat.id } }),
+    ).toBe(0);
+    const request = await prisma.message.create({
+      data: {
+        conversationId: chat.id,
+        episodeId,
+        senderType: "AUDIENCE",
+        text: "下周培训能给八折吗？",
+        deliveryStatus: "SENT",
+      },
+    });
+    const make = (ruleId: string) =>
+      recordWorkbenchApproval({
+        conversationId: chat.id,
+        messageId: request.id,
+        ruleId,
+      });
+    await expect(make("human")).rejects.toThrow();
+    const id = await make("discount");
+    expect(await make("discount")).toBe(id);
+    const appointment = await make("appointment");
+    const decide = {
+      action: "decide" as const,
+      taskId: id,
+      outcome: "accept" as const,
+      text: "本次培训可以按八折结算。",
+    };
+    await Promise.all([act(decide), act(decide)]);
+    await expect(act({ ...decide, outcome: "decline" })).rejects.toThrow(
+      "已由委托人处理",
+    );
+    await act({
+      action: "decide",
+      taskId: appointment,
+      outcome: "decline",
+      text: "这周无法安排会议。",
+    });
+    const snap = await listConversationInboxSnapshot(
+      rep.slug,
+      owner.id,
+      owner.id,
+    );
+    expect(snap?.handled?.map((t) => t.status).sort()).toEqual([
+      "accept",
+      "decline",
+    ]);
+    expect(snap?.pending.map((t) => t.kind)).toEqual(["lead"]);
+    expect(snap?.leads[0]?.evidence?.text).toBe("我们需要团队培训");
+    expect(
+      (await history()).messages
+        .filter((m) => m.senderType === "operator")
+        .map((m) => m.text),
+    ).toEqual([decide.text, "这周无法安排会议。"]);
+    expect(
+      await prisma.conversationAssignment.count({
+        where: { conversationId: chat.id },
+      }),
+    ).toBe(0);
+    expect(
+      await prisma.conversation.findUniqueOrThrow({ where: { id: chat.id } }),
+    ).toMatchObject({ state: chat.state });
+
+    const operator = { representativeSlug: rep.slug, conversationId: chat.id, operatorId: owner.id, operatorName: owner.displayName };
+    const finish = () => act({ action: "finish_lead", taskId: snap!.pending[0]!.id });
+    await expect(finish()).rejects.toThrow("请先接管");
+    await prisma.representative.update({ where: { id: rep.id }, data: { handoffAccessMode: "FREE" } });
+    await assignConversationOperator(operator);
+    // Earlier approvals were sent as OPERATOR but do not constitute a conversation reply.
+    await expect(finish()).rejects.toThrow("请先回复访客");
+    const manual = { ...operator, clientMessageId: randomUUID(), text: "培训报价已确认。" };
+    const delivered = await sendOperatorConversationMessage(manual);
+    expect((await sendOperatorConversationMessage(manual)).id).toBe(delivered.id);
+    await Promise.all([finish(), finish()]);
+    expect((await inbox())?.pending).toHaveLength(0);
+    expect((await inbox())?.handled).toHaveLength(3);
+    await returnConversationToAi(operator);
+    await finish();
+  });
+});

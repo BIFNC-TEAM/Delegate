@@ -306,6 +306,7 @@ describe("owner profile settings persistence", () => {
     }, settingsOptions(client));
 
     expect(snapshot.profile).toEqual({
+      accountName: "Private Before Name",
       displayName: "Private After Name",
       timezone: "Asia/Shanghai",
       preferredLocale: "zh",

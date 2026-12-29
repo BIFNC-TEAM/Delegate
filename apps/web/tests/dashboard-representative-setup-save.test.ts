@@ -1,7 +1,38 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-import { saveRepresentativeSetupRequests } from "../app/dashboard/representative-setup-save";
+import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
+import {
+  saveRepresentativeSetupRequests,
+  withDraftChannels,
+} from "../app/dashboard/representative-setup-save";
+
+describe("publication draft notices", () => {
+  const original = { publicMode: true, groupActivation: "reply_or_mention" } as const;
+  const edited = { ...original, publicMode: false };
+
+  it("clears the warning after reverting a switch on a draft without settings", () => {
+    const changed = withDraftChannels(undefined, original, ["a"], edited);
+    expect(changed?.channels).toEqual(edited);
+    expect(withDraftChannels(changed, original, ["a"], original)).toBeUndefined();
+  });
+
+  it("keeps other unsaved settings when a channel edit is undone", () => {
+    const settings = defaultKnowledgeSettings(["a"]);
+    settings.files[0]!.allowDownload = true;
+    const changed = withDraftChannels(settings, original, ["a"], edited);
+    expect(withDraftChannels(changed, original, ["a"], original)).toEqual(settings);
+  });
+
+  it("checks both fields against saved channel settings before clearing the warning", () => {
+    const knowledgeSettings = { ...defaultKnowledgeSettings(), channels: edited };
+    const saved = { ...original, knowledgeSettings };
+    const next = { ...edited, groupActivation: "always" } as const;
+    const changed = withDraftChannels(knowledgeSettings, saved, [], next);
+    expect(changed?.channels).toEqual(next);
+    expect(withDraftChannels(changed, saved, [], edited)).toEqual(knowledgeSettings);
+  });
+});
 
 describe("representative setup save requests", () => {
   it("removes empty language entries only on submit", async () => {

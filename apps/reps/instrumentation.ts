@@ -1,9 +1,9 @@
-import { preflightWeChatPayRuntime } from "@delegate/web-data";
-
-export function register() {
+export async function register() {
   if (process.env.NEXT_RUNTIME !== "nodejs") {
     return;
   }
+  // Load the payment adapter only in Node. The Edge bundle has no Node APIs.
+  const { preflightWeChatPayRuntime } = await import("@delegate/web-data");
   const preflight = preflightWeChatPayRuntime();
   if (!preflight.ready) {
     const errorCode =

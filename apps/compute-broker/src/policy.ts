@@ -313,6 +313,17 @@ export async function evaluateExecutionRequest(sessionId: string, rawInput: unkn
   let decision = input.capability === "mcp" && mcpBehavior === "unknown"
     ? { decision: "deny" as const, reason: "mcp_tool_behavior_unclassified" }
     : restrictEvaluatedDecision(policyDecision, publishedCapabilityMode);
+  for (const file of input.isolatedPython?.inputs ?? []) {
+    const read = evaluateCapabilityPolicyStack([...context.managedProfiles, context.profile], {
+      capability: "read", path: "/workspace/inputs/" + file.fileName,
+      resourceScope: resolvePolicyResourceScope("read"), estimatedTokens,
+      contactTrustTier: normalizeContactTrustTier(context.session.contact?.computeTrustTier),
+      ...(context.session.conversation?.channel ? { channel: context.session.conversation.channel.toLowerCase() as "private_chat" | "group_mention" | "group_reply" | "channel_entry" } : {}),
+      ...(context.session.contact?.customerAccountId ? { customerAccountId: context.session.contact.customerAccountId } : {}),
+    });
+    const checked = restrictEvaluatedDecision(read, context.runtimeAuthority.compute.capabilityModes.read);
+    if (checked.decision === "deny" || (decision.decision === "allow" && checked.decision === "ask")) decision = checked;
+  }
   if (input.isolatedPython?.outputFileName) {
     const outputDecision = evaluateCapabilityPolicyStack([...context.managedProfiles, context.profile], {
       capability: "write", path: `/workspace/outputs/${input.isolatedPython.outputFileName}`,

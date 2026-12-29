@@ -38,6 +38,25 @@ describe("creating representatives requires an Owner even with optional Dashboar
     expect(mock.create).toHaveBeenCalledExactlyOnceWith(input, { ownerId: "owner-b", operationId });
   });
 
+  it("binds the onboarding draft to a single operation and the authenticated owner", async () => {
+    mock.auth.mockResolvedValue({ ownerId: "owner-b" });
+    const onboarding = {
+      requestId: operationId, version: 1, step: 3, fields: ["互联网"], customField: "",
+      name: input.representativeName, services: "介绍产品", tone: 0, avatarUrl: "",
+    };
+    const submit = (key?: string) => POST(new Request(request().url, {
+      method: "POST", body: JSON.stringify({ ...input, onboarding, operationId: key, ownerId: "wrong" }),
+    }));
+    expect((await submit(crypto.randomUUID())).status).toBe(400);
+    expect(mock.create).not.toHaveBeenCalled();
+    expect((await submit()).status).toBe(201);
+    expect((await submit(operationId)).status).toBe(201);
+    expect(mock.create).toHaveBeenCalledTimes(2);
+    for (const args of mock.create.mock.calls) {
+      expect(args).toEqual([{ ...input, onboarding }, { ownerId: "owner-b", operationId }]);
+    }
+  });
+
   it.each([null, false, "", "not-a-uuid", {}])("rejects missing or invalid operation IDs (%j)", async key => {
     mock.auth.mockResolvedValue({ ownerId: "owner-b" });
     const response = await POST(request(key));

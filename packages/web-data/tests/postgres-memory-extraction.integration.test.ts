@@ -729,6 +729,38 @@ describePostgres("Memory extraction PostgreSQL pipeline", () => {
     })).resolves.toBe(0);
   });
 
+  it("cancels an extraction claimed just after the forget request without changing its cutoff", async () => {
+    const fixture = await createFixture();
+    const representativeId = fixture.representativeId;
+    const source = await createSource(representativeId, "web", {text:"I prefer concise replies"});
+    const queued = await prisma.$transaction(tx => enqueueInboundMessageMemoryExtraction(tx, {
+      representativeId, contactId:source.contactId, conversationId:source.conversationId,
+      messageId:source.messageId, channel:"web",
+    }));
+    if (!queued.enqueued) throw new Error(queued.reasonCode);
+    const text = "delete my memory";
+    const message = await prisma.message.create({data:{
+      conversationId:source.conversationId, senderType:"AUDIENCE", contentType:"TEXT",
+      text, deliveryStatus:"SENT", clientMessageId:crypto.randomUUID(),
+    }});
+    const occurredAt = message.createdAt;
+    const startedAt = new Date(occurredAt.getTime()+2);
+    await prisma.memoryExtractionRun.update({where:{id:queued.runId}, data:{
+      status:"RUNNING", attemptCount:1, startedAt,
+      leaseToken:crypto.randomUUID(), leaseExpiresAt:new Date(startedAt.getTime()+60_000),
+    }});
+    await prisma.$transaction(tx => requestAutomaticContactChannelMemoryDeletionInTransaction(tx, {
+      representativeId,contactId:source.contactId,sourceChannel:RepresentativeChannelKind.WEB,
+      sourceMessageId:message.id,sourceHash:crypto.createHash("sha256").update(text).digest("hex"),occurredAt,
+    }));
+    const run = await prisma.memoryExtractionRun.findUniqueOrThrow({where:{id:queued.runId}});
+    expect(run).toMatchObject({status:"CANCELED",startedAt,leaseToken:null,leaseExpiresAt:null});
+    expect(run.finishedAt!.getTime()).toBeGreaterThanOrEqual(startedAt.getTime());
+    expect(await prisma.contactChannelMemoryForgetBoundary.findFirstOrThrow({
+      where:{representativeId,contactId:source.contactId,sourceChannel:"WEB"},
+    })).toMatchObject({sourceMessageId:message.id, createdAt:occurredAt});
+  });
+
   it("persists retry backoff and moves the final attempt to FAILED", async () => {
     const fixture = await createFixture();
     const source = await createSource(fixture.representativeId, "web", {

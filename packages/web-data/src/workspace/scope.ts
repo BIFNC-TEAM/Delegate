@@ -44,8 +44,8 @@ export async function lockManagedWorkspace(tx: Prisma.TransactionClient, ownerId
 // Creation has no representative row to lock yet. Protect both the Owner's
 // organization and the matching grant until all dependent writes commit.
 export async function lockWorkspaceManager(tx: Prisma.TransactionClient, ownerId: string) {
-  const [owner] = await tx.$queryRaw<{ id: string; displayName: string; organizationId: string | null }[]>`
-    SELECT id, "displayName", "organizationId" FROM "Owner" WHERE id = ${ownerId} FOR SHARE
+  const [owner] = await tx.$queryRaw<{ id: string; displayName: string; accountDisplayName: string | null; organizationId: string | null }[]>`
+    SELECT id, "displayName", "accountDisplayName", "organizationId" FROM "Owner" WHERE id = ${ownerId} FOR SHARE
   `;
   if (!owner) throw new RepresentativeAccessError("Authentication required.", 401);
   await assertOwnerCanManageSkills(ownerId, async id => {

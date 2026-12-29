@@ -465,6 +465,8 @@ export const toolExecutionRequestSchema = refineSubagentCapabilityBoundary(z.obj
   logicalAction: z.object({ version: z.literal(1), ordinal: z.number().int().min(1).max(256) }).strict().optional(),
   /** Monotonic restriction: deny if current policy needs approval; never grants allow. */
   rejectApprovalWait: z.boolean().optional(),
+  // Only for a leased V2 web turn. Required is monotonic and cannot override deny.
+  v2Approval: z.enum(["required", "supported"]).optional(),
   subagentId: computeSubagentIdSchema,
   generationWorkLease: z.object({
     outboxId: z.string().min(1),

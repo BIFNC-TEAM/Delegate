@@ -95,7 +95,7 @@ describePostgres("agent wallet PostgreSQL concurrency", () => {
         });
       }),
     ).rejects.toThrow(
-      "BillingProduct status cannot move backward",
+      "BillingProduct cannot move backward or be restored without a new active price",
     );
 
     await expect(

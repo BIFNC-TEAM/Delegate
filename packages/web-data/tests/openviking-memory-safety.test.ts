@@ -179,7 +179,9 @@ describe("OpenViking memory safety", () => {
     expect(publishSource).toContain("await tx.representativeContextSync.create");
     expect(publishSource).not.toContain("maybeSyncRepresentativeOpenVikingResources");
     expect(publishSource).toContain("requestedVersionId: version.id");
-    expect(publishSource).toContain('trigger: "publish"');
+    expect(publishSource).toContain("isWorkbench && input.authorizeKnowledgeSync === true");
+    expect(publishSource).toContain("isWorkbench && !authorizedSync ? null : await tx.representativeContextSync.create");
+    expect(publishSource).toContain('trigger: authorizedSync ? ownerVersionTrigger : "publish"');
     expect(activateSource).toContain("await tx.representativeContextSync.create");
     expect(activateSource).not.toContain("maybeSyncRepresentativeOpenVikingResources");
     expect(activateSource).toContain("requestedVersionId: versionId");
@@ -187,8 +189,9 @@ describe("OpenViking memory safety", () => {
     expect(snapshotSource).toContain(
       "knowledgeAssets: representative.knowledgeAssetLinks.map",
     );
-    expect(publishSource).toContain("openvikingLastSyncJobId: syncJob.id");
-    expect(activateSource).toContain("openvikingLastSyncJobId: syncJob.id");
+    expect(activateSource).toContain("p.workbench ? null : await tx.representativeContextSync.create");
+    expect(publishSource).toContain("openvikingLastSyncJobId: syncJob?.id ?? null");
+    expect(activateSource).toContain("openvikingLastSyncJobId: syncJob?.id ?? null");
   });
 
   it("gates cross-channel recall on canonical identity, current consent, and the current channel disclosure", () => {

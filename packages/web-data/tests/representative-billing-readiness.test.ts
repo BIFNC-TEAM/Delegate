@@ -32,7 +32,7 @@ describe("representative billing readiness", () => {
       /defaultCnyServicePackages\s*=\s*\[[\s\S]*?amountMinor:\s*500,[\s\S]*?entitlementUnits:\s*500,[\s\S]*?amountMinor:\s*2_000,[\s\S]*?entitlementUnits:\s*2_000,[\s\S]*?amountMinor:\s*10_000,[\s\S]*?entitlementUnits:\s*10_000,/,
     );
     expect(source).toMatch(
-      /representative\.create\([\s\S]*?billingProducts:\s*\{\s*create:\s*defaultCnyServicePackages\.map\([\s\S]*?status:\s*BillingProductStatus\.ACTIVE,[\s\S]*?priceVersions:\s*\{\s*create:\s*\{[\s\S]*?version:\s*1,[\s\S]*?status:\s*BillingPriceVersionStatus\.ACTIVE,[\s\S]*?currency:\s*"CNY",[\s\S]*?unitName:\s*"credit",[\s\S]*?creatorRevenueShareBps:\s*2_000,[\s\S]*?platformRevenueShareBps:\s*8_000,[\s\S]*?refundPolicy:\s*BillingRefundPolicy\.FULL_WHEN_UNUSED,[\s\S]*?expiryPolicy:\s*BillingEntitlementExpiryPolicy\.NEVER_EXPIRES,[\s\S]*?entitlementValidityDays:\s*null,[\s\S]*?publishedAt:\s*now,/,
+      /representative\.create\([\s\S]*?billingProducts:\s*\{\s*create:\s*\(onboarding \? workbenchPackages : defaultCnyServicePackages\)\.map\([\s\S]*?status:\s*BillingProductStatus\.ACTIVE,[\s\S]*?priceVersions:\s*\{\s*create:\s*\{[\s\S]*?version:\s*1,[\s\S]*?status:\s*BillingPriceVersionStatus\.ACTIVE,[\s\S]*?currency:\s*"CNY",[\s\S]*?unitName:\s*"credit",[\s\S]*?creatorRevenueShareBps:\s*2_000,[\s\S]*?platformRevenueShareBps:\s*8_000,[\s\S]*?refundPolicy:\s*BillingRefundPolicy\.FULL_WHEN_UNUSED,[\s\S]*?expiryPolicy:\s*BillingEntitlementExpiryPolicy\.NEVER_EXPIRES,[\s\S]*?entitlementValidityDays:\s*null,[\s\S]*?publishedAt:\s*now,/,
     );
   });
 

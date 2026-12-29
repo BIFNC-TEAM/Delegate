@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { ChevronDown, ChevronUp, MessageCircleQuestion, ClipboardList } from "lucide-react";
 import { PreparationEditor, RequestDetail, requestOptionLabel, requestConversationDisplay, requestOperationKey, acknowledgeOperationKeys, type Preparation, type RequestRow, type Perform } from "@delegate/web-ui/service-request-controls";
 import "./representative-request-prompt.css";
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
@@ -10,14 +11,14 @@ import { requestWorkflowErrorMessage } from "@delegate/web-ui/service-request-er
 const copy = {
   zh: {
     itemCount: (count: number) => ` · ${count} 项`,
-    answerFailed: "答案已保存，整理未完成",
-    answerHeld: "答案已保存，当前人工接待",
+    answerFailed: "整理未完成",
+    answerHeld: "当前由人工接待",
     submitFailed: "上次提交未完成",
     submitting: "已确认，正在提交申请",
-    answerReceived: "补充信息已提交，等待代表整理",
+    answerReceived: "补充信息已提交",
     moreDetails: "代表需要你补充信息",
     reviewDraft: "申请草稿待确认",
-    ownerQuestion: "owner需要你补充信息",
+    ownerQuestion: "创建者需要你补充信息",
     forbidden: "当前账号无权继续这条申请。",
     loadError: "申请交互暂时无法加载，正在重试。",
     savedRefreshFailed: "操作已保存，暂时无法刷新最新状态，请稍后重试刷新。",
@@ -28,11 +29,11 @@ const copy = {
     chooseItem: "请选择要处理的事项",
     signIn: "重新登录后继续 →",
     handled: "此项已处理，请查看对话中的最新结果。",
-    failedNotice: "这份草稿此前已确认，但尚未提交成功。已提交的其他申请不受影响。",
+    failedNotice: "请重新检查草稿后再发送。其他已提交的申请不受影响。",
     reviewAgain: "重新检查草稿",
     cancelDraft: "取消此草稿",
     pendingNotice: "已确认，正在提交申请。提交结果会显示在对话中。",
-    previewHint: "请检查下面的草稿，确认后才会正式发送给 owner。",
+    previewHint: "确认后将发送给创建者。",
     replyOptions: "对方可选的回复",
     editDraft: "修改草稿",
     submittingButton: "已确认，正在提交申请…",
@@ -146,7 +147,8 @@ export function RepresentativeRequestPrompt({
   const [loginRequired, setLoginRequired] = useState(false);
   const busyRef = useRef(false);
   const editingDraft = useRef(false);
-  const onEditingChange = useCallback((editing: boolean) => { editingDraft.current = editing; }, []);
+  const [editingMode, setEditingMode] = useState(false);
+  const onEditingChange = useCallback((editing: boolean) => { editingDraft.current = editing; setEditingMode(editing); }, []);
   const requestKeys = useRef(new Map<string, string>());
   const loadEpoch = useRef(0);
   const scopeKey = `${slug}:${authenticated}`;
@@ -236,6 +238,26 @@ export function RepresentativeRequestPrompt({
     // Do not interrupt someone typing an unrelated message.
     if (active instanceof HTMLTextAreaElement && active.value) return;
     panel.current?.focus({ preventScroll: true });
+    if (window.matchMedia("(max-width: 760px), (max-height: 600px)").matches) {
+      panel.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [focusKey]);
+
+  // Keep the floating card inside the chat when the composer grows.
+  useEffect(() => {
+    const card = panel.current;
+    const dock = card?.parentElement;
+    const chat = dock?.closest(".d-public-chat");
+    if (!card || !dock || !chat || !focusKey) return;
+    const fit = () => {
+      const room = dock.getBoundingClientRect().top - chat.getBoundingClientRect().top - 22;
+      card.style.setProperty("--request-room", Math.max(150, room) + "px");
+    };
+    const observer = new ResizeObserver(fit);
+    observer.observe(dock);
+    observer.observe(chat);
+    fit();
+    return () => observer.disconnect();
   }, [focusKey]);
 
   const perform: Perform = async body => {
@@ -259,7 +281,11 @@ export function RepresentativeRequestPrompt({
       const acknowledged = acknowledgeRequestPrompt(snapshot, body, result);
       setSnapshot(acknowledged);
       if (["clarify", "retry_clarification", "preview", "confirm", "select", "cancel"].includes(String(body.operation))) {
-        setExpandedVersion(null);
+        // A visitor who just requested a preview needs to review the new draft now.
+        const preview = body.operation === "preview" && result.status === "draft"
+          ? requestPromptTargets(acknowledged, locale).find(t => t.preparation?.id === result.id)
+          : undefined;
+        setExpandedVersion(preview?.versionKey ?? null);
         // Also keep an older unrelated draft from popping up as this one ends.
         setCollapsedVersions(current => new Set([...current, ...targets.map(t => t.versionKey), ...requestPromptTargets(acknowledged, locale).map(t => t.versionKey)]));
       }
@@ -310,14 +336,38 @@ export function RepresentativeRequestPrompt({
   if (!target && !error && !loginRequired) return null;
   const returnTo = buildLocalizedHref(`/reps/${encodeURIComponent(slug)}`, locale);
   const loginHref = buildLocalizedHref(`/reps/${encodeURIComponent(slug)}/auth/login?returnTo=${encodeURIComponent(returnTo)}`, locale);
+  const index = targets.findIndex(item => item.key === target?.key);
+  const showPicker = targets.length > 1 || Boolean(selected && selected !== target?.key && target);
+  const Icon = target?.request || target?.preparation?.status === "clarifying" ? MessageCircleQuestion : ClipboardList;
   return <>
-    {!open && target && <div className="representative-request-compact"><button className="representative-request-resume" type="button" onClick={() => setExpandedVersion(target.versionKey)}>{target.label}{targets.length > 1 ? t.itemCount(targets.length) : ""}</button>{error && <p role="alert" className="representative-request-error">{error}</p>}</div>}
+    {!open && target && <div className="representative-request-compact"><button className="representative-request-resume" type="button" onClick={() => setExpandedVersion(target.versionKey)}><Icon size={16}/>{target.label}{targets.length > 1 ? t.itemCount(targets.length) : ""}<ChevronUp size={15}/></button>{error && <p role="alert" className="representative-request-error">{error}</p>}</div>}
     <section hidden={!open && Boolean(target)} ref={panel} tabIndex={-1} className="representative-request-prompt" role="region" aria-labelledby="representative-request-prompt-title">
     <header className="representative-request-prompt-header">
-      <strong id="representative-request-prompt-title">{target?.label ?? t.panelTitle}</strong>
-      {target && <button type="button" disabled={busy} onClick={() => { setExpandedVersion(null); setCollapsedVersions(current => new Set([...current, target.versionKey])); }}>{t.collapse}</button>}
+      <span className="request-mark"><Icon size={17}/></span>
+      <strong className="request-title" id="representative-request-prompt-title">{editingMode ? t.editDraft : target?.label ?? t.panelTitle}</strong>
+      {target?.request && <time dateTime={target.request.createdAt}>
+        {new Date(target.request.createdAt).toLocaleString(locale === "zh" ? "zh-CN" : "en-US",
+          {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"})}
+      </time>}
+      {showPicker && <label className="representative-request-target">
+        <span aria-hidden="true">{index + 1} / {targets.length} <ChevronDown size={14}/></span>
+        <select aria-label={t.pendingItems} title={t.pendingItems}
+          value={targets.some(t => t.key === selected) ? selected! : ""} disabled={busy}
+          onChange={e => {
+            setSelected(e.target.value);
+            setExpandedVersion(targets.find(t => t.key === e.target.value)?.versionKey ?? null);
+          }}>
+          <option value="" disabled>{t.chooseItem}</option>
+          {targets.map((t, i) => <option key={t.key} value={t.key}>
+            {i + 1}. {t.label} · {(t.preparation?.payload.question ?? t.preparation?.payload.items[0]?.content ?? t.request?.content ?? "").slice(0, 50)}
+          </option>)}
+        </select>
+      </label>}
+      {target && <button className="request-collapse" type="button" disabled={busy}
+        onClick={() => { setExpandedVersion(null); setCollapsedVersions(current => new Set([...current, target.versionKey])); }}>
+        {t.collapse}<ChevronDown size={14}/>
+      </button>}
     </header>
-    {(targets.length > 1 || Boolean(selected && selected !== target?.key)) && <label className="representative-request-target">{t.pendingItems}<select value={targets.some(t => t.key === selected) ? selected! : ""} disabled={busy} onChange={e => { setSelected(e.target.value); setExpandedVersion(targets.find(t => t.key === e.target.value)?.versionKey ?? null); }}><option value="" disabled>{t.chooseItem}</option>{targets.map((t, i) => <option key={t.key} value={t.key}>{i + 1}. {t.label} · {(t.preparation?.payload.question ?? t.preparation?.payload.items[0]?.content ?? t.request?.content ?? "").slice(0, 50)}</option>)}</select></label>}
     {error && <p role="alert" className="representative-request-error">{error}</p>}
     {loginRequired ? <a href={loginHref}>{t.signIn}</a> : target && <RequestPromptCard key={`${target.key}:${target.preparation?.status ?? "question"}`} target={target} busy={busy} perform={perform} onEditingChange={onEditingChange} locale={locale} />}
   </section></>;
@@ -327,12 +377,14 @@ export function RequestPromptCard({ target, busy, perform, onEditingChange, loca
   const t = copy[locale];
   const [editing, setEditing] = useState(false);
   useEffect(() => () => onEditingChange?.(false), [onEditingChange]);
-  if (target.request) return <RequestDetail row={target.request} canAct={target.request.status === "pending"} role="visitor" busy={busy} perform={perform} rows={[]} select={() => undefined} locale={locale} embedded />;
+  if (target.request) return <RequestDetail compact row={target.request} canAct={target.request.status === "pending"} role="visitor" busy={busy} perform={perform} rows={[]} select={() => undefined} locale={locale} embedded />;
   const p = target.preparation;
   if (!["draft", "clarifying"].includes(p.status)) return <p>{t.handled}</p>;
-  if (p.publicationState === "failed") return <div><p role="alert">{t.failedNotice}</p><p>{p.payload.items.map(i => requestConversationDisplay(i.content, "visitor", p)).join("\n")}</p><div className="sr-actions"><button type="button" disabled={busy} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: p.payload.items.map(item => ({ content: item.content, options: item.options.map(({ id, label }) => ({ id, label })) })) })}>{t.reviewAgain}</button><button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelDraft}</button></div></div>;
+  if (p.publicationState === "failed") return <div className="representative-request-preview"><p role="alert" className="representative-request-error">{t.failedNotice}</p><p className="representative-request-body">{p.payload.items.map(i => requestConversationDisplay(i.content, "visitor", p)).join("\n")}</p><div className="sr-actions"><button type="button" className="sr-primary" disabled={busy} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: p.payload.items.map(item => ({ content: item.content, options: item.options.map(({ id, label }) => ({ id, label })) })) })}>{t.reviewAgain}</button><button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelDraft}</button></div></div>;
   if (p.confirmationPending) return <p role="status">{t.pendingNotice}</p>;
-  if (p.status === "clarifying" || editing) return <PreparationEditor key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={async body => { const result = await perform(body); if (result && body.operation === "edit") { setEditing(false); onEditingChange?.(false); } return result; }} locale={locale} embedded />;
+  if (p.status === "clarifying" || editing) return <PreparationEditor
+    onBack={editing ? () => { setEditing(false); onEditingChange?.(false); } : undefined}
+    key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={async body => { const result = await perform(body); if (result && body.operation === "edit") { setEditing(false); onEditingChange?.(false); } return result; }} locale={locale} embedded />;
   return <div className="representative-request-preview">
     <p className="representative-request-hint">{t.previewHint}</p>
     {p.payload.items.map(item => <div key={item.itemId}><p className="representative-request-body">{requestConversationDisplay(item.content, "visitor", p)}</p><span className="representative-request-hint">{t.replyOptions}</span><ul>{item.options.map(o => <li key={o.id}>{requestOptionLabel(o, locale)}</li>)}</ul></div>)}

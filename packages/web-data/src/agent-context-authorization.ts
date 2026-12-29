@@ -509,7 +509,7 @@ export async function createAgentContextAuthorization(input: {
         await validate(tx, updated);
         await tx.generationRun.update({ where: { id: input.runId }, data: { contextSnapshot: snapshotWithState(current.snapshot, latest, updated) as Prisma.InputJsonObject } });
         return updated;
-      }));
+      }), { retryConflicts: true });
     }),
     hasHistoricalPublicKnowledge: (requestText = "") => serialize(() => safe(() => prisma.$transaction(async tx => {
       await fenceGenerationWorkLease(tx, input);

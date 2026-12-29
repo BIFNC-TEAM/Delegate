@@ -92,6 +92,8 @@ describe("approved execution recovery", () => {
       },
       data: {
         status: "FAILED",
+        transportOutcome: "outcome_unknown",
+        semanticOutcome: "unknown",
         finishedAt: expect.any(Date),
         executionLeaseToken: null,
       },

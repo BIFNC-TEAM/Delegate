@@ -12,7 +12,7 @@ const migration = readFileSync(
 const service = readFileSync(
   new URL("../src/memory-disclosure.ts", import.meta.url),
   "utf8",
-);
+).replace(/\r\n/g, "\n");
 
 describe("private-channel disclosure provider-event fence", () => {
   it("stores an immutable provider-ID exclusion set", () => {

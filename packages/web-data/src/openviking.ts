@@ -1,4 +1,6 @@
 import { profileResourceKey, taskKnowledgeFilter } from "./workspace/public-knowledge";
+import { currentWorkbenchRetrieval, localVersionSyncAllowed, localVersionTrigger, ownerVersionTrigger } from "./workbench-retrieval";
+import { publishedKnowledgeExcerpt } from "./knowledge-excerpt";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
@@ -115,6 +117,7 @@ type PublishedResourceProjectionSpec = {
   sourceKind: PublicKnowledgeProjectionSourceKind;
   resourceKey: string;
   knowledgeAssetId?: string;
+  hasPublishedManifest?: boolean;
   citationTitle?: string;
 };
 
@@ -175,6 +178,9 @@ export async function enqueueRepresentativeOpenVikingSync(params: {
   if (!representative) {
     throw new Error(`Representative "${params.representativeSlug}" not found.`);
   }
+  if (representative.id.startsWith("onboarding-")) {
+    throw new Error("Workbench releases require explicit version authorization.");
+  }
 
   const requestedVersionId =
     params.requestedVersionId === undefined
@@ -233,7 +239,15 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
   const { job, leaseToken } = claimed;
   const representative = job.representative;
   const env = resolveOpenVikingEnv();
-  const syncDisabledReason = resolveSyncDisabledReason(representative, env);
+  const localRequest = job.trigger === localVersionTrigger;
+  const workbench = representative.id.startsWith("onboarding-");
+  const ownerRequest = localRequest || job.trigger === ownerVersionTrigger;
+  const authorized = workbench && ownerRequest && (!localRequest || localVersionSyncAllowed()) &&
+    job.requestedByOwnerId === representative.ownerId &&
+    representative.lifecycleState === "PUBLISHED" && !!job.requestedVersionId &&
+    job.requestedVersionId === representative.activeVersionId && job.id === representative.openvikingLastSyncJobId;
+  const syncDisabledReason = (workbench || ownerRequest) && !authorized ? "Release sync authorization expired." :
+    resolveSyncDisabledReason(representative, localRequest ? {...env, resourceSyncEnabled: true} : env);
 
   if (syncDisabledReason) {
     const settled = await settleRepresentativeOpenVikingSyncJob({
@@ -305,6 +319,8 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
   );
   let verifiedItemCount = 0;
   try {
+    const assetIds = runtime.knowledgeAssets.map(pin => pin.assetId);
+    if (workbench) await checkWorkbenchRelease(job, assetIds);
     const projectionSpecs = await buildPublishedResourceProjectionSpecs({
       representative: {
         id: representative.id,
@@ -314,6 +330,9 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
       publishedVersionId: requestedVersion.id,
       snapshot: runtime,
     });
+    if (workbench && projectionSpecs.filter(spec => spec.knowledgeAssetId).length !== assetIds.length) {
+      throw new Error("Published knowledge manifest is incomplete.");
+    }
     await ensurePublishedResourceManifest({
       representativeId: representative.id,
       publishedVersionId: requestedVersion.id,
@@ -328,6 +347,7 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
       if (!leaseRenewed) {
         throw new Error("OpenViking sync job lease was lost.");
       }
+      if (workbench) await checkWorkbenchRelease(job, spec.knowledgeAssetId ? [spec.knowledgeAssetId] : []);
       const receipt = params.syncDocument
         ? await params.syncDocument({ client, document: spec.document })
         : await syncRepresentativeResourceDocumentToOpenViking({
@@ -349,6 +369,7 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
       });
       verifiedItemCount += 1;
     }
+    if (workbench) await checkWorkbenchRelease(job, assetIds);
 
     const settled = await settleRepresentativeOpenVikingSyncJob({
       job,
@@ -364,6 +385,13 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
       ? { processed: true, status: "succeeded" }
       : { processed: false };
   } catch (error) {
+    if (error instanceof ReleaseAuthorizationExpired) {
+      const settled = await settleRepresentativeOpenVikingSyncJob({
+        job, leaseToken, status: "disabled", itemCount: verifiedItemCount,
+        error: error.message, now: new Date(),
+      });
+      return settled ? { processed: true, status: "disabled" } : { processed: false };
+    }
     const message = (
       error instanceof Error ? error.message : "OpenViking sync failed."
     ).slice(0, 2_000);
@@ -395,6 +423,35 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
     return settled
       ? { processed: true, status: "failed" }
       : { processed: false };
+  }
+}
+
+class ReleaseAuthorizationExpired extends Error {}
+
+// Re-read authority before each upload, including retries. Immutable bytes are
+// deliberately independent of a newer draft, but access never is.
+async function checkWorkbenchRelease(job: ClaimedRepresentativeOpenVikingSyncJob, assetIds: string[]) {
+  const rep = await prisma.representative.findFirst({
+    where: {
+      id: job.representativeId, ownerId: job.representative.ownerId, slug: job.representative.slug,
+      lifecycleState: "PUBLISHED", activeVersionId: job.requestedVersionId,
+      activeVersion: { status: "PUBLISHED", representativeId: job.representativeId },
+      openvikingEnabled: true, openvikingLastSyncJobId: job.id,
+    },
+    select: {
+      id: true,
+      knowledgeAssetLinks: {
+        where: {
+          assetId: { in: assetIds }, enabled: true, reviewStatus: "APPROVED",
+          asset: { ownerId: job.representative.ownerId, archivedAt: null, status: { not: "ARCHIVED" } },
+        },
+        select: { assetId: true },
+      },
+    },
+  });
+  const granted = new Set(rep?.knowledgeAssetLinks.map(link => link.assetId));
+  if (!rep || assetIds.some(id => !granted.has(id))) {
+    throw new ReleaseAuthorizationExpired("Release or its knowledge access is no longer current.");
   }
 }
 
@@ -501,6 +558,7 @@ async function buildPublishedResourceProjectionSpecs(params: {
         sourceKind: PublicKnowledgeProjectionSourceKind.KNOWLEDGE_ASSET,
         resourceKey: expectedResourceKey,
         knowledgeAssetId: pin.assetId,
+        hasPublishedManifest: true,
         citationTitle: sanitizePublicSafeText(stored.citationTitle ?? "", 200)
           ?? "Published knowledge",
       }];
@@ -597,7 +655,7 @@ function buildPublishedAggregateProjectionSpecs(params: {
     || new Set(aggregateSpecs.map(({ resourceKey }) => resourceKey)).size
       !== aggregateSpecs.length
   ) {
-    throw new Error("Published representative snapshot did not produce the five canonical resources.");
+    throw new Error("Published representative snapshot did not produce the expected canonical resources.");
   }
   return aggregateSpecs;
 }
@@ -619,10 +677,17 @@ async function ensurePublishedResourceManifest(params: {
       ?? resolveRecallTitle(spec.document.content, spec.document.uri),
   }));
   await prisma.$transaction(async (tx) => {
-    await tx.representativeVersionResource.createMany({
-      data: expected,
-      skipDuplicates: true,
-    });
+    // Postgres runs BEFORE INSERT guards even for ON CONFLICT DO NOTHING.
+    // Published bytes already exist for pinned files. Re-inserting them while
+    // their live binding is indexing would incorrectly require READY again.
+    // Recheck every stored field below, including rows we did not insert.
+    const missing = expected.filter((_, index) => !params.specs[index]?.hasPublishedManifest);
+    if (missing.length) {
+      await tx.representativeVersionResource.createMany({
+        data: missing,
+        skipDuplicates: true,
+      });
+    }
     const stored = await tx.representativeVersionResource.findMany({
       where: {
         publishedVersionId: params.publishedVersionId,
@@ -723,10 +788,11 @@ export async function maybeSyncRepresentativeOpenVikingResources(params: {
 }): Promise<void> {
   const representative = await prisma.representative.findUnique({
     where: { slug: params.representativeSlug },
-    select: { openvikingEnabled: true },
+    select: { id: true, openvikingEnabled: true },
   });
   if (
     !representative?.openvikingEnabled
+    || representative.id.startsWith("onboarding-")
     || !resolveOpenVikingEnv().resourceSyncEnabled
   ) {
     return;
@@ -964,6 +1030,9 @@ async function settleRepresentativeOpenVikingSyncJob(params: {
         ...(params.targetUri ? { openvikingTargetUri: params.targetUri } : {}),
         openvikingLastSyncAt: params.now,
         openvikingLastSyncStatus: aggregateStatus,
+        ...((params.job.trigger === localVersionTrigger || params.job.trigger === ownerVersionTrigger) &&
+          params.status === "succeeded" && params.itemCount > 0
+          ? {openvikingAutoRecall: true} : {}),
         openvikingLastSyncError: params.error,
         openvikingLastSyncItemCount: params.itemCount,
       },
@@ -1161,10 +1230,17 @@ function prepareRecallQuery(rawQueryText: string): RecallQueryClassification {
   if (!queryText) return { kind: "empty" };
   if (recallQueryContainsRestrictedData(queryText)) return { kind: "blocked" };
   // Minimize outbound text; the model owns relevance and sufficiency decisions.
-  const terms = normalizePublicKnowledgeTopicTerms(
-    [...new Intl.Segmenter("zh-CN", { granularity: "word" }).segment(queryText.normalize("NFKC"))]
-      .filter(part => part.isWordLike).map(part => part.segment.toLocaleLowerCase("en-US")),
-  ).slice(0, MAX_PUBLIC_KNOWLEDGE_TOPIC_TERMS);
+  const words: string[] = [];
+  let previousHan = "";
+  for (const token of new Intl.Segmenter("zh-CN", { granularity: "word" }).segment(queryText.normalize("NFKC"))) {
+    // ICU can split a two-character Chinese term into individual characters.
+    // Rejoin only contiguous Han characters, never across punctuation or words.
+    const singleHan = /^\p{Script=Han}$/u.test(token.segment);
+    if (singleHan && previousHan) words.push(previousHan + token.segment);
+    if (token.isWordLike && !singleHan) words.push(token.segment);
+    previousHan = singleHan ? token.segment : "";
+  }
+  const terms = normalizePublicKnowledgeTopicTerms(words).slice(0, MAX_PUBLIC_KNOWLEDGE_TOPIC_TERMS);
   return safeRecallQuery(SAFE_RECALL_QUERIES.general, SAFE_RECALL_QUERIES.general,
     terms.length ? `${PUBLIC_KNOWLEDGE_TOPIC_PREFIX}${terms.join(" ")}` : SAFE_RECALL_QUERIES.general);
 }
@@ -1683,7 +1759,7 @@ export async function recallRepresentativeContext(params: {
     return {
       items: selected.flatMap(({ item, source }) => {
         const itemId = committedIds.get(source.publicKnowledgeProjectionId);
-        return itemId ? [hydratePublicKnowledgeRecall(item, source, itemId).item] : [];
+        return itemId ? [hydratePublicKnowledgeRecall(item, source, itemId, publicKnowledgeQuery.authorizedTopicTerms).item] : [];
       }),
       citations: [],
       memoryUseRunId: committed.run.id,
@@ -1759,7 +1835,7 @@ export async function recallRepresentativeContext(params: {
           || !authorizedRecallSourceHasSafeText(revalidatedSource)
         ) return [];
         if (revalidatedSource.sourceKind === "PUBLIC_KNOWLEDGE") {
-          return [hydratePublicKnowledgeRecall(item, revalidatedSource, memoryUseItemId)];
+          return [hydratePublicKnowledgeRecall(item, revalidatedSource, memoryUseItemId, publicKnowledgeQuery.authorizedTopicTerms)];
         }
         return [hydrateGovernedMemoryRecall(item, revalidatedSource, memoryUseItemId)];
       })
@@ -1924,12 +2000,16 @@ async function loadPublicKnowledgeRecallAuthorization(params: {
   publishedVersionId: string;
   snapshot: z.output<typeof publishedRepresentativeSnapshotSchema>;
   projectionIds?: string[];
-}, db: Pick<Prisma.TransactionClient, "knowledgeAssetRepresentative" | "representativeVersionResource" | "publicKnowledgeProjectionItem"> = prisma,
+}, db: Pick<Prisma.TransactionClient, "$queryRaw" | "knowledgeAssetRepresentative" | "representativeVersionResource" | "publicKnowledgeProjectionItem"> = prisma,
   strict = false): Promise<Pick<RepresentativeRecallAuthorization, "publicKnowledgeGrantsByUri">> {
   const empty = {
     publicKnowledgeGrantsByUri: new Map<string, PublicKnowledgeRecallGrant>(),
   };
   try {
+    // Older conversations can retain their episode metadata but may not
+    // rehydrate old citations or partially uploaded knowledge after republish.
+    if (params.representative.id.startsWith("onboarding-") &&
+        !await currentWorkbenchRetrieval(db, params.representative.id, params.publishedVersionId)) return empty;
     const aggregateByKey = new Map(
       buildPublishedAggregateProjectionSpecs(params).map((spec) => [spec.resourceKey, spec]),
     );
@@ -2094,10 +2174,10 @@ async function loadPublishedKnowledgeByProjectionInTransaction(tx: Prisma.Transa
 }
 
 export async function readPublishedKnowledgeByProjectionInTransaction(tx: Prisma.TransactionClient, representativeId: string,
-  publishedVersionId: string, projectionIds: string[]) {
+  publishedVersionId: string, projectionIds: string[], terms: readonly string[] = []) {
   const grants = await loadPublishedKnowledgeByProjectionInTransaction(tx, representativeId, publishedVersionId, projectionIds);
   return grants.flatMap(grant => {
-    const text = sanitizePublicSafeText(grant.safeText, 4_000);
+    const text = publishedKnowledgeExcerpt(grant.safeText, terms);
     return text ? [{ projectionId: grant.publicKnowledgeProjectionId, title: grant.title, text }] : [];
   });
 }
@@ -2670,6 +2750,7 @@ function hydratePublicKnowledgeRecall(
   remoteItem: OpenVikingMatchedContext,
   grant: PublicKnowledgeRecallGrant,
   memoryUseItemId: string,
+  terms: readonly string[],
 ): {
   item: RepresentativeRecallItem;
   citation: RepresentativeRecallContext["citations"][number];
@@ -2677,8 +2758,8 @@ function hydratePublicKnowledgeRecall(
   // Both prompt text and citation excerpts are derived from the PostgreSQL
   // snapshot/KnowledgeAsset bytes captured in the exact projection grant.
   // OpenViking's remote body and generated abstract are intentionally ignored.
-  const safeContent = sanitizePublicSafeText(grant.safeText, 4_000) ?? "";
-  const abstract = sanitizePublicSafeText(grant.safeText, 800) ?? "";
+  const safeContent = publishedKnowledgeExcerpt(grant.safeText, terms) ?? "";
+  const abstract = sanitizePublicSafeText(safeContent, 800) ?? "";
   const score = remoteItem.score ?? 0;
   return {
     item: {

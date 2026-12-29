@@ -1,3 +1,5 @@
+import { defaultKnowledgeSettings, knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
+import { acquireRepresentativeKnowledgePackLock } from "./knowledge-pack-lock";
 import { runServiceRequestTransaction } from "./service-request-transaction";
 import { createHash } from "node:crypto";
 import { Prisma, type ServiceRequest } from "@prisma/client";
@@ -93,7 +95,7 @@ export async function createServiceRequest(input: {
         idempotencyKey: input.idempotencyKey, payloadHash },
     });
     if (row.payloadHash !== payloadHash) throw new ServiceRequestError("idempotency_conflict", 409);
-    await writeRequestEvent(tx, row, `你的申请已提交，等待owner回复：${row.summary}`);
+    await writeRequestEvent(tx, row, `你的申请已提交，等待委托人回复：${row.summary}`);
     return row;
   };
   return transaction ? write(transaction) : runServiceRequestTransaction(write);
@@ -113,7 +115,8 @@ export async function resolveServiceRequest(actor: ServiceRequestActor, id: stri
       resolvedAt: new Date(), ...(withdrawing ? {} : { reply: { action: state, text, ...(selected ? { selectedOptionId: selected.id, selectedOptionLabel: selected.label } : {}) } }),
     } });
     if (result.count !== 1) throw new ServiceRequestError("state_conflict", 409);
-    if (!withdrawing && row.direction === "visitor_to_owner") await tx.serviceRequestNotification.create({ data: { requestId: row.id, conversationId: row.conversationId, text: `你的服务申请（${row.summary.slice(0, 80)}）：${state === "completed" ? `已选择${selected?.label ?? "普通选项"}` : state === "accepted" ? "owner已接受" : "接收方已拒绝"}${text ? `。${text}` : ""}` } });
+    if (withdrawing) await tx.conversation.update({ where: { id: row.conversationId }, data: { updatedAt: new Date() } });
+    if (!withdrawing && row.direction === "visitor_to_owner") await tx.serviceRequestNotification.create({ data: { requestId: row.id, conversationId: row.conversationId, text: `你的服务申请（${row.summary.slice(0, 80)}）：${state === "completed" ? `已选择${selected?.label ?? "普通选项"}` : state === "accepted" ? "委托人已接受" : "接收方已拒绝"}${text ? `。${text}` : ""}` } });
     const updated = await tx.serviceRequest.findUniqueOrThrow({ where: { id } });
     if (!withdrawing) await writeRequestEvent(tx, updated, `申请处理结果：${selected?.label ?? (action === "accepted" ? "同意" : "拒绝")}。${text}`);
     return { ...updated, notification: withdrawing ? null : { status: "pending" } };
@@ -178,8 +181,8 @@ export async function createServiceRequestSuccessor(input: {
       options: json(input.mode === "follow_up" ? normalizeRequestOptions(input.options, "continue") : input.options.length ? input.options : readRequestOptions([], "visitor_to_owner")), idempotencyKey: input.idempotencyKey, payloadHash,
     } });
     if (input.mode === "follow_up") await tx.serviceRequestNotification.create({ data: { requestId: successor.id, conversationId: parent.conversationId,
-      text: `owner请求补充信息：${input.content}\n${input.options.map(option => `${option.id}: ${option.label}`).join("\n")}` } });
-    await writeRequestEvent(tx, successor, input.mode === "follow_up" ? `owner请求补充信息：${successor.content}` : "补充后的申请已提交给 owner，提交步骤已完成，无需再次确认。");
+      text: `委托人请求补充信息：${input.content}\n${input.options.map(option => `${option.id}: ${option.label}`).join("\n")}` } });
+    await writeRequestEvent(tx, successor, input.mode === "follow_up" ? `委托人请求补充信息：${successor.content}` : "补充后的申请已提交给委托人，提交步骤已完成，无需再次确认。");
     return { ...successor, notification: input.mode === "follow_up" ? { status: "pending" } : null };
   };
   return transaction ? write(transaction) : runServiceRequestTransaction(write);
@@ -249,6 +252,19 @@ export async function setServiceBoundaryDraft(actor: ServiceRequestActor, value:
   return prisma.$transaction(async tx => {
     await authorizeServiceRequestActor(tx, actor);
     const representative = await tx.representative.findUniqueOrThrow({ where: { id: actor.representativeId }, select: { roleSummary: true } });
+    if (actor.representativeId.startsWith("onboarding-")) {
+      await acquireRepresentativeKnowledgePackLock(tx, actor.representativeId, { required: true });
+      const pack = await tx.knowledgePack.findUniqueOrThrow({ where: { representativeId: actor.representativeId } });
+      const settings = pack.workbenchSettings ? knowledgeSettingsSchema.parse(pack.workbenchSettings)
+        : defaultKnowledgeSettings((await tx.knowledgeAssetRepresentative.findMany({
+            where: { representativeId: actor.representativeId, enabled: true, reviewStatus: "APPROVED" },
+            select: { assetId: true },
+          })).map(link => link.assetId));
+      const next = knowledgeSettingsSchema.parse({ ...settings, boundaries: parsed.data.boundaries });
+      return tx.knowledgePack.update({ where: { representativeId: actor.representativeId },
+        data: { workbenchSettings: next, serviceBoundaries: json(parsed.data), revision: { increment: 1 } },
+        select: { serviceBoundaries: true } });
+    }
     return tx.knowledgePack.upsert({ where: { representativeId: actor.representativeId },
       update: { serviceBoundaries: json(parsed.data) },
       create: { representativeId: actor.representativeId, identitySummary: representative.roleSummary, faq: [], materials: [], policies: [], serviceBoundaries: json(parsed.data) },
@@ -309,7 +325,9 @@ export async function getServiceBoundaryDraft(actor: ServiceRequestActor) {
   if (actor.role !== "owner") throw new ServiceRequestError("forbidden", 403);
   return prisma.$transaction(async tx => {
     await authorizeServiceRequestActor(tx, actor);
-    const pack = await tx.knowledgePack.findUnique({ where: { representativeId: actor.representativeId }, select: { serviceBoundaries: true } });
+    const pack = await tx.knowledgePack.findUnique({ where: { representativeId: actor.representativeId }, select: { serviceBoundaries: true, workbenchSettings: true } });
+    if (pack?.workbenchSettings)
+      return { serviceBoundaries: { version: 1, boundaries: knowledgeSettingsSchema.parse(pack.workbenchSettings).boundaries } };
     return { serviceBoundaries: pack?.serviceBoundaries ?? null };
   });
 }

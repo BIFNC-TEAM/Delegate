@@ -62,12 +62,18 @@ export function buildAgentCapabilities(input: {
   admitPublicKnowledge?: Parameters<typeof recallRepresentativeContext>[0]["admitPublicKnowledge"];
   readPublicKnowledgeCandidate?(candidate: PublicKnowledgeCandidate, query: string): Promise<Pick<PublishedKnowledgePassage, "title" | "text" | "leadingContext"> | undefined>;
   registerToolSource?(executionId: string): Promise<string | undefined>;
+  v2Approval?: boolean;
   onPendingApproval(approvalId: string): void;
 }): V2CapabilityAdapters {
   const workspace = input.item.workspaceExecution;
   const pinned = new Set(workspace?.patches?.map(p => p.skillPackId));
   const legacySkills = input.setup.skillPacks.filter(skill =>
     skill.enabled && skill.source !== "clawhub" && !pinned.has(skill.id));
+  const approvalGate = (...capabilities: ("mcp" | "browser" | "exec" | "write" | "read")[]) => {
+    if (!input.v2Approval) return { rejectApprovalWait: true };
+    const required = capabilities.some(key => input.authority?.compute.capabilityModes[key] === "ask" || input.setup.compute.capabilityModes[key] === "ask");
+    return { v2Approval: required ? "required" as const : "supported" as const };
+  };
   const readCurrentArtifact = async (artifact: { id: string; sizeBytes: number }, executionId: string, maximumBytes: number) => {
     if(!input.item.audienceIdentityId || artifact.sizeBytes > maximumBytes) return null;
     const result = await getPublicConversationArtifactDownload({
@@ -128,7 +134,7 @@ export function buildAgentCapabilities(input: {
     });
     const execution = await executeAudienceTool(session.session.id, {
       capability: "mcp",
-      rejectApprovalWait: true,
+      ...approvalGate("mcp"),
       ...(request.logicalAction ? { logicalAction: request.logicalAction } : {}),
       bindingId: request.bindingId,
       bindingSlug: request.bindingSlug,
@@ -268,13 +274,13 @@ export function buildAgentCapabilities(input: {
       generationRunId: input.item.runId,
       generationWorkLease: input.workLease,
       subagentId: "compute-agent",
-      requestedCapabilities: requestedOutputs.length ? ["exec", "write"] : ["exec"],
+      requestedCapabilities: ["exec", ...(requestedOutputs.length ? ["write" as const] : []), ...(declaredAttachmentIds.length ? ["read" as const] : [])],
       reason: `${input.item.channel}:pi_sandbox`,
       requestedBaseImage: input.setup.compute.baseImage,
     });
     request.signal.throwIfAborted();
     const common = {
-      rejectApprovalWait: true,
+      ...approvalGate("exec", ...(requestedOutputs.length ? ["write" as const] : []), ...(declaredAttachmentIds.length ? ["read" as const] : [])),
       subagentId: "compute-agent" as const,
       generationWorkLease: input.workLease,
       estimatedTokens: 600 + 100 * Math.ceil(effectiveRequest.code.length / 256),
@@ -480,7 +486,7 @@ export function buildAgentCapabilities(input: {
     });
     const execution = await executeAudienceTool(session.session.id, {
       capability: "browser", subagentId: "browser-agent", url: url.href, domain: url.hostname,
-      rejectApprovalWait: true,
+      ...approvalGate("browser"),
       ...(request.context?.logicalAction ? { logicalAction: request.context.logicalAction } : {}),
       generationWorkLease: input.workLease, hasPaidEntitlement: false,
       browserMode: "deterministic", maxSteps: 1, allowMutations: false,

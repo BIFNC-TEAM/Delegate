@@ -8,6 +8,7 @@ import type {
 } from "@delegate/web-data";
 import type { Locale } from "@delegate/web-ui";
 
+import { inboxPreviewText, inboxSystemText } from "./inbox-system-text";
 import { formatGenerationRunPresentation } from "./dashboard-inbox-run-status";
 import { formatMessageTime, formatRelativeTime } from "./dashboard-time";
 
@@ -42,11 +43,11 @@ export function DashboardInbox({
       if (filter === "needs_human" && conversation.episodeState !== "needs_human") return false;
       if (filter === "human_active" && conversation.episodeState !== "human_active") return false;
       if (!normalized) return true;
-      return `${conversation.contactName} ${conversation.contactHandle || ""} ${conversation.lastMessage}`
+      return `${conversation.contactName} ${conversation.contactHandle || ""} ${inboxPreviewText(conversation, locale)}`
         .toLowerCase()
         .includes(normalized);
     });
-  }, [filter, query, snapshot.conversations]);
+  }, [filter, query, snapshot.conversations, locale]);
 
   useEffect(() => {
     const source = new EventSource(
@@ -126,52 +127,6 @@ export function DashboardInbox({
   function updateControl(action: "assign" | "return_to_ai") {
     if (!detail) return;
     setError(null);
-
-    if (detail.id.startsWith("demo-")) {
-      const nextAssigned = action === "assign";
-      if (nextAssigned) {
-        setDetail({
-          ...detail,
-          state: "human_active",
-          ...(detail.episode
-            ? { episode: { ...detail.episode, status: "human_active" } }
-            : {}),
-          assignment: { operatorId: "demo-operator", operatorName: "Neo" },
-        });
-      } else {
-        const { assignment: _assignment, ...detailWithoutAssignment } = detail;
-        setDetail({
-          ...detailWithoutAssignment,
-          state: "active",
-          ...(detail.episode
-            ? { episode: { ...detail.episode, status: "active" } }
-            : {}),
-        });
-      }
-      setSnapshot((current) => ({
-        ...current,
-        conversations: current.conversations.map((conversation) => {
-          if (conversation.id !== detail.id) return conversation;
-          if (nextAssigned) {
-            return {
-              ...conversation,
-              state: "human_active",
-              episodeState: "human_active",
-              needsHuman: true,
-              assignedOperatorName: "Neo",
-            };
-          }
-          const { assignedOperatorName: _operatorName, ...conversationWithoutOperator } = conversation;
-          return {
-            ...conversationWithoutOperator,
-            state: "active",
-            episodeState: "active",
-            needsHuman: false,
-          };
-        }),
-      }));
-      return;
-    }
 
     startTransition(async () => {
       try {
@@ -318,7 +273,7 @@ export function DashboardInbox({
                     <strong>{conversation.contactName}</strong>
                     <time>{formatRelativeTime(conversation.lastMessageAt, locale, timeZone)}</time>
                   </span>
-                  <small>{conversation.lastMessage}</small>
+                  <small>{inboxPreviewText(conversation, locale)}</small>
                   <span className="inbox-conversation-meta">
                     <em className={`is-${conversation.channel}`}>{conversation.channel}</em>
                     <em className={`is-${conversation.episodeState}`}>{formatEpisodeState(conversation.episodeState, locale)}</em>
@@ -385,7 +340,7 @@ export function DashboardInbox({
                       <span>{senderLabel(message.senderType, message.senderDisplayName, locale)}</span>
                       <time>{formatMessageTime(message.createdAt, locale, timeZone)}</time>
                     </div>
-                    <p>{message.text}</p>
+                    <p>{message.senderType === "system" ? inboxSystemText(message.text, locale) : message.text}</p>
                     {message.attachments.length ? (
                       <div className="inbox-message-attachments">
                         <small>{zh ? "访客附件" : "Attachments"}</small>

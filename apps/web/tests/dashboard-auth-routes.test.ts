@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -68,7 +68,9 @@ describe("dashboard representative API auth coverage", () => {
     for (const routeFile of routeFiles) {
       const source = readFileSync(routeFile, "utf8");
       const serviceRequestActorCall = serviceRequestOwnerRoutes.get(routeFile);
-      if (serviceRequestActorCall) {
+      if (routeFile.startsWith(join(fileURLToPath(representativeRoutesRoot), "conversations") + sep)) {
+        expect(source, routeFile).toContain("await requireDashboardInboxAccess(slug)");
+      } else if (serviceRequestActorCall) {
         // Service requests retain their original owner even after representative transfer.
         // Other slug-scoped resources still follow the representative's current owner.
         expect(source, routeFile).toContain("requireDashboardApiOwnerSession()");
@@ -83,6 +85,11 @@ describe("dashboard representative API auth coverage", () => {
         );
       }
     }
+  });
+
+  it("checks representative access inside the inbox guard", () => {
+    const auth = readFileSync(new URL("../app/api/dashboard/auth.ts", import.meta.url), "utf8");
+    expect(auth).toMatch(/function requireDashboardInboxAccess\(slug: string\)\s*\{\s*const session = await requireDashboardRepresentativeAccess\(slug\)/);
   });
 
   it("requires representative access except on the Owner’s independent default list", () => {

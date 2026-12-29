@@ -109,8 +109,14 @@ const archiveProductInputSchema = z
 const commerceSettingsInputSchema = z
   .object({
     accessMode: z.enum(["FREE", "TRIAL_THEN_CREDITS", "CREDITS_ONLY"]).optional(),
+    removeHandoffFrom: z.array(z.object({
+      productId: z.string().min(1).max(maximumRequestTokenLength),
+      expectedRevision: z.number().int().nonnegative(),
+      expectedActivePriceVersionId: z.string().min(1).max(maximumRequestTokenLength),
+    }).strict()).min(1).optional(),
     handoffAccessMode: z.enum(["FREE", "PACKAGE_REQUIRED"]).optional(),
     tipsEnabled: z.boolean().optional(),
+    pendingTips: z.array(createProductInputSchema.refine(product => product.kind === "TIP")).min(1).max(20).optional(),
     freeReplyLimit: z.number().int().min(0).max(1_000_000).optional(),
     humanInLoop: z.boolean().optional(),
   })
@@ -267,7 +273,7 @@ export async function getOwnerRepresentativeBillingCatalog(
     ownerId: string;
     representativeSlug: string;
   },
-  client: PrismaClient = prisma,
+  client: Pick<PrismaClient, "representative"> = prisma,
 ): Promise<OwnerBillingCatalog> {
   const ownerId = requireRequestToken(input.ownerId, "ownerId");
   const representativeSlug = requireRequestToken(
@@ -327,6 +333,20 @@ export async function getOwnerRepresentativeBillingCatalog(
   };
 }
 
+async function validateWorkbenchProductDetails(
+  tx: Prisma.TransactionClient, representativeId: string, kind: BillingProductKind,
+  details: { name?: string; description?: string | null }, excludeId?: string,
+) {
+  if (!representativeId.startsWith("onboarding-")) return;
+  if ((details.name?.length ?? 0) > 40 || (details.description?.length ?? 0) > 200) {
+    throw billingProductConflict("名称最多40字，公开说明最多200字。");
+  }
+  if (details.name && await tx.billingProduct.findFirst({
+    where: { representativeId, kind, name: details.name, status: "ACTIVE", ...(excludeId ? { id: { not: excludeId } } : {}) },
+    select: { id: true },
+  })) throw billingProductConflict("已有同名在售商品。");
+}
+
 export async function createAndPublishOwnerBillingProduct(
   input: OwnerBillingMutationMetadata & {
     product: unknown;
@@ -360,78 +380,86 @@ export async function createAndPublishOwnerBillingProduct(
         );
       }
 
-      const representative = await findScopedRepresentative(tx, metadata);
-      const commercialTerms = commercialPriceData(
-        product.kind,
-        product.price,
-        resolveRepresentativeRevenueShareBps(representative),
-      );
-      assertProductCanBePublished(
-        representative,
-        product.kind,
-        commercialTerms.handoffAllowance,
-      );
-      const now = new Date();
-      const createdProduct = await tx.billingProduct.create({
-        data: {
-          representativeId: representative.id,
-          code: `${product.kind === "TIP" ? "tip" : "service-package"}-${randomUUID()}`,
-          name: product.name,
-          description: product.description,
-          kind: product.kind,
-          sortOrder: product.sortOrder,
-          isRecommended: product.isRecommended,
-          status: BillingProductStatus.DRAFT,
-          revision: 0,
-        },
-        select: { id: true },
-      });
-      const createdPrice = await tx.billingPriceVersion.create({
-        data: {
-          billingProductId: createdProduct.id,
-          version: 1,
-          status: BillingPriceVersionStatus.DRAFT,
-          ...commercialTerms,
-        },
-        select: { id: true },
-      });
-
-      await tx.billingProduct.update({
-        where: { id: createdProduct.id },
-        data: {
-          status: BillingProductStatus.ACTIVE,
-          revision: { increment: 1 },
-        },
-      });
-      await tx.billingPriceVersion.update({
-        where: { id: createdPrice.id },
-        data: {
-          status: BillingPriceVersionStatus.ACTIVE,
-          publishedAt: now,
-        },
-      });
-      await createBillingAudit(tx, {
-        metadata,
-        representativeId: representative.id,
-        type: EventType.BILLING_PRODUCT_CREATED,
-        requestHash,
-        payload: {
-          operation: "create_and_publish",
-          productId: createdProduct.id,
-          productKind: product.kind,
-          priceVersionId: createdPrice.id,
-          version: 1,
-          status: "ACTIVE",
-          resultingRevision: 1,
-        },
-      });
-      return loadScopedBillingProduct(
-        tx,
-        representative.id,
-        createdProduct.id,
-      );
+      return publishNewProduct(tx, metadata, product, requestHash);
     },
   });
+}
+
+async function publishNewProduct(
+  tx: Prisma.TransactionClient, metadata: OwnerBillingMutationMetadata,
+  product: z.output<typeof createProductInputSchema>, requestHash: string,
+) {
+  const representative = await findScopedRepresentative(tx, metadata);
+  await validateWorkbenchProductDetails(tx, representative.id, product.kind, product);
+  const commercialTerms = commercialPriceData(
+    product.kind,
+    product.price,
+    resolveRepresentativeRevenueShareBps(representative),
+  );
+  assertProductCanBePublished(
+    representative,
+    product.kind,
+    commercialTerms.handoffAllowance,
+  );
+  const now = new Date();
+  const createdProduct = await tx.billingProduct.create({
+    data: {
+      representativeId: representative.id,
+      code: `${product.kind === "TIP" ? "tip" : "service-package"}-${randomUUID()}`,
+      name: product.name,
+      description: product.description,
+      kind: product.kind,
+      sortOrder: product.sortOrder,
+      isRecommended: product.isRecommended,
+      status: BillingProductStatus.DRAFT,
+      revision: 0,
+    },
+    select: { id: true },
+  });
+  const createdPrice = await tx.billingPriceVersion.create({
+    data: {
+      billingProductId: createdProduct.id,
+      version: 1,
+      status: BillingPriceVersionStatus.DRAFT,
+      ...commercialTerms,
+    },
+    select: { id: true },
+  });
+
+  await tx.billingProduct.update({
+    where: { id: createdProduct.id },
+    data: {
+      status: BillingProductStatus.ACTIVE,
+      revision: { increment: 1 },
+    },
+  });
+  await tx.billingPriceVersion.update({
+    where: { id: createdPrice.id },
+    data: {
+      status: BillingPriceVersionStatus.ACTIVE,
+      publishedAt: now,
+    },
+  });
+  await createBillingAudit(tx, {
+    metadata,
+    representativeId: representative.id,
+    type: EventType.BILLING_PRODUCT_CREATED,
+    requestHash,
+    payload: {
+      operation: "create_and_publish",
+      productId: createdProduct.id,
+      productKind: product.kind,
+      priceVersionId: createdPrice.id,
+      version: 1,
+      status: "ACTIVE",
+      resultingRevision: 1,
+    },
+  });
+  return loadScopedBillingProduct(
+    tx,
+    representative.id,
+    createdProduct.id,
+  );
 }
 
 export async function updateOwnerBillingProduct(
@@ -488,6 +516,7 @@ export async function updateOwnerBillingProduct(
         );
       }
 
+      await validateWorkbenchProductDetails(tx, representative.id, current.kind, product, productId);
       const nextSortOrder = product.sortOrder ?? current.sortOrder;
       const nextIsRecommended =
         product.isRecommended ?? current.isRecommended;
@@ -580,113 +609,138 @@ export async function publishOwnerBillingPriceVersion(
       }
 
       const representative = await findScopedRepresentative(tx, metadata);
-      await lockScopedBillingProduct(
-        tx,
-        representative.id,
-        productId,
-      );
-      const current = await loadScopedBillingProductRecord(
-        tx,
-        representative.id,
-        productId,
-      );
-      assertExpectedRevision(current, priceVersion.expectedRevision);
-      if (current.status !== BillingProductStatus.ACTIVE) {
-        throw billingProductConflict(
-          "Only active commerce products can publish a new price.",
-        );
-      }
-      const activePrice = current.priceVersions.find(
-        (version) => version.status === BillingPriceVersionStatus.ACTIVE,
-      );
-      if (
-        !activePrice
-        || activePrice.id !== priceVersion.expectedActivePriceVersionId
-      ) {
-        throw billingProductConflict(
-          "The active price changed. Refresh the service package and review the new terms.",
-        );
-      }
-
-      const nextVersion =
-        Math.max(0, ...current.priceVersions.map((version) => version.version))
-        + 1;
-      const now = new Date();
-      const commercialTerms = commercialPriceData(
-        current.kind,
-        priceVersion.price,
-        resolveRepresentativeRevenueShareBps(representative),
-      );
-      assertProductCanBePublished(
-        representative,
-        current.kind,
-        commercialTerms.handoffAllowance,
-      );
-      const nextPrice = await tx.billingPriceVersion.create({
-        data: {
-          billingProductId: productId,
-          version: nextVersion,
-          status: BillingPriceVersionStatus.DRAFT,
-          ...commercialTerms,
-        },
-        select: { id: true },
-      });
-      const retired = await tx.billingPriceVersion.updateMany({
-        where: {
-          id: activePrice.id,
-          billingProductId: productId,
-          status: BillingPriceVersionStatus.ACTIVE,
-        },
-        data: {
-          status: BillingPriceVersionStatus.RETIRED,
-          retiredAt: now,
-        },
-      });
-      if (retired.count !== 1) {
-        throw billingProductConflict(
-          "The active price changed. Refresh and try again.",
-        );
-      }
-      await tx.billingPriceVersion.update({
-        where: { id: nextPrice.id },
-        data: {
-          status: BillingPriceVersionStatus.ACTIVE,
-          publishedAt: now,
-        },
-      });
-      const updated = await tx.billingProduct.updateMany({
-        where: {
-          id: productId,
-          representativeId: representative.id,
-          revision: priceVersion.expectedRevision,
-          status: BillingProductStatus.ACTIVE,
-        },
-        data: {
-          revision: { increment: 1 },
-        },
-      });
-      if (updated.count !== 1) throw billingProductRevisionConflict();
-
-      await createBillingAudit(tx, {
-        metadata,
-        representativeId: representative.id,
-        type: EventType.BILLING_PRICE_VERSION_PUBLISHED,
-        requestHash,
-        payload: {
-          operation: "publish_price_version",
-          productId,
-          productKind: current.kind,
-          previousPriceVersionId: activePrice.id,
-          priceVersionId: nextPrice.id,
-          version: nextVersion,
-          expectedRevision: priceVersion.expectedRevision,
-          resultingRevision: priceVersion.expectedRevision + 1,
-        },
-      });
-      return loadScopedBillingProduct(tx, representative.id, productId);
+      return publishPriceInTransaction(tx, metadata, representative, productId, priceVersion, requestHash);
     },
   });
 }
+
+async function publishPriceInTransaction(
+  tx: Prisma.TransactionClient,
+  metadata: OwnerBillingMutationMetadata,
+  representative: Awaited<ReturnType<typeof findScopedRepresentative>>,
+  productId: string,
+  priceVersion: z.infer<typeof publishPriceInputSchema>,
+  requestHash: string,
+  removeHandoff = false,
+) {
+  await lockScopedBillingProduct(
+    tx,
+    representative.id,
+    productId,
+  );
+  const current = await loadScopedBillingProductRecord(
+    tx,
+    representative.id,
+    productId,
+  );
+  assertExpectedRevision(current, priceVersion.expectedRevision);
+  if (current.status !== BillingProductStatus.ACTIVE) {
+    throw billingProductConflict(
+      "Only active commerce products can publish a new price.",
+    );
+  }
+  const activePrice = current.priceVersions.find(
+    (version) => version.status === BillingPriceVersionStatus.ACTIVE,
+  );
+  if (
+    !activePrice
+    || activePrice.id !== priceVersion.expectedActivePriceVersionId
+  ) {
+    throw billingProductConflict(
+      "The active price changed. Refresh the service package and review the new terms.",
+    );
+  }
+
+  const nextVersion =
+    Math.max(0, ...current.priceVersions.map((version) => version.version))
+    + 1;
+  const now = new Date();
+  const commercialTerms = removeHandoff ? {
+    currency: activePrice.currency,
+    unitName: activePrice.unitName,
+    amountMinor: activePrice.amountMinor,
+    entitlementUnits: activePrice.entitlementUnits,
+    expiryPolicy: activePrice.expiryPolicy,
+    entitlementValidityDays: activePrice.entitlementValidityDays,
+    refundPolicy: activePrice.refundPolicy,
+    creatorRevenueShareBps: activePrice.creatorRevenueShareBps,
+    platformRevenueShareBps: activePrice.platformRevenueShareBps,
+    handoffAllowance: BillingHandoffAllowance.NONE,
+    handoffUnits: null, handoffServiceLevel: null, handoffValidityDays: null,
+  } : commercialPriceData(
+    current.kind,
+    priceVersion.price,
+    resolveRepresentativeRevenueShareBps(representative),
+  );
+  assertProductCanBePublished(
+    representative,
+    current.kind,
+    commercialTerms.handoffAllowance,
+  );
+  const nextPrice = await tx.billingPriceVersion.create({
+    data: {
+      billingProductId: productId,
+      version: nextVersion,
+      status: BillingPriceVersionStatus.DRAFT,
+      ...commercialTerms,
+    },
+    select: { id: true },
+  });
+  const retired = await tx.billingPriceVersion.updateMany({
+    where: {
+      id: activePrice.id,
+      billingProductId: productId,
+      status: BillingPriceVersionStatus.ACTIVE,
+    },
+    data: {
+      status: BillingPriceVersionStatus.RETIRED,
+      retiredAt: now,
+    },
+  });
+  if (retired.count !== 1) {
+    throw billingProductConflict(
+      "The active price changed. Refresh and try again.",
+    );
+  }
+  await tx.billingPriceVersion.update({
+    where: { id: nextPrice.id },
+    data: {
+      status: BillingPriceVersionStatus.ACTIVE,
+      publishedAt: now,
+    },
+  });
+  const updated = await tx.billingProduct.updateMany({
+    where: {
+      id: productId,
+      representativeId: representative.id,
+      revision: priceVersion.expectedRevision,
+      status: BillingProductStatus.ACTIVE,
+    },
+    data: {
+      revision: { increment: 1 },
+    },
+  });
+  if (updated.count !== 1) throw billingProductRevisionConflict();
+
+  await createBillingAudit(tx, {
+    metadata,
+    representativeId: representative.id,
+    type: EventType.BILLING_PRICE_VERSION_PUBLISHED,
+    requestHash,
+    payload: {
+      operation: "publish_price_version",
+      productId,
+      productKind: current.kind,
+      previousPriceVersionId: activePrice.id,
+      priceVersionId: nextPrice.id,
+      version: nextVersion,
+      expectedRevision: priceVersion.expectedRevision,
+      resultingRevision: priceVersion.expectedRevision + 1,
+    },
+  });
+  return loadScopedBillingProduct(tx, representative.id, productId);
+}
+
 
 export async function archiveOwnerBillingProduct(
   input: OwnerBillingMutationMetadata & {
@@ -736,6 +790,13 @@ export async function archiveOwnerBillingProduct(
         productId,
       );
       assertExpectedRevision(current, archive.expectedRevision);
+      if (representative.id.startsWith("onboarding-") && representative.accessMode !== "FREE"
+        && current.kind === "SERVICE_PACKAGE" && current.status === "ACTIVE") {
+        const activePackages = await tx.billingProduct.count({
+          where: { representativeId: representative.id, kind: "SERVICE_PACKAGE", status: "ACTIVE" },
+        });
+        if (activePackages <= 1) throw billingProductConflict("当前为购买额度模式，需保留至少一个在售套餐。请先添加套餐，或将访问方式保存为免费使用。");
+      }
       if (current.status === BillingProductStatus.ARCHIVED) {
         throw billingProductConflict(
           "This commerce product is already archived.",
@@ -799,6 +860,69 @@ export async function archiveOwnerBillingProduct(
   });
 }
 
+export async function restoreOwnerBillingProduct(
+  input: OwnerBillingMutationMetadata & { productId: string; restore: unknown },
+  client: PrismaClient = prisma,
+): Promise<OwnerBillingProduct> {
+  const metadata = normalizeMutationMetadata(input);
+  const productId = requireRequestToken(input.productId, "productId");
+  const { expectedRevision } = parseMutation(archiveProductInputSchema, input.restore);
+  const requestHash = hashBillingRequest("restore_product", { representativeSlug: metadata.representativeSlug, productId, expectedRevision });
+  const type = EventType.BILLING_PRICE_VERSION_PUBLISHED;
+  return executeBillingMutation({ client, metadata, expectedType: type, requestHash, operation: async tx => {
+    const replay = await findBillingReplay(tx, metadata, type, requestHash);
+    if (replay) return loadScopedBillingProduct(tx, replay.representativeId, replay.productId);
+    const scoped = await findScopedRepresentative(tx, metadata);
+    await lockScopedRepresentative(tx, scoped.id);
+    await lockScopedBillingProduct(tx, scoped.id, productId);
+    const representative = await findScopedRepresentative(tx, metadata);
+    const product = await loadScopedBillingProductRecord(tx, scoped.id, productId);
+    assertExpectedRevision(product, expectedRevision);
+    const previous = product.priceVersions[0];
+    if (product.status !== "ARCHIVED" || previous?.status !== "RETIRED") {
+      throw billingProductConflict("套餐状态已改变，请刷新后重试。");
+    }
+    assertProductCanBePublished(representative, product.kind, previous.handoffAllowance);
+    const duplicate = await tx.billingProduct.findFirst({where:{ representativeId: scoped.id, kind:product.kind, name:product.name, status:"ACTIVE" }, select:{id:true}});
+    if (duplicate) throw billingProductConflict("已有同名在售商品。");
+    // Retired versions are immutable and may still be referenced by prior orders.
+    const price = await tx.billingPriceVersion.create({
+      data: {
+        billingProductId: productId,
+        version: previous.version + 1,
+        status: BillingPriceVersionStatus.DRAFT,
+        currency: previous.currency,
+        amountMinor: previous.amountMinor,
+        unitName: previous.unitName,
+        entitlementUnits: previous.entitlementUnits,
+        creatorRevenueShareBps: previous.creatorRevenueShareBps,
+        platformRevenueShareBps: previous.platformRevenueShareBps,
+        refundPolicy: previous.refundPolicy,
+        expiryPolicy: previous.expiryPolicy,
+        entitlementValidityDays: previous.entitlementValidityDays,
+        handoffAllowance: previous.handoffAllowance,
+        handoffUnits: previous.handoffUnits,
+        handoffServiceLevel: previous.handoffServiceLevel,
+        handoffValidityDays: previous.handoffValidityDays,
+      },
+      select: { id: true },
+    });
+    await tx.billingPriceVersion.update({
+      where: { id: price.id },
+      data: { status: BillingPriceVersionStatus.ACTIVE, publishedAt: new Date() },
+    });
+    await tx.billingProduct.update({
+      where: { id: productId },
+      data: { status: BillingProductStatus.ACTIVE, revision: { increment: 1 } },
+    });
+    await createBillingAudit(tx,{metadata,representativeId:scoped.id,type,requestHash,payload:{
+      operation:"restore_product",productId,priceVersionId:price.id,previousPriceVersionId:previous.id,
+      expectedRevision,resultingRevision:expectedRevision+1,
+    }});
+    return loadScopedBillingProduct(tx, scoped.id, productId);
+  }});
+}
+
 export async function updateOwnerRepresentativeCommerceSettings(
   input: OwnerBillingMutationMetadata & {
     settings: unknown;
@@ -848,6 +972,9 @@ export async function updateOwnerRepresentativeCommerceSettings(
     await lockScopedRepresentative(tx, representative.id);
     const current = await findScopedRepresentative(tx, metadata);
     const nextAccessMode = settings.accessMode ?? current.accessMode;
+    if (settings.pendingTips && (settings.tipsEnabled !== true || current.tipsEnabled || !current.id.startsWith("onboarding-"))) {
+      throw billingProductConflict("打赏设置已变化，请刷新并重新核对档位。");
+    }
     const nextTipsEnabled = settings.tipsEnabled ?? current.tipsEnabled;
     const nextSettings = {
       accessMode: nextAccessMode,
@@ -858,8 +985,16 @@ export async function updateOwnerRepresentativeCommerceSettings(
       humanInLoop: settings.humanInLoop ?? current.humanInLoop,
     };
 
+    if (current.id.startsWith("onboarding-") && nextSettings.accessMode === "TRIAL_THEN_CREDITS" && nextSettings.freeReplyLimit < 1) {
+      throw billingProductConflict("免费回复次数请填写正整数。");
+    }
+    if (current.id.startsWith("onboarding-") && settings.accessMode && settings.accessMode !== "FREE") {
+      const count = await tx.billingProduct.count({where:{representativeId:current.id,kind:"SERVICE_PACKAGE",status:"ACTIVE"}});
+      if (!count) throw billingProductConflict("请先添加或重新启用一个服务套餐。");
+    }
     if (
-      settings.accessMode === RepresentativeAccessMode.FREE
+      !current.id.startsWith("onboarding-")
+      && settings.accessMode === RepresentativeAccessMode.FREE
       && current.accessMode !== RepresentativeAccessMode.FREE
     ) {
       const activeServicePackages = await tx.billingProduct.count({
@@ -897,6 +1032,35 @@ export async function updateOwnerRepresentativeCommerceSettings(
       nextSettings.humanInLoop
       && nextSettings.handoffAccessMode
         === RepresentativeHandoffAccessMode.PACKAGE_REQUIRED;
+    // Require explicit confirmation of the exact versions the creator saw.
+    // Catalog changes, outstanding grants and any write failure roll back the entire switch.
+    if (settings.removeHandoffFrom) {
+      const changes = settings.removeHandoffFrom;
+      if (!current.id.startsWith("onboarding-") || settings.handoffAccessMode !== "FREE"
+        || current.handoffAccessMode !== "PACKAGE_REQUIRED" || !currentlyHonorsPaidHandoff) {
+        throw billingProductConflict("人工服务设置已变化，请刷新后重新确认。");
+      }
+      const active = await tx.billingProduct.findMany({
+        where: { representativeId: current.id, kind: "SERVICE_PACKAGE", status: "ACTIVE",
+          priceVersions: {some: {status: "ACTIVE", handoffAllowance: {not: "NONE"}}} },
+        orderBy: { id: "asc" },
+        select: { id: true, revision: true, priceVersions: {where: {status: "ACTIVE"}, select: {id: true, amountMinor: true}} },
+      });
+      const expected = new Map(changes.map(change => [change.productId, change]));
+      if (expected.size !== changes.length || active.length !== changes.length || active.some(product =>
+        expected.get(product.id)?.expectedRevision !== product.revision || product.priceVersions.length !== 1 ||
+        expected.get(product.id)?.expectedActivePriceVersionId !== product.priceVersions[0]?.id)) {
+        throw billingProductConflict("在售套餐已变化，请刷新后重新确认。");
+      }
+      for (const product of active) {
+        const change = expected.get(product.id)!;
+        const idempotencyKey = createHash("sha256").update(JSON.stringify(["free-handoff", metadata.idempotencyKey, product.id])).digest("hex");
+        await publishPriceInTransaction(tx, {...metadata, idempotencyKey}, current, product.id, {
+          expectedRevision: change.expectedRevision, expectedActivePriceVersionId: change.expectedActivePriceVersionId,
+          price: {amountMinor: product.priceVersions[0]!.amountMinor, handoffAllowance: "NONE"},
+        }, hashBillingRequest("publish_price_version", {requestHash, change}), true);
+      }
+    }
     if (currentlyHonorsPaidHandoff && !willHonorPaidHandoff) {
       const now = new Date();
       const [activeHandoffPrices, outstandingGrants, activePaidRequests] =
@@ -940,6 +1104,9 @@ export async function updateOwnerRepresentativeCommerceSettings(
         || outstandingGrants > 0
         || activePaidRequests > 0
       ) {
+        if (settings.removeHandoffFrom) {
+          throw billingProductConflict("仍有已购人工权益或接待请求尚未结束，暂时无法切换。套餐和收费方式均未更改。");
+        }
         throw billingProductConflict(
           "Paid handoff cannot be disabled while a handoff package is on sale or purchased handoff obligations remain active.",
         );
@@ -954,6 +1121,12 @@ export async function updateOwnerRepresentativeCommerceSettings(
         where: { id: current.id },
         data: nextSettings,
       });
+    }
+    // Publish the pending tiers under the same lock and transaction as the switch.
+    for (const [index, product] of (settings.pendingTips ?? []).entries()) {
+      const idempotencyKey = createHash("sha256").update(JSON.stringify(["tip", metadata.idempotencyKey, index])).digest("hex");
+      await publishNewProduct(tx, {...metadata, idempotencyKey}, product,
+        hashBillingRequest("create_and_publish", {representativeSlug: metadata.representativeSlug, product}));
     }
     await createBillingAudit(tx, {
       metadata,
@@ -1279,6 +1452,7 @@ async function lockScopedRepresentative(
 
 function assertProductCanBePublished(
   representative: {
+    id: string;
     accessMode: RepresentativeAccessMode;
     tipsEnabled: boolean;
     humanInLoop: boolean;
@@ -1290,6 +1464,7 @@ function assertProductCanBePublished(
   if (
     kind === BillingProductKind.SERVICE_PACKAGE
     && representative.accessMode === RepresentativeAccessMode.FREE
+    && !representative.id.startsWith("onboarding-")
   ) {
     throw billingProductConflict(
       "Free representatives cannot publish an active service package.",

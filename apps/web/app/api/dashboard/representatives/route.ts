@@ -1,3 +1,4 @@
+import { onboardingCreateSchema } from "@delegate/domain/representative-onboarding";
 import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 
@@ -49,11 +50,22 @@ export async function POST(request: Request) {
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return creationResponse({ error: "请检查代表信息后再提交。" }, 400);
     }
-    const normalized = normalizeRepresentativeCreateBody(body as Record<string, unknown>);
+    const fields = body as Record<string, unknown>;
+    const onboarding = fields.onboarding === undefined ? undefined : onboardingCreateSchema.parse(fields.onboarding);
+    const normalized = normalizeRepresentativeCreateBody({
+      ...fields,
+      operationId: fields.operationId === undefined ? onboarding?.requestId : fields.operationId,
+    });
     if (!normalized.ok) {
       return creationResponse({ error: normalized.error, fieldErrors: normalized.fieldErrors }, 400);
     }
-    const created = await createRepresentative(normalized.input, { ownerId, operationId: normalized.operationId });
+    if (onboarding && onboarding.requestId.toLowerCase() !== normalized.operationId) {
+      return creationResponse({ error: "创建请求编号不一致，请核对草稿。" }, 400);
+    }
+    const created = await createRepresentative(
+      { ...normalized.input, ...(onboarding ? { onboarding } : {}) },
+      { ownerId, operationId: normalized.operationId },
+    );
     return creationResponse(created, 201);
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);

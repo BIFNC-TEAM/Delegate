@@ -664,46 +664,55 @@ async function processApprovalExpiration(workflow: NonNullable<WorkflowRunRecord
 async function processHandoffFollowUp(workflow: NonNullable<WorkflowRunRecord>) {
   const input = handoffFollowUpInputSchema.parse(workflow.input);
 
-  const handoff = workflow.handoffRequest;
-  if (!handoff) {
-    await completeWorkflowRun(workflow.id, {
-      outcome: "skipped_missing_handoff",
-      handoffId: input.handoffId,
-    });
-    return;
-  }
+  await prisma.$transaction(async (tx) => {
+    // Cancellation resolves the handoff before canceling its workflows.
+    // Acquire locks in that order and do not trust the pre-claim snapshot.
+    const [handoff] = workflow.handoffRequestId
+      ? await tx.$queryRaw<Array<{ id: string; status: HandoffStatus }>>`
+          SELECT id, status FROM "HandoffRequest"
+          WHERE id = ${workflow.handoffRequestId}
+          FOR UPDATE
+        `
+      : [];
+    const due = handoff && deriveHandoffFollowUpOutcome(handoff.status) === "follow_up";
+    const output = handoff
+      ? {
+          outcome: due ? "handoff_follow_up_due" : "skipped_handoff_resolved",
+          handoffId: handoff.id,
+          handoffStatus: handoff.status.toLowerCase(),
+          ...(due ? { handoffWindowHours: input.handoffWindowHours } : {}),
+        }
+      : { outcome: "skipped_missing_handoff", handoffId: input.handoffId };
 
-  if (handoff.status !== HandoffStatus.OPEN && handoff.status !== HandoffStatus.REVIEWING) {
-    await completeWorkflowRun(workflow.id, {
-      outcome: "skipped_handoff_resolved",
-      handoffId: handoff.id,
-      handoffStatus: handoff.status.toLowerCase(),
-    });
-    return;
-  }
-
-  await prisma.eventAudit.create({
-    data: {
-      representativeId: workflow.representativeId,
-      contactId: workflow.contactId,
-      conversationId: workflow.conversationId,
-      type: "WORKFLOW_COMPLETED",
-      payload: {
-        workflowRunId: workflow.id,
-        workflowKind: "handoff_follow_up",
-        handoffId: handoff.id,
-        ...(workflow.subagentId ? { subagentId: workflow.subagentId } : {}),
-        status: handoff.status.toLowerCase(),
-        action: "owner_follow_up_due",
+    // Exactly the transition winner may write a reminder. Neither the audit
+    // nor the completion may survive alone if the transaction fails.
+    const finished = await tx.workflowRun.updateMany({
+      where: {
+        id: workflow.id,
+        kind: WorkflowKind.HANDOFF_FOLLOW_UP,
+        handoffRequestId: workflow.handoffRequestId,
+        status: { in: [WorkflowStatus.QUEUED, WorkflowStatus.RUNNING] },
+        cancelRequestedAt: null,
       },
-    },
-  });
-
-  await completeWorkflowRun(workflow.id, {
-    outcome: "handoff_follow_up_due",
-    handoffId: handoff.id,
-    handoffStatus: handoff.status.toLowerCase(),
-    handoffWindowHours: input.handoffWindowHours,
+      data: workflowCompletionData(output),
+    });
+    if (finished.count !== 1 || !handoff || !due) return;
+    await tx.eventAudit.create({
+      data: {
+        representativeId: workflow.representativeId,
+        contactId: workflow.contactId,
+        conversationId: workflow.conversationId,
+        type: "WORKFLOW_COMPLETED",
+        payload: {
+          workflowRunId: workflow.id,
+          workflowKind: "handoff_follow_up",
+          handoffId: handoff.id,
+          ...(workflow.subagentId ? { subagentId: workflow.subagentId } : {}),
+          status: handoff.status.toLowerCase(),
+          action: "owner_follow_up_due",
+        },
+      },
+    });
   });
 }
 
@@ -729,6 +738,18 @@ async function retireCreatorTrainingReview(workflow: NonNullable<WorkflowRunReco
   });
 }
 
+function workflowCompletionData(output: Record<string, unknown>): Prisma.WorkflowRunUpdateManyMutationInput {
+  return {
+    status: WorkflowStatus.COMPLETED,
+    enginePhase: WorkflowEnginePhase.COMPLETED,
+    nextWakeAt: null,
+    completedAt: new Date(),
+    lastObservedAt: new Date(),
+    lastEngineError: null,
+    output: output as Prisma.InputJsonValue,
+  };
+}
+
 async function completeWorkflowRun(workflowRunId: string, output: Record<string, unknown>) {
   await prisma.workflowRun.updateMany({
     where: {
@@ -737,15 +758,7 @@ async function completeWorkflowRun(workflowRunId: string, output: Record<string,
         not: WorkflowStatus.CANCELED,
       },
     },
-    data: {
-      status: WorkflowStatus.COMPLETED,
-      enginePhase: WorkflowEnginePhase.COMPLETED,
-      nextWakeAt: null,
-      completedAt: new Date(),
-      lastObservedAt: new Date(),
-      lastEngineError: null,
-      output: output as Prisma.InputJsonValue,
-    },
+    data: workflowCompletionData(output),
   });
 }
 

@@ -1,11 +1,13 @@
 import { resolvePublicChatClientAddress } from "../public-client-address";
+import { publicDraftScope } from "../public-checkout-scope";
 import { withLocalTrace, localTraceEvent, localTraceEventLazy, markLocalTraceSensitive } from "@delegate/runtime/local-trace";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 
 import { demoRepresentative } from "@delegate/domain";
+import { publicSkillSelectionPrefix } from "@delegate/web-data/public-skill-selection";
 import { parseTaskControlCommand } from "@delegate/runtime";
 import {
   createV2ModelBindingFromEnv,
@@ -89,6 +91,7 @@ export async function GET(
       }),
     });
     response.headers.set("Cache-Control", "private, no-store");
+    response.headers.set("X-Delegate-Draft-Scope", publicDraftScope(slug, sessionState.audienceId));
     setPublicAudienceSessionCookie(response, request, slug, sessionState);
     return response;
   } catch (error) {
@@ -138,6 +141,18 @@ async function postChat(
     const { body, attachmentFiles } = await readPublicChatRequest(request);
     if (body.message.startsWith("$@")) markLocalTraceSensitive();
     localTraceEvent("http.parsed", { body, attachments: attachmentFiles.map(file => ({ name: file.name, size: file.size, type: file.type })) });
+    // The conversation store and task runner require a non-empty turn. Keep
+    // attachment-only turns neutral, without inventing instructions for the agent.
+    if (/^\d{7}$/.test(slug)) {
+      // Exempt only the skill selector and one delimiter. Extra whitespace
+      // counts against the prompt limit, and admission still checks the full wire message.
+      const prefix = publicSkillSelectionPrefix.exec(body.message)?.[0];
+      const prefixLength = prefix ? prefix.trimEnd().length + (prefix.endsWith("\r\n") ? 2 : 1) : 0;
+      if (body.message.length - prefixLength > 2000) {
+        return privateJson({ error: "单条消息不能超过 2000 字。", code: "message_too_long" }, 400);
+      }
+      if (!body.message && attachmentFiles.length) body.message = "[附件]";
+    }
     if (!body.message) return privateJson({ error: "Message is required." }, 400);
     const control = parseTaskControlCommand(body.message);
     if (control) {
@@ -259,6 +274,7 @@ async function postChat(
             idempotencyKey: `public_chat:${conversation.id}:${clientMessageId}:reserve`,
           },
         });
+        if (accepted.replayed) await cleanupPublicChatAttachments(uploadedAttachments);
       } catch (acceptError) {
         await cleanupPublicChatAttachments(uploadedAttachments);
         if (acceptError instanceof ServiceCreditRequiredError) {
@@ -448,7 +464,10 @@ async function uploadPublicChatAttachments(input: {
     sizeBytes: file.size,
     body: Buffer.from(await file.arrayBuffer()),
   })));
+  // Give each attempt its own keys: cleanup of a retry or a conflicting
+  // payload must never delete an attachment of the committed message.
   const scopeHash = createHash("sha256")
+    .update(randomUUID())
     .update(`${input.representativeId}:${input.audienceIdentityId}:${input.clientMessageId}`)
     .digest("hex");
   const validated = validateInboundConversationPayload({

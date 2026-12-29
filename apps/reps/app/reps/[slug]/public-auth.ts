@@ -1,12 +1,28 @@
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
 
-export type PublicAudienceLoginTarget = "chat" | "settings" | "telegram-recharge";
+export type PublicAudienceLoginTarget = "chat" | "settings" | "telegram-recharge" | {
+  source: "plaza" | "checkout" | "telegram";
+  offer: string;
+  section: "tips" | "services";
+};
+
+export function validCheckoutOffer(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z0-9_.:-]{1,191}$/i.test(value);
+}
 
 export function buildPublicAudienceReturnTo(
   representativeSlug: string,
   locale: Locale,
   target: PublicAudienceLoginTarget = "chat",
 ): string {
+  if (typeof target === "object" && validCheckoutOffer(target.offer)) {
+    const query = new URLSearchParams({
+      source: target.source,
+      offer: target.offer,
+    });
+    if (target.section === "tips") query.set("section", "tips");
+    return buildLocalizedHref(`/reps/${representativeSlug}?${query}`, locale);
+  }
   return buildLocalizedHref(
     target === "telegram-recharge"
       ? `/reps/${representativeSlug}?source=telegram`

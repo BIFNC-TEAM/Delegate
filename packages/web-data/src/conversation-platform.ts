@@ -11,10 +11,21 @@ import { createPublishedInstructions } from "./workspace/activation";
 import { lockEditor, WorkspaceEditorError } from "./workspace/editor";
 import { indexClawHubPins } from "./clawhub-runtime-release";
 import { clawHubSkillMatchingRules, parseClawHubSkillSelection } from "./clawhub-skill-adapter";
+import { refreshKnowledgeBindings } from "./knowledge-library";
+import { ownerVersionTrigger, publishedVersionSyncAllowed } from "./workbench-retrieval";
+import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
+import { boundaryPresets } from "@delegate/domain/representative-knowledge-settings";
+import { readRequestOptions, type RequestOption } from "./conversation-service-request-contract";
+import { InboxActionError, requireDeliveredInboxReply, recordCommercialLead, feedbackFields, feedbackRecord, visibilityFields, readableMessage } from "./workbench-inbox-actions";
+import { defaultKnowledgeSettings, knowledgeSettingsSchema, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import { readRequestInteraction, requestInteractionDisplayText } from "./conversation-service-request-contract";
 import { clarificationRetryRunKey, readClarificationRetryBinding, type ClarificationRetryBinding } from "./clarification-retry-run";
 import { readPublicSuggestedActions, type PublicSuggestedAction, readPublicAgentProgress, readPublicAnswerSources, readPublicExecution, type PublicExecutionCall, type PublicAnswerSource, type PublicAgentStage } from "./public-agent-presentation";
 import { createHash, randomUUID } from "node:crypto";
+import { acquireRepresentativeKnowledgePackLock } from "./knowledge-pack-lock";
+import { getOwnerRepresentativeBillingCatalog } from "./owner-billing-products";
+import { pricingIssue } from "./workbench-price-check";
+import { workbenchGroupActivation, prepareWorkbenchPublication, syncWorkbenchPublishedLinks, workbenchPublicationRestriction, WorkbenchPublicationConflict } from "./workbench-publication";
 
 import {
   isAgentBehaviorSupportedByV2,
@@ -600,6 +611,8 @@ export type ConversationInboxItem = {
   unreadCount: number;
   lastMessage: string;
   lastMessageAt: string;
+  readCursor?: string;
+  detailRevision?: string;
   lastSenderType: "audience" | "representative" | "operator" | "system" | "tool";
   needsHuman: boolean;
 };
@@ -621,13 +634,21 @@ export type ConversationInboxSnapshot = {
   };
   conversations: ConversationInboxItem[];
   pending: ConversationPendingItem[];
+  handled?: ConversationPendingItem[];
   leads: ConversationLeadItem[];
 };
 
 export type ConversationPendingItem = {
   id: string;
   conversationId?: string;
-  kind?: "handoff";
+  kind?: "handoff" | "approval" | "lead";
+  serviceRequest?: { id: string; options: RequestOption[] };
+  boundary?: string;
+  title?: string;
+  reply?: string;
+  decidedAt?: string;
+  sourceMessageId?: string;
+  files?: string[];
   contactName: string;
   reason: string;
   summary: string;
@@ -638,6 +659,10 @@ export type ConversationPendingItem = {
 
 export type ConversationLeadItem = {
   id: string;
+  ignored?: boolean;
+  source?: string;
+  evidence?: { id:string; text:string; createdAt:string };
+  handoffRequestId?: string;
   conversationId?: string;
   contactName: string;
   title: string;
@@ -658,6 +683,7 @@ export type ConversationGenerationRuntimeOutcome = {
 
 export type ConversationDetailSnapshot = {
   id: string;
+  legacyTurns?: boolean;
   contact: {
     id: string;
     displayName: string;
@@ -688,6 +714,11 @@ export type ConversationDetailSnapshot = {
     senderDisplayName?: string;
     text: string;
     status: string;
+    feedback?: Array<ReturnType<typeof feedbackRecord> & {authorName?: string}>;
+    publicText?: string;
+    canGiveFeedback?: boolean;
+    notice?: ReturnType<typeof feedbackRecord>;
+    serviceRequest?: ReturnType<typeof readRequestInteraction>;
     editedAt?: string;
     redactedAt?: string;
     createdAt: string;
@@ -728,6 +759,33 @@ export type ConversationDetailSnapshot = {
 };
 
 export type RepresentativeOperationsSnapshot = {
+  publicationRestriction?: string | null;
+  canAuthorizeKnowledgeSync?: boolean;
+  publishedDraftRevision?: number;
+  creatorChanged?: boolean;
+  publicWebAvailable?: boolean;
+  publishedPreview?: {
+    ownerName?: string;
+    downloadableIds?: string[];
+    name: string;
+    tagline: string;
+    tone: string;
+    publicMode: boolean;
+    avatarUrl: string | null;
+    handoffPrompt: string;
+    handoffWindowHours?: number;
+    fileIds?: string[];
+    knowledgePack: {
+      identitySummary: string;
+      faq: Array<{id:string;title:string;summary:string}>;
+      materials?: Array<{title:string;summary:string;url?:string}>;
+      policies?: Array<{title:string;summary:string;url?:string}>;
+    };
+    knowledgeSettings?: KnowledgeSettings;
+    languages?: string[];
+    groupActivation?: string;
+    compute?: {enabled:boolean; rows: [string,string][]};
+  };
   representative: {
     id: string;
     slug: string;
@@ -760,6 +818,7 @@ export type RepresentativeOperationsSnapshot = {
     currentSnapshotId?: string;
     publishedSnapshotId?: string;
     syncStatus?: string;
+    configuration?: { name: string; description: string; publicMode: boolean; groupActivation: string };
     active: boolean;
   }>;
   metrics: {
@@ -1120,6 +1179,17 @@ function markGenerationWalletSettled(
   } as Prisma.InputJsonObject;
 }
 
+// writeInteractionMessage assigns service:draft:<preparation>:<revision>.
+// Exclude these visitor-only events before pagination, including historical
+// drafts. A missing client id is normal for other system messages.
+const ownerMessageFilter: Prisma.MessageWhereInput = {
+  OR: [
+    { clientMessageId: null },
+    { clientMessageId: { not: { startsWith: "service:draft:" } } },
+    { senderType: { notIn: ["SYSTEM", "REPRESENTATIVE"] } },
+  ],
+};
+
 export async function listConversationInboxSnapshot(
   representativeSlug: string,
   operatorId = "local-owner",
@@ -1148,59 +1218,74 @@ export async function listConversationInboxSnapshot(
     });
     if (!representative) return null;
 
-    const [conversations, handoffs, leads] = await Promise.all([
+    const workbench = representative.id.startsWith("onboarding-");
+    const [conversations, handoffs, leads, requests, tasks] = await Promise.all([
       prisma.conversation.findMany({
       where: { representativeId: representative.id },
-      include: {
-        contact: true,
+      select: {
+        id:true, state:true, sourceChannel:true, unreadCount:true, lastMessageAt:true, updatedAt:true,
+        contact: {select:{id:true,displayName:true,username:true,isPaid:true}},
         episodes: {
-          include: { representativeVersion: { select: { versionNumber: true } } },
+          select: {status:true},
           orderBy: { sequence: "desc" },
           take: 1,
         },
         assignments: {
+          select: {operatorName:true},
           where: { status: ConversationAssignmentStatus.ACTIVE },
           orderBy: { assignedAt: "desc" },
           take: 1,
         },
         messages: {
+          where: ownerMessageFilter,
+          select: {text:true,redactedAt:true,senderType:true,createdAt:true},
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: 1,
         },
         turns: {
+          select: {messageText:true,direction:true,createdAt:true},
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: 1,
         },
         generationRuns: {
+          select: {id:true},
           where: { status: GenerationRunStatus.FAILED },
           take: 1,
         },
         readStates: {
+          select: {lastReadAt:true},
           where: { operatorId },
           take: 1,
         },
       },
       orderBy: [{ lastMessageAt: "desc" }, { id: "desc" }],
-      take: 100,
+      ...(workbench ? {} : { take: 100 }),
       }),
       prisma.handoffRequest.findMany({
         where: {
           representativeId: representative.id,
-          status: { in: [HandoffStatus.OPEN, HandoffStatus.REVIEWING] },
+          ...(workbench ? {} : { status: { in: [HandoffStatus.OPEN, HandoffStatus.REVIEWING] } }),
         },
         include: { contact: true },
         orderBy: [{ recommendedPriority: "desc" }, { createdAt: "asc" }],
-        take: 100,
+        ...(workbench ? {} : { take: 100 }),
       }),
       prisma.lead.findMany({
         where: {
           representativeId: representative.id,
-          status: { notIn: [LeadStatus.WON, LeadStatus.LOST, LeadStatus.ARCHIVED] },
+          ...(workbench ? {} : { status: { notIn: [LeadStatus.WON, LeadStatus.LOST, LeadStatus.ARCHIVED] } }),
         },
-        include: { contact: true },
+        include: { contact: true, inboxTask:{select:{id:true}}, evidenceMessage:{select:{id:true,text:true,createdAt:true,...visibilityFields}} },
         orderBy: [{ priority: "desc" }, { updatedAt: "desc" }],
-        take: 100,
+        ...(workbench ? {} : { take: 100 }),
       }),
+      workbench && scopedOwnerId ? prisma.serviceRequest.findMany({
+        where: { ownerId: scopedOwnerId, representativeId: representative.id, direction: "visitor_to_owner" },
+        select: { id: true, conversationId: true, representativeVersionId: true, status: true, disabledReason: true, content: true, summary: true,
+          ruleIds: true, options: true, reply: true, createdAt: true, resolvedAt: true },
+        orderBy: { createdAt: "desc" },
+      }) : [],
+      workbench ? prisma.inboxTask.findMany({where:{conversation:{representativeId:representative.id}},include:{message:{select:{...visibilityFields,id:true,text:true,attachments:{select:{fileName:true}}}}},orderBy:{createdAt:"desc"}}) : [],
     ]);
 
     const items = conversations.map<ConversationInboxItem>((conversation) => {
@@ -1227,8 +1312,9 @@ export async function listConversationInboxSnapshot(
           conversation.readStates[0].lastReadAt >= conversation.lastMessageAt
             ? 0
             : conversation.unreadCount,
-        lastMessage: lastMessage?.text || lastTurn?.messageText || "No messages yet",
+        lastMessage: lastMessage?.redactedAt ? "Message redacted" : lastMessage?.text || lastTurn?.messageText || "No messages yet",
         lastMessageAt: (lastMessage?.createdAt || lastTurn?.createdAt || conversation.lastMessageAt).toISOString(),
+        ...(workbench ? { readCursor: conversation.lastMessageAt.toISOString(), detailRevision:conversation.updatedAt?.toISOString() ?? conversation.lastMessageAt.toISOString() } : {}),
         lastSenderType: lastMessage
           ? normalizeSenderType(lastMessage.senderType)
           : lastTurn?.direction === "outbound"
@@ -1237,20 +1323,84 @@ export async function listConversationInboxSnapshot(
         needsHuman: episodeState === "needs_human" || episodeState === "human_active",
       };
     });
-    const pending: ConversationPendingItem[] = [
-      ...handoffs.map((item) => ({
+    const pending: ConversationPendingItem[] = [];
+    const handled: ConversationPendingItem[] = [];
+    const names = new Map(items.map(c=>[c.id,c.contactName]));
+    // Preparations are private drafts. Only a submitted visitor request is actionable.
+    const customVersions = requests.filter(row => Array.isArray(row.ruleIds)
+      && row.ruleIds.some(id => !boundaryPresets.some(p => p.id === id))).map(r => r.representativeVersionId);
+    const customLabels = new Map<string, string>();
+    if (customVersions.length) {
+      const versions = await prisma.$queryRaw<Array<{ id: string; rules: unknown }>>`
+        SELECT id, snapshot->'knowledge'->'serviceBoundaries'->'boundaries' AS rules
+        FROM "RepresentativeVersion" WHERE "representativeId" = ${representative.id}
+          AND id IN (${Prisma.join([...new Set(customVersions)])})`;
+      for (const { id, rules } of versions) {
+        if (!Array.isArray(rules)) continue;
+        for (const rule of rules) {
+          if (isJsonRecord(rule) && typeof rule.id === "string" && typeof rule.request === "string")
+            customLabels.set(id + ":" + rule.id, rule.request);
+        }
+      }
+    }
+    for (const row of requests) {
+      if (!names.has(row.conversationId)) continue;
+      const open = row.status === "pending";
+      const reply = isJsonRecord(row.reply) ? row.reply : {};
+      const boundary = (Array.isArray(row.ruleIds) ? row.ruleIds : [])
+        .map(id => boundaryPresets.find(p => p.id === id)?.name
+          ?? customLabels.get(row.representativeVersionId + ":" + id) ?? "自定义服务边界").join("、");
+      const status = row.status === "rejected" ? "decline"
+        : row.status === "accepted" || (row.status === "completed" && reply.selectedOptionLabel === "同意") ? "accept"
+        : row.disabledReason ?? row.status;
+      (open ? pending : handled).push({
+        id: "service:" + row.id, conversationId: row.conversationId, kind: "approval",
+        title: serviceRequestBusinessText(row.summary), summary: serviceRequestBusinessText(row.content), reason: boundary || "业务申请", boundary,
+        contactName: names.get(row.conversationId)!, priority: 0, status, createdAt: row.createdAt.toISOString(),
+        ...(open ? { serviceRequest: { id: row.id, options: readRequestOptions(row.options, "visitor_to_owner") } } : {}),
+        ...(row.resolvedAt && status !== "withdrawn" && status !== "superseded" ? { decidedAt: row.resolvedAt.toISOString() } : {}),
+        ...(typeof reply.text === "string" && reply.text ? { reply: reply.text }
+          : typeof reply.selectedOptionLabel === "string" ? { reply: reply.selectedOptionLabel } : {}),
+      });
+    }
+    for (const task of tasks) {
+      const evidence = task.message && readableMessage(task.message) ? task.message : null;
+      (task.outcome ? handled : pending).push({
+        id: task.id, conversationId: task.conversationId,
+        kind: task.kind === "approval" ? "approval" : "lead", title: task.title,
+        reason: task.boundary ?? "商业线索", summary: evidence?.text?.slice(0,600) ?? (task.kind === "approval" || task.message ? "来源消息已不可用" : task.summary),
+        contactName: names.get(task.conversationId) ?? "访客", priority: 0,
+        status: task.outcome ?? "open", createdAt: task.createdAt.toISOString(),
+        ...(evidence ? {sourceMessageId: evidence.id, files: evidence.attachments.map(f=>f.fileName)} : {}),
+        ...(task.boundary ? {boundary: task.boundary} : {}),
+        ...(task.outcome ? {decidedAt: task.updatedAt.toISOString()} : {}),
+        ...(task.reply ? {reply: task.reply} : {}),
+      });
+    }
+    for (const item of handoffs) {
+      const completed = item.inboxCompleted ?? (item.status === HandoffStatus.CLOSED || item.status === HandoffStatus.DECLINED);
+      (completed ? handled : pending).push({
         id: item.id,
         ...(item.conversationId ? { conversationId: item.conversationId } : {}),
         kind: "handoff" as const,
+        ...(item.inboxCompletedAt ? {decidedAt:item.inboxCompletedAt.toISOString()} : {}),
         contactName: item.contact.displayName || item.contact.username || `Visitor ${item.contact.id.slice(-5)}`,
-        reason: item.reason,
+        reason: workbench ? item.reason.split(",").map(key =>
+          boundaryPresets.find(p => p.id === key)?.name ?? key).join("、") : item.reason,
         summary: item.summary,
         priority: item.recommendedPriority,
         status: item.status.toLowerCase(),
         createdAt: item.createdAt.toISOString(),
-      })),
-    ];
+      });
+    }
 
+    const handledIds = new Set(handled.map(item => item.id));
+    const activeLeads = workbench ? leads.filter(lead => {
+      if (lead.ignoredAt || lead.status === LeadStatus.WON || lead.status === LeadStatus.LOST ||
+          lead.status === LeadStatus.ARCHIVED) return false;
+      const taskId = lead.inboxTask?.id ?? lead.handoffRequestId;
+      return !taskId || !handledIds.has(taskId);
+    }).length : leads.length;
     return {
       representative: {
         id: representative.id,
@@ -1264,16 +1414,21 @@ export async function listConversationInboxSnapshot(
         humanActive: items.filter((item) => item.episodeState === "human_active").length,
         failed: conversations.filter((conversation) => conversation.generationRuns.length > 0).length,
         pending: pending.length,
-        activeLeads: leads.length,
+        activeLeads,
       },
       conversations: items,
       pending,
+      ...(workbench ? { handled } : {}),
       leads: leads.map((item) => ({
         id: item.id,
+        ...(item.inboxTask || item.handoffRequestId ? { handoffRequestId: item.inboxTask?.id ?? item.handoffRequestId! } : {}),
+        ignored: !!item.ignoredAt,
+        ...(item.source?{source:item.source}:{}),
+        ...(item.evidenceMessage && readableMessage(item.evidenceMessage)?{evidence:{id:item.evidenceMessage.id,text:item.evidenceMessage.text??"",createdAt:item.evidenceMessage.createdAt.toISOString()}}:{}),
         ...(item.conversationId ? { conversationId: item.conversationId } : {}),
         contactName: item.contact.displayName || item.contact.username || `Visitor ${item.contact.id.slice(-5)}`,
         title: item.title,
-        ...(item.summary ? { summary: item.summary } : {}),
+        ...(item.evidenceMessage && readableMessage(item.evidenceMessage) ? {summary:item.evidenceMessage.text?.slice(0,600) ?? item.title} : item.summary && !item.evidenceMessageId && item.source!=="访客消息" ? {summary:item.summary} : {}),
         kind: item.kind,
         status: item.status.toLowerCase(),
         priority: item.priority,
@@ -1297,6 +1452,8 @@ export async function getConversationDetailSnapshot(
   representativeSlug: string,
   conversationId: string,
   ownerId?: string | null,
+  before?: { id: string; at: Date; legacyTurns: boolean },
+  messageId?: string,
 ): Promise<ConversationDetailSnapshot | null> {
   const scopedOwnerId = ownerId?.trim();
   if (!process.env.DATABASE_URL?.trim()) {
@@ -1316,7 +1473,7 @@ export async function getConversationDetailSnapshot(
         },
       },
       include: {
-        representative: { select: { slug: true, displayName: true } },
+        representative: { select: { slug: true, displayName: true, owner:{select:{id:true,displayName:true}} } },
         contact: true,
         episodes: {
           include: { representativeVersion: { select: { versionNumber: true } } },
@@ -1329,7 +1486,14 @@ export async function getConversationDetailSnapshot(
           take: 1,
         },
         messages: {
+          where: {
+            AND: [ownerMessageFilter],
+            ...(messageId ? { id: messageId } : {}),
+            ...(before ? { OR: [{ createdAt: { lt: before.at } }, { createdAt: before.at, id: { lt: before.id } }] } : {}),
+          },
           include: {
+            inboxFeedback:{select:{...feedbackFields,author:true},orderBy:{createdAt:"desc"}},
+            feedbackNotice:{select:{...feedbackFields,message:{select:visibilityFields}}},
             citations: true,
             attachments: {
               select: {
@@ -1342,11 +1506,12 @@ export async function getConversationDetailSnapshot(
               },
             },
           },
-          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: 200,
         },
         turns: {
-          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+          ...(before ? { where: { OR: [{ createdAt: { lt: before.at } }, { createdAt: before.at, id: { lt: before.id } }] } } : {}),
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: 200,
         },
         generationRuns: {
@@ -1363,12 +1528,17 @@ export async function getConversationDetailSnapshot(
 
     const episode = conversation.episodes[0];
     const assignment = conversation.assignments[0];
-    const messages = conversation.messages.length
-      ? conversation.messages.map((message) => ({
+    const legacyTurns = !messageId && !conversation.messages.length && (!before || (before.legacyTurns &&
+      !await prisma.message.findFirst({ where: { conversationId: conversation.id }, select: { id: true } })));
+    const messages = !legacyTurns
+      ? conversation.messages.reverse().map((message) => ({
           id: message.id,
           senderType: normalizeSenderType(message.senderType),
           ...(message.senderDisplayName ? { senderDisplayName: message.senderDisplayName } : {}),
-          text: message.redactedAt ? "Message redacted" : message.text || "",
+          text: message.redactedAt ? "Message redacted" : (readableMessage(message) ? message.inboxFeedback?.find(r=>r.kind==="correction")?.after : undefined) ?? message.text ?? "",
+          ...(readableMessage(message) && (message.senderType !== "REPRESENTATIVE" || ["SENT","EDITED"].includes(message.deliveryStatus)) ? {publicText:message.inboxFeedback?.find(r=>r.kind==="correction")?.after ?? renderPublicConversationMessageText(message)}:{}),
+          ...(message.senderType==="REPRESENTATIVE" && readableMessage(message) && ["SENT","EDITED"].includes(message.deliveryStatus)?{canGiveFeedback:true,feedback:(message.inboxFeedback??[]).map(r=>({...feedbackRecord(r),authorName:r.author===conversation.representative.owner?.id?conversation.representative.owner.displayName??"委托人":"委托人"}))}:{}),
+          ...(message.feedbackNotice && readableMessage(message.feedbackNotice.message) && readableMessage(message)?{notice:feedbackRecord(message.feedbackNotice)}:{}),
           status: message.deliveryStatus.toLowerCase(),
           ...(message.editedAt ? { editedAt: message.editedAt.toISOString() } : {}),
           ...(message.redactedAt ? { redactedAt: message.redactedAt.toISOString() } : {}),
@@ -1404,7 +1574,7 @@ export async function getConversationDetailSnapshot(
                     : {}),
               })),
         }))
-      : conversation.turns.map((turn) => ({
+      : conversation.turns.reverse().map((turn) => ({
           id: turn.id,
           senderType: turn.direction === "outbound" ? ("representative" as const) : ("audience" as const),
           text: turn.messageText,
@@ -1416,6 +1586,7 @@ export async function getConversationDetailSnapshot(
 
     return {
       id: conversation.id,
+      legacyTurns,
       contact: {
         id: conversation.contact.id,
         displayName:
@@ -1427,7 +1598,7 @@ export async function getConversationDetailSnapshot(
         role: conversation.contact.role.toLowerCase(),
         isPaid: conversation.contact.isPaid,
       },
-      representative: conversation.representative,
+      representative: {slug:conversation.representative.slug,displayName:conversation.representative.displayName},
       channel: normalizeChannel(conversation.sourceChannel),
       state: conversation.state.toLowerCase(),
       ...(episode
@@ -1534,6 +1705,7 @@ export async function getOwnerConversationAttachmentDownload(input: {
 export async function loadGenerationInputAttachments(input: {
   generationRunId: string;
   attachmentIds?: string[];
+  exactAttachmentId?: string;
 }) {
   const requested = new Set((input.attachmentIds ?? []).map((value) => value.trim()).filter(Boolean));
   const run = await prisma.generationRun.findUnique({
@@ -1557,12 +1729,16 @@ export async function loadGenerationInputAttachments(input: {
     },
   });
   if (!run) throw new Error("GenerationRun input attachments are unavailable.");
-  const selected = run.inputMessage.attachments.filter((attachment) =>
-    requested.size === 0
-    || requested.has(attachment.id)
-    || requested.has(attachment.fileName)
-    || requested.has(`/workspace/inputs/${sanitizeDownloadFileName(attachment.fileName)}`)
-    || requested.has(buildSandboxAttachmentPath(attachment.id, attachment.fileName)));
+  const selected = run.inputMessage.attachments.filter((attachment) => {
+    if (input.exactAttachmentId !== undefined) {
+      return attachment.id === input.exactAttachmentId && !!attachment.checksum;
+    }
+    return requested.size === 0
+      || requested.has(attachment.id)
+      || requested.has(attachment.fileName)
+      || requested.has(`/workspace/inputs/${sanitizeDownloadFileName(attachment.fileName)}`)
+      || requested.has(buildSandboxAttachmentPath(attachment.id, attachment.fileName));
+  });
   const loaded = await Promise.all(selected.map(async (attachment) => {
     if (!attachment.objectKey) {
       throw new Error(`Attachment ${attachment.id} has no trusted stored object.`);
@@ -1629,10 +1805,63 @@ function sanitizeDownloadFileName(value: string) {
     || "attachment";
 }
 
+function publishedConfigurationSummary(snapshot: unknown) {
+  if (!isJsonRecord(snapshot) || !isJsonRecord(snapshot.identity)) return {};
+  const { displayName, roleSummary } = snapshot.identity;
+  if (typeof displayName !== "string" || typeof roleSummary !== "string" ||
+      typeof snapshot.publicMode !== "boolean" || typeof snapshot.groupActivation !== "string") return {};
+  return { configuration: { name: displayName, description: roleSummary, publicMode: snapshot.publicMode, groupActivation: snapshot.groupActivation } };
+}
+
+export function publishedCreatorMatches(snapshot: unknown, owner: {displayName: string; accountDisplayName: string | null}) {
+  if (!isJsonRecord(snapshot)) return false;
+  const name = isJsonRecord(snapshot.identity) && typeof snapshot.identity.ownerName === "string"
+    ? snapshot.identity.ownerName : owner.displayName;
+  return name === (owner.accountDisplayName ?? owner.displayName);
+}
+
+export function publishedPreview(snapshot: unknown): RepresentativeOperationsSnapshot["publishedPreview"] {
+  if (!isJsonRecord(snapshot) || !isJsonRecord(snapshot.identity)) return undefined;
+  const {displayName, roleSummary, tone, avatarUrl} = snapshot.identity;
+  if (typeof displayName !== "string" || typeof roleSummary !== "string" || typeof snapshot.publicMode !== "boolean") return undefined;
+  const knowledge = isJsonRecord(snapshot.knowledge) ? snapshot.knowledge : {};
+  const conversation = isJsonRecord(snapshot.conversation) ? snapshot.conversation : {};
+  const settings = knowledgeSettingsSchema.safeParse(snapshot.knowledgeSettings);
+  const documents = (items: unknown) => Array.isArray(items) ? items.flatMap(item =>
+    isJsonRecord(item) && typeof item.title === "string" && typeof item.summary === "string"
+      ? [{title:item.title, summary:item.summary, ...(typeof item.url === "string" ? {url:item.url} : {})}] : []) : [];
+  return {
+    ...(typeof snapshot.identity.ownerName === "string" ? {ownerName:snapshot.identity.ownerName} : {}),
+    name: displayName, tagline: roleSummary, publicMode: snapshot.publicMode,
+    tone: typeof tone === "string" ? tone : "", avatarUrl: typeof avatarUrl === "string" ? avatarUrl : null,
+    handoffPrompt: typeof conversation.handoffPrompt === "string" ? conversation.handoffPrompt : "",
+    knowledgePack: {
+      identitySummary: typeof knowledge.identitySummary === "string" ? knowledge.identitySummary : "",
+      materials: documents(knowledge.materials),
+      policies: documents(knowledge.policies),
+      faq: Array.isArray(knowledge.faq) ? knowledge.faq.flatMap(f =>
+        isJsonRecord(f) && typeof f.id === "string" && typeof f.title === "string" && typeof f.summary === "string"
+          ? [{id:f.id,title:f.title,summary:f.summary}] : []) : [],
+    },
+    ...(typeof conversation.handoffWindowHours === "number" ? {handoffWindowHours:conversation.handoffWindowHours} : {}),
+    ...(Array.isArray(snapshot.knowledgeAssets) ? {fileIds:snapshot.knowledgeAssets.flatMap(item=>isJsonRecord(item)&&typeof item.assetId==="string"?[item.assetId]:[])} : {}),
+    ...(settings.success ? {knowledgeSettings: settings.data} : {}),
+    ...(Array.isArray(snapshot.identity.languages) ? {languages:snapshot.identity.languages.filter((v): v is string=>typeof v==="string")} : {}),
+    ...(typeof snapshot.groupActivation==="string"?{groupActivation:snapshot.groupActivation}:{}),
+    ...(isJsonRecord(snapshot.compute) && typeof snapshot.compute.enabled==="boolean"?{compute:{
+      enabled:snapshot.compute.enabled,
+      rows:Object.entries({...snapshot.compute,...(isJsonRecord(snapshot.compute.capabilityModes)?snapshot.compute.capabilityModes:{})})
+        .filter(([k])=>["defaultPolicyMode","exec","read","write","process","browser","mcp","networkMode","networkAllowlist","filesystemMode","maxSessionMinutes","artifactRetentionDays"].includes(k))
+        .map(([k,v]):[string,string]=>[k,Array.isArray(v)?v.filter(x=>typeof x==="string").join("、"):String(v??"")])
+    }}:{}),
+  };
+}
+
 export async function getRepresentativeOperationsSnapshot(
   input: {
     representativeSlug: string;
     ownerId?: string | null;
+    includePublicationPreview?: boolean;
   },
 ): Promise<RepresentativeOperationsSnapshot | null> {
   const representativeSlug = input.representativeSlug.trim();
@@ -1653,8 +1882,11 @@ export async function getRepresentativeOperationsSnapshot(
         ...(ownerId ? { ownerId } : {}),
       },
       include: {
-        activeVersion: { select: { id: true, versionNumber: true } },
-        owner: { select: { timezone: true } },
+        // Owner dialog needs the published revision even outside the preview page.
+        // Only return the preview profile when explicitly requested below.
+        activeVersion: { select: { id: true, versionNumber: true, snapshot: true } },
+        runtimePolicyOverlays: { where: { enabled: true }, select: { enabled: true, priority: true, startsAt: true, expiresAt: true, payload: true } },
+        owner: { select: { timezone: true, displayName: true, accountDisplayName: true } },
         versions: { orderBy: { versionNumber: "desc" }, select: {
           id: true, versionNumber: true, changeSummary: true, publishedBy: true, publishedAt: true,
           workspaceVersion: { select: { currentId: true, publishedId: true } },
@@ -1697,7 +1929,42 @@ export async function getRepresentativeOperationsSnapshot(
       skillIssueCount: countRepresentativeSkillIssues(representative.skillPackLinks),
     });
 
+    const web = representative.channelBindings.find(binding => binding.kind === "WEB");
+    const publicWebAvailable = resolveChannelAvailability({
+      channel: "web",
+      lifecycleState: representative.lifecycleState,
+      activeVersionId: representative.activeVersionId,
+      publicMode: representative.publicMode,
+      binding: web ? {...web, legacyStatus: web.status} : null,
+      overlays: representative.runtimePolicyOverlays.map(overlay => ({
+        ...overlay, payload: isJsonRecord(overlay.payload) ? overlay.payload : {},
+      })),
+    }).available;
+    // Keep all revision IDs for restore, but never bring historical documents
+    // or skill bodies into the dashboard just to display a version label.
+    const summaries = ownerId && representative.id.startsWith("onboarding-") && representative.versions.length
+      ? await prisma.$queryRaw<Array<{ id: string; summary: unknown }>>`
+          SELECT v.id, jsonb_build_object(
+            'identity', jsonb_build_object('displayName', v.snapshot #> '{identity,displayName}',
+              'roleSummary', v.snapshot #> '{identity,roleSummary}'),
+            'publicMode', v.snapshot -> 'publicMode', 'groupActivation', v.snapshot -> 'groupActivation'
+          ) AS summary
+          FROM "RepresentativeVersion" v JOIN "Representative" r ON r.id = v."representativeId"
+          WHERE r.id = ${representative.id} AND r."ownerId" = ${ownerId}
+          ORDER BY v."versionNumber" DESC LIMIT 20
+        ` : [];
+    const configurations = new Map(summaries.map(v => [v.id, publishedConfigurationSummary(v.summary)]));
+    const preview = input.includePublicationPreview && publishedPreview(representative.activeVersion?.snapshot);
     return {
+      ...(representative.id.startsWith("onboarding-") ? {
+        publicationRestriction: workbenchPublicationRestriction(), publicWebAvailable,
+        canAuthorizeKnowledgeSync: !!ownerId && representative.openvikingEnabled && publishedVersionSyncAllowed(),
+      } : {}),
+      ...(isJsonRecord(representative.activeVersion?.snapshot) && typeof representative.activeVersion.snapshot.workbenchDraftRevision === "number" ? {publishedDraftRevision: representative.activeVersion.snapshot.workbenchDraftRevision} : {}),
+      ...(representative.activeVersion && representative.id.startsWith("onboarding-") ? {
+        creatorChanged: !publishedCreatorMatches(representative.activeVersion.snapshot, representative.owner),
+      } : {}),
+      ...(preview ? {publishedPreview: {ownerName: representative.owner.displayName, ...preview}} : {}),
       representative: {
         id: representative.id,
         slug: representative.slug,
@@ -1719,6 +1986,7 @@ export async function getRepresentativeOperationsSnapshot(
         ...(binding.lastError ? { lastError: binding.lastError } : {}),
       })),
       versions: representative.versions.map((version) => ({
+        ...configurations.get(version.id),
         id: version.id,
         versionNumber: version.versionNumber,
         ...(version.changeSummary ? { changeSummary: version.changeSummary } : {}),
@@ -1847,6 +2115,8 @@ async function acceptConversationInput(
         },
         episodes: { orderBy: { sequence: "desc" }, take: 1,
           include: { representativeVersion: versionMapping } },
+        messages: { where: { clientMessageId: input.clientMessageId }, take: 1,
+          include: { attachments: { orderBy: { objectKey: "asc" } } } },
         channelBindings: {
           include: {
             representativeBinding: {
@@ -1981,12 +2251,37 @@ async function acceptConversationInput(
       where: { idempotencyKey: runKey },
       include: { inputMessage: true },
     });
-    const originalMessage = reusedAnswer?.message ?? existingRun?.inputMessage;
+    // During takeover there is a durable inbound message but no generation.
+    // A provider retry after handback must not turn that old message into a
+    // new command. The conversation lock covers both the lookup and insert.
+    const received = !reusedAnswer ? conversation.messages?.[0] : undefined;
+    const originalMessage = reusedAnswer?.message ?? existingRun?.inputMessage ?? received;
     if (originalMessage && (
       originalMessage.sourceIdentityLinkId !== (ingressIdentityProvenance?.sourceIdentityLinkId ?? null)
       || originalMessage.sourceIdentityConnectionProofId !== (ingressIdentityProvenance?.sourceIdentityConnectionProofId ?? null)
     )) {
       throw new ChannelUnavailableError("identity_provenance_invalid");
+    }
+    if (received) {
+      const fileIdentity = (file: {
+        fileName: string; sizeBytes?: number | null; checksum?: string | null; mimeType?: string | null;
+        objectKey?: string | null; externalUrl?: string | null;
+      }) => JSON.stringify([file.fileName, file.mimeType, file.sizeBytes, file.checksum || file.objectKey, file.externalUrl]);
+      // Web retries upload into a fresh temporary namespace. Match file
+      // contents and labels, not the temporary storage key. Provider edits
+      // have their own watermark; replaying the original must not undo one.
+      const webConflict = normalizedChannel === "web" && (received.text !== text
+        || JSON.stringify(received.attachments.map(fileIdentity)) !== JSON.stringify(attachments.map(fileIdentity)));
+      if (webConflict || received.senderType !== MessageSenderType.AUDIENCE || received.redactedAt
+        || received.senderId !== (input.senderId ?? null)
+        || received.externalMessageId !== (input.externalMessageId ?? null)
+        || received.channelBindingId !== (binding?.id ?? null)
+        || (existingRun && received.id !== existingRun.inputMessageId)) {
+        throw new ConversationIngressValidationError("消息编号已使用，请先刷新并确认原消息，再重新发送。", 409);
+      }
+      if (!existingRun) {
+        return { message: received, run: null, heldForOperator: true, walletReservation: null, replayed: true };
+      }
     }
     if (existingRun) {
       return {
@@ -2209,6 +2504,16 @@ async function acceptConversationInput(
     });
 
     if (!reusedAnswer) {
+      if (conversation.representative.id.startsWith("onboarding-") && message.text && !message.redactedAt) {
+        await recordCommercialLead(tx, {
+          representativeId: conversation.representative.id,
+          contactId: conversation.contactId,
+          conversationId: conversation.id,
+          episodeId: message.episodeId,
+          messageId: message.id,
+          text: message.text,
+        });
+      }
       if (normalizedChannel === "matrix" || normalizedChannel === "telegram") {
         await activateCurrentMemoryChannelDisclosureAfterMessage(tx, {
           representativeId: conversation.representative.id,
@@ -2784,6 +3089,7 @@ export async function completeInlineGenerationRun(input: {
     source?: string;
   };
   entitlementReservation?: ConversationEntitlementReservation;
+  replyFile?: { slug: string; format: "txt" | "md" };
   attachments?: Array<{
     fileName: string;
     mimeType?: string;
@@ -3293,6 +3599,15 @@ export async function completeInlineGenerationRun(input: {
                 })),
               },
             }
+          : input.replyFile && input.deliveryKind === "answer" && !input.evidenceIndependentSystemFailure
+              && run.conversation.sourceChannel === "web" && resolvedReplyText === input.replyText
+            ? { attachments: { create: [{
+                fileName: "result." + input.replyFile.format,
+                mimeType: input.replyFile.format === "md" ? "text/markdown" : "text/plain",
+                sizeBytes: Buffer.byteLength(resolvedReplyText),
+                checksum: createHash("sha256").update(resolvedReplyText).digest("hex"),
+                externalUrl: replyFileUrl(input.replyFile.slug, run.id),
+              }] } }
           : {}),
       },
     });
@@ -8382,6 +8697,32 @@ export async function claimNextOperatorMessageWorkItem(
       channel === "telegram"
         ? message.channelBinding.representativeBinding?.connectionId || null
         : null;
+    // Complete, defer and retry all require the message to hold the same
+    // processing lease as the outbox and attempt before any provider call.
+    const prepared = await tx.message.updateMany({
+      where: {
+        id: message.id,
+        externalMessageId: null,
+        deliveryStatus: {
+          in: [MessageDeliveryStatus.QUEUED, MessageDeliveryStatus.FAILED],
+        },
+      },
+      data: {
+        deliveryStatus: MessageDeliveryStatus.PROCESSING,
+        failureCode: null,
+        failureReason: null,
+      },
+    });
+    if (prepared.count !== 1) {
+      await tx.outboxEvent.update({
+        where: { id: outbox.id },
+        data: {
+          status: "DEAD_LETTER",
+          lastError: "operator_message_delivery_not_claimable",
+        },
+      });
+      return null;
+    }
     await transitionMessageDeliveryAttemptInTransaction(tx, {
       messageId: message.id,
       conversationId: message.conversationId,
@@ -8995,6 +9336,36 @@ function readGenerationPiStream(value: unknown): {
   };
 }
 
+function replyFileUrl(slug: string, runId: string) {
+  return `/reps/${encodeURIComponent(slug)}/chat/runs/${encodeURIComponent(runId)}/download`;
+}
+
+// Render only the immutable, delivered answer. No independent copy survives withdrawal.
+export async function getPublicReplyFile(input: {
+  representativeSlug: string; runId: string; audienceId: string; audienceIdentityId: string;
+}) {
+  const externalUrl = replyFileUrl(input.representativeSlug, input.runId);
+  const message = await prisma.message.findFirst({
+    where: {
+      outputForGenerationRuns: { some: { id: input.runId, status: "COMPLETED" } },
+      conversation: {
+        representative: { slug: input.representativeSlug }, sourceChannel: "web",
+        audienceIdentityId: input.audienceIdentityId,
+        channelThreadId: buildWebConversationThreadId(input.audienceId),
+      },
+      senderType: "REPRESENTATIVE", deliveryStatus: "SENT", redactedAt: null, failureCode: null,
+      OR: [{ retentionExpiresAt: null }, { retentionExpiresAt: { gt: new Date() } }],
+      inboxFeedback: { none: { kind: "correction" } },
+    },
+    select: { text: true, attachments: { where: { externalUrl, objectKey: null },
+      select: { fileName: true, checksum: true } } },
+  });
+  const file = message?.attachments[0];
+  if (!message?.text || !file || !["result.md", "result.txt"].includes(file.fileName)
+    || createHash("sha256").update(message.text).digest("hex") !== file.checksum) return null;
+  return { text: message.text, fileName: file.fileName };
+}
+
 export async function getPublicConversationHistory(input: {
   representativeSlug: string;
   audienceIdentityId: string;
@@ -9023,6 +9394,8 @@ export async function getPublicConversationHistory(input: {
           ],
         },
         include: {
+          inboxFeedback:{where:{kind:"correction"},select:{after:true},orderBy:{sequence:"desc"},take:1},
+          feedbackNotice:{select:{...feedbackFields,message:{select:visibilityFields}}},
           citationRanges: publicCitationRangeProjection,
           citations: {
             select: {
@@ -9101,6 +9474,8 @@ export async function getPublicConversationHistory(input: {
         )
       ))
       .map((message) => {
+      const correction = readableMessage(message) ? message.inboxFeedback?.[0] : undefined;
+      const notice = message.feedbackNotice;
       const interaction = message.redactedAt ? null : readRequestInteraction(message.content);
       const displayRunId = message.citations.find(
         (citation) => Boolean(citation.memoryUseItem),
@@ -9130,11 +9505,13 @@ export async function getPublicConversationHistory(input: {
         role: message.senderType === MessageSenderType.AUDIENCE ? ("user" as const) : ("assistant" as const),
         senderType: normalizeSenderType(message.senderType),
         ...(message.senderDisplayName ? { senderDisplayName: message.senderDisplayName } : {}),
-        text: requestInteractionDisplayText(
+        text: correction?.after ?? requestInteractionDisplayText(
           message.senderType === MessageSenderType.AUDIENCE ? stripPublicSkillSelectionPrefix(renderPublicConversationMessageText(message)) : renderPublicConversationMessageText(message),
           interaction, preparationById.get(interaction?.preparationId ?? ""), requestById.get(interaction?.requestId ?? ""),
         ),
-        ...(projectPublicCitationRanges(message) ? { citationRanges: projectPublicCitationRanges(message) } : {}),
+        ...(correction ? {corrected:true} : {}),
+        ...(notice?.kind==="correction" && readableMessage(notice.message) && readableMessage(message)?{correctionNotice:feedbackRecord(notice)}:{}),
+        ...(!correction && projectPublicCitationRanges(message) ? { citationRanges: projectPublicCitationRanges(message) } : {}),
         status: message.deliveryStatus.toLowerCase(),
         createdAt: message.createdAt.toISOString(),
         ...(generation?.inputMessage.clientMessageId
@@ -9143,19 +9520,19 @@ export async function getPublicConversationHistory(input: {
                 generation.inputMessage.clientMessageId,
             }
           : {}),
-        ...(sourceDisclosure ? { sourceDisclosure } : {}),
-        ...(hasIncompletePublicKnowledge(message.content) ? { publicKnowledgeIncomplete: true as const } : {}),
-        ...(message.redactedAt ? {} : { serviceRequest: readRequestInteraction(message.content) }),
-          suggestedActions: readPublicSuggestedActions(message.content),
-        sources: readPublicAnswerSources(message.content),
-        execution: message.redactedAt ? [] : readPublicExecution(message.content),
-        citations: message.citations.map((citation) => ({
+        ...(!correction && sourceDisclosure ? { sourceDisclosure } : {}),
+        ...(!correction && hasIncompletePublicKnowledge(message.content) ? { publicKnowledgeIncomplete: true as const } : {}),
+        ...(interaction && !correction ? { serviceRequest: interaction } : {}),
+        suggestedActions: correction || message.redactedAt ? [] : readPublicSuggestedActions(message.content),
+        sources: correction ? [] : readPublicAnswerSources(message.content),
+        execution: correction || message.redactedAt ? [] : readPublicExecution(message.content),
+        citations: correction ? [] : message.citations.map((citation) => ({
           title: citation.title,
           kind: citation.memoryUseItem?.sourceKind === "PUBLIC_KNOWLEDGE" ? "knowledge" as const
             : citation.memoryUseItem?.sourceKind ? "memory" as const : "authorized" as const,
           ...(citation.excerpt ? { excerpt: citation.excerpt } : {}),
         })),
-        ...(displayRunId
+        ...(!correction && displayRunId
           ? {
               displayAck: {
                 runId: displayRunId,
@@ -11106,38 +11483,78 @@ export async function markConversationRead(input: {
   representativeSlug: string;
   conversationId: string;
   operatorId: string;
+  readCursor?: string;
 }) {
-  const conversation = await prisma.conversation.findFirst({
-    where: {
-      id: input.conversationId,
-      representative: { slug: input.representativeSlug },
-    },
-    select: { id: true },
-  });
-  if (!conversation) throw new Error("Conversation not found.");
-
-  const now = new Date();
-  await prisma.$transaction([
-    prisma.conversationReadState.upsert({
+  return prisma.$transaction(async tx => {
+    const now = input.readCursor ? new Date(input.readCursor) : new Date();
+    const updated = await tx.conversation.updateMany({
+      where: { id: input.conversationId, representative: { slug: input.representativeSlug },
+        ...(input.readCursor ? { lastMessageAt: now } : {}) },
+      data: { unreadCount: 0 },
+    });
+    if (!updated.count) {
+      if (input.readCursor) return { readAt: null };
+      throw new Error("Conversation not found.");
+    }
+    await tx.conversationReadState.upsert({
       where: {
         conversationId_operatorId: {
-          conversationId: conversation.id,
+          conversationId: input.conversationId,
           operatorId: input.operatorId,
         },
       },
       create: {
-        conversationId: conversation.id,
+        conversationId: input.conversationId,
         operatorId: input.operatorId,
         lastReadAt: now,
       },
       update: { lastReadAt: now },
-    }),
-    prisma.conversation.update({
-      where: { id: conversation.id },
-      data: { unreadCount: 0 },
-    }),
+    });
+    return { readAt: now.toISOString() };
+  });
+}
+
+export async function findConversationsContainingMessage(representativeSlug: string, ownerId: string, query: string) {
+  const rows = await prisma.conversation.findMany({
+    where: {
+      representative: { slug: representativeSlug, ownerId },
+      messages: { some: { redactedAt: null, AND: [
+        {OR:[{text:{contains:query,mode:"insensitive"}},{inboxFeedback:{some:{kind:"correction",after:{contains:query,mode:"insensitive"}}}}]},
+        {OR:[{retentionExpiresAt:null},{retentionExpiresAt:{gt:new Date()}}]},
+      ]} },
+    },
+    select: { id: true },
+  });
+  return rows.map(row => row.id);
+}
+
+// Avoid assembling every contact and thread preview on unchanged polling requests.
+export async function inboxListRevision(slug: string, ownerId: string) {
+  const where = { representative: { slug, ownerId } };
+  const args = { where, _count: true, _max: { updatedAt: true } } as const;
+  const stamps = await Promise.all([
+    prisma.conversation.aggregate(args),
+    prisma.handoffRequest.aggregate(args),
+    prisma.lead.aggregate(args),
   ]);
-  return { readAt: now.toISOString() };
+  return '"' + stamps.map(s => s._count + "-" + (s._max.updatedAt?.getTime() ?? 0)).join(".") + '"';
+}
+
+export async function completeInboxHandoff(slug: string, conversationId: string, id: string, operatorId: string) {
+  return runConversationWriteTransaction(async tx => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${conversationId}))`;
+    const item = await tx.handoffRequest.findFirst({
+      where: { id, conversationId, representative: { slug, ownerId: operatorId } },
+      select: { status: true, inboxCompleted: true, createdAt: true, conversation: { select: { assignedOperatorId: true } } },
+    });
+    if (item?.inboxCompleted) return;
+    if (!item || item.conversation?.assignedOperatorId !== operatorId ||
+        (item.status !== HandoffStatus.ACCEPTED && item.inboxCompleted !== false)) {
+      throw new InboxActionError("请先接管此事项所在的会话，再标记已处理。");
+    }
+    await requireDeliveredInboxReply(tx, conversationId, operatorId, item.createdAt);
+    await tx.handoffRequest.update({ where: { id }, data: { inboxCompleted: true, inboxCompletedAt:new Date() } });
+  });
 }
 
 export async function addConversationInternalNote(input: {
@@ -11163,6 +11580,72 @@ export async function addConversationInternalNote(input: {
       text,
     },
   });
+}
+
+export async function writeInboxOutbound(
+  tx: Prisma.TransactionClient,
+  conversation: { id: string; sourceChannel: string | null; channelBindings: Prisma.ConversationChannelBindingGetPayload<{include:{representativeBinding:{select:{endpointLifecycleRevision:true}}}}>[] },
+  episodeId: string, input: { operatorId: string; operatorName: string; text: string; clientMessageId?: string | undefined; notice?: boolean }, now: Date,
+) {
+    const channelBinding = conversation.channelBindings.find(
+      (binding) => binding.kind === mapChannelKind(normalizeChannel(conversation.sourceChannel)),
+    ) || conversation.channelBindings[0];
+    if (!channelBinding && normalizeChannel(conversation.sourceChannel) !== 'web') throw new Error('当前渠道未连接。');
+    const message = await tx.message.create({
+      data: {
+        conversationId: conversation.id,
+        episodeId,
+        ...(channelBinding ? { channelBindingId: channelBinding.id } : {}),
+        senderType: input.notice && normalizeChannel(conversation.sourceChannel) === 'web' ? MessageSenderType.SYSTEM : MessageSenderType.OPERATOR,
+        senderId: input.operatorId,
+        senderDisplayName: input.operatorName,
+        contentType: MessageContentType.TEXT,
+        text: input.text,
+        ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
+        ...(
+          channelBinding?.kind !== RepresentativeChannelKind.WEB
+          && channelBinding?.representativeBinding
+          && channelBinding.representativeBinding.endpointLifecycleRevision > 0
+            ? {
+                channelLifecycleRevision:
+                  channelBinding.representativeBinding.endpointLifecycleRevision,
+              }
+            : {}
+        ),
+        deliveryStatus:
+          (!channelBinding || channelBinding.kind === RepresentativeChannelKind.WEB)
+            ? MessageDeliveryStatus.SENT
+            : MessageDeliveryStatus.QUEUED,
+        retentionExpiresAt: buildMessageRetentionExpiry(now),
+        createdAt: now,
+      },
+    });
+    if (channelBinding && channelBinding.kind !== RepresentativeChannelKind.WEB) {
+      await tx.outboxEvent.create({
+        data: {
+          conversationId: conversation.id,
+          aggregateType: "operator_message",
+          aggregateId: message.id,
+          eventType: "operator.message.requested",
+          ...(channelBinding.transport
+            ? { transport: channelBinding.transport }
+            : {}),
+          ...(channelBinding.sourceProvider
+            ? { sourceProvider: channelBinding.sourceProvider }
+            : {}),
+          ...(channelBinding.connectionId
+            ? { connectionId: channelBinding.connectionId }
+            : {}),
+          payload: {
+            messageId: message.id,
+            conversationId: conversation.id,
+            channel: channelBinding.kind.toLowerCase(),
+          },
+          idempotencyKey: `operator.message.requested:${message.id}`,
+        },
+      });
+    }
+    return message;
 }
 
 export async function sendOperatorConversationMessage(input: {
@@ -11199,6 +11682,15 @@ export async function sendOperatorConversationMessage(input: {
       },
     });
     if (!conversation) throw new Error("Conversation not found.");
+    if (input.clientMessageId) {
+      const previous = await tx.message.findUnique({
+        where: { conversationId_clientMessageId: { conversationId: conversation.id, clientMessageId: input.clientMessageId } },
+      });
+      if (previous) {
+        if (previous.senderId === input.operatorId && previous.senderType === MessageSenderType.OPERATOR && previous.text === text) return previous;
+        throw new Error("Reply identifier already in use.");
+      }
+    }
     const assignment = conversation.assignments[0];
     if (!assignment || assignment.operatorId !== input.operatorId) {
       throw new Error("Take over this conversation before replying.");
@@ -11207,63 +11699,11 @@ export async function sendOperatorConversationMessage(input: {
     if (!episode) throw new Error("Conversation has no active episode.");
 
     const now = new Date();
-    const channelBinding = conversation.channelBindings.find(
-      (binding) => binding.kind === mapChannelKind(normalizeChannel(conversation.sourceChannel)),
-    ) || conversation.channelBindings[0];
-    const message = await tx.message.create({
-      data: {
-        conversationId: conversation.id,
-        episodeId: episode.id,
-        ...(channelBinding ? { channelBindingId: channelBinding.id } : {}),
-        senderType: MessageSenderType.OPERATOR,
-        senderId: input.operatorId,
-        senderDisplayName: input.operatorName,
-        contentType: MessageContentType.TEXT,
-        text,
-        ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
-        ...(
-          channelBinding?.kind !== RepresentativeChannelKind.WEB
-          && channelBinding?.representativeBinding
-          && channelBinding.representativeBinding.endpointLifecycleRevision > 0
-            ? {
-                channelLifecycleRevision:
-                  channelBinding.representativeBinding.endpointLifecycleRevision,
-              }
-            : {}
-        ),
-        deliveryStatus:
-          channelBinding?.kind === RepresentativeChannelKind.WEB
-            ? MessageDeliveryStatus.SENT
-            : MessageDeliveryStatus.QUEUED,
-        retentionExpiresAt: buildMessageRetentionExpiry(now),
-        createdAt: now,
-      },
-    });
-    if (channelBinding && channelBinding.kind !== RepresentativeChannelKind.WEB) {
-      await tx.outboxEvent.create({
-        data: {
-          conversationId: conversation.id,
-          aggregateType: "operator_message",
-          aggregateId: message.id,
-          eventType: "operator.message.requested",
-          ...(channelBinding.transport
-            ? { transport: channelBinding.transport }
-            : {}),
-          ...(channelBinding.sourceProvider
-            ? { sourceProvider: channelBinding.sourceProvider }
-            : {}),
-          ...(channelBinding.connectionId
-            ? { connectionId: channelBinding.connectionId }
-            : {}),
-          payload: {
-            messageId: message.id,
-            conversationId: conversation.id,
-            channel: channelBinding.kind.toLowerCase(),
-          },
-          idempotencyKey: `operator.message.requested:${message.id}`,
-        },
-      });
-    }
+    // Older clients can omit the id. Keep manual sends distinguishable from
+    // decision replies and feedback notices, which have no client message id.
+    const message = await writeInboxOutbound(tx, conversation, episode.id, {
+      ...input, text, clientMessageId: input.clientMessageId || randomUUID(),
+    }, now);
     await tx.conversation.update({
       where: { id: conversation.id },
       data: { state: "HUMAN_ACTIVE", lastMessageAt: now },
@@ -11429,15 +11869,17 @@ export async function ensureConversationLeadAndHandoffInTransaction(
       : null;
     const handoff = handoffResult?.request ?? null;
 
-    const existingLead = await tx.lead.findFirst({
+    const workbench = conversation.representativeId.startsWith("onboarding-");
+    const existingLead = workbench ? null : await tx.lead.findFirst({
       where: {
+        evidenceMessageId:null,
         conversationId: conversation.id,
         status: { notIn: [LeadStatus.WON, LeadStatus.LOST, LeadStatus.ARCHIVED] },
       },
       orderBy: { updatedAt: "desc" },
     });
     const title = `${conversation.contact.displayName || conversation.contact.username || "New contact"} · ${input.kind || "inquiry"}`;
-    const lead = existingLead
+    const lead = workbench ? null : existingLead
       ? await tx.lead.update({
           where: { id: existingLead.id },
           data: {
@@ -11510,6 +11952,20 @@ export async function assignConversationOperator(input: {
     if (!conversation) throw new Error("Conversation not found.");
     const episode = conversation.episodes[0];
     if (!episode) throw new Error("Conversation has no active episode.");
+    // The conversation lock serializes retries from separate workbench tabs.
+    // Return the existing receipt before accepting any additional entitlement.
+    if (conversation.state === "HUMAN_ACTIVE" && episode.status === "HUMAN_ACTIVE"
+        && conversation.assignedOperatorId === input.operatorId) {
+      const active = await tx.conversationAssignment.findFirst({
+        where: {
+          conversationId: conversation.id,
+          episodeId: episode.id,
+          operatorId: input.operatorId,
+          status: ConversationAssignmentStatus.ACTIVE,
+        },
+      });
+      if (active) return active;
+    }
     assertConversationEpisodeTransition(episodeStateMap[episode.status], "human_active");
     await acceptConversationHandoffInTransaction({
       conversationId: conversation.id,
@@ -11802,6 +12258,7 @@ export async function returnConversationToAi(input: {
   handoffSummary?: string;
 }) {
   return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${input.conversationId}))`;
     const conversation = await tx.conversation.findFirst({
       where: { id: input.conversationId, representative: { slug: input.representativeSlug } },
       include: { episodes: { orderBy: { sequence: "desc" }, take: 1 } },
@@ -11809,6 +12266,10 @@ export async function returnConversationToAi(input: {
     if (!conversation) throw new Error("Conversation not found.");
     const episode = conversation.episodes[0];
     if (!episode) throw new Error("Conversation has no active episode.");
+    if (conversation.state === "ACTIVE" && episode.status === "ACTIVE"
+        && conversation.assignedOperatorId === null) {
+      return { returnedToAi: true };
+    }
     assertConversationEpisodeTransition(episodeStateMap[episode.status], "active");
 
     await tx.conversationAssignment.updateMany({
@@ -11835,6 +12296,12 @@ export async function returnConversationToAi(input: {
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     });
     if (acceptedHandoff) {
+      if (conversation.representativeId.startsWith("onboarding-")) {
+        await tx.handoffRequest.updateMany({
+          where: { id: acceptedHandoff.id, inboxCompleted: null },
+          data: { inboxCompleted: false },
+        });
+      }
       await resolveHandoffRequestInTransaction({
         handoffRequestId: acceptedHandoff.id,
         status: HandoffStatus.CLOSED,
@@ -12190,13 +12657,44 @@ async function cancelAudienceHandoffWorkflowsInTransaction(
   }
 }
 
+async function ensurePublishedWebBinding(
+  tx: Prisma.TransactionClient,
+  rep: { id: string; slug: string; displayName: string },
+) {
+  await tx.representativeChannelBinding.upsert({
+    where: {
+      representativeId_kind: {
+        representativeId: rep.id,
+        kind: RepresentativeChannelKind.WEB,
+      },
+    },
+    create: {
+      representativeId: rep.id,
+      kind: RepresentativeChannelKind.WEB,
+      transport: ChannelTransport.WEB,
+      sourceProvider: ChannelSourceProvider.WEB,
+      desiredState: ChannelDesiredState.ACTIVE,
+      healthStatus: ChannelHealthStatus.HEALTHY,
+      externalUserId: `/reps/${rep.slug}`,
+      status: "CONNECTED",
+      displayName: rep.displayName,
+      configuration: { publicMode: true, source: "publish" },
+    },
+    update: {},
+  });
+}
+
 async function prepareRepresentativePublication(tx: Prisma.TransactionClient, input: ReturnType<typeof reviewRequest.parse>,
   target: Awaited<ReturnType<typeof lockPublication>>) {
   // New work requires a publishable lifecycle. Replays only read a verified receipt.
   checkPublicationTarget(target);
+  const isWorkbench = target.id.startsWith("onboarding-");
+  if (isWorkbench) await acquireRepresentativeKnowledgePackLock(tx, target.id, { required: true });
   const representative = await tx.representative.findUnique({
     where: { slug: input.representativeSlug },
     include: {
+      owner: { select: { displayName: true, accountDisplayName: true } },
+      activeVersion: { select: { versionNumber: true } },
       knowledgePack: true,
       knowledgeAssetLinks: {
         where: { enabled: true },
@@ -12243,28 +12741,67 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
   });
   if (!representative || (input.ownerId && representative.ownerId !== input.ownerId)) throw new Error("Representative not found.");
 
-  if (target.id !== representative.id || representative.knowledgeAssetLinks.some(({ asset, reviewStatus }) =>
+  const full = input.mode === "full";
+  const authorizedSync = isWorkbench && input.authorizeKnowledgeSync === true;
+  if (input.authorizeKnowledgeSync && (!isWorkbench || !representative.openvikingEnabled || !publishedVersionSyncAllowed())) {
+    throw new WorkbenchPublicationConflict("当前无法开启知识检索，请刷新重试，或取消勾选后发布。");
+  }
+  const pack = representative.knowledgePack;
+  const hasWorkbenchSettings = !!pack?.workbenchSettings || isWorkbench;
+  let catalog;
+  if (hasWorkbenchSettings) {
+    const restriction = workbenchPublicationRestriction();
+    if (restriction) throw new WorkbenchPublicationConflict(restriction);
+    if (full && input.expectedRevision !== undefined && input.expectedRevision !== pack?.revision)
+      throw new WorkbenchPublicationConflict("草稿已更新，请重新检查后发布。");
+    if (full && input.expectedOwnerName !== undefined &&
+        input.expectedOwnerName !== (representative.owner.accountDisplayName ?? representative.owner.displayName))
+      throw new WorkbenchPublicationConflict("创建者昵称已有变动，请刷新并核对后再发布。");
+    if (input.expectedLatestVersion !== undefined) {
+      const latest = await tx.representativeVersion.findFirst({
+        where: { representativeId: target.id }, orderBy: { versionNumber: "desc" }, select: { versionNumber: true },
+      });
+      if (input.expectedLatestVersion !== (latest?.versionNumber ?? 0))
+        throw new WorkbenchPublicationConflict("发布记录已更新，请重新检查版本。");
+    }
+    if (input.expectedActiveVersion !== undefined && input.expectedActiveVersion !== (representative.activeVersion?.versionNumber ?? 0))
+      throw new WorkbenchPublicationConflict("发布记录已更新，请重新检查版本。");
+    catalog = await getOwnerRepresentativeBillingCatalog(input, tx);
+    const issue = pricingIssue(catalog);
+    if (issue) throw new WorkbenchPublicationConflict(issue);
+  }
+  // Only a full release may approve a changed workbench selection or change access.
+  const workbench = full && hasWorkbenchSettings ? await prepareWorkbenchPublication(tx, {
+    representativeId: target.id, ownerId: input.ownerId, faq: pack?.faq,
+    settings: pack?.workbenchSettings ?? defaultKnowledgeSettings(representative.knowledgeAssetLinks.map(link => link.assetId)),
+  }) : null;
+  if (target.id !== representative.id || (!workbench && representative.knowledgeAssetLinks.some(({ asset, reviewStatus }) =>
     reviewStatus !== KnowledgeAssetReviewStatus.APPROVED || asset.status !== KnowledgeAssetStatus.READY ||
     asset.ownerId !== input.ownerId || asset.archivedAt || !asset.checksum ||
-    !["SELECTED_REPRESENTATIVES", "PUBLIC_MATERIAL"].includes(asset.visibility))) {
+    !["SELECTED_REPRESENTATIVES", "PUBLIC_MATERIAL"].includes(asset.visibility)))) {
     throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
   }
-  const access = input.mode === "full" ? readAccessDraft(representative.workspaceAccessDraft) : null;
-  if (input.mode === "full") {
+  const links = workbench?.links ?? representative.knowledgeAssetLinks;
+  const access = full ? readAccessDraft(representative.workspaceAccessDraft) : null;
+  const channels = workbench?.settings.channels;
+  const publicMode = channels?.publicMode ?? access?.publicMode ?? representative.publicMode;
+  const groupActivation = channels ? workbenchGroupActivation[channels.groupActivation] : representative.groupActivation;
+  if (full) {
     const readiness = buildRepresentativeReadiness({
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
       tone: representative.tone,
-      publicMode: access?.publicMode ?? representative.publicMode,
+      publicMode,
       humanInLoop: representative.humanInLoop,
       handoffPrompt: normalizeRepresentativeHandoffPrompt(representative.handoffPrompt),
-      knowledgeCount: representative.knowledgeAssetLinks.length,
+      knowledgeCount: links.length,
       knowledgePackItemCount: countKnowledgePackItems(representative.knowledgePack),
       channelCount: representative.channelBindings.length,
       enabledSkillCount: representative.skillPackLinks.filter((link) => link.enabled).length,
       skillIssueCount: countRepresentativeSkillIssues(representative.skillPackLinks.filter((link) => link.enabled)),
     });
-    const incomplete = readiness.filter((item) => !item.complete);
+    const incomplete = readiness.filter(item => !item.complete &&
+      !(isWorkbench && (item.id === "channel" || item.id === "knowledge")));
     if (incomplete.some(item => item.id === "skills")) throw verificationFailed();
     if (incomplete.length) {
       throw new Error(`Representative is not publish-ready: ${incomplete.map((item) => item.label).join(", ")}.`);
@@ -12274,18 +12811,29 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
     }
 
   }
+  const { owner, ...release } = representative;
   const draft = input.mode === "knowledge" ? {
     knowledge: { faq: representative.knowledgePack?.faq ?? [], materials: representative.knowledgePack?.materials ?? [] },
     knowledgeAssets: representative.knowledgeAssetLinks.map(({ assetId, asset }) => ({
       assetId, checksum: asset.checksum, processingVersion: asset.processingVersion,
     })),
-  } : { ...buildRepresentativeSnapshot(representative), ...access };
-  if (!await hasKnowledgeContent(tx, input.ownerId, representative.knowledgeAssetLinks.map(l => l.assetId))) {
+  } : {
+    ...buildRepresentativeSnapshot({
+      ...release, ...(isWorkbench ? { owner } : {}),
+      knowledgeAssetLinks: links, publicMode, groupActivation,
+      knowledgePack: workbench && pack ? { ...pack,
+        serviceBoundaries: { version: 1, boundaries: workbench.settings.boundaries },
+      } : pack,
+    }),
+    ...access, publicMode,
+    ...(workbench ? { knowledgeSettings: workbench.settings, workbenchDraftRevision: pack!.revision } : {}),
+  };
+  if (!await hasKnowledgeContent(tx, input.ownerId, links.map(l => l.assetId))) {
     throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
   }
   const assetGrants = representative.knowledgeAssetLinks.map(({ id, usageMode, asset }) => [id, usageMode, asset.visibility]);
-  const plan = await publicationPlan(tx, input, representative, draft, assetGrants);
-  return { representative, plan };
+  const plan = await publicationPlan(tx, input, representative, draft, assetGrants, catalog);
+  return { representative, plan, workbench, isWorkbench, authorizedSync, groupActivation };
 }
 
 // A trial may read the same reviewed projection as a knowledge-only commit.
@@ -12334,7 +12882,8 @@ export async function publishRepresentativeVersion(request: unknown) {
   return publicationTransaction(input, async (tx, target) => {
     const replay = await priorPublication(tx, input, target.id);
     if (replay) return replay;
-    const { representative, plan } = await prepareRepresentativePublication(tx, input, target);
+    const { representative, plan, workbench, isWorkbench, authorizedSync, groupActivation } =
+      await prepareRepresentativePublication(tx, input, target);
     const reviewed = await verifyReview(tx, plan, input);
     const { snapshot, agentsPrompt, skillPatches, pinned } = plan;
     const lastVersion = await tx.representativeVersion.findFirst({
@@ -12345,6 +12894,7 @@ export async function publishRepresentativeVersion(request: unknown) {
     const assertSkillVerdictsStillFresh = await validateSkillPublication(tx, { ...input, checked, snapshot,
       agentsPrompt, skillPatches, pinned, representativeId: representative.id, activeVersionId: representative.activeVersionId });
     assertSkillVerdictsStillFresh();
+    const changedBindings = workbench ? await syncWorkbenchPublishedLinks(tx, representative, workbench) : [];
     const version = await tx.representativeVersion.create({
       data: {
         representativeId: representative.id,
@@ -12354,12 +12904,14 @@ export async function publishRepresentativeVersion(request: unknown) {
         publishedBy: input.publishedBy,
       },
     });
+    // A refresh can put a READY asset back into PROCESSING. Pin the released bytes first.
+    if (workbench) await refreshKnowledgeBindings(tx, representative.ownerId, changedBindings);
     const syncRequestedAt = new Date();
-    const syncJob = await tx.representativeContextSync.create({
+    const syncJob = isWorkbench && !authorizedSync ? null : await tx.representativeContextSync.create({
       data: {
         representativeId: representative.id,
         requestedVersionId: version.id,
-        trigger: "publish",
+        trigger: authorizedSync ? ownerVersionTrigger : "publish",
         requestedByOwnerId:
           input.ownerId === representative.ownerId
             ? representative.ownerId
@@ -12377,8 +12929,9 @@ export async function publishRepresentativeVersion(request: unknown) {
         activeVersionId: version.id,
         workspaceSequence: { increment: 1 },
         lifecycleState: RepresentativeLifecycleState.PUBLISHED,
-        openvikingLastSyncJobId: syncJob.id,
-        openvikingLastSyncStatus: "queued",
+        ...(workbench ? { groupActivation, openvikingLastSyncItemCount: 0 } : {}),
+        openvikingLastSyncJobId: syncJob?.id ?? null,
+        openvikingLastSyncStatus: syncJob ? "queued" : "disabled",
         openvikingLastSyncError: null,
       },
     });
@@ -12387,27 +12940,7 @@ export async function publishRepresentativeVersion(request: unknown) {
     await recordPublication(tx, input, representative.id, version.id, workspaceSnapshotId);
     if (input.mode === "full") await applyReleasedAccess(tx, representative.id, input.ownerId, snapshot);
     if (input.mode === "full" && snapshot.publicMode === true && !representative.channelBindings.some(b => b.kind === "WEB")) {
-      await tx.representativeChannelBinding.upsert({
-        where: {
-          representativeId_kind: {
-            representativeId: representative.id,
-            kind: RepresentativeChannelKind.WEB,
-          },
-        },
-        create: {
-          representativeId: representative.id,
-          kind: RepresentativeChannelKind.WEB,
-          transport: ChannelTransport.WEB,
-          sourceProvider: ChannelSourceProvider.WEB,
-          desiredState: ChannelDesiredState.ACTIVE,
-          healthStatus: ChannelHealthStatus.HEALTHY,
-          externalUserId: `/reps/${representative.slug}`,
-          status: "CONNECTED",
-          displayName: representative.displayName,
-          configuration: { publicMode: true, source: "publish" },
-        },
-        update: {},
-      });
+      await ensurePublishedWebBinding(tx, representative);
     }
     await tx.eventAudit.create({
       data: {
@@ -12420,6 +12953,7 @@ export async function publishRepresentativeVersion(request: unknown) {
           versionId: version.id,
           versionNumber: version.versionNumber,
           publishedBy: input.publishedBy, mode: input.mode, workspaceSnapshotId,
+          ...(isWorkbench ? { knowledgeSyncAuthorized: authorizedSync } : {}),
           changeSummary: input.changeSummary?.trim() || null,
         },
       },
@@ -12432,6 +12966,7 @@ export async function publishRepresentativeVersion(request: unknown) {
 export { activateRepresentativeVersion, previewRepresentativeRestore, listRepresentativeRevisions } from "./workspace/restore";
 
 function buildRepresentativeSnapshot(representative: {
+  owner?: {displayName:string;accountDisplayName:string|null};
   displayName: string;
   roleSummary: string;
   tone: string;
@@ -12599,6 +13134,7 @@ function buildRepresentativeSnapshot(representative: {
   return {
     ...(agentBehavior ? { agentBehavior } : {}),
     identity: {
+      ...(representative.owner ? {ownerName: representative.owner.accountDisplayName ?? representative.owner.displayName} : {}),
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
       tone: representative.tone,

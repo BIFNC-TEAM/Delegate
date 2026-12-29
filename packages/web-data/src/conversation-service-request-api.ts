@@ -15,7 +15,7 @@ export async function executeConversationRequestOperation(input: OperationInput,
 }
 
 export async function executeParsedConversationRequestOperation(input: OperationInput, op: ConversationRequestOperation) {
-  if (op.operation === "preview") return previewRequestSuccessor(input.actor, op, input.summarize, input.generateOptions);
+  if (op.operation === "preview") return previewRequestSuccessor(input.actor, op, input.summarize, input.generateOptions, input.context?.conversationId);
   if (op.operation === "edit" || op.operation === "cancel") return editPreparation(input.actor, { ...op, ...(op.operation === "cancel" ? { cancel: true } : {}) });
   if (op.operation === "select") {
     const parent = await getServiceRequest(input.actor, op.id);
@@ -25,7 +25,7 @@ export async function executeParsedConversationRequestOperation(input: Operation
   }
   if (op.operation === "confirm") {
     const row = await getPreparation(input.actor, op.id);
-    if (row.mode !== "initial") return confirmRequestSuccessor(input.actor, op);
+    if (row.mode !== "initial") return confirmRequestSuccessor(input.actor, op, input.context?.conversationId);
     if (!input.context) throw new ServiceRequestError("visitor_context_required", 400);
     return confirmInitialPreparation(input.context, op);
   }

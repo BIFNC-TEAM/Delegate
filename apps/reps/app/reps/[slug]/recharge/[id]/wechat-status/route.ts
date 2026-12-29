@@ -1,5 +1,6 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
+import { publicCheckoutScope } from "../../../public-checkout-scope";
 
 import {
   AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE,
@@ -55,6 +56,13 @@ export async function POST(
     });
     await requestPrincipal.revalidate();
     const { principal, sessionState } = requestPrincipal;
+    const requestedScope = request.headers.get("X-Delegate-Checkout-Scope");
+    if (requestedScope !== null && (
+      principal.mode !== "authenticated"
+      || requestedScope !== publicCheckoutScope(slug, principal.audienceIdentityId)
+    )) {
+      return privateJson({ error: "登录账户已变更，请刷新页面后重新核对订单。" }, 401);
+    }
     const expectedExternalUserId =
       await resolvePublicAudienceWalletExternalUserId({
         audienceIdentityId: principal.audienceIdentityId,

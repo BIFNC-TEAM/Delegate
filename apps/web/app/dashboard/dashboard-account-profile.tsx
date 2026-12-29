@@ -6,7 +6,7 @@ import { buildAccountCenterHref } from "./settings-section-navigation";
 
 export function DashboardAccountProfile({ locale, available = true, children }: { locale: Locale; available?: boolean; children?: ReactNode }) {
   const zh = locale === 'zh';
-  const [profile, setProfile] = useState<OwnerIdentityProfile | null>(null);
+  const [profile, setProfile] = useState<(OwnerIdentityProfile & { local?: boolean }) | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -23,7 +23,7 @@ export function DashboardAccountProfile({ locale, available = true, children }: 
     if (!available) return;
     const version = ++requestVersion.current;
     try {
-      const response = await fetch('/api/dashboard/account-profile', { cache: 'no-store' });
+      const response = await fetch('/api/dashboard/account-profile?workbench=1', { cache: 'no-store' });
       if (!response.ok) throw new Error('unavailable');
       const data = await response.json() as OwnerIdentityProfile;
       if (version === requestVersion.current) { setProfile(data); setError(''); }
@@ -42,8 +42,8 @@ export function DashboardAccountProfile({ locale, available = true, children }: 
     setSaving(true); setError(''); setNotice(''); ++requestVersion.current;
     try {
       const form = new FormData(); if (file) form.set('avatar', file);
-      const response = await fetch('/api/dashboard/account-profile', remove
-        ? { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ avatar: '' }) }
+      const response = await fetch('/api/dashboard/account-profile?workbench=1', remove
+        ? { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ avatar: profile?.local ? null : '' }) }
         : { method: 'POST', body: form });
       if (!response.ok) {
         if ([400, 413, 415].includes(response.status)) throw new Error(zh ? '图片无效。请选择不超过 5 MB、像素不超过 2000 万的静态 JPG、PNG 或 WebP 图片。' : 'Use a valid non-animated JPG, PNG, or WebP, up to 5 MB and 20 megapixels.');
@@ -83,7 +83,8 @@ export function DashboardAccountProfile({ locale, available = true, children }: 
       {notice && <p role="status">{notice}</p>}
     </>}
     {children}
-    {profile && <>
+    {profile?.local && <p className="settings-action-note">{zh ? '当前为本地开发环境，头像仅保存到本机。绑定信息和密码管理需连接账号服务。' : 'Local portrait only. Account management requires the identity service.'}</p>}
+    {profile && !profile.local && <>
       <div className="account-profile-method"><div><strong>{zh ? '绑定手机号' : 'Phone'}</strong><p>{profile.phone ?? (zh ? '尚未绑定' : 'Not linked')}</p></div>{link(profile.links?.phone, zh ? (profile.phone ? '更换手机号' : '绑定手机号') : 'Manage phone')}</div>
       <div className="account-profile-method"><div><strong>{zh ? '绑定邮箱' : 'Email'}</strong><p>{profile.email ?? (zh ? '尚未绑定' : 'Not linked')}</p></div>{profile.links?.email ? link(profile.links.email, zh ? (profile.email ? '更换邮箱' : '绑定邮箱') : 'Manage email') : <span className="settings-action-note">{zh ? '邮箱验证服务暂未启用' : 'Email verification is not enabled yet'}</span>}</div>
       <div className="account-profile-method"><div><strong>{zh ? '登录密码' : 'Password'}</strong><p>{profile.hasPassword ? (zh ? '已设置' : 'Set') : (zh ? '尚未设置，可继续使用微信或验证码登录' : 'Not set; social or code sign-in remains available')}</p></div>{link(profile.links?.password, zh ? (profile.hasPassword ? '修改密码' : '设置密码') : 'Manage password')}</div>

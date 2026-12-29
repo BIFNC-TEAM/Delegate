@@ -9,10 +9,17 @@ import { draftSources, lockEditor, WorkspaceEditorError } from "./editor";
 import { collectPublicationPatches } from "./patch-snapshot";
 import { patchSuffix, lastPublishedLayers } from "./patch-content";
 import { withWorkspaceConfirmation } from "./confirmation";
+import type { OwnerBillingCatalog } from "../owner-billing-products";
 import { initialization } from "./skill-defaults";
 
 const id = z.string().min(1).max(191);
-const fields = { owner: z.literal("latest").optional(), mode: z.enum(["full", "knowledge"]), changeSummary: z.string().trim().max(1000).default("") };
+const fields = {
+  authorizeKnowledgeSync: z.boolean().optional(),
+  expectedRevision: z.number().int().nonnegative().optional(),
+  expectedLatestVersion: z.number().int().nonnegative().optional(),
+  expectedActiveVersion: z.number().int().nonnegative().optional(),
+  expectedOwnerName: z.string().max(200).optional(),
+  owner: z.literal("latest").optional(), mode: z.enum(["full", "knowledge"]), changeSummary: z.string().trim().max(1000).default("") };
 export const reviewBody = z.strictObject({ ...fields, action: z.literal("preview") });
 export const commitBody = z.strictObject({ ...fields, action: z.literal("confirm"),
   previewId: z.string().uuid(), operationId: z.string().uuid().toLowerCase() });
@@ -96,7 +103,7 @@ function versionedFields({ channels: _channels, knowledgeBaseVersionId: _base, .
   return fields;
 }
 
-export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Snapshot, assetGrants: string[][]) {
+export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Snapshot, assetGrants: string[][], catalog?: OwnerBillingCatalog) {
   const scope = { ownerId: rep.ownerId, representativeId: rep.id };
   const active = rep.activeVersionId ? await tx.representativeVersion.findUniqueOrThrow({
     where: { id: rep.activeVersionId, representativeId: rep.id, status: "PUBLISHED" }, select: { snapshot: true },
@@ -132,9 +139,18 @@ export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Sna
   const { basis, segments, patches } = composition;
   const initial = !active && await tx.representativeSkillInitialization.findUnique({ where: scope, select: { content: true } });
   const skipped = initial ? initialization.parse(initial.content).filter(i => i.reason) : [];
+  // Preserve the existing digest for clients without workbench fields. A confirmation
+  // cannot opt in to retrieval or change the catalog after its preview.
+  const { authorizeKnowledgeSync, expectedRevision, expectedLatestVersion, expectedActiveVersion, expectedOwnerName } = input;
+  // The catalog label follows the editable draft. Knowledge corrections must
+  // stay valid when only that label or an unrelated draft revision changes.
+  const guards = catalog ? [pinned ? {
+    catalog: { ...catalog, representative: { ...catalog.representative, name: undefined } },
+    authorizeKnowledgeSync: authorizeKnowledgeSync === true,
+  } : { catalog, authorizeKnowledgeSync, expectedRevision, expectedLatestVersion, expectedActiveVersion, expectedOwnerName }] : [];
   const digest = hash(["publication", input.mode, input.owner ?? null, input.changeSummary, scope, rep.activeVersionId, rep.workspaceSequence,
     rep.publicationSequence, rep.workspaceAuthoritySequence, rep.computeEnabled, rep.publicMode, current?.basisId, current?.currentId, current?.confirmation, snapshot, assetGrants,
-    declarations(basis.local, cache), segments, patches.map(p => [p.digest, p.useOwner, p.useLocal]), skipped]);
+    declarations(basis.local, cache), segments, patches.map(p => [p.digest, p.useOwner, p.useLocal]), skipped, ...guards]);
   const agentsPrompt = renderAgentsPrompt(segments);
   const skillPatches = new Map(patches.map(p => [p.source === "builtin" ? p.skillPackId : p.releaseId, patchSuffix(p.layers)]));
   return { snapshot, composition, newerOwner, digest, agentsPrompt, skillPatches, pinned, scope, skipped, prior };

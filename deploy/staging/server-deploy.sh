@@ -241,6 +241,31 @@ if ! docker run --rm --network delegate-internal --env-file "$ENV_ROOT/postgres.
     -c 'CREATE DATABASE delegate_temporal'
 fi
 
+backup_databases() {
+  local backup_dir="$1"
+  mkdir -p "$backup_dir"
+  chmod 700 "$backup_dir"
+  docker run --rm --network delegate-internal \
+    --env-file "$ENV_ROOT/postgres.env" \
+    --user "$(id -u):$(id -g)" \
+    --volume "$backup_dir:/backup" \
+    postgres:16-alpine pg_dump -h postgres -U delegate -d delegate -Fc \
+    -f /backup/delegate.dump
+  docker run --rm --network delegate-internal \
+    --env-file "$ENV_ROOT/logto-postgres.env" \
+    --user "$(id -u):$(id -g)" \
+    --volume "$backup_dir:/backup" \
+    postgres:17-alpine pg_dump -h logto-postgres -U logto -d logto -Fc \
+    -f /backup/logto.dump
+  chmod 600 "$backup_dir"/*.dump
+}
+
+# Capture both databases while application writers are stopped, before seed or migrations.
+backup_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+before_dir="$(mktemp -d "$STATE_ROOT/backups/before-$backup_stamp-XXXXXX")"
+backup_databases "$before_dir"
+echo "Pre-migration backups complete: $before_dir"
+
 if [[ ! -f "$STATE_ROOT/logto/.seeded-v1.41.0" ]]; then
   echo "Seeding fresh Logto database."
   docker run --rm --network delegate-internal --env-file "$ENV_ROOT/logto.env" \
@@ -361,23 +386,7 @@ docker run --rm --network delegate-internal \
   "$DELEGATE_APP_IMAGE" \
   node deploy/staging/update-logto-origins.mjs
 
-backup_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-backup_dir="$STATE_ROOT/backups/$backup_stamp"
-mkdir -p "$backup_dir"
-chmod 700 "$backup_dir"
-docker run --rm --network delegate-internal \
-  --env-file "$ENV_ROOT/postgres.env" \
-  --user "$(id -u):$(id -g)" \
-  --volume "$backup_dir:/backup" \
-  postgres:16-alpine pg_dump -h postgres -U delegate -d delegate -Fc \
-  -f /backup/delegate.dump
-docker run --rm --network delegate-internal \
-  --env-file "$ENV_ROOT/logto-postgres.env" \
-  --user "$(id -u):$(id -g)" \
-  --volume "$backup_dir:/backup" \
-  postgres:17-alpine pg_dump -h logto-postgres -U logto -d logto -Fc \
-  -f /backup/logto.dump
-chmod 600 "$backup_dir"/*.dump
+backup_databases "$STATE_ROOT/backups/$(date -u +%Y%m%dT%H%M%SZ)"
 
 ln -sfn "$REPO_ROOT" "$DEPLOY_ROOT/current"
 

@@ -53,6 +53,7 @@ export * from "./channel-availability";
 export * from "./channel-management";
 export * from "./contact-memory-sharing";
 export * from "./compute";
+export * from "./technical-approvals";
 export * from "./compute-approval-domain";
 export * from "./compute-client";
 export * from "./compute-conversation-results";
@@ -87,8 +88,10 @@ export * from "./memory-use-execution";
 export * from "./memory-projection-execution";
 export * from "./memory-reconciliation-execution";
 export * from "./openviking";
+export * from "./workbench-retrieval";
 export * from "./public-memory-display";
 export * from "./public-material-delivery";
+export * from "./workbench-download";
 export * from "./private-channel-answer-source";
 export * from "./owner-access";
 export * from "./owner-billing-products";
@@ -99,6 +102,8 @@ export * from "./public-agent-wallet-state";
 export * from "./prisma";
 export * from "./agent-v2-session";
 export * from "./representative-setup";
+export { WorkbenchPublicationConflict } from "./workbench-publication";
+export * from "./public-representative-directory";
 export * from "./compute-policy-view";
 export * from "./representative-skill-packs";
 export {
@@ -159,6 +164,7 @@ export * from "./knowledge-web-capture";
 export * from "./agent-context-authorization";
 
 export * from "./public-agent-presentation";
+export { performInboxAction, inboxActionSchema, InboxActionError, recordWorkbenchApproval } from "./workbench-inbox-actions";
 
 export { enqueueKnowledgeIngestion, enqueueKnowledgeIndexRecovery, runKnowledgeIndexReconciliationTick, runKnowledgeIngestionTick, getKnowledgeIngestionProgress } from "./knowledge-ingestion";
 export { getKnowledgeTaskDetails, retryKnowledgeMemory, runKnowledgeMemoryTick } from "./knowledge-memory-attempts";
@@ -187,3 +193,5 @@ export { loadSkillTrialDraft, beginSkillTrial, finishSkillTrial, skillTrialStatu
 export * from "./skill-delivery";
 export * from "./file-tasks";
 export { inspectCsv } from "./file-task-fields";
+export * from "./chat-attachment-text";
+export * from "./representative-preview";

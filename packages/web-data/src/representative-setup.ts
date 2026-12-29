@@ -2,7 +2,10 @@ import { RepresentativeAccessError } from "./owner-access";
 import { lockManagedWorkspace, lockWorkspaceManager } from "./workspace/scope";
 import { taskKnowledgeFilter } from "./workspace/public-knowledge";
 import { initializeWorkspaceDraft } from "./workspace/editor";
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
+import { defaultKnowledgeSettings, knowledgeSettingsSchema, featuredQuestions, normalizeFaqQuestion, type KnowledgeSettings, ownerChangeSchema, type OwnerChange } from "@delegate/domain/representative-knowledge-settings";
+import { onboardingCreateSchema, generateRepresentativeBasics } from "@delegate/domain/representative-onboarding";
+import { managedAvatarObjectKey } from "./owner-avatar-storage";
 
 import {
   agentBehaviorSchema,
@@ -66,6 +69,12 @@ import { indexClawHubPins, inspectClawHubBatch } from "./clawhub-runtime-release
 
 export { inspectClawHubRuntimeRelease, resolveClawHubRuntimeRelease } from "./clawhub-runtime-release";
 
+const workbenchPackages = [
+  { code: "service-pack-cny-500", name: "基础服务包", amountMinor: 500, entitlementUnits: 500 },
+  { code: "service-pack-cny-2000", name: "进阶服务包", amountMinor: 1900, entitlementUnits: 2000 },
+  { code: "service-pack-cny-5000", name: "专业服务包", amountMinor: 4900, entitlementUnits: 5000 },
+];
+
 const defaultCnyServicePackages = [
   {
     code: "service-pack-cny-500",
@@ -94,6 +103,7 @@ const representativeSetupInclude = {
   owner: {
     select: {
       displayName: true,
+      accountDisplayName: true,
     },
   },
   knowledgePack: true,
@@ -163,8 +173,10 @@ const editableKnowledgeDocumentSchema = z.object({
 });
 
 const representativeSetupUpdateSchema = z.object({
+  knowledgeSettings: knowledgeSettingsSchema.optional(),
   knowledgePackRevision: z.number().int().min(0),
   ownerName: z.string().trim().min(1),
+  avatarUrl: z.string().max(2048).nullable().optional(),
   name: z.string().trim().min(1),
   tagline: z.string().trim().min(1),
   tone: z.string().trim().min(1),
@@ -194,6 +206,7 @@ const representativeSetupUpdateSchema = z.object({
 });
 
 const representativeCreateSchema = z.object({
+  onboarding: onboardingCreateSchema.optional(),
   ownerName: z.string().trim().min(1),
   representativeName: z.string().trim().min(1),
   slug: z
@@ -225,11 +238,14 @@ export type RepresentativeSetupSnapshot = Pick<
   | "contract"
   | "handoffPrompt"
 > & {
+  knowledgeSettings?: KnowledgeSettings;
+  avatarUrl?: string | null;
   knowledgePackRevision: number;
   clawHubCatalogIncomplete?: boolean;
   skillMatchingRules?: { version: number; digest: string };
   publicMode: boolean;
   humanInLoop: boolean;
+  accessMode?: "FREE" | "TRIAL_THEN_CREDITS" | "CREDITS_ONLY";
   handoffAccessMode: "FREE" | "PACKAGE_REQUIRED";
   compute: {
     enabled: boolean;
@@ -293,6 +309,7 @@ export type RepresentativeRuntimeMcpBindingGrant = {
   }>;
 };
 export type RepresentativeRuntimeAuthoritySnapshot = {
+  featuredAnswers?: Array<{ title: string; summary: string }>;
   representativeVersionId: string;
   compute: RepresentativeSetupSnapshot["compute"];
   mcpBindings: RepresentativeRuntimeMcpBindingGrant[];
@@ -327,6 +344,8 @@ export type RepresentativeDirectoryItem = {
   updatedAt: string;
   lifecycleState: string;
   activeVersion: number | null;
+  avatarUrl?: string | null;
+  publicMode?: boolean;
 };
 
 export type PublicRepresentativeRuntimeResult =
@@ -582,6 +601,7 @@ export async function listRepresentativeDirectoryItems(ownerId?: string | null):
         owner: {
           select: {
             displayName: true,
+            accountDisplayName: true,
           },
         },
         activeVersion: true,
@@ -592,8 +612,10 @@ export async function listRepresentativeDirectoryItems(ownerId?: string | null):
     return representatives.map((representative) => ({
       id: representative.id,
       slug: representative.slug,
-      ownerName: representative.owner.displayName,
+      ownerName: representative.owner.accountDisplayName ?? representative.owner.displayName,
       name: representative.displayName,
+      avatarUrl: representative.avatarUrl,
+      publicMode: representative.publicMode,
       tagline: representative.roleSummary,
       updatedAt: representative.updatedAt.toISOString(),
       lifecycleState: representative.lifecycleState.toLowerCase(),
@@ -628,8 +650,10 @@ export async function createRepresentative(
     const created = await prisma.$transaction(async (tx) => {
       const now = new Date();
       const owner = await lockWorkspaceManager(tx, ownerId);
-      const receipt = options.operationId === undefined ? null
-        : await beginRepresentativeCreation(tx, ownerId, options.operationId, parsed);
+      const onboarding = parsed.onboarding;
+      const operationId = options.operationId ?? onboarding?.requestId;
+      const receipt = operationId === undefined ? null
+        : await beginRepresentativeCreation(tx, ownerId, operationId, parsed);
       if (receipt?.previousId) {
         return tx.representative.findFirstOrThrow({
           where: { id: receipt.previousId, ownerId },
@@ -637,18 +661,38 @@ export async function createRepresentative(
         });
       }
 
-      const slug = await reserveRepresentativeSlug(
+      const draftId = onboarding ? `onboarding-${onboarding.requestId}` : undefined;
+      if (draftId) {
+        // Serialize allocation and retries. The ID makes a lost-response retry idempotent.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(18001113)`;
+        const existing = await tx.representative.findUnique({ where: { id: draftId }, include: representativeSetupInclude });
+        if (existing) {
+          if (existing.ownerId !== owner.id) throw new Error("Invalid creation request.");
+          return existing;
+        }
+      }
+      if (onboarding?.avatarUrl && !managedAvatarObjectKey(onboarding.avatarUrl, owner.id)) throw new Error("Invalid avatar reference.");
+      const slug = onboarding ? await reserveNumericRepresentativeSlug(tx) : await reserveRepresentativeSlug(
         tx,
         parsed.slug?.trim() || slugify(parsed.representativeName),
       );
       const template = buildRepresentativeTemplate({
-        ownerName: owner.displayName,
+        ownerName: owner.accountDisplayName ?? owner.displayName,
         representativeName: parsed.representativeName,
         ...(parsed.tagline ? { tagline: parsed.tagline } : {}),
       });
 
+      if (onboarding) {
+        const basics = generateRepresentativeBasics(onboarding, owner.accountDisplayName ?? owner.displayName);
+        Object.assign(template, { name: basics.name, tagline: basics.tagline, tone: basics.tone, languages: basics.languages });
+        template.knowledgePack.identitySummary = basics.identitySummary;
+      }
       const representative = await tx.representative.create({
         data: {
+          // A completed wizard already supplies the initial setup required by
+          // the workspace editor. Keep it private until a confirmed release.
+          ...(draftId ? { id: draftId, lifecycleState: RepresentativeLifecycleState.CONFIGURING } : {}),
+          avatarUrl: onboarding?.avatarUrl || null,
           ownerId: owner.id,
           slug,
           displayName: template.name,
@@ -665,7 +709,8 @@ export async function createRepresentative(
           // by setup, publication, or conversation runtime code.
           freeScope: [],
           paywalledIntents: [],
-          freeReplyLimit: template.contract.freeReplyLimit,
+          freeReplyLimit: onboarding ? 4 : template.contract.freeReplyLimit,
+          ...(onboarding ? { handoffAccessMode: "PACKAGE_REQUIRED" as const } : {}),
           handoffWindowHours: template.contract.handoffWindowHours,
           freeMonthlyCredit: 100,
           handoffPrompt: template.handoffPrompt,
@@ -696,10 +741,11 @@ export async function createRepresentative(
             },
           },
           billingProducts: {
-            create: defaultCnyServicePackages.map((servicePackage) => ({
+            create: (onboarding ? workbenchPackages : defaultCnyServicePackages).map((servicePackage, index) => ({
               code: servicePackage.code,
               name: servicePackage.name,
-              description: defaultCnyServicePackageDescription,
+              description: onboarding ? null : defaultCnyServicePackageDescription,
+              ...(onboarding ? { sortOrder: index + 1, isRecommended: index === 1 } : {}),
               status: BillingProductStatus.ACTIVE,
               priceVersions: {
                 create: {
@@ -708,6 +754,7 @@ export async function createRepresentative(
                   currency: "CNY",
                   amountMinor: servicePackage.amountMinor,
                   unitName: "credit",
+                  ...(onboarding && index === 2 ? { handoffAllowance: "LIMITED" as const, handoffUnits: 2, handoffServiceLevel: "PRIORITY" as const, handoffValidityDays: 30 } : {}),
                   entitlementUnits: servicePackage.entitlementUnits,
                   creatorRevenueShareBps: 2_000,
                   platformRevenueShareBps: 8_000,
@@ -751,6 +798,7 @@ export async function createRepresentative(
       });
 
       await initializeDefaultSkills(tx, { ownerId, representativeId: representative.id });
+      if (onboarding) await initializeWorkspaceDraft(tx, representative, representative);
       await receipt?.complete(representative.id);
 
       const createdRepresentative = await tx.representative.findUnique({
@@ -763,9 +811,9 @@ export async function createRepresentative(
       }
 
       return createdRepresentative;
-    });
+    }, parsed.onboarding ? { maxWait: 10_000, timeout: 15_000 } : undefined);
 
-    return serializeRepresentativeSetup(created);
+    return serializeSetupDraft(created);
   } catch (error) {
     if (isPrismaUnavailableError(error)) {
       throw new Error("Creating representatives requires a reachable Postgres instance.");
@@ -840,6 +888,7 @@ async function loadRuntimeSetup(slug: string, versionId: string | null) {
     where: { id: version.representativeId, slug },
     include: {
       ...representativeSetupInclude,
+      owner: { select: { displayName: true } },
       skillPackLinks: {
         ...representativeSetupInclude.skillPackLinks,
         where: { enabled: true, skillPackId: { in: [...livePackIds] } },
@@ -854,7 +903,11 @@ async function loadRuntimeSetup(slug: string, versionId: string | null) {
   );
   const permitted = new Set([...authorized].map(([id, row]) => skillReleasePinKey(id, row.content.contentDigest)));
   const setup = applyRepresentativeVersionSnapshot(
-    { ...serializeRepresentativeSetup(representative), ...(unavailable ? { clawHubCatalogIncomplete: true } : {}) },
+    // Account nickname and workbench settings can change in an unpublished draft.
+    { ...serializeRepresentativeSetup({
+        ...representative, owner: { ...representative.owner, accountDisplayName: null },
+        knowledgePack: representative.knowledgePack ? { ...representative.knowledgePack, workbenchSettings: null } : null,
+      }), ...(unavailable ? { clawHubCatalogIncomplete: true } : {}) },
     version.snapshot, permitted,
   );
   return { setup, snapshot: version.snapshot };
@@ -969,9 +1022,24 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
   if (!version) return null;
 
   const snapshot = asJsonRecord(version.snapshot);
+  // Only the creator's explicitly featured, currently public answers. Never
+  // fall back to the editable draft when a version lacks settings or content.
+  const publishedSettings = knowledgeSettingsSchema.safeParse(snapshot?.knowledgeSettings);
+  const publishedFaq = asJsonRecord(snapshot?.knowledge)?.faq;
+  const featuredAnswers = representative.id.startsWith("onboarding-") &&
+    representative.activeVersionId === version.id && publishedSettings.success &&
+    publishedSettings.data.featuredFaqIds.length && Array.isArray(publishedFaq)
+    ? featuredQuestions(publishedFaq.flatMap(entry => {
+        const row = asJsonRecord(entry);
+        return row?.kind === "faq" && typeof row.id === "string" &&
+          typeof row.title === "string" && typeof row.summary === "string" && row.summary.trim()
+          ? [{ id: row.id, title: row.title.trim(), summary: row.summary.trim() }] : [];
+      }), publishedSettings.data.featuredFaqIds).map(({ title, summary }) => ({ title, summary }))
+    : [];
   const currentCompute = liveCompute(representative);
   return {
     representativeVersionId: version.id,
+    ...(featuredAnswers.length ? { featuredAnswers } : {}),
     compute: resolvePublishedComputeCeiling(currentCompute, snapshot?.compute),
     mcpBindings: resolveRepresentativeRuntimeMcpBindings(
       representative.mcpBindings,
@@ -1140,6 +1208,139 @@ export async function getPublicRepresentativeRuntime(
   };
 }
 
+export async function applyOwnerDialogChange(input: {
+  slug: string;
+  ownerId: string;
+  revision: number;
+  activeVersion: number;
+  change: OwnerChange;
+}) {
+  const change = ownerChangeSchema.parse(input.change);
+  return prisma.$transaction(async (tx) => {
+    const target = await tx.representative.findFirstOrThrow({
+      where: { slug: input.slug, ownerId: input.ownerId },
+      select: { id: true },
+    });
+    if (!target.id.startsWith("onboarding-"))
+      throw new Error("此代表使用旧版配置。");
+    await lockManagedWorkspace(tx, input.ownerId, target.id);
+    await acquireRepresentativeKnowledgePackLock(tx, target.id, {
+      required: true,
+    });
+    const rep = await tx.representative.findUniqueOrThrow({
+      where: { id: target.id },
+      include: {
+        ...representativeSetupInclude,
+        activeVersion: { select: { versionNumber: true } },
+      },
+    });
+    const pack = rep.knowledgePack;
+    if (
+      !pack ||
+      pack.revision !== input.revision ||
+      (rep.activeVersion?.versionNumber ?? 0) !== input.activeVersion
+    )
+      throw new RepresentativeSetupConflictError();
+    const patch: Prisma.KnowledgePackUpdateInput = {
+      revision: { increment: 1 },
+    };
+    if (change.kind === "intro" || change.kind === "tone") {
+      await tx.representative.update({
+        where: { id: rep.id },
+        data:
+          change.kind === "intro"
+            ? { roleSummary: change.value }
+            : { tone: change.value },
+      });
+    } else {
+      const settings = pack.workbenchSettings
+        ? knowledgeSettingsSchema.parse(pack.workbenchSettings)
+        : defaultKnowledgeSettings(
+            (
+              await tx.knowledgeAssetRepresentative.findMany({
+                where: {
+                  representativeId: rep.id,
+                  enabled: true,
+                  asset: { archivedAt: null },
+                },
+                select: { assetId: true },
+              })
+            ).map((f) => f.assetId),
+          );
+      if (change.kind === "boundary") {
+        settings.boundaries = settings.boundaries.map((b) =>
+          b.id === change.ruleId ? { ...b, action: change.action } : b,
+        );
+      } else {
+        const faq = z
+          .array(knowledgeDocumentSchema.passthrough())
+          .parse(pack.faq);
+        if (
+          faq.some(
+            (f) =>
+              f.id === change.id ||
+              normalizeFaqQuestion(f.title) ===
+                normalizeFaqQuestion(change.question),
+          )
+        )
+          throw new Error("这条常见问题已存在。");
+        patch.faq = [
+          ...faq,
+          {
+            id: change.id,
+            title: change.question,
+            summary: change.answer,
+            kind: "faq",
+          },
+        ] as Prisma.InputJsonValue;
+        settings.faqSources = {
+          ...settings.faqSources,
+          [change.id]: "创建者对话整理",
+        };
+      }
+      Object.assign(patch, workbenchDraftFields(knowledgeSettingsSchema.parse(settings)));
+    }
+    await tx.knowledgePack.update({ where: { id: pack.id }, data: patch });
+    return serializeSetupDraft(
+      await tx.representative.findUniqueOrThrow({
+        where: { id: rep.id },
+        include: representativeSetupInclude,
+      }),
+    );
+  });
+}
+
+function workbenchDraftFields(settings: KnowledgeSettings) {
+  return { workbenchSettings: settings, serviceBoundaries: { version: 1, boundaries: settings.boundaries } };
+}
+
+export async function saveRepresentativeChannelDraft(slug: string, revision: number,
+  channels: NonNullable<KnowledgeSettings["channels"]>, ownerId: string) {
+  return prisma.$transaction(async tx => {
+    const representative = await tx.representative.findUniqueOrThrow({
+      where: {slug, ownerId}, select: {id: true},
+    });
+    if (!representative.id.startsWith("onboarding-")) throw new Error("此代表使用旧版渠道配置。");
+    await lockManagedWorkspace(tx, ownerId, representative.id);
+    await acquireRepresentativeKnowledgePackLock(tx, representative.id, {required: true});
+    const pack = await tx.knowledgePack.findUniqueOrThrow({where: {representativeId: representative.id}});
+    if (pack.revision !== revision) throw new RepresentativeSetupConflictError();
+    const settings = pack.workbenchSettings
+      ? knowledgeSettingsSchema.parse(pack.workbenchSettings)
+      : defaultKnowledgeSettings((await tx.knowledgeAssetRepresentative.findMany({
+          where: {representativeId: representative.id, enabled: true, asset: {archivedAt: null}},
+          select: {assetId: true},
+        })).map(link => link.assetId));
+    await tx.knowledgePack.update({
+      where: {id: pack.id},
+      data: {...workbenchDraftFields({...settings, channels}), revision: {increment: 1}},
+    });
+    return serializeSetupDraft(await tx.representative.findUniqueOrThrow({
+      where: {id: representative.id}, include: representativeSetupInclude,
+    }));
+  });
+}
+
 export async function updateRepresentativeSetup(
   params: {
     representativeSlug: string;
@@ -1159,15 +1360,15 @@ export async function updateRepresentativeSetup(
   }
 
   try {
-    const accessDraft = { publicMode: input.publicMode, compute: {
+    const accessDraft = { publicMode: input.knowledgeSettings?.channels?.publicMode ?? input.publicMode, compute: {
       ...input.compute, networkAllowlist: sanitizeNetworkAllowlist(input.compute.networkAllowlist),
     } };
     const updated = await client.$transaction(async (tx) => {
       const scope = { slug: params.representativeSlug, ownerId };
       const target = await tx.representative.findUnique({ where: scope, select: { id: true } });
       if (!target) throw new RepresentativeAccessError("Representative not found.", 404);
-      await acquireRepresentativeKnowledgePackLock(tx, target.id, { required: true });
       await lockManagedWorkspace(tx, ownerId, target.id);
+      await acquireRepresentativeKnowledgePackLock(tx, target.id, { required: true });
       const representative = await tx.representative.findUniqueOrThrow({
         where: { ...scope, id: target.id }, include: representativeSetupInclude,
       });
@@ -1191,15 +1392,38 @@ export async function updateRepresentativeSetup(
       if (currentKnowledgePackRevision !== input.knowledgePackRevision) {
         throw new RepresentativeSetupConflictError();
       }
+      if (input.avatarUrl && input.avatarUrl !== representative.avatarUrl && !managedAvatarObjectKey(input.avatarUrl, ownerId)) {
+        throw new Error("Invalid avatar reference.");
+      }
+      if (input.knowledgeSettings) {
+        const ids = input.knowledgeSettings.files.map(f => f.id);
+        const count = await tx.knowledgeAsset.count({ where: { id: { in: ids }, ownerId, archivedAt: null } });
+        if (count !== ids.length) throw new Error("部分文件已不可用，请刷新知识库列表后重新选择。");
+        const faq = input.knowledgePack.faq;
+        if (faq.some(q => Array.from(q.title).length > 100 || Array.from(q.summary).length > 2000)) throw new Error("问题最多100字，答案最多2000字。");
+        if (new Set(faq.map(q => normalizeFaqQuestion(q.title))).size !== faq.length) throw new Error("存在重复问题，请合并后保存。");
+        if (input.knowledgeSettings.featuredFaqIds.some(id => !faq.some(q => q.id === id))) throw new Error("常见问题展示项已不存在。");
+        if (Array.from(input.handoffPrompt).length > 600) throw new Error("人工接管提示语最多600字。");
+      }
+      if (representative.id.startsWith("onboarding-")) {
+        const within = (text: string, max: number) => Array.from(text).length <= max;
+        if (!within(input.name, 60) || !within(input.tagline, 500) || !within(input.tone, 600) || !within(input.knowledgePack.identitySummary, 1200)) {
+          throw new Error("基本信息超过字数上限。");
+        }
+      }
       const liveRepresentative = await tx.representative.update({
         where: { id: representative.id },
         data: {
+          ...(input.avatarUrl !== undefined ? { avatarUrl: input.avatarUrl || null } : {}),
           displayName: input.name,
           roleSummary: input.tagline,
           tone: input.tone,
           ...(input.agentBehavior !== undefined ? { agentBehavior: input.agentBehavior } : {}),
           workspaceAccessDraft: accessDraft,
-          groupActivation: mapGroupActivationToDb(input.groupActivation),
+          // New workbench channels take effect together at publication.
+          ...(!representative.id.startsWith("onboarding-") ? {
+            groupActivation: mapGroupActivationToDb(input.groupActivation),
+          } : {}),
           languages: input.languages,
           // humanInLoop and freeReplyLimit are live commerce settings. The
           // legacy setup payload still carries compatibility snapshots, but
@@ -1208,7 +1432,7 @@ export async function updateRepresentativeSetup(
           handoffWindowHours: input.contract.handoffWindowHours,
           handoffPrompt: input.handoffPrompt,
         },
-        select: { humanInLoop: true },
+        select: { humanInLoop: true, publicMode: true, lifecycleState: true },
       });
 
       await tx.knowledgePack.upsert({
@@ -1216,6 +1440,7 @@ export async function updateRepresentativeSetup(
         create: {
           representativeId: representative.id,
           revision: 1,
+          ...(input.knowledgeSettings ? workbenchDraftFields(input.knowledgeSettings) : {}),
           identitySummary: input.knowledgePack.identitySummary,
           faq: normalizeKnowledgeDocuments(input.knowledgePack.faq, "faq"),
           materials: normalizeKnowledgeDocuments(input.knowledgePack.materials, "materials"),
@@ -1223,6 +1448,7 @@ export async function updateRepresentativeSetup(
         },
         update: {
           revision: { increment: 1 },
+          ...(input.knowledgeSettings ? workbenchDraftFields(input.knowledgeSettings) : {}),
           identitySummary: input.knowledgePack.identitySummary,
           faq: normalizeKnowledgeDocuments(input.knowledgePack.faq, "faq"),
           materials: normalizeKnowledgeDocuments(input.knowledgePack.materials, "materials"),
@@ -1245,11 +1471,11 @@ export async function updateRepresentativeSetup(
       const isPublishReady =
         (linkedKnowledgeCount > 0 || knowledgeItemCount > 0) &&
         (!liveRepresentative.humanInLoop || Boolean(input.handoffPrompt.trim())) &&
-        (channelCount > 0 || input.publicMode);
+        (channelCount > 0 || liveRepresentative.publicMode);
       if (
-        representative.lifecycleState === RepresentativeLifecycleState.DRAFT ||
-        representative.lifecycleState === RepresentativeLifecycleState.CONFIGURING ||
-        representative.lifecycleState === RepresentativeLifecycleState.READY
+        liveRepresentative.lifecycleState === RepresentativeLifecycleState.DRAFT ||
+        liveRepresentative.lifecycleState === RepresentativeLifecycleState.CONFIGURING ||
+        liveRepresentative.lifecycleState === RepresentativeLifecycleState.READY
       ) {
         await tx.representative.update({
           where: { id: representative.id },
@@ -1436,7 +1662,9 @@ function liveCompute(representative: Pick<RepresentativeSetupRecord, "computeEna
 }
 
 function serializeSetupDraft(rep: RepresentativeSetupRecord): RepresentativeSetupSnapshot {
-  return { ...serializeRepresentativeSetup(rep), ...readAccessDraft(rep.workspaceAccessDraft) };
+  const setup = serializeRepresentativeSetup(rep);
+  const channels = rep.id.startsWith("onboarding-") ? setup.knowledgeSettings?.channels : undefined;
+  return { ...setup, ...readAccessDraft(rep.workspaceAccessDraft), ...channels };
 }
 
 function serializeRepresentativeSetup(
@@ -1446,8 +1674,10 @@ function serializeRepresentativeSetup(
   return {
     id: representative.id,
     slug: representative.slug,
+    avatarUrl: representative.avatarUrl,
     knowledgePackRevision: representative.knowledgePack?.revision ?? 0,
-    ownerName: representative.owner.displayName,
+    ...(representative.knowledgePack?.workbenchSettings ? {knowledgeSettings:knowledgeSettingsSchema.parse(representative.knowledgePack.workbenchSettings)} : {}),
+    ownerName: representative.owner.accountDisplayName ?? representative.owner.displayName,
     name: representative.displayName,
     tagline: representative.roleSummary,
     tone: representative.tone,
@@ -1456,6 +1686,7 @@ function serializeRepresentativeSetup(
     groupActivation: mapGroupActivationFromDb(representative.groupActivation),
     publicMode: representative.publicMode,
     humanInLoop: representative.humanInLoop,
+    accessMode: representative.accessMode,
     handoffAccessMode: representative.handoffAccessMode,
     skills: parseRepresentativeSkills(representative.allowedSkills),
     skillPacks: representative.skillPackLinks.flatMap((link) => {
@@ -1505,16 +1736,15 @@ function serializeRepresentativeSetup(
     }),
     knowledgePack: {
       identitySummary:
-        representative.knowledgePack?.identitySummary ??
-        demoRepresentative.knowledgePack.identitySummary,
-      faq: parseKnowledgeDocuments(representative.knowledgePack?.faq, demoRepresentative.knowledgePack.faq),
+        representative.knowledgePack?.identitySummary ?? "",
+      faq: parseKnowledgeDocuments(representative.knowledgePack?.faq, []),
       materials: parseKnowledgeDocuments(
         representative.knowledgePack?.materials,
-        demoRepresentative.knowledgePack.materials,
+        [],
       ),
       policies: parseKnowledgeDocuments(
         representative.knowledgePack?.policies,
-        demoRepresentative.knowledgePack.policies,
+        [],
       ),
     },
     contract: {
@@ -1522,7 +1752,7 @@ function serializeRepresentativeSetup(
       handoffWindowHours: representative.handoffWindowHours,
     },
     handoffPrompt: normalizeRepresentativeHandoffPrompt(
-      representative.handoffPrompt || demoRepresentative.handoffPrompt,
+      representative.handoffPrompt || "需要人工协助时，请说明你的需求。",
     ),
     compute: liveCompute(representative),
   };
@@ -1553,7 +1783,7 @@ export function applyRepresentativeVersionSnapshot(
   permittedClawHubReleases: ReadonlySet<string> = new Set(),
 ): RepresentativeSetupSnapshot {
   const snapshot = asJsonRecord(value);
-  const { agentBehavior: _draftBehavior, ...currentWithoutBehavior } = current;
+  const { agentBehavior: _draftBehavior, knowledgeSettings: _draftKnowledgeSettings, ...currentWithoutBehavior } = current;
   const name = publishedDisplayName(snapshot);
   if (!snapshot || !name) throw new Error("representative_version_invalid");
 
@@ -1612,9 +1842,13 @@ export function applyRepresentativeVersionSnapshot(
   const effectiveCompute = resolvePublishedComputeCeiling(current.compute, snapshot.compute);
   if (snapshot.agentBehavior === null) throw new Error("representative_agent_behavior_invalid");
   const publishedBehavior = readAgentBehavior(snapshot.agentBehavior);
+  const publishedSettings = knowledgeSettingsSchema.safeParse(snapshot.knowledgeSettings);
 
   return {
     ...currentWithoutBehavior,
+    ...(publishedSettings.success ? { knowledgeSettings: publishedSettings.data } : {}),
+    ownerName: readSnapshotString(identity?.ownerName) ?? current.ownerName,
+    avatarUrl: readSnapshotString(identity?.avatarUrl) ?? null,
     ...(matching && typeof matching.version === "number" && typeof matching.digest === "string"
       ? { skillMatchingRules: { version: matching.version, digest: matching.digest } } : {}),
     ...(publishedBehavior ? { agentBehavior: publishedBehavior } : {}),
@@ -2985,4 +3219,12 @@ function mapComputeFilesystemModeToDb(
 
 function mapComputeFilesystemModeFromDb(value: ComputeFilesystemMode) {
   return value.toLowerCase() as RepresentativeSetupSnapshot["compute"]["filesystemMode"];
+}
+
+async function reserveNumericRepresentativeSlug(tx: Prisma.TransactionClient): Promise<string> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const slug = String(randomInt(1000000, 10000000));
+    if (!await tx.representative.findUnique({ where: { slug }, select: { id: true } })) return slug;
+  }
+  throw new Error("暂时无法分配代表编号，请重试。");
 }

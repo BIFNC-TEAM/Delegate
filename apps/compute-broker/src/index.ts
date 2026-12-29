@@ -10,6 +10,7 @@ import {
   terminateComputeSessionRequestSchema,
   mcpOutcomeQuerySchema,
 } from "@delegate/compute-protocol";
+import { evaluatePythonExecutionPreflight } from "./code-preflight";
 import { computeBrokerConfig } from "./config";
 import { startApprovedExecutionLoop } from "./approved-execution-loop";
 import { startMcpCatalogRefreshLoop } from "./mcp-catalog-refresh";
@@ -68,7 +69,8 @@ const server = createServer(async (request, response) => {
     }
 
     if (method === "GET" && url.pathname === "/internal/compute/features") {
-      return sendJson(response, 200, { rejectApprovalWait: 1 });
+      return sendJson(response, 200, { rejectApprovalWait: 1, v2Approval: 1,
+        pythonConfigured: evaluatePythonExecutionPreflight({ networkMode: "no_network", filesystemMode: "ephemeral_full" }).available });
     }
 
     if (
@@ -247,9 +249,11 @@ const pythonRecoveryTimer = setInterval(() => {
 }, 30000);
 pythonRecoveryTimer.unref();
 const stopApprovedExecutionLoop = startApprovedExecutionLoop();
-const stopMcpCatalogRefreshLoop = startMcpCatalogRefreshLoop({
-  intervalMs: computeBrokerConfig.mcpCatalogRefreshIntervalMs,
-});
+// A local restore can contain bindings owned by real external services.
+const stopMcpCatalogRefreshLoop =
+  process.env.NODE_ENV === "development" && process.env.LOCAL_DISABLE_MCP_REFRESH === "1"
+    ? () => {}
+    : startMcpCatalogRefreshLoop({ intervalMs: computeBrokerConfig.mcpCatalogRefreshIntervalMs });
 let backgroundLoopsStopped = false;
 
 export function stopComputeBrokerBackgroundLoops() {

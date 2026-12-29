@@ -106,3 +106,12 @@ it.each([
   expect(guard.permits("已提交申请")).toBe(false);
   expect(guard.permits("申请已批准")).toBe(false);
 });
+
+it("distinguishes unavailable human service credits from a missing login", () => {
+  const guard = createServiceRequestReceiptGuard();
+  expect(guard.invalidHandoffExplanation("请先登录")).toBe(false);
+  guard.observe({ results: [{ status: "entitlement_required", handoffId: null }] });
+  expect(guard.invalidHandoffExplanation("你当前是匿名访客，请登录后重试。")).toBe(true);
+  expect(guard.invalidHandoffExplanation("错误代码 entitlement_required，请拨打热线。")).toBe(true);
+  expect(guard.invalidHandoffExplanation("当前没有可用的人工服务次数。")).toBe(false);
+});

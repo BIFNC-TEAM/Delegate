@@ -28,7 +28,7 @@ describe("representative app startup preflight", () => {
     vi.restoreAllMocks();
   });
 
-  it("accepts a ready node runtime", () => {
+  it("accepts a ready node runtime", async () => {
     vi.stubEnv("NEXT_RUNTIME", "nodejs");
     mocks.preflightWeChatPayRuntime.mockReturnValue({
       ready: true,
@@ -38,10 +38,10 @@ describe("representative app startup preflight", () => {
       errorCode: null,
     });
 
-    expect(() => register()).not.toThrow();
+    await expect(register()).resolves.toBeUndefined();
   });
 
-  it("fails startup using only the stable preflight code", () => {
+  it("fails startup using only the stable preflight code", async () => {
     vi.stubEnv("NEXT_RUNTIME", "nodejs");
     vi.spyOn(console, "error").mockImplementation(() => {});
     mocks.preflightWeChatPayRuntime.mockReturnValue({
@@ -52,15 +52,15 @@ describe("representative app startup preflight", () => {
       errorCode: "wechat_pay_configuration_invalid",
     });
 
-    expect(() => register()).toThrow(
+    await expect(register()).rejects.toThrow(
       "wechat_pay_configuration_invalid",
     );
   });
 
-  it("does not run server credential checks in non-node runtimes", () => {
+  it("does not run server credential checks in non-node runtimes", async () => {
     vi.stubEnv("NEXT_RUNTIME", "edge");
 
-    register();
+    await register();
 
     expect(
       mocks.preflightWeChatPayRuntime,

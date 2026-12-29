@@ -9,6 +9,8 @@ export async function writeInteractionMessage(tx: Prisma.TransactionClient, conv
   if (existing) return existing;
   const message = await tx.message.create({ data: { conversationId, episodeId: conversation.activeEpisodeId, senderType, contentType: "TEXT", text,
     clientMessageId: key, content: { serviceRequest: interaction } as Prisma.InputJsonValue, deliveryStatus: "QUEUED" } });
+  // Invalidate both the inbox list and thread revision for new requests and replies.
+  await tx.conversation.update({ where: { id: conversationId }, data: { updatedAt: new Date() } });
   // The Web timeline is local business projection. Legacy private channels keep
   // their separately retried notification adapter; missing delivery bindings
   // must not roll back an otherwise valid application.

@@ -62,6 +62,7 @@ import {
   GET as getProducts,
   PATCH as updateCommerceSettings,
   POST as createProduct,
+  PUT as publishCatalogPrice,
 } from "../app/api/dashboard/representatives/[slug]/billing-products/route";
 import { PATCH as updateProduct } from "../app/api/dashboard/representatives/[slug]/billing-products/[productId]/route";
 import { POST as archiveProduct } from "../app/api/dashboard/representatives/[slug]/billing-products/[productId]/archive/route";
@@ -177,9 +178,24 @@ describe("dashboard representative billing product routes", () => {
     });
   });
 
+  it("publishes guarded prices via the loaded catalog route with scoped owner and idempotency", async () => {
+    const priceVersion = {expectedRevision: 2, expectedActivePriceVersionId: "price-2", price: {amountMinor: 600, entitlementUnits: 50}};
+    const response = await publishCatalogPrice(new Request("http://localhost/billing-products", {
+      method: "PUT", body: JSON.stringify({productId: "product-1", priceVersion, ownerId: "ignored"}),
+    }), {params: Promise.resolve({slug: "sktone"})});
+    expect(response.status).toBe(201);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(mocks.requireDashboardRepresentativeBillingAccess).toHaveBeenCalledWith("sktone");
+    expect(mocks.publishOwnerBillingPriceVersion).toHaveBeenCalledWith({
+      ownerId: "owner-1", representativeSlug: "sktone", productId: "product-1",
+      requestId: "request-1", idempotencyKey: "idempotency-1", priceVersion,
+    });
+  });
+
   it("forwards only the submitted commerce settings patch with request metadata", async () => {
     const settings = {
       tipsEnabled: true,
+      pendingTips: [{kind: "TIP", name: "鼓励", price: {amountMinor: 300}}],
       handoffAccessMode: "PACKAGE_REQUIRED",
     };
     const response = await updateCommerceSettings(

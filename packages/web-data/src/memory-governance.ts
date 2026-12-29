@@ -5,7 +5,6 @@ import {
   MemoryCandidateStatus,
   MemoryCategory,
   MemoryCleanupStatus,
-  MemoryExtractionStatus,
   MemoryProjectionLane,
   MemoryProjectionStatus,
   MemoryPolicyDecisionOutcome,
@@ -1344,41 +1343,24 @@ async function invalidatePreForgetContactChannelMemoryWork(
     || typeof (stores["memoryCandidate"] as { findMany?: unknown } | undefined)
       ?.findMany !== "function"
   ) return;
-  await tx.memoryExtractionRun.updateMany({
-    where: {
-      representativeId: input.representativeId,
-      contactId: input.contactId,
-      sourceChannel: input.sourceChannel,
-      sourceMessageId: { not: input.sourceMessageId },
-      contactChannelMemoryEpoch: { lt: input.forgetEpoch },
-      status: MemoryExtractionStatus.QUEUED,
-    },
-    data: {
-      status: MemoryExtractionStatus.CANCELED,
-      leaseToken: null,
-      leaseExpiresAt: null,
-      startedAt: input.occurredAt,
-      finishedAt: input.occurredAt,
-      errorCode: contactChannelMemoryForgetCutoffReasonCode,
-    },
-  });
-  await tx.memoryExtractionRun.updateMany({
-    where: {
-      representativeId: input.representativeId,
-      contactId: input.contactId,
-      sourceChannel: input.sourceChannel,
-      sourceMessageId: { not: input.sourceMessageId },
-      contactChannelMemoryEpoch: { lt: input.forgetEpoch },
-      status: MemoryExtractionStatus.RUNNING,
-    },
-    data: {
-      status: MemoryExtractionStatus.CANCELED,
-      leaseToken: null,
-      leaseExpiresAt: null,
-      finishedAt: input.occurredAt,
-      errorCode: contactChannelMemoryForgetCutoffReasonCode,
-    },
-  });
+  // A worker can claim a run while this request waits for its coordinate
+  // lock. The forget event still owns the original cutoff, but cancellation
+  // cannot finish before the worker started. Derive times from the locked row.
+  await tx.$executeRaw(Prisma.sql`
+    UPDATE "MemoryExtractionRun"
+    SET "status" = 'CANCELED',
+        "leaseToken" = NULL, "leaseExpiresAt" = NULL,
+        "startedAt" = COALESCE("startedAt", GREATEST("createdAt", ${input.occurredAt})),
+        "finishedAt" = GREATEST("startedAt", "createdAt", ${input.occurredAt}),
+        "errorCode" = ${contactChannelMemoryForgetCutoffReasonCode},
+        "updatedAt" = clock_timestamp()
+    WHERE "representativeId" = ${input.representativeId}
+      AND "contactId" = ${input.contactId}
+      AND "sourceChannel" = ${input.sourceChannel}::"RepresentativeChannelKind"
+      AND "sourceMessageId" <> ${input.sourceMessageId}
+      AND "contactChannelMemoryEpoch" < ${input.forgetEpoch}
+      AND "status" IN ('QUEUED', 'RUNNING')
+  `);
   const candidates = await tx.memoryCandidate.findMany({
     where: {
       representativeId: input.representativeId,

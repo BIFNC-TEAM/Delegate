@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import "./service-request-workbench.css";
 import { buildLocalizedHref, formatHtmlLang, type Locale } from "./locale";
-import { PreparationEditor, RequestDetail, type Preparation, type RequestRow, type Perform, requestStatusLabel, requestOperationKey, acknowledgeOperationKeys } from "./service-request-controls";
+import { ReplyOptions, PreparationEditor, RequestDetail, type Preparation, type RequestRow, type Perform, requestStatusLabel, requestOperationKey, acknowledgeOperationKeys } from "./service-request-controls";
 import { requestWorkflowErrorMessage } from "./service-request-errors";
 
 const copy = {
@@ -15,64 +15,60 @@ const copy = {
     messages: "对话消息",
     example: "例如：我想申请商品 a 的八折优惠",
     records: "申请记录",
-    option: "普通选项",
     unavailable: "服务暂时不可用，请刷新后重试。",
     submitting: "已确认，正在提交申请。请等待提交结果。",
     prepared: "草稿已准备，请检查后确认发送。",
     savedForHuman: "补充信息已保存，当前仍由人工接待。",
     savedForPreparation: "补充信息已保存，代表正在整理。",
-    saved: "操作已由服务端保存。",
-    intakeHeld: "内容已保存，当前由人工接待；也可使用右侧独立表单。",
+    saved: "已保存。",
+    intakeHeld: "内容已保存，当前由人工接待；也可直接填写申请。",
     intakeReceived: "申请诉求已接收，等待代表澄清或准备草稿。",
     approvals: "申请审批",
-    prepare: "与代表沟通，准备你的申请",
+    prepare: "服务申请",
     ownerIntro: "查看诉求、提出补问，并对最新申请作出决定。",
-    visitorIntro: "信息不完整时先补充；草稿确认后才会正式发送给 owner。",
-    ownerRole: "Owner 工作区",
+    visitorIntro: "可以让对外代理帮你整理草稿，也可以直接填写并提交申请。",
+    ownerRole: "创建者工作区",
     visitorRole: "访客申请",
     disclosure: "记忆与隐私说明",
     chatWithRep: "与代表对话",
     refresh: "刷新状态",
     signIn: " 前往登录 →",
-    loading: "正在读取服务端状态…",
+    loading: "正在加载申请…",
     conversation: "对话",
-    conversationHint: "在消息中补充信息、修改草稿并确认发送；草稿尚未提交审批。",
+    conversationHint: "可在对话中补充信息、修改草稿，确认后再发送。",
     start: "从一句话开始，例如“我想申请八折”。",
     describe: "向代表说明你的申请",
     draftRequest: "让代表准备申请",
     noRequests: "还没有正式提交的申请。",
-    visitorToOwner: "访客 → owner",
-    ownerToVisitor: "owner → 访客",
+    visitorToOwner: "访客 → 创建者",
+    ownerToVisitor: "创建者 → 访客",
     loadMore: "加载更多申请",
     returnToDraft: "返回对话，继续补充或确认草稿 →",
     stages: "申请如何推进",
     detailsStep: "补齐关键信息",
     reviewStep: "检查并确认草稿",
-    ownerStep: "owner 审核或提出补问",
+    ownerStep: "创建者审核或提出补问",
     followUpStep: "补充后生成新的关联申请",
     resultStep: "查看最新申请的处理结果",
-    chainHint: "正式发送后，正文与选项固定。后续补充保留在申请链中。",
+    chainHint: "正式发送后，正文与选项固定。后续补充保留在申请记录中。",
     you: "你",
-    ownerFollowUp: "Owner · 补充问题",
+    ownerFollowUp: "创建者 · 补充问题",
     operator: "人工接待者",
     system: "系统",
     representative: "代表",
     laterMessage: " · 请在后续消息继续",
-    viewChain: "查看申请链",
+    viewChain: "查看申请记录",
     openDraft: "代表 · 待继续的申请",
     agree: "同意",
     manualForm: "直接填写申请",
-    needsApproval: "需 owner 审批",
+    needsApproval: "需创建者审批",
     needsHuman: "需要人工接管",
     unavailableCategory: "不提供服务",
     noCategory: "当前没有此类已发布服务。",
     categoryHint: "此类不提供业务申请入口。需要人工时，可通过代表的人工入口联系。",
     scope: "申请范围",
     requestContent: "申请内容",
-    replyOptions: "owner 可选择的回复",
-    remove: "移除",
-    systemOptions: "系统保留：拒绝 · 其他（可补充信息）",
-    addOption: "＋ 添加普通选项",
+    replyOptions: "创建者可选择的回复",
     submit: "提交申请",
   },
   en: {
@@ -83,7 +79,6 @@ const copy = {
     messages: "Conversation messages",
     example: "For example: I’d like to request a 20% discount on item A",
     records: "Requests",
-    option: "Option",
     unavailable: "The request service is temporarily unavailable. Refresh and try again.",
     submitting: "Confirmed. Your request is being submitted.",
     prepared: "The draft is ready. Review it before sending.",
@@ -95,7 +90,7 @@ const copy = {
     approvals: "Request approvals",
     prepare: "Prepare a request with the representative",
     ownerIntro: "Review requests, ask for more information, and make a decision.",
-    visitorIntro: "Add any missing information. The owner receives the request after you confirm the draft.",
+    visitorIntro: "Prepare a draft in chat or send a request directly using the form.",
     ownerRole: "Owner workspace",
     visitorRole: "Visitor requests",
     disclosure: "Memory and privacy",
@@ -138,9 +133,6 @@ const copy = {
     scope: "Service category",
     requestContent: "Request details",
     replyOptions: "Reply options for the owner",
-    remove: "Remove",
-    systemOptions: "Built-in options: Decline and Other (add details)",
-    addOption: "+ Add an option",
     submit: "Submit request",
   },
 };
@@ -276,13 +268,13 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   const pending = rows.filter(canReceive).length;
   const loginHref = role === "visitor" ? buildLocalizedHref(`/reps/${encodeURIComponent(slug)}/auth/login?returnTo=${encodeURIComponent(buildLocalizedHref(`/reps/${encodeURIComponent(slug)}/requests`, locale))}`, locale) : `/auth/login?returnTo=${encodeURIComponent(`/dashboard/representatives/${slug}/requests`)}`;
   return <main className="sr-workbench localized-shell" data-locale={locale} lang={formatHtmlLang(locale)}>
-    <header className="sr-header"><div><a className="sr-back" href={backHref}>{role === "owner" ? t.backDashboard : t.backRepresentative}</a><p className="sr-eyebrow">DELEGATE / SERVICE REQUESTS</p><h1>{role === "owner" ? t.approvals : t.prepare}</h1><p className="sr-muted">{role === "owner" ? t.ownerIntro : t.visitorIntro}</p></div><span className="sr-role">{role === "owner" ? t.ownerRole : t.visitorRole}</span></header>
+    <header className="sr-header"><div><a className="sr-back" href={backHref}>{role === "owner" ? t.backDashboard : t.backRepresentative}</a><h1>{role === "owner" ? t.approvals : t.prepare}</h1><p className="sr-muted">{role === "owner" ? t.ownerIntro : t.visitorIntro}</p></div><span className="sr-role">{role === "owner" ? t.ownerRole : t.visitorRole}</span></header>
     {role === "visitor" && memoryDisclosure && <details className="sr-memory-disclosure">
       <summary>{t.disclosure}</summary>
       <p>{memoryDisclosure}</p>
     </details>}
-    <div className="sr-toolbar">
-      {role === "visitor" ? <div className="sr-view-tabs" role="tablist" aria-label={t.workspace}>
+    <div className="sr-toolbar" data-role={role}>
+      {role === "visitor" && <div className="sr-view-tabs" role="tablist" aria-label={t.workspace}>
         <button type="button" role="tab" id={`${viewId}-conversation-tab`} aria-controls={`${viewId}-conversation-panel`}
           aria-selected={tab === "conversation"} tabIndex={tab === "conversation" ? 0 : -1}
           ref={conversationTab} onKeyDown={event => handleTabKey(event, "conversation")} onClick={() => switchView("conversation")}>
@@ -293,13 +285,13 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
           ref={applicationsTab} onKeyDown={event => handleTabKey(event, "applications")} onClick={() => switchView("applications")}>
           {t.records} <span>{rows.length}</span>
         </button>
-      </div> : <strong className="sr-view-title">{t.records} <span>{rows.length}</span></strong>}
+      </div>}
       <span className="sr-muted">{t.pending(pending)}</span><button onClick={() => void reload()} disabled={busy}>{t.refresh}</button>
     </div>
     {error && <div role="alert" className="sr-feedback sr-error">{error}{login && <a href={loginHref}>{t.signIn}</a>}</div>}
     {notice && <div role="status" className="sr-feedback">{notice}</div>}
     {!loaded && <p role="status">{t.loading}</p>}
-    <div className="sr-grid" hidden={login || !loaded}>
+    <div className="sr-grid" data-view={tab} hidden={login || !loaded}>
       {role === "visitor" && <section className="sr-main" role="tabpanel" id={`${viewId}-conversation-panel`}
         aria-labelledby={`${viewId}-conversation-tab`} hidden={tab !== "conversation"} tabIndex={0}>
       {!login && loaded && tab === "conversation" && (
@@ -312,9 +304,10 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
         id={role === "visitor" ? `${viewId}-applications-panel` : undefined}
         aria-labelledby={role === "visitor" ? `${viewId}-applications-tab` : undefined}
         hidden={tab !== "applications"} tabIndex={role === "visitor" ? 0 : undefined}>
-      {!login && loaded && tab === "applications" && <section className="sr-panel"><h2>{t.records}</h2>{!rows.length && <p className="sr-empty">{t.noRequests}</p>}<div className="sr-request-list">{rows.map(row => <button key={row.id} onClick={() => selectRequest(row.id)} aria-pressed={current?.id === row.id}><span><strong>{row.displaySummary ?? row.summary}</strong><small>{row.direction === "visitor_to_owner" ? t.visitorToOwner : t.ownerToVisitor}</small></span><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></button>)}</div>
+      {!login && loaded && tab === "applications" && <section className="sr-panel sr-history"><div className="sr-records"><h2 className="sr-view-title">{t.records} {role === "owner" && <span>{rows.length}</span>}</h2>{!rows.length && <p className="sr-empty">{t.noRequests}</p>}<div className="sr-request-list">{rows.map(row => <button key={row.id} onClick={() => selectRequest(row.id)} aria-pressed={current?.id === row.id}><span><strong>{row.displaySummary ?? row.summary}</strong><small>{row.direction === "visitor_to_owner" ? t.visitorToOwner : t.ownerToVisitor} · {new Date(row.createdAt).toLocaleDateString(formatHtmlLang(locale), {month: "short", day: "numeric"})}</small></span><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></button>)}</div>
         {snapshot.requests.nextCursor && <button disabled={busy} onClick={() => void loadMore()}>{t.loadMore}</button>}
         {role === "visitor" && preparations.length > 0 && <button onClick={() => switchView("conversation")}>{t.returnToDraft}</button>}
+        </div>
         {current && <RequestDetail key={current.id} row={current} canAct={canReceive(current)} role={role} busy={busy} perform={perform} rows={rows} select={selectRequest} locale={locale} preparations={role === "owner" ? preparations.filter(p => p.parentId === current.id) : []} />}
       </section>}
     </section><aside className="sr-aside"><section className="sr-panel"><h2>{t.stages}</h2><ol className="sr-steps"><li>{t.detailsStep}</li><li>{t.reviewStep}</li><li>{t.ownerStep}</li><li>{t.followUpStep}</li><li>{t.resultStep}</li></ol><p className="sr-muted">{t.chainHint}</p></section>
@@ -355,8 +348,13 @@ function ApplicationForm({ catalog, busy, perform, locale }: { catalog: NonNulla
   const [category, setCategory] = useState("approve"); const [rule, setRule] = useState(""); const [text, setText] = useState(""); const [labels, setLabels] = useState([t.agree]);
   const available = catalog.filter(c => c.action === category);
   const currentRule = available.find(c => c.id === rule) ?? available[0];
-  return <section className="sr-panel"><h2>{t.manualForm}</h2><div className="sr-categories">{[["approve", t.needsApproval], ["handoff", t.needsHuman], ["decline", t.unavailableCategory]].map(([value, label]) => <button key={value} aria-pressed={category === value} onClick={() => setCategory(value!)}>{label}</button>)}</div>
-    {!available.length && <p className="sr-muted">{t.noCategory}</p>}
-    {category !== "approve" ? <><ul>{available.map(c => <li key={c.id}>{c.label}</li>)}</ul><p className="sr-muted">{t.categoryHint}</p></> : <form onSubmit={async e => { e.preventDefault(); if (!currentRule) return; const result = await perform({ operation: "form", items: [{ content: text, ruleIds: [currentRule.id], options: labels.map((label, i) => ({ id: `manual-${i}`, label })) }] }); if (result) setText(""); }}><label htmlFor="sr-scope">{t.scope}</label><select id="sr-scope" value={currentRule?.id ?? ""} onChange={e => setRule(e.target.value)}>{available.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}</select><label htmlFor="sr-form-content">{t.requestContent}</label><textarea id="sr-form-content" value={text} onChange={e => setText(e.target.value)} maxLength={8000} required /><fieldset><legend>{t.replyOptions}</legend>{labels.map((label, i) => <div className="sr-option-edit" key={i}><input aria-label={`${t.option} ${i + 1}`} value={label} onChange={e => setLabels(labels.map((v, j) => i === j ? e.target.value : v))} maxLength={500} required /><button type="button" onClick={() => setLabels(labels.filter((_, j) => j !== i))}>{t.remove}</button></div>)}<p className="sr-muted">{t.systemOptions}</p><button type="button" disabled={labels.length >= 10} onClick={() => setLabels([...labels, ""])}>{t.addOption}</button></fieldset><button className="sr-primary" disabled={busy || !currentRule || !text.trim() || labels.some(l => !l.trim())}>{t.submit}</button></form>}
+  return <section className="sr-panel sr-manual"><h2>{t.manualForm}</h2><div className="sr-categories">{[["approve", t.needsApproval], ["handoff", t.needsHuman], ["decline", t.unavailableCategory]].map(([value, label]) => <button key={value} aria-pressed={category === value} onClick={() => setCategory(value!)}>{label}</button>)}</div>
+    {!available.length && <p className="sr-empty">{t.noCategory}</p>}
+    {!!available.length && (category !== "approve" ? <><ul>{available.map(c => <li key={c.id}>{c.label}</li>)}</ul><p className="sr-muted">{t.categoryHint}</p></> : <form onSubmit={async e => { e.preventDefault(); if (!currentRule) return; const result = await perform({ operation: "form", items: [{ content: text, ruleIds: [currentRule.id], options: labels.map((label, i) => ({ id: `manual-${i}`, label })) }] }); if (result) setText(""); }}><label htmlFor="sr-scope">{t.scope}</label><select id="sr-scope" value={currentRule?.id ?? ""} onChange={e => setRule(e.target.value)}>{available.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}</select><label htmlFor="sr-form-content">{t.requestContent}</label><textarea id="sr-form-content" value={text} onChange={e => setText(e.target.value)} maxLength={8000} required />
+      <ReplyOptions title={t.replyOptions} locale={locale} disabled={busy}
+        options={[...labels.map((label, i) => ({ id: "manual-" + i, label })), { id: "reject", label: "拒绝" }, { id: "other", label: "其他" }]}
+        onChange={options => setLabels(options.filter(o => o.id !== "reject" && o.id !== "other").map(o => o.label))} />
+      <p className="sr-muted">{locale === "zh" ? "提交后将直接发送给创建者，内容无法修改。" : "This sends the request immediately. You cannot edit it after submission."}</p>
+      <button className="sr-primary" disabled={busy || !currentRule || !text.trim() || labels.some(l => !l.trim())}>{t.submit}</button></form>)}
   </section>;
 }

@@ -30,6 +30,7 @@ import {
   persistAgentExecutionSourceReceipt,
 } from "@delegate/web-data";
 
+import { assertV2Approval, isV2Approval } from "./v2-approval";
 import { createApprovalRequestForExecution } from "./approvals";
 import {
   recordExecutionCosts,
@@ -108,6 +109,7 @@ type LeasedSessionRecord = {
 type NormalizedExecutionInput = {
   logicalAction?: ToolExecutionRequest["logicalAction"];
   rejectApprovalWait?: boolean;
+  v2Approval?: ToolExecutionRequest["v2Approval"];
   capability: CapabilityKind;
   subagentId: ComputeSubagentId;
   browserMode: BrowserExecutionMode;
@@ -250,6 +252,10 @@ export async function executeTool(sessionId: string, rawInput: unknown) {
     input: normalized,
     decision,
   });
+  if (normalized.v2Approval && (!normalized.logicalAction || !normalized.generationWorkLease || !context.audienceAuthorization
+    || !(normalized.isolatedPython || normalized.capability === "mcp" || (normalized.capability === "browser" && normalized.browserMode === "deterministic")))) {
+    throw new SessionError(409, "v2_approval_context_required");
+  }
   if (normalized.isolatedPython && effectiveDecision.decision !== "deny") {
     await verifyPythonInputManifest(context.session.generationRunId!, normalized.isolatedPython);
   }
@@ -344,6 +350,7 @@ export async function executeTool(sessionId: string, rawInput: unknown) {
       });
 
     const approval = await createApprovalRequestForExecution({
+      ...(normalized.v2Approval ? { webLease: normalized.generationWorkLease! } : {}),
       representativeId: context.session.representativeId,
       contactId: context.session.contactId ?? null,
       conversationId: context.session.conversationId ?? null,
@@ -506,6 +513,13 @@ export async function resolveApproval(approvalId: string, rawInput: unknown) {
     throw new SessionError(409, "approval_request_execution_missing");
   }
 
+  if (isV2Approval(approval)) {
+    await assertV2Approval(approval, blockedExecution, input.resolvedBy, input.resolution === "rejected");
+    if (input.resolution === "approved" && hashRequestPayload(normalizePersistedRequestPayload(blockedExecution!.requestPayload)) !== approval.requestPayloadHash) {
+      throw new SessionError(409, "approval_request_payload_changed");
+    }
+  }
+
   if (input.resolution === "rejected") {
     const resolvedAt = new Date();
     const { updatedApproval, updatedExecution, updatedSession } = await prisma.$transaction(
@@ -593,7 +607,7 @@ export async function resolveApproval(approvalId: string, rawInput: unknown) {
   const resolvedAt = new Date();
   const updatedApproval = await prisma.$transaction(async (tx) => {
     const claimedApproval = await tx.approvalRequest.updateMany({
-      where: { id: approval.id, status: "PENDING" },
+      where: { id: approval.id, status: "PENDING", ...(isV2Approval(approval) ? { expiresAt: { gt: new Date() } } : {}) },
       data: {
         status: "APPROVED",
         resolvedAt,
@@ -707,11 +721,11 @@ export function resolveApprovalSessionExpiryCeiling(params: {
   );
 }
 
-export async function processNextApprovedExecution() {
+export async function processNextApprovedExecution(onlyApprovalId?: string) {
   const queuedExecutions = await prisma.toolExecution.findMany({
     where: {
       status: "QUEUED",
-      approvalRequestId: { not: null },
+      approvalRequestId: onlyApprovalId ?? { not: null },
     },
     orderBy: { createdAt: "asc" },
     take: 20,
@@ -790,6 +804,7 @@ export async function processNextApprovedExecution() {
     ) {
       throw new SessionError(409, "approval_request_payload_changed");
     }
+    if (isV2Approval(approval)) await assertV2Approval(approval, executionForRun, approval.resolvedBy ?? undefined);
     const reconstructed = reconstructExecutionInput(executionForRun);
     const rawRequest = toToolExecutionRequest(reconstructed);
     const evaluated = await evaluateExecutionRequest(
@@ -809,6 +824,11 @@ export async function processNextApprovedExecution() {
       decision: evaluated.decision,
     });
 
+    if (isV2Approval(approval) && (!normalized.v2Approval || !normalized.logicalAction
+      || hashRequestPayload(buildExecutionRequestPayload(normalized)) !== approval.requestPayloadHash
+      || (decision.decision === "ask" && (decision.matchedRuleId ?? null) !== approval.matchedPolicyRuleId))) {
+      throw new SessionError(409, "approval_request_payload_changed");
+    }
     if (decision.decision === "deny") {
       const now = new Date();
       const denied = await prisma.$transaction(async (tx) => {
@@ -1060,6 +1080,12 @@ async function runAllowedExecution(params: {
 
   if (!preparationFailure) {
   await assertLogicalActionDispatch(executionContext.session, actionEffect(params.input), execution.id);
+  if (params.input.v2Approval && execution.approvalRequestId) {
+    const liveApproval = await prisma.approvalRequest.findUniqueOrThrow({ where: { id: execution.approvalRequestId } });
+    if (!isV2Approval(liveApproval) || liveApproval.status !== "APPROVED" || hashRequestPayload(requestPayload) !== liveApproval.requestPayloadHash)
+      throw new SessionError(409, "v2_approval_scope_changed");
+    await assertV2Approval(liveApproval, execution, liveApproval.resolvedBy ?? undefined);
+  }
 
   await prisma.computeSession.update({
     where: { id: leasedSession.id },
@@ -1093,6 +1119,7 @@ async function runAllowedExecution(params: {
                 if (permission.decision === "deny" || (permission.decision === "ask" && !execution.approvalRequestId)) throw new SessionError(403, "isolated_python_authorization_changed");
                 if (permission.decision === "ask" && execution.approvalRequestId) {
                   const approved = await prisma.approvalRequest.findUnique({ where: { id: execution.approvalRequestId } });
+                  if (approved && isV2Approval(approved)) await assertV2Approval(approved, execution, approved.resolvedBy ?? undefined);
                   if ((permission.matchedRuleId ?? null) !== approved?.matchedPolicyRuleId) throw new SessionError(403, "isolated_python_approval_scope_changed");
                 }
               },
@@ -1928,12 +1955,13 @@ async function runMcpExecution(params: {
       authorize: async () => {
         try {
           await assertMcpProviderOperationCurrent(operation, params.executionLeaseToken);
-          const stored = await prisma.toolExecution.findUniqueOrThrow({ where: { id: params.executionId }, select: { approvalRequestId: true } });
+          const stored = await prisma.toolExecution.findUniqueOrThrow({ where: { id: params.executionId } });
           const live = await evaluateExecutionRequest(params.context.session.id, toToolExecutionRequest(params.input), stored.approvalRequestId ? { approvedExecutionId: params.executionId } : undefined);
           const permission = resolveEffectiveDecision({ context: live.context, input: normalizeExecutionInput(live.input, live.mcpBinding, live.serverVerifiedReadOnlyMcp, live.inlineCodeIntegrityVerified), decision: live.decision });
           if (permission.decision === "deny" || (permission.decision === "ask" && !stored.approvalRequestId)) throw new SessionError(409, "mcp_provider_scope_changed");
           if (stored.approvalRequestId) {
             const approval = await prisma.approvalRequest.findUnique({ where: { id: stored.approvalRequestId } });
+            if (approval && isV2Approval(approval)) await assertV2Approval(approval, stored, approval.resolvedBy ?? undefined);
             if (approval?.status !== "APPROVED" || (permission.decision === "ask" && (permission.matchedRuleId ?? null) !== approval.matchedPolicyRuleId)) throw new SessionError(409, "mcp_provider_scope_changed");
           }
           if (params.context.audienceAuthorization && params.context.session.generationRunId) await assertAgentContextForExecution(params.context.session.generationRunId);
@@ -2144,7 +2172,9 @@ async function blockExecution(params: {
 }
 
 export function resolveEffectiveDecision(params: Parameters<typeof resolveEffectiveDecisionBase>[0]) {
-  const decision = resolveEffectiveDecisionBase(params);
+  const base = resolveEffectiveDecisionBase(params);
+  const decision = base.decision === "allow" && params.input.v2Approval === "required"
+    ? { decision: "ask" as const, reason: "v2_task_approval_required" } : base;
   return params.input.rejectApprovalWait && decision.decision === "ask"
     ? { decision: "deny" as const, reason: "caller_cannot_resume_approval" }
     : decision;
@@ -2279,6 +2309,7 @@ export function normalizeExecutionInput(
 ): NormalizedExecutionInput {
   return { ...normalizeExecutionInputBase(input, mcpBinding, serverVerifiedReadOnlyMcp, inlineCodeIntegrityVerified),
     ...(input.rejectApprovalWait ? { rejectApprovalWait: true } : {}),
+    ...(input.v2Approval ? { v2Approval: input.v2Approval } : {}),
     ...(input.logicalAction ? { logicalAction: input.logicalAction } : {}),
     ...(input.generationWorkLease ? { generationWorkLease: input.generationWorkLease } : {}) };
 }
@@ -2530,8 +2561,15 @@ function reconstructExecutionInput(execution: {
   requestPayload: unknown;
   workingDirectory: string | null;
 }) {
-  const restored = reconstructExecutionInputBase(execution);
   const payload = typeof execution.requestPayload === "string" ? safeParseExecutionPayload(execution.requestPayload) : execution.requestPayload as Record<string, unknown> | null;
+  if (payload?.v2Approval) {
+    const input = toolExecutionRequestSchema.parse(payload);
+    if (input.capability !== mapCapabilityFromDb(execution.capability) || input.subagentId !== execution.subagentId
+      || (input.capability === "browser" && input.url !== execution.requestedCommand)
+      || (input.capability === "mcp" && input.bindingId !== execution.mcpBindingId)) throw new SessionError(409, "approval_request_payload_changed");
+    return normalizeExecutionInput(input);
+  }
+  const restored = reconstructExecutionInputBase(execution);
   return normalizeExecutionInput(toolExecutionRequestSchema.parse({ ...toToolExecutionRequest(restored), ...(payload?.logicalAction ? { logicalAction: payload.logicalAction } : {}) }));
 }
 
@@ -2694,6 +2732,7 @@ function reconstructExecutionInputBase(execution: {
 function toToolExecutionRequest(input: NormalizedExecutionInput): ToolExecutionRequest {
   return {
     ...(input.rejectApprovalWait ? { rejectApprovalWait: true } : {}),
+    ...(input.v2Approval ? { v2Approval: input.v2Approval } : {}),
     capability: input.capability,
     subagentId: input.subagentId,
     ...(input.command ? { command: input.command } : {}),

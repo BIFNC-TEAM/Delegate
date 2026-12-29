@@ -84,6 +84,12 @@ export async function finalizeComputeApprovalConversation(input: {
     ) {
       return null;
     }
+    const webAction = run.contextSnapshot && typeof run.contextSnapshot === "object" && !Array.isArray(run.contextSnapshot)
+      ? run.contextSnapshot.v2ComputeApproval : undefined;
+    const v2 = webAction && typeof webAction === "object" && !Array.isArray(webAction) ? webAction : null;
+    if (v2 && (v2.approvalId !== approval.id || v2.executionId !== approval.toolExecutionId
+      || v2.digest !== approval.requestPayloadHash || v2.runId !== run.id || v2.conversationId !== run.conversationId
+      || v2.representativeId !== approval.representativeId || v2.contactId !== approval.contactId)) return null;
     const activeContinuation = readPiApprovalContinuation(run.contextSnapshot);
     // A late/duplicate result for step A must never terminalize or overwrite
     // the currently pending step B in the same generation.
@@ -266,7 +272,29 @@ export async function finalizeComputeApprovalConversation(input: {
       return null;
     }
 
-    const text = formatComputeOutcome(input);
+    // V2 has no resumed model to select deliverables. Derive them again from
+    // the execution receipt, including after a crash between execution and delivery.
+    // Never attach logs, arbitrary provider JSON or artifacts from failed work.
+    let unknown = false;
+    if (v2) {
+      const execution = await tx.toolExecution.findFirst({ where: { id: approval.toolExecutionId!,
+        sessionId: approval.sessionId, approvalRequestId: approval.id, requestPayloadHash: approval.requestPayloadHash,
+        session: { generationRunId: run.id, conversationId: run.conversationId, representativeId: approval.representativeId,
+          contactId: approval.contactId, conversation: { audienceIdentityId: String(v2.audienceIdentityId) } } },
+        select: { status: true, transportOutcome: true, semanticOutcome: true, requestedPath: true, capability: true,
+          artifacts: { where: { sessionId: approval.sessionId, conversationId: run.conversationId,
+            contactId: approval.contactId, representativeId: approval.representativeId },
+            select: { id: true, objectKey: true, kind: true, summary: true, mimeType: true, sizeBytes: true } } } });
+      if (!execution || (input.outcome === "completed" && (execution.status !== "SUCCEEDED" || approval.status !== "APPROVED"))) return null;
+      unknown = execution.transportOutcome === "outcome_unknown" || execution.semanticOutcome === "unknown";
+      const kind = execution.capability === "BROWSER" ? "SCREENSHOT" : execution.capability === "EXEC"
+        ? execution.requestedPath ? "FILE" : "STDOUT" : null;
+      const artifacts = input.outcome === "completed" && !unknown ? execution.artifacts.filter(a => a.kind === kind).map(a => ({
+        ...a, kind: a.kind.toLowerCase(), ...(execution.requestedPath ? { fileName: execution.requestedPath.split("/").pop()! } : {}),
+      })) : [];
+      input = { ...input, artifacts, ...(unknown ? { outcome: "failed" as const } : {}) };
+    }
+    const text = unknown ? "执行结果尚未确认。请联系创建者核对记录，系统不会自动重试。" : formatComputeOutcome(input);
     const message = await tx.message.upsert({
       where: {
         conversationId_clientMessageId: {

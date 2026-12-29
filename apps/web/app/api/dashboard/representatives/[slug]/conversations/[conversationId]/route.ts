@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 
 import {
   addConversationInternalNote,
+  completeInboxHandoff,
+  InboxActionError,
   assignConversationOperator,
   getConversationDetailSnapshot,
   markConversationRead,
@@ -12,23 +14,31 @@ import {
 
 import {
   dashboardAuthErrorResponse,
-  requireDashboardRepresentativeAccess,
+  requireDashboardInboxAccess,
 } from "../../../../auth";
 
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ slug: string; conversationId: string }> },
 ) {
   const { slug, conversationId } = await params;
   try {
-    const session = await requireDashboardRepresentativeAccess(slug);
+    const session = await requireDashboardInboxAccess(slug);
+    const query = new URL(request.url).searchParams;
+    const id = query.get("before");
+    const messageId=query.get("message");
+    if(messageId && (id || messageId.length>160))return NextResponse.json({error:"无效的消息位置。"},{status:400});
+    const at = new Date(query.get("at") ?? "");
+    if (id && (!Number.isFinite(at.getTime()) || id.length > 160)) return NextResponse.json({ error: "无效的消息位置。" }, {status:400});
     const detail = await getConversationDetailSnapshot(
       slug,
       conversationId,
       session?.ownerId,
+      id ? { id, at, legacyTurns: query.get("legacy") === "1" } : undefined,
+      ...(messageId?[messageId]:[]),
     );
     if (!detail) return NextResponse.json({ error: "Conversation not found." }, { status: 404 });
-    return NextResponse.json(detail);
+    return NextResponse.json(detail, {headers: {"Cache-Control": "private, no-store"}});
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
@@ -45,14 +55,23 @@ export async function PATCH(
 ) {
   const { slug, conversationId } = await params;
   try {
-    const session = await requireDashboardRepresentativeAccess(slug);
+    const session = await requireDashboardInboxAccess(slug);
     const body = (await request.json()) as {
-      action?: "assign" | "return_to_ai" | "mark_read" | "resolve" | "reopen";
+      action?: "assign" | "return_to_ai" | "mark_read" | "resolve" | "reopen" | "complete_handoff";
+      handoffId?: string;
+      readCursor?: string;
       operatorName?: string;
       handoffSummary?: string;
     };
     const operatorId = session?.ownerId || "local-owner";
     const operatorName = body.operatorName?.trim() || "Owner";
+
+    if (body.action === "complete_handoff") {
+      if (!session?.ownerId) return NextResponse.json({ error: "请先登录。" }, { status: 401 });
+      if (!body.handoffId || typeof body.handoffId !== "string") return NextResponse.json({ error: "请选择待处理事项。" }, { status: 400 });
+      await completeInboxHandoff(slug, conversationId, body.handoffId, session.ownerId);
+      return NextResponse.json({ completed: true });
+    }
 
     if (body.action === "assign") {
       const assignment = await assignConversationOperator({
@@ -75,10 +94,12 @@ export async function PATCH(
     }
 
     if (body.action === "mark_read") {
+      if (body.readCursor && !Number.isFinite(Date.parse(body.readCursor))) return NextResponse.json({error:"Invalid read cursor."},{status:400});
       const result = await markConversationRead({
         representativeSlug: slug,
         conversationId,
         operatorId,
+        ...(body.readCursor ? {readCursor: body.readCursor} : {}),
       });
       return NextResponse.json(result);
     }
@@ -98,6 +119,18 @@ export async function PATCH(
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
+    if (error instanceof InboxActionError)
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    if (
+      error
+      && typeof error === "object"
+      && "code" in error
+      && (error.code === "HANDOFF_DISABLED" || error.code === "HANDOFF_ENTITLEMENT_REQUIRED")
+    ) {
+      return NextResponse.json({error: error.code === "HANDOFF_DISABLED"
+        ? "当前代表尚未开启人工接待。"
+        : "当前代表的人工服务需要套餐权益，请先由访客发起符合条件的人工申请。"}, { status: 409 });
+    }
     if (
       error
       && typeof error === "object"
@@ -130,7 +163,7 @@ export async function POST(
 ) {
   const { slug, conversationId } = await params;
   try {
-    const session = await requireDashboardRepresentativeAccess(slug);
+    const session = await requireDashboardInboxAccess(slug);
     const body = (await request.json()) as {
       kind?: "reply" | "note";
       text?: string;
@@ -140,6 +173,9 @@ export async function POST(
     const operatorId = session?.ownerId || "local-owner";
     const operatorName = body.operatorName?.trim() || "Owner";
     if (body.kind === "reply") {
+      if (typeof body.text !== "string" || !body.text.trim() || body.text.trim().length > 2000) {
+        return NextResponse.json({ error: "回复请输入 1 至 2000 字。" }, { status: 400 });
+      }
       const message = await sendOperatorConversationMessage({
         representativeSlug: slug,
         conversationId,

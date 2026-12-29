@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { resolveModelRuntimeEnv, resolveProviderAttemptOrder } from "../config";
-import { faqSuggestionSchema, faqSuggestionsInputSchema } from "./types";
+import { faqSuggestionSchema, faqReviewSuggestionSchema, faqSuggestionsInputSchema } from "./types";
 import type { FaqAttempt, FaqResult, FaqSuggestion, FaqSuggestionsInput } from "./types";
 import { prepareFaqSources } from "./sources";
 import { buildFaqPrompt } from "./prompt";
@@ -9,7 +9,7 @@ import { callProvider, classifyFailure } from "./provider";
 /** Internal only: the caller must authorize all data and its disclosure to model providers. */
 export async function generateFaqSuggestions(
   faqSuggestionsInput: FaqSuggestionsInput,
-  options: { perSourceLimit?: number; requireSourceCitation?: boolean } = {},
+  options: { perSourceLimit?: number; requireSourceCitation?: boolean; reviewMode?: boolean } = {},
 ): Promise<FaqResult> {
   const result = (status: FaqResult["status"], extra: Partial<FaqResult> = {}): FaqResult => ({
     status,
@@ -26,7 +26,7 @@ export async function generateFaqSuggestions(
     return result("invalid_input", { reason: "输入结构、数量或资料标识无效（标识不可重复或使用 representative）。" });
   }
   const { used, base } = prepareFaqSources(parsed.data.sources, options.perSourceLimit);
-  if (!used.length) {
+  if (!used.length && !(options.reviewMode && parsed.data.representative?.description.trim() && !options.requireSourceCitation)) {
     return result("no_usable_sources", base);
   }
   const env = resolveModelRuntimeEnv();
@@ -56,7 +56,7 @@ export async function generateFaqSuggestions(
       const validIds = new Set(["representative", ...used.map(s => s.id)]);
       const candidates = envelope.data.suggestions;
       const valid = candidates.flatMap((item) => {
-        const candidate = faqSuggestionSchema.safeParse(item);
+        const candidate = (options.reviewMode ? faqReviewSuggestionSchema : faqSuggestionSchema).safeParse(item);
         if (!candidate.success || !candidate.data.sourceIds.every((id) => validIds.has(id)) || (options.requireSourceCitation && !candidate.data.sourceIds.some((id) => used.some((source) => source.id === id)))) {
           return [];
         }

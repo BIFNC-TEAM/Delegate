@@ -2264,7 +2264,7 @@ describe("conversation runtime version pin", () => {
     });
   });
 
-  it("keeps Telegram operator outbox pending when worker does not own delivery", async () => {
+  function prepareTelegramOperatorReply() {
     tx.$queryRaw.mockResolvedValue([{
       id: "outbox-operator",
       attemptCount: 0,
@@ -2273,6 +2273,7 @@ describe("conversation runtime version pin", () => {
       .mockResolvedValueOnce({
         id: "outbox-operator",
         aggregateId: "message-operator",
+        attemptCount: 1,
         connectionId: "111111111",
       })
       .mockResolvedValueOnce({ id: "outbox-operator" });
@@ -2303,7 +2304,37 @@ describe("conversation runtime version pin", () => {
         },
       },
     });
+  }
 
+  it("claims the operator message before handing it to the provider", async () => {
+    prepareTelegramOperatorReply();
+    await expect(claimNextOperatorMessageWorkItem()).resolves.toMatchObject({
+      messageId: "message-operator",
+      leaseAttempt: 1,
+    });
+    expect(tx.message.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: "message-operator",
+        externalMessageId: null,
+        deliveryStatus: { in: ["QUEUED", "FAILED"] },
+      },
+      data: { deliveryStatus: "PROCESSING", failureCode: null, failureReason: null },
+    });
+  });
+
+  it("does not send an operator message that is no longer eligible", async () => {
+    prepareTelegramOperatorReply();
+    tx.message.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(claimNextOperatorMessageWorkItem()).resolves.toBeNull();
+    expect(tx.outboxEvent.update).toHaveBeenLastCalledWith({
+      where: { id: "outbox-operator" },
+      data: { status: "DEAD_LETTER", lastError: "operator_message_delivery_not_claimable" },
+    });
+    expect(tx.messageDeliveryAttempt.upsert).not.toHaveBeenCalled();
+  });
+
+  it("keeps Telegram operator outbox pending when worker does not own delivery", async () => {
+    prepareTelegramOperatorReply();
     await expect(claimNextOperatorMessageWorkItem({
       telegramWorkerEnabled: false,
       processingLeaseMs: 60_000,
@@ -2393,17 +2424,12 @@ describe("conversation runtime version pin", () => {
       new URL("../src/conversation-platform.ts", import.meta.url),
       "utf8",
     );
-    const publishStart = source.indexOf("export async function publishRepresentativeVersion");
-    const publishEnd = source.indexOf(
-      "export { activateRepresentativeVersion,",
-      publishStart,
-    );
+    const bindingStart = source.indexOf("async function ensurePublishedWebBinding");
+    const publishStart = source.indexOf("export async function publishRepresentativeVersion", bindingStart);
+    const publishEnd = source.indexOf("export { activateRepresentativeVersion,", publishStart);
     const publishSource = source.slice(publishStart, publishEnd);
-    const upsertStart = publishSource.indexOf(
-      "await tx.representativeChannelBinding.upsert",
-    );
-    const upsertEnd = publishSource.indexOf("await tx.eventAudit.create", upsertStart);
-    const upsertSource = publishSource.slice(upsertStart, upsertEnd);
+    expect(publishSource).toContain("await ensurePublishedWebBinding(tx, representative)");
+    const upsertSource = source.slice(bindingStart, source.indexOf("async function prepareRepresentativePublication", bindingStart));
     const updateSource = upsertSource.slice(upsertSource.lastIndexOf("update: {"));
 
     expect(publishSource).toContain('!representative.channelBindings.some(b => b.kind === "WEB")');

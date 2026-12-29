@@ -11,8 +11,11 @@ const panelSource = readFileSync(
 describe("public chat presentation", () => {
   it("keeps the responder label tied to authoritative conversation state", () => {
     expect(panelSource).toContain("setConversationState(payload.state)");
-    expect(panelSource).toContain("setConversationState(payload.status)");
-    expect(panelSource).toContain("Preserve the last authoritative assignment flag");
+    const held = panelSource.split('else if (payload.heldForOperator || payload.status === "waiting_human") {')[1]?.split("} else if")[0];
+    expect(held).toContain('state === "human_active" ? state : payload.status');
+    expect(held).not.toContain("setHumanActive(");
+    expect(held).not.toContain("appendAssistant(");
+    expect(held).toContain("setBusy(false)");
     expect(panelSource).toContain("resolveResponderPresentation({");
     expect(panelSource).toContain('state === "human_active"');
     expect(panelSource).toContain('["needs_human", "waiting_human"]');

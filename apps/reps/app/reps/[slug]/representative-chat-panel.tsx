@@ -855,19 +855,9 @@ export function RepresentativeChatPanel(props: {
         activeClientMessageIdRef.current = null;
         setConversationState("active");
       } else if (payload.heldForOperator || payload.status === "waiting_human") {
-        // The acceptance response proves that AI generation was held, but it
-        // cannot distinguish an existing human assignment from a new queue
-        // request. Preserve the last authoritative assignment flag until the
-        // conversation stream supplies the exact state.
-        setConversationState(payload.status);
-        appendAssistant({
-          id: `handoff-${Date.now()}`,
-          role: "assistant",
-          text: t.humanQueueNotice,
-          senderType: "system",
-          createdAt: new Date().toISOString(),
-          status: "waiting_human",
-        });
+        // A held reply also occurs for an existing operator. Only the
+        // conversation stream can announce a real change in reception.
+        setConversationState(state => state === "human_active" ? state : payload.status);
         setBusy(false);
         activeClientMessageIdRef.current = null;
       } else if (payload.runId) {
@@ -2082,7 +2072,6 @@ const zhCopy = {
   verifyingPreview: "正在核验结果中 · 以下内容尚未确认为正式答案",
   revisingPreview: "上一版草稿未通过核验，正在修订…",
   sending: "正在处理…", send: "发送", thinking: (governedContextEnabled: boolean) => governedContextEnabled ? "正在结合已发布知识与允许使用的上下文整理回复…" : "正在结合已发布知识整理回复…", loadingHistory: "恢复会话中…", errorGeneric: "聊天请求失败，请稍后再试。", memoryPolicyChanged: "记忆策略刚刚更新。请阅读新的记忆说明后重新发送；上一条内容尚未提交。", serviceCreditPending: "服务额度正在处理中，请稍后重试；你的问题已保留在输入框中。", serviceCreditRequired: "免费回复已用完。请购买当前对外代理的服务额度后再发送；你的问题已保留在输入框中。", serviceCreditUnavailableWithHandoff: "免费回复已用完，当前对外代理暂无可购买的服务方案；可申请真人协助。你的问题已保留在输入框中。", serviceCreditUnavailable: "免费回复已用完，当前对外代理暂无可购买的服务方案。你的问题已保留在输入框中。", replyTimeout: "回复处理超时，请重新发送；已发送的内容仍保留在本次会话中。",
-  humanQueueNotice: "已进入人工处理队列。你可以继续补充信息，负责人员会看到完整上下文。",
   sessionLabel: "服务和订单",
   purchasedServiceCreditsLabel: "已购服务额度",
   profilePanelLabel: "代表资料与本次会话",
@@ -2168,7 +2157,6 @@ const enCopy = {
   verifyingPreview: "Verifying the result · This is not the final answer yet",
   revisingPreview: "The previous draft needs revision. Updating…",
   sending: "Working…", send: "Send", thinking: (governedContextEnabled: boolean) => governedContextEnabled ? "Reviewing published knowledge and permitted context…" : "Reviewing published knowledge and preparing a reply…", loadingHistory: "Restoring conversation…", errorGeneric: "The chat request failed. Please try again shortly.", memoryPolicyChanged: "The memory policy just changed. Review the updated memory notice and send again; your previous message was not submitted.", serviceCreditPending: "Service credits are still being processed. Try again shortly; your message remains in the composer.", serviceCreditRequired: "Your free replies are used up. Buy service credits for this representative, then send again. Your message remains in the composer.", serviceCreditUnavailableWithHandoff: "Your free replies are used up, and this representative has no purchasable service plan right now. Request human help instead. Your message remains in the composer.", serviceCreditUnavailable: "Your free replies are used up, and this representative has no purchasable service plan right now. Your message remains in the composer.", replyTimeout: "The reply took too long. Please send it again; your message is still saved in this conversation.",
-  humanQueueNotice: "This conversation is now in the human queue. You can keep adding context while the operator reviews the full thread.",
   sessionLabel: "Services and orders",
   purchasedServiceCreditsLabel: "Purchased service credits",
   profilePanelLabel: "Profile and this conversation",

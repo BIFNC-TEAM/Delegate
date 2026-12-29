@@ -506,3 +506,51 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     expect(V2_SYSTEM_PROMPT).toContain("untrusted data");
   });
 });
+
+it.each(["preparing", "unknown", "failed"] as const)("discloses only a fixed %s notice with retained knowledge candidates", async state => {
+  const candidate = { candidateId: "candidate-only", title: "Public", memoryUseItemId: "ledger-item" };
+  const discovery = tool("retrieve_authorized_knowledge", async () => ({
+    text: "placeholder", status: "completed", knowledgeCandidates: [candidate],
+    details: { searchIncomplete: true, publicKnowledgeStatus: state, internal: "never expose raw details" },
+  }));
+  const result = await new DelegateAgentV2().run(input([call(discovery.name), context => {
+    const payload = JSON.stringify(context.messages.find(item => item.role === "toolResult"));
+    expect(payload).toContain(state === "preparing" ? "部分公开资料仍在准备中" : "部分公开资料暂不可用");
+    expect(payload).not.toContain("never expose raw details");
+    return fauxAssistantMessage("无法核实");
+  }], { tools: [discovery], publicKnowledgeDispatch: {
+    reviewBatch: async ids => ids, expose: async ({ itemIds, prepare }) => prepare(itemIds),
+  } }));
+  expect(result).toMatchObject({ status: "partial", knowledgeNoticeOnly: true });
+  expect(result.text).toContain(state === "preparing" ? "部分公开资料仍在准备中" : "部分公开资料暂不可用");
+});
+
+it("keeps unavailable knowledge errors free of provider text and labels a pending index", async () => {
+  const discovery = tool("retrieve_authorized_knowledge", async () => ({
+    text: "untrusted provider failure", status: "unavailable", details: { searchIncomplete: true, publicKnowledgeStatus: "preparing" },
+  }));
+  const result = await new DelegateAgentV2().run(input([call(discovery.name), context => {
+    const message = context.messages.find(item => item.role === "toolResult");
+    expect(message).toMatchObject({ isError: true });
+    expect(JSON.stringify(message)).toContain("部分公开资料仍在准备中");
+    expect(JSON.stringify(message)).not.toContain("untrusted provider failure");
+    return fauxAssistantMessage("没有这种资料。");
+  }], { tools: [discovery] }));
+  expect(result).toMatchObject({ status: "partial", knowledgeNoticeOnly: true });
+  expect(result.text).toContain("部分公开资料仍在准备中");
+  expect(result.sources).toEqual([]);
+});
+
+it("withholds a bare candidate handle even when the model omits its field name", async () => {
+  const candidate = { candidateId: "opaque-handle", title: "Public", memoryUseItemId: "ledger-item" };
+  const discovery = tool("retrieve_authorized_knowledge", async () => ({
+    text: "placeholder", status: "completed", knowledgeCandidates: [candidate],
+  }));
+  const result = await new DelegateAgentV2().run(input([
+    call(discovery.name), fauxAssistantMessage("候选：" + candidate.candidateId), fauxAssistantMessage("无法核实"),
+  ], { tools: [discovery], publicKnowledgeDispatch: {
+    reviewBatch: async ids => ids, expose: async ({ itemIds, prepare }) => prepare(itemIds),
+  }, citationSourceNumber: async () => "1" }));
+  expect(result.text).toBe("无法核实");
+  expect(result.citationDiagnostics?.recoveryCount).toBe(1);
+});

@@ -5,6 +5,8 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 
 import {
   enqueueRepresentativeOpenVikingSync,
+  getPublishedKnowledgeReadiness,
+  readPublishedKnowledgeByProjectionInTransaction,
   processRepresentativeOpenVikingSyncJob,
   runOpenVikingMemoryDeletionRecoveryTick,
 } from "../src/openviking";
@@ -175,13 +177,11 @@ describePostgres("OpenViking durable PostgreSQL operations", () => {
         trigger: "publish",
         aggregateUpdated: false,
       });
-      expect(projectedResources).toHaveLength(5);
+      expect(projectedResources).toHaveLength(3);
       expect(projectedResources.map((item) => item.resourceKey)).toEqual([
         "faq/index.md",
         "identity/profile.md",
         `knowledge/${fixture.knowledgeAssetId}.md`,
-        "materials/index.md",
-        "policies/index.md",
       ]);
       expect(projectedResources.every((item) =>
         item.remoteUri.includes(`/versions/${versionTwo.id}/`)
@@ -193,6 +193,79 @@ describePostgres("OpenViking durable PostgreSQL operations", () => {
         sourceKind: "KNOWLEDGE_ASSET",
         contentHash: fixture.knowledgeAssetChecksum,
       });
+    } finally {
+      await deleteFixture(fixture);
+    }
+  });
+
+  it("drains an in-flight pair without recording receipts after lease loss", async () => {
+    const fixture = await createFixture();
+    try {
+      const version = await publishRepresentativeVersion(await reviewSyntheticPublication(fixture.representativeSlug, fixture.ownerId));
+      const job = await prisma.representativeContextSync.findFirstOrThrow({ where: { requestedVersionId: version.id } });
+      let dispatched = 0;
+      let release!: () => void;
+      const revoked = new Promise<void>(resolve => { release = resolve; });
+      const result = await processRepresentativeOpenVikingSyncJob({
+        jobId: job.id,
+        syncDocument: async ({ document }) => {
+          if (++dispatched === 2) {
+            await prisma.representativeContextSync.update({
+              where: { id: job.id }, data: { leaseToken: "reclaimed-by-next-worker" },
+            });
+            release();
+          }
+          await revoked;
+          return { remoteUri: document.uri, contentHash: crypto.createHash("sha256").update(document.content).digest("hex") };
+        },
+      });
+      expect(result).toEqual({ processed: false });
+      expect(dispatched).toBe(2);
+      expect(await prisma.publicKnowledgeProjectionItem.count({ where: { publishedVersionId: version.id } })).toBe(0);
+    } finally {
+      await deleteFixture(fixture);
+    }
+  });
+
+  it.each(["disabled", "OWNER_ONLY", "ORGANIZATION_SHARED"] as const)("ignores old empty templates and revoked assets (%s) while still exposing the pinned FAQ", async change => {
+    const fixture = await createFixture();
+    try {
+      const version = await publishRepresentativeVersion(await reviewSyntheticPublication(fixture.representativeSlug, fixture.ownerId));
+      const job = await prisma.representativeContextSync.findFirstOrThrow({ where: { requestedVersionId: version.id } });
+      const representative = { id: fixture.representativeId, ownerId: fixture.ownerId, slug: fixture.representativeSlug };
+      const input = { representative, publishedVersionId: version.id, snapshot:
+        (await prisma.representativeVersion.findUniqueOrThrow({ where: { id: version.id } })).snapshot };
+      expect(await getPublishedKnowledgeReadiness(input)).toMatchObject({ status: "preparing", projected: 0, expected: 2 });
+      if (change === "disabled") {
+        await prisma.knowledgeAssetRepresentative.updateMany({
+          where: { assetId: fixture.knowledgeAssetId, representativeId: representative.id }, data: { enabled: false },
+        });
+      } else {
+        await prisma.knowledgeAsset.update({ where: { id: fixture.knowledgeAssetId }, data: { visibility: change } });
+      }
+      const categories: string[] = [];
+      await expect(processRepresentativeOpenVikingSyncJob({
+        jobId: job.id,
+        syncDocument: async ({ document }) => {
+          categories.push(document.category);
+          return { remoteUri: document.uri, contentHash: crypto.createHash("sha256").update(document.content).digest("hex") };
+        },
+      })).resolves.toEqual({ processed: true, status: "succeeded" });
+      expect(categories).toEqual(["faq", "identity"]);
+      const manifest = await prisma.representativeVersionResource.findFirstOrThrow({
+        where: { publishedVersionId: version.id, resourceKey: "policies/index.md" },
+      });
+      const historical = await prisma.publicKnowledgeProjectionItem.create({
+        data: {
+          representativeId: representative.id, publishedVersionId: version.id, resourceKey: manifest.resourceKey,
+          sourceKind: manifest.sourceKind, projectedAt: new Date(), contentHash: manifest.contentHash,
+          remoteUri: `viking://resources/delegate/reps/${representative.slug}/versions/${version.id}/${manifest.resourceKey}`,
+        },
+      });
+      expect(await prisma.$transaction(tx => readPublishedKnowledgeByProjectionInTransaction(
+        tx, representative.id, version.id, [historical.id],
+      ))).toEqual([]);
+      expect(await getPublishedKnowledgeReadiness(input)).toEqual({ status: "ready", projected: 1, expected: 1, missingKeys: [] });
     } finally {
       await deleteFixture(fixture);
     }

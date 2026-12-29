@@ -93,6 +93,8 @@ export type V2RunResult = {
   /** Trusted tool receipt coordinates for cited sources, only for host authorization. */
   citedSourceReceipts?: Record<string, { reference: string; toolName: string }>;
   publicKnowledgeIncomplete?: boolean;
+  /** Only the host's fixed index notice was delivered, without an answer. */
+  knowledgeNoticeOnly?: true;
   publicFaqLink?: "browse_only" | "also_answer";
   citationRanges?: CitationRange[];
   citationStatus?: CitationDiagnostics["status"];

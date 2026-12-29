@@ -63,3 +63,51 @@ describe("published knowledge passages", () => {
     expect(match?.text.length).toBeLessThanOrEqual(4_000);
   });
 });
+
+describe("Chinese titles in authorized passages", () => {
+  it("keeps both sections of a short schedule on exact heading, title or body matches", () => {
+    const guide = "# 编排指南\n分两场放映。\n## 海边散步\n先放甲。\n## 山间散步\n先放乙。";
+    for (const query of ["编排指南", "海边散步的顺序", "海边散步和山间散步", "放映", "《本月场次》"]) {
+      expect(selectKnowledgePassage(guide, query, false, "本月场次")?.text).toBe(guide);
+    }
+    expect(selectKnowledgePassage(guide, "国际保险理赔范围", false, "本月场次")).toBeNull();
+  });
+  const question = "哪一个日常动作让你感到他们是一家人？";
+  const body = [
+    "## 短片",
+    "《寻子遇仙记续集》电影讨论题写的是另一个问题。",
+    "## 长片",
+    "《寻子遇仙记》The Kid（1921），1972 年重映版，53 分钟。流浪汉和孩子的生活既有默契的笑料，也有分离的伤感。",
+    "映后聊聊：" + question,
+  ].join("\n");
+
+  it.each([
+    "可以放宽到 55 分钟，就选《寻子遇仙记》。你们片单里给这部电影写的映后讨论题原话是什么？",
+    "寻子遇仙记", "寻子遇仙记的映后讨论题", "请找寻子遇仙记映后讨论题原话",
+  ])("preserves a contiguous title in %s", query => {
+    const result = selectKnowledgePassage(body, query);
+    expect(result?.text).toContain(question);
+    expect(result?.text).not.toContain("续集");
+  });
+
+  it("rejects an unquoted partial title in both directions even with matching subject words", () => {
+    const original = "## 《寻子遇仙记》\n映后讨论题：原版问题？";
+    const sequel = "## 《寻子遇仙记续集》\n映后讨论题：续集问题？";
+    expect(selectKnowledgePassage(original, "寻子遇仙记续集的映后讨论题原话")).toBeNull();
+    for (const variant of ["寻子遇仙传", "新寻子遇仙记", "寻子遇仙记新编"]) {
+      expect(selectKnowledgePassage(original, variant + "映后讨论题原话")).toBeNull();
+    }
+    expect(selectKnowledgePassage(sequel, "寻子遇仙记映后讨论题原话")).toBeNull();
+    expect(selectKnowledgePassage(original + "\n" + sequel, "寻子遇仙记续集的映后讨论题原话")?.text).toContain("续集问题");
+    expect(selectKnowledgePassage(sequel + "\n" + original, "寻子遇仙记映后讨论题原话")?.text).toContain("原版问题");
+  });
+
+  it("matches a title in a heading and does not infer a title from disconnected characters", () => {
+    expect(selectKnowledgePassage("## 《寻子遇仙记》\n映后聊聊：" + question, "寻子遇仙记")?.text).toContain(question);
+    expect(selectKnowledgePassage("《寻子遇仙记续集》", "寻子遇仙记")).toBeNull();
+    expect(selectKnowledgePassage("寻子遇\n仙记", "《寻子遇仙记》")).toBeNull();
+    expect(selectKnowledgePassage("《寻子遇仙记》电影讨论题原话是什么", "《寻子遇仙传》映后讨论题原话")).toBeNull();
+    expect(selectKnowledgePassage(body, "《寻子遇仙记续集》")?.text).not.toContain(question);
+    expect(selectKnowledgePassage("未加书名号的寻子遇仙记原文。", "寻子遇仙记")?.text).toContain("原文");
+  });
+});

@@ -53,7 +53,7 @@ async function publishFixture() {
       where: { id: base.assetId }, data: { title: "定制商品退款规则", extractedText: body, checksum: digest(body) },
     }),
     prisma.knowledgeAsset.create({
-      data: { ownerId: rep.ownerId, kind: "TEXT", status: "READY", title: "Return payment method", extractedText: `${filler}\n${refundMethod}`, checksum: digest(`${filler}\n${refundMethod}`),
+      data: { ownerId: rep.ownerId, kind: "TEXT", status: "READY", visibility: "PUBLIC_MATERIAL", title: "Return payment method", extractedText: `${filler}\n${refundMethod}`, checksum: digest(`${filler}\n${refundMethod}`),
         representativeLinks: { create: { representativeId: rep.id, enabled: true, reviewStatus: "APPROVED" } },
       },
     }),
@@ -113,8 +113,9 @@ const suite = describe.skipIf(!enabled);
 suite("published passages through the Worker and model HTTP transport", () => {
   afterAll(() => prisma.$disconnect());
 
-  it.each(["two_sources_and_old_number", "no_passage", "withdrawn_candidate", "candidate_only"] as const)("%s", async scenario => {
+  it.each(["two_sources_and_old_number", "no_passage", "withdrawn_candidate", "OWNER_ONLY", "ORGANIZATION_SHARED", "candidate_only"] as const)("%s", async scenario => {
     const publication = await publishFixture();
+    const withdrawn = scenario === "withdrawn_candidate" || scenario === "OWNER_ONLY" || scenario === "ORGANIZATION_SHARED";
     const inputs: ModelMessage[][] = [];
     let searchCalls = 0;
     let historicalNumber: string | undefined;
@@ -153,7 +154,9 @@ suite("published passages through the Worker and model HTTP transport", () => {
         } else if (step === 0) call = { name: "retrieve_authorized_knowledge", args: { query: "定制商品尚未发货时的退款规则和适用条件" } };
         else if (step === 1) {
           offered = JSON.parse(envelopes[0]!.text).candidates;
-          if (scenario === "withdrawn_candidate") {
+          if (scenario === "OWNER_ONLY" || scenario === "ORGANIZATION_SHARED") {
+            await prisma.knowledgeAsset.update({ where: { id: publication.assetId }, data: { visibility: scenario } });
+          } else if (scenario === "withdrawn_candidate") {
             await prisma.knowledgeAssetRepresentative.updateMany({ where: { assetId: publication.assetId, representativeId: publication.repId }, data: { enabled: false } });
           }
           if (scenario !== "candidate_only") {
@@ -213,9 +216,9 @@ suite("published passages through the Worker and model HTTP transport", () => {
         expect(await prisma.episodeCitationSource.count({ where: { episodeId: publication.episodeId } })).toBe(0);
         expect(finalTools.slice(1).map(envelope => envelope.text.split("：")[0])).toEqual(
           scenario === "no_passage" ? ["no_relevant_passage", "no_relevant_passage"]
-            : scenario === "withdrawn_candidate" ? ["candidate_unavailable"] : []);
+            : withdrawn ? ["candidate_unavailable"] : []);
         expect(finalTools.every(envelope => envelope.sources.length === 0)).toBe(true);
-        if (scenario === "withdrawn_candidate") {
+        if (withdrawn) {
           expect(finalTools[0]?.text).not.toContain("定制商品退款");
           expect(finalTools[0]?.text).toContain("Return payment method");
         }

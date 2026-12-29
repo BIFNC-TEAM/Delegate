@@ -29,6 +29,40 @@ if (enabled) {
 const suite = enabled ? describe : describe.skip;
 suite("r003 correction, persistence and delivery on isolated PostgreSQL", () => {
   afterAll(async () => { await prisma.$disconnect(); });
+  it("replaces protocol output at commit and drops citations, handoff and successful billing", async () => {
+    const f = await fixture();
+    await createAgentContextAuthorization(f.input);
+    const reply = await completeInlineGenerationRun({
+      ...f.input, senderDisplayName: "Synthetic", countUsage: true, completeOutbox: false,
+      replyText: 'prefix <｜｜DSML｜｜ invoke name="read_authorized_knowledge">private-marker',
+      humanHandoff: { reason: "visitor_request", summary: "private-marker" },
+      citationRanges: [{ start: 0, end: 6, sourceIds: ["1"] }],
+    });
+    expect(reply.message.text).toBe("本次未能生成有效回答，请重试。");
+    expect(JSON.stringify(reply.message.content)).not.toContain("private-marker");
+    expect(reply.message.content).not.toHaveProperty("citationProtocol");
+    const coordinates = { ...f.input, outputMessageId: reply.message.id };
+    const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(coordinates);
+    await markGenerationDeliveryComplete({ ...coordinates, deliveryAdmission });
+    expect((await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).freeRepliesUsed).toBe(0);
+  });
+
+  it("does not retry or settle a legacy unsafe delivery before provider admission", async () => {
+    const f = await fixture();
+    await createAgentContextAuthorization(f.input);
+    const reply = await completeInlineGenerationRun({ ...f.input, senderDisplayName: "Synthetic",
+      replyText: "Initially safe", countUsage: true, completeOutbox: false });
+    await prisma.message.update({ where: { id: reply.message.id }, data: { text: "<｜｜DSML｜｜ calls>" } });
+    const coordinates = { ...f.input, outputMessageId: reply.message.id };
+    await retryGenerationDelivery({ ...coordinates, blockedToolProtocol: true, errorMessage: "tool_protocol_output_blocked" });
+    expect(await prisma.outboxEvent.findUniqueOrThrow({ where: { id: f.outboxId } })).toMatchObject({
+      status: "DEAD_LETTER", lastError: "tool_protocol_output_blocked",
+    });
+    expect((await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).freeRepliesUsed).toBe(0);
+    expect((await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } })).contextSnapshot)
+      .toMatchObject({ deliveryBilling: { status: "released" } });
+  });
+
   it("clears old ranges when a skipped handoff replaces the answer", async () => {
     const f = await prepared();
     await prisma.audienceIdentity.update({ where: { id: f.audienceId }, data: {

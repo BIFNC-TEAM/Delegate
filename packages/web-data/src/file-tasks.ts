@@ -29,6 +29,7 @@ import {
 } from "./file-task-access";
 
 export { FileTaskError, type FileActor };
+export { getFileUploadAvailability } from "./file-task-access";
 const id = z.string().trim().min(1).max(128);
 const text = z.string().max(2000);
 const operation = z.enum(["mean", "weekly", "count", "edges"]);

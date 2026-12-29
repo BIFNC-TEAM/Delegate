@@ -130,7 +130,7 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       await verificationStarted;
       await enqueueKnowledgeIngestion(owner.id, b.id);
       await tick(b.id);
-      await tick(b.id);
+      // A verified provider receipt should not wait for another 10 s foreground poll.
       expect((await getAsset(b.id)).status).toBe("READY");
       expect((await getAsset(a.id)).status).toBe("PROCESSING");
 
@@ -138,8 +138,7 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       verificationHeld = false;
       finishVerification();
       await blockedReconciliation;
-      await tick(a.id);
-      await tick(a.id);
+      // The same applies to the 30 s recovery lane.
       expect((await getAsset(a.id)).status).toBe("READY");
       expect(await prisma.knowledgeMemoryAttempt.count({
         where: { indexScope: { assetId: a.id } },

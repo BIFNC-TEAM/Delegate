@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { createAgentContextAuthorization } from "../src/agent-context-authorization";
 import { loadSafeCitationHistory } from "../src/citation-history";
 import { CITATION_HISTORY_UNAVAILABLE } from "../src/citation-history-types";
 import { allocateEpisodeCitationSource, readCitationRangesInTransaction } from "../src/citation-persistence";
 import {
   admitGenerationMessageProviderDelivery, completeInlineGenerationRun, markGenerationDeliveryComplete,
-  prepareGenerationMessageChannelDelivery, recordGenerationMessageProviderAcceptance,
+  prepareGenerationMessageChannelDelivery, recordGenerationMessageProviderAcceptance, withGenerationMessageProviderDeliveryFence,
 } from "../src/conversation-platform";
 import { recordMemoryUseSearchHits, startOrReuseMemoryUseRun } from "../src/memory-use-execution";
 import { readPublishedKnowledgeByProjectionInTransaction } from "../src/openviking";
@@ -88,7 +88,7 @@ type TestGuide = { title: string; text: string };
 async function createGuide(repId: string, guide: TestGuide) {
   const { ownerId } = await prisma.representative.findUniqueOrThrow({ where: { id: repId }, select: { ownerId: true } });
   const asset = await prisma.knowledgeAsset.create({ data: {
-    ownerId, kind: "TEXT", status: "READY", title: guide.title, extractedText: guide.text, checksum: digest(guide.text),
+    ownerId, kind: "TEXT", status: "READY", visibility: "SELECTED_REPRESENTATIVES", title: guide.title, extractedText: guide.text, checksum: digest(guide.text),
     representativeLinks: { create: { representativeId: repId, enabled: true, reviewStatus: "APPROVED" } },
   } });
   return { ...guide, pin: { assetId: asset.id, checksum: digest(guide.text), processingVersion: 1 } };
@@ -305,13 +305,16 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
     expect(await prisma.episodeCitationSource.count({ where: { episodeId: first.episodeId } })).toBe(2);
   });
 
-  it("hides the old card title and does not reacquire a source revoked after the anonymous reply", async () => {
+  it.each(["disabled", "OWNER_ONLY", "ORGANIZATION_SHARED"] as const)("hides the old card title and does not reacquire a source revoked after the anonymous reply (%s)", async change => {
     const { first, oldRow, next, guard, cardRequest } = await mergeAfterAnonymousReply(false, false, "valid");
     expect((await guard.readHistoricalPublicKnowledge(4)).matches).toHaveLength(1);
-    await prisma.knowledgeAssetRepresentative.updateMany({
-      where: { assetId: first.assetId, representativeId: first.repId },
-      data: { enabled: false },
-    });
+    if (change === "disabled") {
+      await prisma.knowledgeAssetRepresentative.updateMany({
+        where: { assetId: first.assetId, representativeId: first.repId }, data: { enabled: false },
+      });
+    } else {
+      await prisma.knowledgeAsset.update({ where: { id: first.assetId }, data: { visibility: change } });
+    }
 
     expect((await guard.readHistoricalPublicKnowledge(4)).matches).toEqual([]);
     const history = await loadSafeCitationHistory({ ...next.input, byteBudget: 24_000 });
@@ -503,7 +506,10 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
     expect((await ninth.readHistoricalPublicKnowledge(4, "#1")).matches).toEqual([]);
   }, 15_000);
 
-  it.each(["telegram", "matrix"] as const)("delivers and reacquires a bound source number in %s", async channel => {
+  it.each([
+    ["telegram", "unchanged"], ["matrix", "unchanged"],
+    ["telegram", "OWNER_ONLY"], ["matrix", "ORGANIZATION_SHARED"],
+  ] as const)("rechecks a bound source at %s delivery (%s)", async (channel, change) => {
     const first = await preparePublishedRecall("valid", channel);
     const displayNumber = await allocateEpisodeCitationSource({ ...first.input, source: first.source });
     const replyText = "Synthetic answer from an authorized version";
@@ -522,6 +528,14 @@ suite("r012 Web citation registration after anonymous identity merge", () => {
     const admitted = { ...delivery, deliveryAdmission, externalMessageId: channel === "matrix" ? "$test" : "101" };
     await expect(admitGenerationMessageProviderDelivery({ ...admitted, deliveryText: replyText })).rejects.toThrow("authorization_failed");
     await admitGenerationMessageProviderDelivery({ ...admitted, deliveryText });
+    if (change !== "unchanged") {
+      await prisma.knowledgeAsset.update({ where: { id: first.assetId }, data: { visibility: change } });
+      const provider = vi.fn();
+      const outcome = await prisma.$transaction(tx => withGenerationMessageProviderDeliveryFence(tx, admitted, provider));
+      expect(outcome).toEqual({ executed: false, reason: "memory_delivery_source_revoked" });
+      expect(provider).not.toHaveBeenCalled();
+      return;
+    }
     await recordGenerationMessageProviderAcceptance(admitted);
     await markGenerationDeliveryComplete(admitted);
     const stored = await prisma.message.findUniqueOrThrow({ where: { id: reply.message.id } });

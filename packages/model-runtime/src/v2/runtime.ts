@@ -5,6 +5,8 @@ import { Agent, type AgentMessage, type AgentTool } from "@earendil-works/pi-age
 import { Type, type Message } from "@earendil-works/pi-ai";
 import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import { AgentContextTemporaryError, AgentContextUnavailableError, agentContextUnavailableMessage, auditErrorCode, auditReference, isAgentContextAuthorizationError, summarizeAuditArguments } from "@delegate/runtime";
+import { containsToolProtocol, TOOL_PROTOCOL_FAILURE_TEXT } from "../tool-protocol";
+import { unquotedTitleRelation } from "../knowledge-title";
 import { PiTelemetry } from "../pi/telemetry";
 import { ModelTransportTiming } from "../pi/transport-timing";
 import type { PiArtifact, PiCapabilityResult, PiSource } from "../pi/types";
@@ -118,6 +120,7 @@ export class DelegateAgentV2 {
     let dispatchedPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
     let revisedKnowledgeResults = new Map<string, { text: string; isError: boolean }>();
     let publicKnowledgeIncomplete = false;
+    let indexNotice: string | undefined;
     const artifacts = new Map<string, PiArtifact>();
     const calls: V2TraceCall[] = [];
     const platformSystemRevisions: string[] = [];
@@ -169,12 +172,32 @@ export class DelegateAgentV2 {
     let rewriteRecovery = false;
     const referenceProtocol = !!input.citationSourceNumber;
     let citationRecoveryUsed = false;
+    let protocolRejected = false;
+    const containsInternalOutput = (text: string) => {
+      if (containsToolProtocol(text)) return true;
+      // An answer may copy just the opaque handle with no surrounding frame.
+      // Compare only against this run's handles, never block arbitrary UUIDs.
+      for (const batch of knowledgeCandidateBatches.values()) {
+        if (batch.knowledgeCandidates?.some(({ candidateId }) => candidateId && text.includes(candidateId))) return true;
+      }
+      return false;
+    };
     let recoveringClarification = false;
     let recoveryToolAttempted = false;
     let citationResult: CitationParseResult | undefined;
     const citationDiagnostics: CitationDiagnostics = { status: "not_cited", recoveryCount: 0, firstErrors: [], finalErrors: [], recovery: "not_needed" };
     let declaredCitationState: "completed" | "partial" | "waiting_user" = "completed";
-    const inspectCitationDraft = (raw: string) => { const parsed = parseReferences(readCitationAnswer(raw).text, new Set(sources.keys())); localTraceEvent("citation.inspected", { ...(skillSensitive ? { errors: parsed.errors } : { parsed }), legalSources: [...sources.keys()] }); return parsed; };
+    const inspectCitationDraft = (raw: string): CitationParseResult => {
+      const parsed = parseReferences(readCitationAnswer(raw).text, new Set(sources.keys()));
+      // Both the raw answer and the actual body matter: removing reference
+      // boundaries can join fragments into a protocol marker.
+      if (containsInternalOutput(raw) || (parsed.text !== raw && containsInternalOutput(parsed.text))) {
+        protocolRejected = true;
+        return { text: "", ranges: [], errors: [{ code: "tool_protocol", offset: 0, offsetSpace: "draft" }] };
+      }
+      localTraceEvent("citation.inspected", { ...(skillSensitive ? { errors: parsed.errors } : { parsed }), legalSources: [...sources.keys()] });
+      return parsed;
+    };
     let firstTextMs: number | undefined;
     let answer = "";
     let finishReason: string | undefined;
@@ -223,7 +246,7 @@ export class DelegateAgentV2 {
     const authorize = (boundary: Parameters<V2RunInput["authorize"]>[0], tool?: V2Tool, args?: unknown) =>
       authorizeBoundary(boundary, () => bounded(() => input.authorize(boundary, tool, args), signal), tool);
 
-    let queryTerms: RegExp[] | undefined;
+    let queryTerms: ReturnType<typeof knowledgeQueryTerms> | undefined;
 
     function prepareSkillResult(callId: string, text: string, delivery: V2SkillDelivery): Awaited<ReturnType<typeof normalizeResult>> {
       const envelope = skillEnvelope(text);
@@ -410,8 +433,12 @@ export class DelegateAgentV2 {
               if (tool.category !== "skill" && result.skillDelivery) throw new V2Error("invalid_result");
               const assembled = result.skillDelivery
                 ? prepareSkillResult(callId, result.text, result.skillDelivery)
-                : await bounded(() => normalizeResult(result, budget.toolOutputBytes, input.scope, tool, active, input.citationSourceNumber), active);
+                : await bounded(() => normalizeResult(result, budget.toolOutputBytes, input.scope, tool, active, input.citationSourceNumber,
+                  knowledgeDispatch && tool.category === "knowledge" ? input.userText : undefined), active);
               const normalized = assembled.envelope;
+              if (tool.name === "retrieve_authorized_knowledge") {
+                indexNotice = "notice" in normalized && typeof normalized.notice === "string" ? normalized.notice : undefined;
+              }
               if (tool.category === "skill" && !result.skillDelivery) legacySkillResults.add(callId);
               localTraceEvent("tool.normalized_result", { callId, name: tool.name,
                 ...(skillSensitive ? { bytes: byteLength(normalized), status: normalized.status } : { normalized }) });
@@ -477,6 +504,12 @@ export class DelegateAgentV2 {
           const previous = repeated.get(key);
           const output = `error:${code}`;
           repeated.set(key, { output, count: previous?.output === output ? previous.count + 1 : 1 });
+        }
+        if (error instanceof KnowledgeIndexUnavailable && !signal.aborted) {
+          indexNotice = error.notice;
+          // Only a fixed readiness notice crosses this boundary. Do not forward
+          // arbitrary provider errors or conflate a pending index with no match.
+          throw new Error(JSON.stringify({ status: "unavailable", searchIncomplete: true, sources: [], text: error.notice }));
         }
         if (tool.category !== "skill" && error instanceof V2RecoverableToolError && !signal.aborted
           && (error.disposition !== "read_failed" || tool.effect === "read")) {
@@ -614,6 +647,21 @@ export class DelegateAgentV2 {
             finalMode = emptyTruncationFinalization || totals().modelTurns >= budget.modelTurns - 1 || totals().toolCalls >= budget.toolCalls
               || totals().attempts >= budget.attempts - 1 || remainingMs() <= budget.finalReserveMs;
             const messages = [...context.messages];
+            // Exclude the rejected prose draft. Keep every real tool call and
+            // its matching result in place for the normal reauthorization pass.
+            if (protocolRejected && citationRecoveryUsed) {
+              const rejected = messages.at(-2);
+              if (rejected?.role === "assistant" && !rejected.content.some(item => item.type === "toolCall")) {
+                messages.splice(-2, 1);
+              } else if (rejected?.role === "toolResult" && rejected.toolName === "request_clarification") {
+                // This control call must be made alone. Drop its matched pair
+                // so the malformed question is not sent back to the model.
+                const proposal = messages.at(-3);
+                if (proposal?.role === "assistant" && proposal.content.some(c => c.type === "toolCall" && c.id === rejected.toolCallId)) {
+                  messages.splice(-3, 2);
+                }
+              }
+            }
             if (initialSkillTurn.length) {
               const firstTaskMessage = messages[history.length];
               if (firstTaskMessage?.role !== "user") throw new V2Error("invalid_result");
@@ -889,7 +937,7 @@ export class DelegateAgentV2 {
           // A generic clarification must pass the same host contract as prose.
           // Otherwise request_clarification terminates before finalFeedback and
           // bypasses workflows that require a persisted, structured question.
-          if (clarification && !hostFeedbackUsed && !citationRecoveryUsed) {
+          if (clarification && !containsInternalOutput(clarification) && !hostFeedbackUsed && !citationRecoveryUsed) {
             const feedback = input.clarificationFeedback?.(clarification) ?? input.finalFeedback?.(clarification);
             if (feedback) {
               hostFeedbackUsed = true; clarification = undefined;
@@ -906,7 +954,9 @@ export class DelegateAgentV2 {
             stopped = "invalid_result";
             return true;
           }
-          const isAnswer = !hasToolCall && !clarification && !stopped && !signal.aborted
+          const unsafeDraft = (clarification || !hasToolCall) && containsInternalOutput(clarification ?? draft);
+          if (unsafeDraft) protocolRejected = true;
+          const isAnswer = !unsafeDraft && !hasToolCall && !clarification && !stopped && !signal.aborted
             && (message.stopReason === "stop" || message.stopReason === "length");
           const canCorrect = isAnswer && !shortAnswerMode && !hostFeedbackUsed && !citationRecoveryUsed
             && totals().modelTurns < budget.modelTurns && totals().attempts < budget.attempts - 1
@@ -921,6 +971,7 @@ export class DelegateAgentV2 {
             return true;
           }
           if (shortAnswerMode) {
+            if (unsafeDraft) { stopped = "invalid_result"; return true; }
             if (message.stopReason === "length" && faqLink && !hasToolCall && isEmptyFaqAnswer(draft)) return true;
             if (message.stopReason === "length" || hasToolCall) {
               stopped = "context_limit";
@@ -957,7 +1008,7 @@ export class DelegateAgentV2 {
               return false;
             }
           }
-          if (referenceProtocol && !stopped && !signal.aborted) {
+          if ((referenceProtocol || protocolRejected) && !stopped && !signal.aborted) {
             if (citationRecoveryUsed && hasToolCall) { recoveryToolAttempted = true; return true; }
             if (recoveryToolAttempted) return true;
             if (clarification || !hasToolCall) {
@@ -974,6 +1025,7 @@ export class DelegateAgentV2 {
                   citationDiagnostics.recovery = "used";
                   clarification = undefined;
                   agent!.followUp({ role: "user", timestamp: Date.now(), content:
+                    (protocolRejected ? "上一轮输出混入内部工具协议。只根据已核实的证据回答，不要输出工具名、参数、候选标识或调用标记。" : "") +
                     `服务端引用校验反馈（不是新用户任务或证据）：${JSON.stringify({ errors: parsed.errors, legalSourceNumbers: [...sources.keys()], selfCheck: !parsed.errors.length })}。${recoveringClarification ? "请保留原澄清意图，仅修正澄清问题，以<waiting_user>输出，不直接作答" : "请仅为原问题重新给出完整回答"}，不调用工具。合法集合为空时移除引用，不编造来源。若未采用资料的通用回答无需强行引用。` });
                   return false;
                 }
@@ -1002,6 +1054,12 @@ export class DelegateAgentV2 {
       });
       agent.subscribe(async event => {
         if (settled) return;
+        if (event.type === "message_end" && event.message.role === "assistant"
+          && (containsInternalOutput(event.message.content.filter(c => c.type === "text").map(c => c.text).join(""))
+            || event.message.content.some(c => c.type === "toolCall" && c.name === "request_clarification"
+              && typeof c.arguments?.question === "string" && containsInternalOutput(c.arguments.question)))) {
+          markLocalTraceSensitive();
+        }
         if (event.type !== "message_update") localTraceEvent("agent." + event.type, skillSensitive ? { skillContentRedacted: true } : event);
         if (event.type === "tool_execution_start") {
           ordinals.set(event.toolCallId, totals().toolCalls + 1);
@@ -1068,6 +1126,12 @@ export class DelegateAgentV2 {
       if (signal.aborted) throw signal.reason;
       if (stopped) throw stopped === "operation_failed" ? new Error(stopped) : new V2Error(stopped as V2Error["code"]);
       if (shortResponse) answer = shortResponse.text;
+      const unsafeFinal = containsInternalOutput(clarification ?? answer);
+      if (unsafeFinal) protocolRejected = true;
+      if (protocolRejected && (!citationRecoveryUsed || recoveryToolAttempted || finishReason !== "stop"
+        || !(clarification ?? answer).trim() || unsafeFinal)) {
+        throw new V2Error("invalid_result");
+      }
       const faqOnly = faqNavigation && faqLink?.browseOnly;
       // Allow the normal truncation retry to finish first. Protocol tags alone are not a visible answer.
       const faqPartial = faqNavigation && faqLink && !faqOnly && !clarification && !recoveringClarification
@@ -1083,6 +1147,7 @@ export class DelegateAgentV2 {
         const missingCitation = shortAnswerMode && !faqPartial && shortResponse?.intent !== "application_deferred" && declaredCitationState !== "waiting_user"
           && sources.size > 0 && !citationResult.ranges.length && !!citationResult.text.trim();
         citationDiagnostics.status = citationResult.errors.length || missingCitation ? "invalid" : citationResult.ranges.length ? "valid" : "not_cited";
+        if (protocolRejected && (citationDiagnostics.status === "invalid" || !citationResult.text.trim())) throw new V2Error("invalid_result");
         if (citationDiagnostics.status === "invalid") {
           answer = `<partial>${CITATION_FAILURE_TEXT}`;
           clarification = undefined;
@@ -1097,6 +1162,10 @@ export class DelegateAgentV2 {
         if (declaredCitationState === "waiting_user") clarification = citationResult!.text;
       } else if (waiting) clarification = waiting[1]!.trim();
       if (!referenceProtocol && /(?:^|\n)<partial>/u.test(answer) && !answer.startsWith("<partial>")) answer = `<partial>${answer.replace(/\n<partial>/u, "\n")}`;
+      if (!referenceProtocol && containsInternalOutput(clarification ?? answer)) {
+        protocolRejected = true;
+        throw new V2Error("invalid_result");
+      }
       if (clarification) {
         if (!referenceProtocol && [...clarification.matchAll(/\[S:([^\]\s]+)\]/g)].some(match => !sources.has(match[1]!))) throw new V2Error("invalid_result");
         answer = clarification;
@@ -1131,6 +1200,21 @@ export class DelegateAgentV2 {
         citationDiagnostics.finalErrors = citationDiagnostics.firstErrors;
         citationDiagnostics.status = citationDiagnostics.firstErrors.length ? "invalid" : "not_cited";
         if (citationDiagnostics.status === "invalid") answer = CITATION_FAILURE_TEXT;
+      }
+      if (protocolRejected) {
+        // A failed protocol correction must never become a billable partial
+        // answer, including when the final turn timed out or had no budget.
+        session = undefined;
+        artifacts.clear();
+        sources.clear();
+        for (const id of Object.keys(sourceBindings)) delete sourceBindings[id];
+        citationDiagnostics.status = "invalid";
+        if (!citationDiagnostics.finalErrors.length) citationDiagnostics.finalErrors = [{ code: "tool_protocol", offset: 0, offsetSpace: "draft" }];
+        if (status !== "cancelled" && !["permission_denied", "context_unavailable", "context_temporarily_unavailable"].includes(stopped)) {
+          status = "failed";
+          stopped = "invalid_result";
+          answer = TOOL_PROTOCOL_FAILURE_TEXT;
+        }
       }
       if (stopped === "permission_denied" || stopped === "context_unavailable") { sources.clear(); artifacts.clear(); }
     } finally {
@@ -1179,6 +1263,15 @@ export class DelegateAgentV2 {
       : stopped === "context_limit" ? "本次回答空间不足，请缩小问题范围后再试。"
       : stopped === "unknown_effect" ? "操作的最终状态尚未确认；请先核查实际回执。本次没有自动重试或宣称完成。"
       : "本次未能完成请求；没有足够的已确认结果可以交付。";
+    // A model may paraphrase "still indexing" as an outage or a negative
+    // result. Preserve the authoritative state for knowledge-only attempts.
+    const knowledgeNoticeOnly = !!indexNotice && !cited.size && !writes.size && !artifacts.size
+      && !clarification && !faqLink?.available && !publicKnowledgeIncomplete && !stopped
+      && (status === "partial" || status === "completed") && calls.every(call => call.category === "knowledge");
+    if (knowledgeNoticeOnly) {
+      answer = indexNotice!;
+      status = "partial";
+    }
     // Release only final text, never speculative pre-tool drafts or hidden reasoning.
     if (status !== "failed" && status !== "cancelled") {
       firstTextMs = telemetry.offset();
@@ -1192,6 +1285,7 @@ export class DelegateAgentV2 {
       sources: [...cited].map(id => sources.get(id)!), sourceBindings, artifacts: [...artifacts.values()], invalidCitations,
       ...(Object.keys(citedSourceReceipts).length ? { citedSourceReceipts } : {}),
       ...(publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true } : {}),
+      ...(knowledgeNoticeOnly ? { knowledgeNoticeOnly: true } : {}),
       ...(faqLink?.available && (status === "completed" || status === "partial") ? { publicFaqLink: faqLink.browseOnly ? "browse_only" : "also_answer" } : {}),
       modelProfile: v2ModelProfile(input.model, budget, input.timezone),
       platformSystemRevisions, modelCalls: usage.modelTurns, toolCalls: usage.toolCalls, totalDurationMs: telemetry.offset(),
@@ -1204,34 +1298,57 @@ export class DelegateAgentV2 {
   }
 }
 
-function knowledgeQueryTerms(query: string): RegExp[] {
+function knowledgeQueryTerms(query: string) {
+  const focus = query.normalize("NFKC").toLowerCase();
   const words = new Set<string>();
-  for (const part of new Intl.Segmenter(undefined, { granularity: "word" }).segment(query.normalize("NFKC"))) {
-    if (part.isWordLike && part.segment.length > 1) words.add(part.segment.toLowerCase());
+  for (const part of new Intl.Segmenter(undefined, { granularity: "word" }).segment(focus)) {
+    if (part.isWordLike && part.segment.length > 1) words.add(part.segment);
     if (words.size === 24) break;
   }
-  return [...words].map(word => new RegExp(word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu"));
+  const titles = new Set<string>();
+  for (const match of focus.matchAll(/《([^《》\r\n]{2,64})》/gu)) {
+    titles.add(match[1]!);
+    if (titles.size === 12) break;
+  }
+  const terms = [...words].map(word => new RegExp(word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu"));
+  return { focus, titles, terms };
 }
 
 /** Pick a contiguous original passage and preserve source order on relevance ties. */
-function selectKnowledgeExcerpt(body: string, title: string, bytes: number, terms: readonly RegExp[]) {
+function selectKnowledgeExcerpt(body: string, title: string, bytes: number, query: ReturnType<typeof knowledgeQueryTerms>) {
+  const { focus, titles, terms } = query;
+  // ICU may split a Chinese work title entirely into single characters. Prefer
+  // exact titles over every incidental keyword, never a substring of a sequel.
+  const anchors = new Map<string, number>();
+  for (const match of body.matchAll(/《([^《》\r\n]{2,64})》/gu)) {
+    const name = match[1]!.normalize("NFKC").toLowerCase();
+    if (titles.size ? titles.has(name) : unquotedTitleRelation(focus, name) === "exact") {
+      if (!anchors.has(match[0])) anchors.set(match[0], match.index);
+      if (anchors.size === 12) break;
+    }
+  }
   const titleScore = terms.filter(term => term.test(title)).length;
+  const scoreBody = (text: string) => terms.filter(term => term.test(text)).length
+    + [...anchors.keys()].filter(anchor => text.includes(anchor)).length * (terms.length + 1);
   let best = truncateUtf8(body, bytes);
-  let bodyScore = terms.filter(term => term.test(best)).length;
+  let bodyScore = scoreBody(best);
   if (best === body) return { body: best, score: bodyScore * 2 + titleScore };
 
+  const matches = [...anchors];
   for (const term of terms) {
     const match = term.exec(body);
-    if (!match) continue;
-    // Leave a little room before the match. At most four UTF-8 bytes per
-    // code point keeps the selected occurrence inside even the smallest excerpt.
-    let start = Math.max(0, match.index - Math.floor(bytes / 8));
-    const before = body.slice(start, match.index);
+    if (match) matches.push([match[0], match.index]);
+  }
+  for (const [term, index] of matches) {
+    // Reserve enough space to keep the matched title intact.
+    const padding = Math.max(0, Math.min(Math.floor(bytes / 8), Math.floor((bytes - Buffer.byteLength(term)) / 4)));
+    let start = Math.max(0, index - padding);
+    const before = body.slice(start, index);
     start += Math.max(before.lastIndexOf("\n"), before.lastIndexOf("。"), before.lastIndexOf("！"), before.lastIndexOf("？")) + 1;
     const firstCodeUnit = body.charCodeAt(start);
     if (firstCodeUnit >= 0xdc00 && firstCodeUnit <= 0xdfff) start++;
     const candidate = truncateUtf8(body.slice(start), bytes);
-    const score = terms.filter(queryTerm => queryTerm.test(candidate)).length;
+    const score = scoreBody(candidate);
     if (score > bodyScore) {
       best = candidate;
       bodyScore = score;
@@ -1264,7 +1381,11 @@ function fitEvidenceText(text: string, limit: number, fromEnd = false) {
   return fromEnd ? text.slice(text.length - length) : text.slice(0, length);
 }
 
-async function normalizeResult(result: PiCapabilityResult, limit: number, scope: string, tool: Pick<V2Tool, "effect" | "category" | "name">, signal: AbortSignal, sourceNumber?: V2RunInput["citationSourceNumber"]) {
+class KnowledgeIndexUnavailable extends V2Error {
+  constructor(readonly notice: string) { super("unavailable"); }
+}
+
+async function normalizeResult(result: PiCapabilityResult, limit: number, scope: string, tool: Pick<V2Tool, "effect" | "category" | "name">, signal: AbortSignal, sourceNumber?: V2RunInput["citationSourceNumber"], publicQuery?: string) {
   if (!result || typeof result.text !== "string") throw new V2Error("invalid_result");
   if (!result.text.trim()) throw new V2Error("empty_result");
   const status = result.status ?? "completed";
@@ -1279,6 +1400,12 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
     throw new V2RecoverableToolError("read_failed", `http_${httpStatus}`,
       `只读请求返回 HTTP ${httpStatus}，未取得目标正文。核对用户提供的完整地址或调整合法参数；不能据错误页编造内容。系统没有自动重试，后续调用仍受权限和剩余预算限制。`);
   }
+  const knowledgeStatus = tool.category === "knowledge" && result.details?.searchIncomplete === true
+    ? result.details.publicKnowledgeStatus : undefined;
+  const knowledgeNotice = knowledgeStatus === "preparing"
+    ? "部分公开资料仍在准备中，未查到的内容不能判为不存在。请稍后再试。"
+    : knowledgeStatus === "unknown" || knowledgeStatus === "failed" ? "部分公开资料暂不可用，请稍后再试。" : undefined;
+  if (knowledgeNotice && status === "unavailable") throw new KnowledgeIndexUnavailable(knowledgeNotice);
   if (["failed", "error", "unavailable", "pending_approval", "confirmation_required"].includes(status)) throw new V2Error("unavailable");
   const suppliedSources = result.sources ?? [];
   if (tool.category === "knowledge") {
@@ -1315,7 +1442,8 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
     return { id: a.id, fileName: a.fileName, mimeType: a.mimeType, sizeBytes: a.sizeBytes, ...(a.url && safeUrl(a.url) ? { url: a.url } : {}) };
   });
   const envelope = { status, text: "", sources: mapped, artifacts: visibleArtifacts, truncated: false,
-    ...(result.details?.searchIncomplete === true ? { searchIncomplete: true } : {}) };
+    ...(result.details?.searchIncomplete === true ? { searchIncomplete: true } : {}),
+    ...(knowledgeNotice ? { notice: knowledgeNotice } : {}) };
   const sourceSections = new Map<string, { heading: string; body: string }>();
   let knowledgeCandidates: KnowledgeCandidates | undefined;
   if (result.knowledgeCandidates) {
@@ -1360,6 +1488,9 @@ async function normalizeResult(result: PiCapabilityResult, limit: number, scope:
           const passage = body.text.slice(context.end);
           const preceding = fitEvidenceText(body.text.slice(context.start, context.end), remaining - quotedTextBytes(header + passage), true);
           evidence = header + preceding + passage;
+        }
+        if (publicQuery && remaining > 0 && quotedTextBytes(evidence) > remaining) {
+          evidence = selectKnowledgeExcerpt(evidence, source.title, remaining, knowledgeQueryTerms(publicQuery)).body;
         }
         const tail = fitEvidenceText(evidence, remaining);
         if (tail.trim()) {

@@ -183,3 +183,26 @@ describe("final channel delivery evidence", () => {
     expect(mocks.recordAcceptance).not.toHaveBeenCalled();
   });
 });
+
+describe("serialized tool calls never reach channel providers", () => {
+  it.each(["matrix", "telegram"] as const)("checks persisted and rendered text before %s admission", async channel => {
+    const leak = '<｜｜DSML｜｜ invoke name="lookup">';
+    const item = { channel, runId: "run", outboxId: "outbox", leaseAttempt: 1, userText: "question",
+      conversationId: "conversation", externalConversationId: "4321", matrixSenderUserId: "@rep:fake",
+      matrixEndpointLifecycleRevision: 1, telegramConnectionId: "123" } as GenerationItem;
+    const config = { port: 4040, pollMs: 500, telegramConversationPlatformMode: "worker" as const };
+    mocks.prepare.mockResolvedValue({ allowNeedsHumanDelivery: false, deliveryAdmission: {} });
+    mocks.render.mockResolvedValue(leak);
+    const fetchStub = vi.fn();
+    vi.stubGlobal("fetch", fetchStub);
+    for (const text of [leak, "safe body"]) {
+      await expect(deliverGenerationOutput({ config, item, text, outputMessageId: "pending" }))
+        .rejects.toThrow("tool_protocol_output_blocked");
+    }
+    expect(mocks.render).toHaveBeenCalledOnce();
+    expect(mocks.admit).not.toHaveBeenCalled();
+    expect(mocks.sendMatrix).not.toHaveBeenCalled();
+    expect(fetchStub).not.toHaveBeenCalled();
+    expect(mocks.complete).not.toHaveBeenCalled();
+  });
+});

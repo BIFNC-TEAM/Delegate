@@ -164,18 +164,20 @@ export async function authorizeSource(tx: Tx, s: Scope, task: FileTask) {
   return source;
 }
 
-// A positive check only admits preparation. It grants no execution authority.
+// This is the preparation gate, not permission to execute. The current
+// handoff in finishFileStep has no compute adapter and ends in unavailable.
+export async function getFileUploadAvailability(slug: string, versionId?: string, tx?: Tx) {
+  const authority = await getRepresentativeRuntimeAuthoritySnapshot(slug, versionId, tx);
+  if (!authority) return "unavailable" as const;
+  const { enabled, capabilityModes } = authority.compute;
+  if (!enabled || capabilityModes.read !== "allow" || capabilityModes.exec !== "allow" ||
+    capabilityModes.write !== "allow") return "disabled" as const;
+  return "preparation_only" as const;
+}
+
 export async function canPrepare(tx: Tx, s: Scope, versionId = s.versionId) {
   for (const id of new Set([versionId, s.versionId])) {
-    const authority = await getRepresentativeRuntimeAuthoritySnapshot(s.rep.slug, id, tx);
-    const compute = authority?.compute;
-    if (
-      !compute?.enabled ||
-      compute.capabilityModes.read !== "allow" ||
-      compute.capabilityModes.exec !== "allow" ||
-      compute.capabilityModes.write !== "allow"
-    )
-      return false;
+    if (await getFileUploadAvailability(s.rep.slug, id, tx) !== "preparation_only") return false;
   }
   return true;
 }

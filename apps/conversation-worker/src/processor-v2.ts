@@ -1,3 +1,4 @@
+import { containsToolProtocol, TOOL_PROTOCOL_FAILURE_TEXT } from "@delegate/model-runtime/tool-protocol";
 import { createServiceRequestReceiptGuard } from "./service-request-receipts";
 import { publishedServiceRequestText } from "./service-request-publication";
 import { localTraceEvent, markLocalTraceSensitive } from "@delegate/runtime/local-trace";
@@ -43,6 +44,7 @@ export async function processV2ConversationTurn(input: HostInput & {
     item.userText, setup.skillPacks ?? [], item.representativeVersionId ?? undefined, item.workspaceExecution?.snapshotId,
   );
   const suggestionCodes = new Set<string>();
+  let blockedProtocol = false;
   const budget = resolveV2Budget();
   localTraceEvent("worker.preparing", { runId: item.runId, userText: item.userText, budget });
   // Disable hidden SDK retries. Explicit tool retries are counted by V2.
@@ -343,7 +345,25 @@ export async function processV2ConversationTurn(input: HostInput & {
   // An authorization failure can replace the answer with an independent
   // system notice. Retain the ordered dispatches without passing any content.
   input.onPlatformSystemRevisions?.(result.platformSystemRevisions);
-  if (serviceRules && !serviceReceipts.permits(result.text, linkedApplication)) {
+  blockedProtocol = containsToolProtocol(result.text)
+    || (result.error === "invalid_result" && result.text === TOOL_PROTOCOL_FAILURE_TEXT);
+  if (blockedProtocol) {
+    result.text = TOOL_PROTOCOL_FAILURE_TEXT;
+    if (result.status !== "cancelled") {
+      result.status = "failed";
+      result.error ??= "invalid_result";
+    }
+    result.sources = [];
+    result.citationRanges = [];
+    result.citationStatus = "invalid";
+    result.sourceBindings = {};
+    result.artifacts = [];
+    delete result.citedSourceReceipts;
+    delete result.session;
+    delete result.publicKnowledgeIncomplete;
+    delete result.publicFaqLink;
+    suggestionCodes.clear();
+  } else if (result.status !== "failed" && result.status !== "cancelled" && serviceRules && !serviceReceipts.permits(result.text, linkedApplication)) {
     result.text = serviceReceipts.needsPreparation(result.text, linkedApplication)
       ? "本次尚未保存申请草稿。"
       : "本次尚未取得能够确认该申请状态的业务回执，请查询申请状态后再确认。";
@@ -388,7 +408,7 @@ export async function processV2ConversationTurn(input: HostInput & {
   // The completed message and its citation ranges must commit together before
   // the answer can be delivered. Progress events carry stages, never drafts.
   const contextNotice = result.error === "context_limit";
-  const countUsage = !contextNotice && result.status !== "failed" && result.status !== "cancelled";
+  const countUsage = !contextNotice && !result.knowledgeNoticeOnly && result.status !== "failed" && result.status !== "cancelled";
   let text = result.text;
   if (faqAvailable === false) {
     // Append after the answer so its citation offsets stay valid.
@@ -408,7 +428,9 @@ export async function processV2ConversationTurn(input: HostInput & {
       ],
       replyText: text, senderDisplayName: item.representativeName, intent: "agent_v2", completeOutbox: false, countUsage,
       ...(deliveryKind ? { deliveryKind } : {}),
-      ...(sourceIndependentRecovery ? { sourceIndependentPublicRecovery: { reasonCode: "worker_interrupted" } } : {}),
+      ...(blockedProtocol || sourceIndependentRecovery ? { sourceIndependentPublicRecovery: {
+        reasonCode: blockedProtocol ? "tool_protocol_output_blocked" : "worker_interrupted",
+      } } : {}),
       ...(!result && deliveryKind ? { runtimeOutcome: {
         mode: "fallback" as const, fallbackStrategy: "deterministic_preview" as const,
         modelRuntimeState: "ready" as const, fallbackReason: "policy_fallback" as const,
@@ -421,7 +443,7 @@ export async function processV2ConversationTurn(input: HostInput & {
         platformSystemRevisions: result.platformSystemRevisions,
         runtimeOutcome: { mode: "model" as const }, publicSources: projectPublicAnswerSources(result.sources),
         ...(result.publicKnowledgeIncomplete && result.status !== "cancelled" ? { publicKnowledgeIncomplete: true as const } : {}),
-        publicExecution: readPublicExecution({ publicExecution: result.calls }),
+        publicExecution: blockedProtocol ? [] : readPublicExecution({ publicExecution: result.calls }),
         agentTrace: { ...(result.error ? { error: result.error } : {}), runtime: result.runtime, traceId: result.traceId, status: result.status, totalDurationMs: result.totalDurationMs,
           modelCalls: result.modelCalls, toolCalls: result.toolCalls, ...(result.firstTextMs !== undefined ? { firstTextMs: result.firstTextMs } : {}),
           ...(result.citationStatus ? { citationStatus: result.citationStatus, citationDiagnostics: { ...result.citationDiagnostics } } : {}),
@@ -430,7 +452,9 @@ export async function processV2ConversationTurn(input: HostInput & {
           v2Task: { version: 1 as const, scope, taskId: result.session?.taskId ?? previous?.record.taskId ?? item.runId, status: result.status,
             inputMessageIds: [...(previous?.record.inputMessageIds ?? []), item.inputMessageId],
             attemptedWrites: result.session?.attemptedWrites ?? [], usage: result.taskUsage } },
-        ...(memoryUseRunId ? { memoryUse: { runId: memoryUseRunId, outcome: "completed" as const, injectedItemIds: [...memoryItems],
+        ...(memoryUseRunId ? { memoryUse: blockedProtocol
+          ? { runId: memoryUseRunId, outcome: "generation_failed" as const }
+          : { runId: memoryUseRunId, outcome: "completed" as const, injectedItemIds: [...memoryItems],
           citedItemIds: result.sources.map(s => result.sourceBindings[s.id]).filter((id): id is string => !!id && memoryItems.has(id)) } } : {}),
         ...(result.artifacts.length ? { attachments: computeAttachments.filter(a => result.artifacts.some(r => r.id === a.artifactId)) } : {}),
       } : {}),

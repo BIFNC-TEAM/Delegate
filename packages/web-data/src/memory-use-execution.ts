@@ -1,4 +1,4 @@
-import { taskKnowledgeFilter } from "./workspace/public-knowledge";
+import { publishedAssetVisibilities, taskKnowledgeFilter } from "./workspace/public-knowledge";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 
@@ -1702,6 +1702,7 @@ const memoryUseItemFinalizationSelect = {
       publishedVersionId: true,
       resourceKey: true,
       knowledgeAssetId: true,
+      publishedResource: { select: { citationTitle: true } },
     },
   },
   contentHash: true,
@@ -1741,23 +1742,25 @@ async function isCurrentPublicAsset(
       JOIN "Representative" rep ON rep."id" = binding."representativeId"
       WHERE asset."id" = ${assetId} AND rep."id" = ${run.representativeId}
         AND asset."ownerId" = rep."ownerId" AND asset."archivedAt" IS NULL AND asset."status" <> 'ARCHIVED'
+        AND asset."visibility"::text IN (${Prisma.join(publishedAssetVisibilities)})
         AND binding."enabled" AND binding."reviewStatus" = 'APPROVED'
       FOR SHARE OF asset, binding NOWAIT
     `;
     return rows.length === 1;
   }
-  const [asset, binding] = await Promise.all([
-    tx.knowledgeAsset.findUnique({ where: { id: assetId }, select: { ownerId: true, status: true, archivedAt: true } }),
+  const [asset, binding, representative] = await Promise.all([
+    tx.knowledgeAsset.findUnique({ where: { id: assetId }, select: { ownerId: true, status: true, archivedAt: true, visibility: true } }),
     tx.knowledgeAssetRepresentative.findUnique({
       where: { assetId_representativeId: { assetId, representativeId: run.representativeId } },
       select: { enabled: true, reviewStatus: true },
     }),
+    tx.representative.findUnique({ where: { id: run.representativeId }, select: { ownerId: true } }),
   ]);
-  if (asset && options.permitWithdrawal) {
-    const representative = await tx.representative.findUnique({ where: { id: run.representativeId }, select: { ownerId: true } });
-    return representative?.ownerId === asset.ownerId;
-  }
-  return Boolean(asset && asset.status !== "ARCHIVED" && !asset.archivedAt
+  if (!asset || asset.ownerId !== representative?.ownerId) return false;
+  // R009 binds the Web reply to the successful enqueue check. This exception
+  // never authorizes a new model request, a history read or a citation lookup.
+  if (options.permitWithdrawal) return true;
+  return Boolean(publishedAssetVisibilities.includes(asset.visibility) && asset.status !== "ARCHIVED" && !asset.archivedAt
     && binding?.enabled && binding.reviewStatus === "APPROVED");
 }
 
@@ -1896,20 +1899,9 @@ async function createAuthoritativeCitation(
   ) throw rejectedSource();
 
   let title = safePublicCitationTitle(projection.resourceKey);
-  if (projection.knowledgeAssetId) {
-    const [asset, representative] = await Promise.all([
-      tx.knowledgeAsset.findUnique({
-        where: { id: projection.knowledgeAssetId },
-        select: { ownerId: true, title: true },
-      }),
-      tx.representative.findUnique({
-        where: { id: run.representativeId },
-        select: { ownerId: true },
-      }),
-    ]);
-    if (asset && representative && asset.ownerId === representative.ownerId) {
-      title = safeCitationTitle(asset.title, title);
-    }
+  // The asset can already contain the Owner's next unpublished draft.
+  if (projection.knowledgeAssetId && projection.publishedResource.citationTitle) {
+    title = safeCitationTitle(projection.publishedResource.citationTitle, title);
   }
   const citation = await tx.messageCitation.create({
     data: {

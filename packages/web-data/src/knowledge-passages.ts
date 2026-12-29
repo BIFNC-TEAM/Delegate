@@ -1,4 +1,5 @@
 import { sanitizePublicSafeText } from "@delegate/openviking";
+import { unquotedTitleRelation } from "@delegate/model-runtime/knowledge-title";
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: "word" });
 const genericTerms = new Set([
@@ -24,10 +25,50 @@ export function knowledgePassageTerms(query: string) {
   return knowledgeQueryWords(focus).filter(term => !/^\d+$/u.test(term) && !genericTerms.has(term)).slice(0, 48);
 }
 
+// ICU can segment a Chinese proper name entirely into individual characters.
+// Prefer an intact work title in this authorized document over incidental words.
+// Never join across punctuation, lines or otherwise unrelated passages.
+function titleAnchors(query: string, text: string) {
+  const focus = normalize(query);
+  const quoted = /《([^《》\r\n]{2,64})》/gu;
+  const requested = new Set(Array.from(focus.matchAll(quoted), m => m[1]!).slice(0, 12));
+  const anchors = new Set<string>();
+  let differentEdition = false;
+  for (const match of text.matchAll(quoted)) {
+    const title = normalize(match[1]!);
+    const relation = requested.size ? null : unquotedTitleRelation(focus, title);
+    if (relation === "different") differentEdition = true;
+    if (requested.has(title) || relation === "exact") {
+      anchors.add(`《${title}》`);
+      if (anchors.size === 12) break;
+    }
+  }
+  if (anchors.size) return [...anchors];
+  if (differentEdition) return null;
+  // A longer title containing a shorter one is not the same work.
+  if (requested.size) return [...requested];
+  if (/^\p{Script=Han}{3,32}$/u.test(focus) && !knowledgeQueryWords(focus).length) return [focus];
+  return [];
+}
+
 /** A bounded excerpt from the authorized publication, preserving line/list breaks. */
-export function selectKnowledgePassage(safeText: string, terms: readonly string[], allowShortDocument = false) {
+export function selectKnowledgePassage(safeText: string, query: string | readonly string[], allowShortDocument = false, documentTitle?: string) {
   if (!sanitizePublicSafeText(safeText, maxPassageLength)) return null;
-  if (!terms.length) {
+  const titles = typeof query === "string" ? titleAnchors(query, safeText) : [];
+  if (!titles) return null;
+  const terms = typeof query === "string" ? knowledgePassageTerms(query) : query;
+  // A short reference can distribute a single answer across several headings.
+  // A literal heading or document request is evidence of relevance on its own.
+  const focus = typeof query === "string" ? normalize(query) : "";
+  const short = safeText.trim().length <= maxUnitLength;
+  const exactLabel = (label: string) => {
+    const key = normalize(label.trim());
+    return key.length >= 3 && focus.includes(key);
+  };
+  if (short && documentTitle && exactLabel(documentTitle) && (!titles.length || titles.includes(normalize(documentTitle)))) {
+    return { text: safeText.trim() };
+  }
+  if (!terms.length && !titles.length) {
     return allowShortDocument && safeText.trim().length <= maxUnitLength ? { text: safeText.trim() } : null;
   }
 
@@ -41,6 +82,7 @@ export function selectKnowledgePassage(safeText: string, terms: readonly string[
     const headingMatch = rawLine.match(headingLine);
     if (headingMatch) {
       heading = sanitizePublicSafeText(headingMatch[1]!, 160) ?? undefined;
+      if (short && !titles.length && heading && exactLabel(heading)) return { text: safeText.trim(), heading };
       originalHeading = heading && line.length <= 170 ? line : undefined;
       section++;
       continue;
@@ -78,6 +120,17 @@ export function selectKnowledgePassage(safeText: string, terms: readonly string[
   });
   for (const [index, unit] of units.entries()) {
     const body = normalize(safeText.slice(unit.start, unit.end));
+    if (titles.length) {
+      const section = normalize(unit.heading ?? "");
+      const matchesTitle = (value: string) => titles.some(title => title.startsWith("《")
+        ? value.includes(title)
+        : value.replace(/《[^《》\r\n]{1,128}》/gu, "").includes(title));
+      const inBody = matchesTitle(body);
+      if (!inBody && !matchesTitle(section)) continue;
+      const score = (inBody ? 50 : 0) + termMatchers.filter(matches => matches(body)).length;
+      if (!best || score > best.score) best = { index, score };
+      continue;
+    }
     const bodyHits = termMatchers.filter(matches => matches(body)).length;
     if (!bodyHits) continue;
     const nearby = units.slice(Math.max(0, index - 1), index + 3).filter(neighbor => neighbor.section === unit.section);
@@ -89,6 +142,7 @@ export function selectKnowledgePassage(safeText: string, terms: readonly string[
   }
   if (!best) return null;
   const match = units[best.index]!;
+  if (short && !titles.length) return { text: safeText.trim(), ...(match.heading ? { heading: match.heading } : {}) };
   const headingPrefix = match.headingLine ? `${match.headingLine}\n` : "";
   const available = maxPassageLength - headingPrefix.length - 4;
   let last = best.index;

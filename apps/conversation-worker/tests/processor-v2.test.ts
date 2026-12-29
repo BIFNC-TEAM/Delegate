@@ -500,6 +500,13 @@ describe("V2 worker integration", () => {
     }));
   });
 
+  it("delivers an index-only notice without consuming a free reply", async () => {
+    const result = await mocks.run();
+    mocks.run.mockResolvedValueOnce({ ...result, text: "部分公开资料仍在准备中。", status: "partial", knowledgeNoticeOnly: true });
+    await processV2ConversationTurn(makeHost() as any);
+    expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({ deliveryKind: "other_notice", countUsage: false }));
+  });
+
   it("does not save or deliver a model answer without cited evidence after temporary retrieval failure", async () => {
     const result = await mocks.run();
     mocks.run.mockClear();
@@ -1096,4 +1103,28 @@ describe("trusted confirmations independent of the task's service catalog", () =
     expect(mocks.servicePublish).toHaveBeenCalledTimes(2); expect(mocks.run).not.toHaveBeenCalled();
     expect(mocks.complete.mock.calls.map(call => call[0].replyText)).toEqual([expect.stringContaining("申请编号：formal-request"), expect.stringContaining("申请编号：formal-request")]);
   });
+});
+
+it.each(["runtime", "last-resort"])("blocks protocol text at the %s boundary without consuming usage or exposing evidence", async path => {
+  const notice = "本次未能生成有效回答，请重试。";
+  const host = makeHost();
+  mocks.adapters.mockImplementationOnce(({ onMemoryUse }) => { onMemoryUse("memory", ["item"]); return {}; });
+  mocks.run.mockResolvedValueOnce({ ...await mocks.run(),
+    ...(path === "runtime" ? { status: "failed", text: notice, error: "invalid_result" }
+      : { status: "completed", text: '<||DSML|| parameter name="candidateId">fixture-private-id' }),
+    citationRanges: [{ start: 0, end: 1, sourceIds: ["1"] }],
+    sources: [{ channel: "knowledge", title: "Forbidden", id: "1" }], sourceBindings: { "1": "item" },
+    publicKnowledgeIncomplete: true, publicFaqLink: "also_answer",
+    calls: [{ category: "knowledge", status: "ok", durationMs: 2 }],
+  });
+  mocks.complete.mockResolvedValueOnce({ message: { id: "output", text: notice } });
+  await expect(processV2ConversationTurn(host as any)).resolves.toMatchObject({ status: "failed" });
+  expect(mocks.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    replyText: notice, countUsage: false, deliveryKind: "other_notice",
+    sourceIndependentPublicRecovery: { reasonCode: "tool_protocol_output_blocked" },
+    publicSources: [], citationRanges: [], publicExecution: [], suggestedActions: [],
+    memoryUse: { runId: "memory", outcome: "generation_failed" },
+  }));
+  expect(JSON.stringify(mocks.complete.mock.calls)).not.toContain("fixture-private-id");
+  expect(mocks.deliver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: notice }));
 });

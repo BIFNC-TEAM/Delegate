@@ -84,6 +84,29 @@ type PublicChatHistory = {
   messages: Array<ChatMessage & { senderType: string; createdAt: string }>;
   usage: PublicChatUsage;
 };
+
+function hasChatBalance(usage: PublicChatUsage | undefined) {
+  return Boolean(usage && [
+    usage.freeRepliesRemaining,
+    usage.serviceCreditsAvailable,
+    usage.serviceCreditsReserved,
+    usage.serviceCreditsPurchased,
+  ].every(value => Number.isSafeInteger(value) && value >= 0));
+}
+
+export function isRestoredChatHistory(value: unknown): value is PublicChatHistory {
+  const history = value as Partial<PublicChatHistory> | null;
+  return typeof history?.state === "string" && history.state.trim() !== ""
+    && history.state !== "unavailable"
+    && typeof history.humanActive === "boolean"
+    && Array.isArray(history.messages)
+    && history.messages.every(message =>
+      typeof message?.id === "string" && typeof message.text === "string"
+      && (message.role === "user" || message.role === "assistant")
+      && typeof message.senderType === "string" && typeof message.createdAt === "string")
+    && hasChatBalance(history.usage);
+}
+
 type PublicChatAccepted = {
   status: "queued" | "waiting_human" | "completed";
   runId?: string;
@@ -224,12 +247,7 @@ export function RepresentativeChatPanel(props: {
     unlimitedFreeAccess: props.accessMode === "FREE",
   });
   const acceptUsage = useCallback((snapshot: PublicChatUsage) => {
-    if (!snapshot || ![
-      snapshot.freeRepliesRemaining,
-      snapshot.serviceCreditsAvailable,
-      snapshot.serviceCreditsReserved,
-      snapshot.serviceCreditsPurchased,
-    ].every(value => Number.isSafeInteger(value) && value >= 0)) return;
+    if (!hasChatBalance(snapshot)) return;
     setUsage({ ...snapshot, confirmedFor: usageScope });
   }, [usageScope]);
   const [humanActive, setHumanActive] = useState(false);
@@ -244,6 +262,7 @@ export function RepresentativeChatPanel(props: {
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [taskControlBusy, setTaskControlBusy] = useState(false);
   const [hydrating, setHydrating] = useState(true);
+  const [historyUnavailable, setHistoryUnavailable] = useState(false);
   const [handoffControlBusy, setHandoffControlBusy] = useState(false);
   const [handoffConfirmation, setHandoffConfirmation] = useState<
     "cancel_request" | "end_human_service" | null
@@ -389,8 +408,9 @@ export function RepresentativeChatPanel(props: {
     const controller = new AbortController();
     fetch(`/reps/${props.representativeSlug}/chat`, { signal: controller.signal })
       .then(async (response) => {
-        const payload = (await response.json()) as PublicChatHistory & { error?: string };
-        if (!response.ok) throw new Error(payload.error || t.errorGeneric);
+        if (!response.ok) throw new Error("history_unavailable");
+        const payload: unknown = await response.json();
+        if (!isRestoredChatHistory(payload)) throw new Error("invalid_history");
         if (controller.signal.aborted) return;
         if (payload.messages.length) {
           setMessages(payload.messages.map((message) => ({
@@ -432,11 +452,12 @@ export function RepresentativeChatPanel(props: {
         setConversationState(payload.state);
         setHumanActive(payload.humanActive);
         acceptUsage(payload.usage);
+        setHistoryUnavailable(false);
       })
-      .catch((historyError) => {
+      .catch(() => {
         if (!controller.signal.aborted) {
           setConversationState("unavailable");
-          setError(historyError instanceof Error ? historyError.message : t.errorGeneric);
+          setHistoryUnavailable(true);
         }
       })
       .finally(() => {
@@ -450,7 +471,8 @@ export function RepresentativeChatPanel(props: {
     const source = new EventSource(`/reps/${props.representativeSlug}/chat/events`);
     source.addEventListener("conversation", (event) => {
       try {
-        const payload = JSON.parse((event as MessageEvent<string>).data) as PublicChatHistory;
+        const payload: unknown = JSON.parse((event as MessageEvent<string>).data);
+        if (!isRestoredChatHistory(payload)) return;
         if (payload.messages.length) {
           setMessages(payload.messages.map((message) => ({
             id: message.id,
@@ -480,6 +502,7 @@ export function RepresentativeChatPanel(props: {
         setConversationState(payload.state);
         setHumanActive(payload.humanActive);
         acceptUsage(payload.usage);
+        setHistoryUnavailable(false);
         if (payload.humanActive || payload.state === "human_active") {
           settleActiveRun();
         }
@@ -581,19 +604,25 @@ export function RepresentativeChatPanel(props: {
           detail.serviceCreditsAvailable > 0
           || detail.serviceCreditsReserved > 0,
       }));
-      if (detail.serviceCreditsAvailable > 0) {
-        setShowServices(false);
-        setError(null);
-      } else if (detail.serviceCreditsReserved > 0) {
-        setShowServices(true);
-        setError(t.serviceCreditPending);
+      const available = detail.serviceCreditsAvailable > 0;
+      if (available || detail.serviceCreditsReserved > 0) {
+        setShowServices(!available);
+        setError((current) => {
+          if (current && ![
+            t.serviceCreditPending,
+            t.serviceCreditRequired,
+            t.serviceCreditUnavailable,
+            t.serviceCreditUnavailableWithHandoff,
+          ].includes(current)) return current;
+          return available ? null : t.serviceCreditPending;
+        });
       }
     };
     window.addEventListener(PUBLIC_WALLET_UPDATED_EVENT, handleWalletUpdate);
     return () => {
       window.removeEventListener(PUBLIC_WALLET_UPDATED_EVENT, handleWalletUpdate);
     };
-  }, [props.representativeSlug, t.serviceCreditPending]);
+  }, [props.representativeSlug, t]);
 
   useEffect(() => {
     if (!keepChatPinnedRef.current || messages.length <= 1) return;
@@ -1250,6 +1279,7 @@ export function RepresentativeChatPanel(props: {
     locale: props.locale,
   });
   const attachmentDescription = [
+    historyUnavailable && "representative-history-error",
     csvPending && "csv-upload-hint",
     csvPending && files.open && files.notice && !files.invalid && "file-task-notice",
     error && !serviceGateCoversError && "representative-chat-error",
@@ -1752,6 +1782,7 @@ export function RepresentativeChatPanel(props: {
             </footer>
           </form>
           </div>
+          {historyUnavailable ? <p id="representative-history-error" className="feedback-error" role="alert">{t.connectionInterruptedDetail}</p> : null}
           {error && !serviceGateCoversError ? <p id="representative-chat-error" className="feedback-error" role="alert">{error}</p> : null}
         </div>
 

@@ -25,8 +25,12 @@ export function avatarObjectKey(owner: string, id: string) {
 }
 export function managedAvatarObjectKey(url: string, ownerId?: string): string | null {
   try {
-    const value = new URL(url); const match = value.pathname.match(referencePattern);
-    if (value.origin !== dashboardOrigin() || value.search || value.hash || !match || (ownerId && match[1] !== ownerSegment(ownerId))) return null;
+    const { pathname } = new URL(url);
+    const match = pathname.match(referencePattern);
+    // Compare the original spelling. URL parsing can discard credentials,
+    // dot segments and empty query or fragment delimiters from origin/path.
+    if (!match || url !== dashboardOrigin() + pathname) return null;
+    if (ownerId !== undefined && (!ownerId.trim() || match[1] !== ownerSegment(ownerId))) return null;
     return avatarObjectKey(match[1]!, match[2]!);
   } catch { return null; }
 }
@@ -69,8 +73,10 @@ export async function normalizeOwnerAvatar(bytes: Uint8Array): Promise<Buffer> {
     throw new AvatarUploadError(400, "The image is damaged, unsupported, or has too many pixels.");
   }
 }
-export async function storeOwnerAvatar(ownerId: string, bytes: Uint8Array) {
+export async function storeOwnerAvatar(ownerId: string, bytes: Uint8Array, beforeWrite?: () => Promise<void>) {
   const normalized = await normalizeOwnerAvatar(bytes);
+  // Representative permissions may have changed during upload or decoding.
+  await beforeWrite?.();
   const owner = ownerSegment(ownerId); const id = randomUUID(); const key = avatarObjectKey(owner, id);
   const url = new URL(`/api/avatars/${owner}/${id}`, dashboardOrigin()).toString();
   const { bucket, client } = storeClient();

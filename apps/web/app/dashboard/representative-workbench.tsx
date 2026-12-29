@@ -1,7 +1,7 @@
 "use client";
 
 import { useSearchParams } from "next/navigation";
-import { useEffect, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { AccountButton, WorkbenchProfile } from "./workbench-profile";
 import Link from "next/link";
 import { dashboardNavigation, localize } from "./dashboard-ui-data";
@@ -266,11 +266,7 @@ export function RepresentativeWorkbench({
                       </button>
                     );
                   }
-                  if (
-                    prototypeMenu &&
-                    item.id !== "representatives" &&
-                    !(workbenchChannels && needsRepresentative)
-                  ) {
+                  if (!activeSlug && item.id !== "representatives") {
                     return (
                       <div style={{ display: "contents" }} key={item.id}>
                         {memory}
@@ -285,14 +281,16 @@ export function RepresentativeWorkbench({
                       ? href("representatives") + "&repSection=setup&setupSection=publication"
                       : href(item.id);
                   return (
-                    <Link
-                      key={item.id}
-                      className={`d-side-item${item.id === currentItem ? " active" : ""}`}
-                      href={target}
-                      aria-current={item.id === currentItem ? "page" : undefined}
-                    >
-                      {content}
-                    </Link>
+                    <Fragment key={item.id}>
+                      {memory}
+                      <Link
+                        className={`d-side-item${item.id === currentItem ? " active" : ""}`}
+                        href={target}
+                        aria-current={item.id === currentItem ? "page" : undefined}
+                      >
+                        {content}
+                      </Link>
+                    </Fragment>
                   );
                 })}
                 {index === 0 && (

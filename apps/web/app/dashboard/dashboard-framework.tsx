@@ -130,6 +130,10 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
     .find((item) => item.id === props.activeView);
 
   const newRepresentative = props.representatives.find(rep => rep.slug === props.activeSlug)?.id.startsWith("onboarding-") ?? false;
+  function navigationHref(view: DashboardView) {
+    const href = buildDashboardHref(view, props.activeSlug, props.locale, view === "settings" ? props.settingsSection : undefined);
+    return newRepresentative && view === "representatives" ? href + "&repSection=setup" : href;
+  }
   const workbenchInbox = props.activeView === "inbox" && newRepresentative && props.inboxSnapshot;
   if (props.activeView === "representatives" || workbenchInbox) {
     return <RepresentativeWorkbench representativeBaseUrl={props.representativeBaseUrl} logoutHref={props.logoutHref} workbenchChannels={newRepresentative} accountLabel={props.accountLabel} representativeName={props.representatives.find(rep => rep.slug === props.activeSlug)?.name || "我的对外代理"} count={props.representatives.length} activeSlug={props.activeSlug} locale={props.locale} loginHref={props.loginHref}>
@@ -232,12 +236,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
                       item.id === props.activeView ? "page" : undefined
                     }
                     className={item.id === props.activeView ? "is-active" : undefined}
-                    href={buildDashboardHref(
-                      item.id,
-                      props.activeSlug,
-                      props.locale,
-                      item.id === "settings" ? props.settingsSection : undefined,
-                    )}
+                    href={navigationHref(item.id)}
                     key={item.id}
                   >
                     <span>{item.index}</span>
@@ -267,12 +266,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
                     <Link
                       aria-current={isActive ? "page" : undefined}
                       className={isActive ? "dashboard-v2-nav-item is-active" : "dashboard-v2-nav-item"}
-                      href={buildDashboardHref(
-                        item.id,
-                        props.activeSlug,
-                        props.locale,
-                        item.id === "settings" ? props.settingsSection : undefined,
-                      )}
+                      href={navigationHref(item.id)}
                       key={item.id}
                     >
                       <span className="dashboard-v2-nav-index">{item.index}</span>

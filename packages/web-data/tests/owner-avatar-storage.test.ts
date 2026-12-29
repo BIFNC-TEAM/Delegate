@@ -37,6 +37,29 @@ describe('COS avatar storage', () => {
     expect(managedAvatarObjectKey(stored.url,'another-owner')).toBeNull();
     expect(managedAvatarObjectKey(stored.url.replace('dashboard.example.com','evil.test'),'owner-one')).toBeNull();
   });
+  it("C018 checks a representative upload after normalization but before writing the object", async () => {
+    const denied = new Error("Permission revoked");
+    const beforeWrite = vi.fn().mockRejectedValue(denied);
+    await expect(storeOwnerAvatar("owner", Buffer.from("not an image"), beforeWrite))
+      .rejects.toMatchObject({ status: 415 });
+    expect(beforeWrite).not.toHaveBeenCalled();
+    await expect(storeOwnerAvatar("owner", await png(), beforeWrite)).rejects.toBe(denied);
+    expect(beforeWrite).toHaveBeenCalledOnce();
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+  it("C018 accepts only the exact issued dashboard URL for the specified owner", async () => {
+    const { url, key } = await storeOwnerAvatar("owner", await png());
+    expect(managedAvatarObjectKey(url, "owner")).toBe(key);
+    expect(managedAvatarObjectKey(url)).toBe(key);
+    expect.soft(managedAvatarObjectKey(url, "")).toBeNull();
+    for (const variant of [
+      url.replace("://", "://user:password@"), url.replace("://", "://@"),
+      url.replace("/api/", "/elsewhere/../api/"), url.replace("/api/", "/%2e/api/"),
+      url.replace("/api/", "\\api/"), url.replace("/api/", ":443/api/"),
+      url + "?", url + "#", url + "?query", url + "#fragment", url + " ",
+    ]) expect.soft(managedAvatarObjectKey(variant, "owner"), variant).toBeNull();
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
   it('fails closed if storage is not configured for Tencent COS',async()=>{
     mocks.config.mockReturnValue({endpoint:'http://localhost:9000',bucket:'local',region:'x'});
     await expect(storeOwnerAvatar('owner',await png())).rejects.toMatchObject({status:503});expect(mocks.send).not.toHaveBeenCalled();

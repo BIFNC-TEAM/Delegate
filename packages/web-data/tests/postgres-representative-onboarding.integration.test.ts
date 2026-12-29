@@ -1,7 +1,7 @@
 import { publishWorkbenchRelease, restoreWorkbenchRelease, reviewWorkbenchRelease } from "./workbench-release-fixture";
 import { listPublicWorkbenchRepresentatives } from "../src/public-representative-directory";
 import { getPublicRepresentativeRuntime } from "../src/representative-setup";
-import { randomInt, randomUUID } from "node:crypto";
+import { createHash, randomInt, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyOwnerDialogChange, createRepresentative, getRepresentativeSetupSnapshot, listRepresentativeDirectoryItems, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
 import {getOwnerRepresentativeBillingCatalog, archiveOwnerBillingProduct, restoreOwnerBillingProduct, publishOwnerBillingPriceVersion} from "../src/owner-billing-products";
@@ -10,6 +10,10 @@ import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowle
 import { publishRepresentativeVersion, getRepresentativeOperationsSnapshot } from "../src/conversation-platform";
 import {prepareWorkbenchPublication,syncWorkbenchPublishedLinks} from "../src/workbench-publication";
 import { workbenchRetrieval } from "../src/workbench-retrieval";
+import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
+import { readPatch, savePatch } from "../src/workspace/patches";
+import { readSkillSetup, setDefaultSkill } from "../src/workspace/skill-defaults";
+import { bindAtCurrentRevision, textInstallFixture } from "./workspace-skill-fixture";
 
 const enabled = process.env.DELEGATE_ONBOARDING_E2E === "1";
 if (enabled) {
@@ -332,18 +336,132 @@ if (enabled) {
       vi.unstubAllEnvs();
     });
 
+    function wizard(ownerName: string, requestId: string = randomUUID(), avatarUrl = "") {
+      const onboarding = {
+        version: 1 as const, requestId, step: 3,
+        fields: ["产品" as const], customField: "", name: "产品顾问",
+        services: "整理产品需求", tone: 2, avatarUrl,
+      };
+      return { ownerName, representativeName: onboarding.name, onboarding };
+    }
+
     async function onboard() {
       const owner = await prisma.owner.create({ data: { displayName: "产品负责人" } });
-      const onboarding = {
-        version: 1 as const, requestId: randomUUID(), step: 3,
-        fields: ["产品" as const], customField: "", name: "产品顾问",
-        services: "整理产品需求", tone: 2, avatarUrl: "",
-      };
-      const input = { ownerName: owner.displayName, representativeName: onboarding.name, onboarding };
+      const input = wizard(owner.displayName);
       const rep = await createRepresentative(input, { ownerId: owner.id });
       const scope = { ownerId: owner.id, representativeSlug: rep.slug };
       return { input, rep, scope };
     }
+
+    it("checks current organization policy and avatar ownership before provisioning or replaying a wizard", async () => {
+      const origin = "https://dashboard.example.test";
+      vi.stubEnv("NEXT_PUBLIC_DASHBOARD_URL", origin);
+      const org = await prisma.organization.create({ data: { slug: randomUUID(), displayName: "工作室" } });
+      const { id: ownerId } = await prisma.owner.create({ data: {
+        displayName: "成员", accountDisplayName: "产品负责人", organizationId: org.id,
+      } });
+      const other = await prisma.owner.create({ data: { displayName: "另一位成员", organizationId: org.id } });
+      const avatar = (id: string) =>
+        `${origin}/api/avatars/${createHash("sha256").update(id).digest("hex").slice(0, 32)}/${randomUUID()}`;
+      const operationId = randomUUID();
+      const own = avatar(ownerId);
+      const create = (url = own) => createRepresentative(wizard("伪造昵称", operationId, url), { ownerId, operationId });
+      const member = await prisma.organizationMember.create({ data: {
+        ownerId, organizationId: org.id, displayName: "成员", canManagePolicies: false,
+      } });
+      await expect(create()).rejects.toMatchObject({ statusCode: 403 });
+      const where = { id: member.id };
+      await prisma.organizationMember.update({ where, data: {
+        canManagePolicies: true, canManageBilling: false, canApproveCompute: false,
+      } });
+      await expect(create(avatar(other.id))).rejects.toMatchObject({ name: "ZodError" });
+      expect(await prisma.representative.count({ where: { ownerId } })).toBe(0);
+      expect(await prisma.workspaceReceipt.count({ where: { ownerId } })).toBe(0);
+      expect(await prisma.workspaceSkillInstall.count({ where: { ownerId } })).toBe(0);
+      expect(await prisma.billingProduct.count({ where: { representativeId: `onboarding-${operationId}` } })).toBe(0);
+      const rep = await create();
+      expect(rep).toMatchObject({ ownerName: "产品负责人", avatarUrl: own, publicMode: false });
+      await expect(create(avatar(ownerId))).rejects.toMatchObject({ statusCode: 409 });
+      await prisma.organizationMember.update({ where, data: { canManagePolicies: false } });
+      await expect(create()).rejects.toMatchObject({ statusCode: 403 });
+      await expect(readWorkspaceDraft({ ownerId, slug: rep.slug })).rejects.toMatchObject({ statusCode: 403 });
+      expect(await prisma.workspaceReceipt.findMany({ where: { ownerId } }))
+        .toMatchObject([{ operationId, result: { representativeId: rep.id } }]);
+      expect(await prisma.representative.findMany({ where: { ownerId } })).toMatchObject([{ id: rep.id, avatarUrl: own }]);
+    });
+
+    it("shares operation IDs across both creation paths without repricing or rebinding the old representative", async () => {
+      const { id: ownerId, displayName } = await prisma.owner.create({ data: { displayName: "创建者" } });
+      const legacy = (operationId: string) =>
+        createRepresentative({ ownerName: displayName, representativeName: "客服", slug: `legacy-${ownerId}` }, { ownerId, operationId });
+      const current = (operationId: string) =>
+        createRepresentative(wizard(displayName, operationId), { ownerId, operationId });
+      const oldId = randomUUID();
+      const newId = randomUUID();
+      const old = await legacy(oldId);
+      const catalog = () => getOwnerRepresentativeBillingCatalog({ ownerId, representativeSlug: old.slug });
+      const bindings = () => prisma.representativeSkillPack.findMany({
+        where: { representativeId: old.id }, orderBy: { id: "asc" },
+      });
+      const before = await catalog();
+      const oldBindings = await bindings();
+      expect(before.products.map(p => p.activePriceVersion!.amountMinor).sort((a, b) => a - b)).toEqual([500, 2000, 10000]);
+      await expect(current(oldId)).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
+      const rep = await current(newId);
+      await expect(legacy(newId)).rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
+      expect(await legacy(oldId)).toEqual(old);
+      expect(await catalog()).toEqual(before);
+      expect(await bindings()).toEqual(oldBindings);
+      expect(await prisma.workspaceReceipt.count({ where: { ownerId } })).toBe(2);
+      expect(await prisma.representative.count({ where: { ownerId } })).toBe(2);
+      expect(rep.id).toBe(`onboarding-${newId}`);
+    });
+
+    it("retains prepublication instructions, skill changes, skipped defaults and patches on wizard retry", async () => {
+      const { id: ownerId, displayName } = await prisma.owner.create({ data: { displayName: "编辑" } });
+      async function choose(name: string) {
+        const { install } = await textInstallFixture(name);
+        const { id: installId } = await install(ownerId);
+        await setDefaultSkill(ownerId, { installId, enabled: true, expectedRevision: 0, operationId: randomUUID() });
+        return installId;
+      }
+      const installId = await choose("polish");
+      const archived = await choose("archived");
+      await prisma.workspaceSkillInstall.update({ where: { id: archived }, data: { status: "ARCHIVED" } });
+      const input = wizard(displayName);
+      const create = () => createRepresentative(input, { ownerId, operationId: input.onboarding.requestId });
+      const rep = await create();
+      const target = { ownerId, slug: rep.slug };
+      const setup = await readSkillSetup(target);
+      expect(setup).toMatchObject({ ready: true, published: false,
+        skipped: [{ installId: archived, origin: "owner", reason: "unavailable" }] });
+      expect(setup.items).toHaveLength(3);
+      expect(setup.items).toEqual(expect.arrayContaining([
+        expect.objectContaining({ slug: "founder-core", origin: "platform", enabled: true }),
+        expect.objectContaining({ slug: "spreadsheet-analysis", origin: "platform", enabled: true }),
+        expect.objectContaining({ installId, origin: "owner", enabled: true, useOwner: true }),
+      ]));
+      const draft = await readWorkspaceDraft(target);
+      const text = "[开]\n# 表达方式\n先给结论";
+      const edit = await saveWorkspaceDraft(target, { action: "save", scope: "representative", text,
+        expectedRevision: draft.representative.revisionId, selection: draft.selection, operationId: randomUUID() });
+      const sheet = setup.items.find(item => item.slug === "spreadsheet-analysis")!;
+      await bindAtCurrentRevision({ ownerId, representativeSlug: rep.slug, installId: sheet.installId,
+        enabled: false, beforeFirstPublish: true });
+      const patchTarget = { ...target, installId };
+      const preview = await readPatch(patchTarget, { scope: "preview" });
+      const patch = { scope: "representative", text: "保留日期" };
+      await savePatch(patchTarget, { ...patch, releaseId: preview.releaseId, expectedChoice: preview.choiceRevision,
+        expectedRevision: null, operationId: randomUUID() });
+
+      expect((await create()).id).toBe(rep.id);
+      expect(await readWorkspaceDraft(target)).toMatchObject({ published: false, representative: { text, ...edit } });
+      const after = await readSkillSetup(target);
+      expect(after.skipped).toEqual(setup.skipped);
+      expect(after.items.find(item => item.installId === sheet.installId)).toMatchObject({ enabled: false });
+      expect((await readPatch(patchTarget, { scope: "preview" })).segments).toEqual([patch]);
+      expect(await prisma.representativeVersion.count({ where: { representativeId: rep.id } })).toBe(0);
+    });
 
     it("replays a lost response across wizard steps without replacing edits, skills or prices", async () => {
       const { input, rep, scope } = await onboard();

@@ -9,6 +9,7 @@ import {
   onboardingDraftSchema,
   type OnboardingDraft,
 } from "@delegate/domain/representative-onboarding";
+import { useAccountNickname } from "./workbench-profile";
 import { RepresentativeOnboarding } from "./representative-onboarding";
 import { RepresentativeAvatar } from "./representative-avatar-editor";
 import {
@@ -49,6 +50,7 @@ export function DashboardRepresentativeDirectory({
   representativeBaseUrl: string;
 }) {
   const router = useRouter();
+  const ownerName = useAccountNickname()?.trim() || initialOwnerName;
   const searchParams = useSearchParams();
   const key = `delegate:onboarding:v1:${ownerId}`;
   const [draft, setDraft] = useState<OnboardingDraft | null>(null);
@@ -80,8 +82,8 @@ export function DashboardRepresentativeDirectory({
   function start() {
     if (!draft) {
       const initial = prepareRepresentativeCreation({
-        ownerName: initialOwnerName,
-        representativeName: Array.from(`${initialOwnerName}的对外代理`).slice(0, 60).join(""),
+        ownerName,
+        representativeName: Array.from(`${ownerName}的对外代理`).slice(0, 60).join(""),
         slug: "",
         tagline: "",
       });
@@ -129,7 +131,7 @@ export function DashboardRepresentativeDirectory({
         </div>
         <RepresentativeOnboarding
           draft={draft}
-          ownerName={initialOwnerName}
+          ownerName={ownerName}
           locale={locale}
           onChange={change}
           onExit={() => {

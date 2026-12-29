@@ -1,5 +1,5 @@
 import { randomInt } from "node:crypto";
-import { defaultKnowledgeSettings, knowledgeSettingsSchema, featuredQuestions, normalizeFaqQuestion, type KnowledgeSettings, ownerChangeSchema, type OwnerChange } from "@delegate/domain/representative-knowledge-settings";
+import { defaultKnowledgeSettings, knowledgeSettingsSchema, featuredQuestions, normalizeFaqQuestion, type KnowledgeSettings, ownerChangeSchema, ownerChangeMatches, type OwnerChange } from "@delegate/domain/representative-knowledge-settings";
 import { onboardingCreateSchema, generateRepresentativeBasics } from "@delegate/domain/representative-onboarding";
 import { managedAvatarObjectKey } from "./owner-avatar-storage";
 import { createHash } from "node:crypto";
@@ -1277,14 +1277,19 @@ export async function applyOwnerDialogChange(input: {
     const patch: Prisma.KnowledgePackUpdateInput = {
       revision: { increment: 1 },
     };
-    if (change.kind === "intro" || change.kind === "tone") {
-      await tx.representative.update({
-        where: { id: rep.id },
-        data:
-          change.kind === "intro"
-            ? { roleSummary: change.value }
-            : { tone: change.value },
-      });
+    if (change.kind === "identity") {
+      patch.identitySummary = change.value;
+    } else if (change.kind !== "boundary" && change.kind !== "faq") {
+      const data: Prisma.RepresentativeUpdateInput = {};
+      switch (change.kind) {
+        case "name": data.displayName = change.value; break;
+        case "intro": data.roleSummary = change.value; break;
+        case "tone": data.tone = change.value; break;
+        case "languages": data.languages = change.value.split(","); break;
+        case "handoffPrompt": data.handoffPrompt = change.value; break;
+        case "handoffHours": data.handoffWindowHours = change.value; break;
+      }
+      await tx.representative.update({ where: { id: rep.id }, data });
     } else {
       const settings = pack.workbenchSettings
         ? knowledgeSettingsSchema.parse(pack.workbenchSettings)
@@ -1334,12 +1339,15 @@ export async function applyOwnerDialogChange(input: {
       Object.assign(patch, workbenchDraftFields(knowledgeSettingsSchema.parse(settings)));
     }
     await tx.knowledgePack.update({ where: { id: pack.id }, data: patch });
-    return serializeRepresentativeSetup(
+    const saved = serializeRepresentativeSetup(
       await tx.representative.findUniqueOrThrow({
         where: { id: rep.id },
         include: representativeSetupInclude,
       }),
     );
+    if (!ownerChangeMatches(change, saved))
+      throw new Error("草稿核对失败，未保存修改。请刷新后重试。");
+    return saved;
   });
 }
 

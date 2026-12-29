@@ -113,7 +113,7 @@ export function normalizeFaqQuestion(value: string) {
 }
 
 // Only these representative draft fields can be changed from the owner dialog.
-export const ownerChangeSchema = z.discriminatedUnion("kind", [
+export const ownerSuggestionSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("intro"),
     value: z.string().trim().min(1).max(500),
@@ -127,6 +127,14 @@ export const ownerChangeSchema = z.discriminatedUnion("kind", [
     ruleId: z.enum(["appointment", "discount", "scope", "dispute", "human"]),
     action: z.enum(["approve", "handoff", "decline"]),
   }),
+  z.object({ kind: z.literal("name"), value: z.string().trim().min(1).max(60).regex(/^[^\r\n]+$/) }),
+  z.object({ kind: z.literal("identity"), value: z.string().trim().min(1).max(1200) }),
+  z.object({ kind: z.literal("languages"), value: z.enum(["zh", "en", "zh,en"]) }),
+  z.object({ kind: z.literal("handoffPrompt"), value: z.string().trim().min(1).max(600) }),
+  z.object({ kind: z.literal("handoffHours"), value: z.number().int().positive().max(2147483647) }),
+]);
+export const ownerChangeSchema = z.discriminatedUnion("kind", [
+  ...ownerSuggestionSchema.options,
   z.object({
     kind: z.literal("faq"),
     question: z.string().trim().min(1).max(100),
@@ -136,8 +144,32 @@ export const ownerChangeSchema = z.discriminatedUnion("kind", [
 ]);
 export type OwnerChange = z.infer<typeof ownerChangeSchema>;
 
+export function ownerChangeMatches(change: OwnerChange, draft: {
+  name: string; tagline: string; tone: string; languages: readonly string[];
+  handoffPrompt: string; contract: { handoffWindowHours: number };
+  knowledgePack: { identitySummary: string; faq: readonly { id?: string; title: string; summary: string }[] };
+  knowledgeSettings?: KnowledgeSettings;
+}) {
+  switch (change.kind) {
+    case "name": return draft.name === change.value;
+    case "intro": return draft.tagline === change.value;
+    case "tone": return draft.tone === change.value;
+    case "identity": return draft.knowledgePack.identitySummary === change.value;
+    case "languages": return draft.languages.join(",") === change.value;
+    case "handoffPrompt": return draft.handoffPrompt === change.value;
+    case "handoffHours": return draft.contract.handoffWindowHours === change.value;
+    case "boundary": return draft.knowledgeSettings?.boundaries.some(
+      b => b.id === change.ruleId && b.action === change.action,
+    ) ?? false;
+    case "faq": return draft.knowledgePack.faq.some(
+      f => f.id === change.id && f.title === change.question && f.summary === change.answer,
+    );
+  }
+}
+
 /** Build identical, bounded model input for a draft and an immutable version. */
 export function previewProfile(current: {
+  languages?: readonly string[]; handoffPrompt?: string; contract?: { handoffWindowHours: number };
   name: string; tagline: string; tone: string;
   knowledgePack: { identitySummary: string; faq: readonly { title: string; summary: string }[] };
   knowledgeSettings?: KnowledgeSettings;
@@ -153,6 +185,9 @@ export function previewProfile(current: {
   return {
     name: current.name.slice(0, 80), ownerName: ownerName.slice(0, 160),
     intro: current.tagline.slice(0, 500), tone: current.tone.slice(0, 600),
+    languages: current.languages?.join(",").slice(0, 64),
+    handoffPrompt: current.handoffPrompt?.slice(0, 600),
+    handoffHours: current.contract?.handoffWindowHours,
     identity: current.knowledgePack.identitySummary.slice(0, 1200), faq,
     boundaries: (current.knowledgeSettings ?? defaultKnowledgeSettings()).boundaries,
   };

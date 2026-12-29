@@ -12,7 +12,7 @@ import { RepresentativeBasicFields } from "./representative-basic-fields";
 import { RepresentativePublication } from "./representative-publication";
 import { RepresentativePricing } from "./representative-pricing";
 import { RepresentativeKnowledgeRules } from "./representative-knowledge-rules";
-import { defaultKnowledgeSettings, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
+import { defaultKnowledgeSettings, ownerChangeMatches, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import "./representative-basic-info.css";
 import type { FormEvent } from "react";
 import { useEffect, useState, useTransition } from "react";
@@ -442,6 +442,9 @@ export function DashboardRepresentativeSetup({
           : await extractError(response),
       );
     const saved = (await response.json()) as RepresentativeSetupSnapshot;
+    if (saved.id !== draft.id || saved.knowledgePackRevision !== snapshot.knowledgePackRevision + 1 ||
+        !ownerChangeMatches(change, saved))
+      throw new Error("无法核实保存结果，请刷新后检查草稿。");
     setSnapshot(saved);
     setDraft((current) => {
       if (!current || current.id !== saved.id) return current;
@@ -451,7 +454,14 @@ export function DashboardRepresentativeSetup({
         ...current,
         knowledgePackRevision: saved.knowledgePackRevision,
       };
-      if (change.kind === "intro") next.tagline = saved.tagline;
+      if (change.kind === "name") next.name = saved.name;
+      else if (change.kind === "identity")
+        next.knowledgePack = { ...current.knowledgePack, identitySummary: saved.knowledgePack.identitySummary };
+      else if (change.kind === "languages") next.languages = saved.languages;
+      else if (change.kind === "handoffPrompt") next.handoffPrompt = saved.handoffPrompt;
+      else if (change.kind === "handoffHours")
+        next.contract = { ...current.contract, handoffWindowHours: saved.contract.handoffWindowHours };
+      else if (change.kind === "intro") next.tagline = saved.tagline;
       else if (change.kind === "tone") next.tone = saved.tone;
       else {
         const settings =
@@ -521,7 +531,7 @@ export function DashboardRepresentativeSetup({
         "草稿已保存。请到发布与渠道查看发布记录，确认本次修改是否已经上线。",
     };
   }
-  const [focusField, setFocusField] = useState<"intro" | "tone" | null>(null);
+  const [focusField, setFocusField] = useState<Suggestion["change"]["kind"] | null>(null);
   useEffect(() => {
     if (activeSection === "basics" && focusField && !entry) {
       document.getElementById("owner-config-" + focusField)?.focus();
@@ -530,7 +540,7 @@ export function DashboardRepresentativeSetup({
   }, [activeSection, focusField, entry]);
   function viewOwnerChange(kind: Suggestion["change"]["kind"]) {
     setEntry(null);
-    if (kind === "intro" || kind === "tone") {
+    if (["intro", "tone", "name", "identity", "languages"].includes(kind)) {
       setFocusField(kind);
       navigateSetup("basics");
     } else {

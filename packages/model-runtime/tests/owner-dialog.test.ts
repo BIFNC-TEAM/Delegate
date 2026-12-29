@@ -72,6 +72,18 @@ describe("owner dialog model", () => {
     respond({ type: "suggest", change: { kind: "publish" } });
     await expect(runOwnerDialog(edit)).rejects.toThrow();
   });
+  it("validates name suggestions and rejects unverified receipts", async () => {
+    const edit = { ...input, question: "请改名为青简课堂" };
+    const proposal = { type: "suggest", change: { kind: "name", value: "青简课堂" } };
+    respond(proposal);
+    expect(await runOwnerDialog(edit)).toEqual(proposal);
+    respond({ type: "reply", text: "当前草稿已经是这个设置。" });
+    expect(await runOwnerDialog(edit)).toMatchObject({ text: expect.stringContaining("草稿未更改") });
+    respond({ type: "reply", text: "已为您保存新名称。" });
+    expect(await runOwnerDialog(edit)).toMatchObject({ text: expect.stringContaining("草稿未更改") });
+    respond({ type: "suggest", change: { kind: "name", value: "字".repeat(61) } });
+    await expect(runOwnerDialog(edit)).rejects.toThrow();
+  });
   it("does not show a truncated response as a completed answer", async () => {
     respond({ type: "reply", text: "半句话" }, "length");
     await expect(runOwnerDialog(input)).rejects.toThrow();

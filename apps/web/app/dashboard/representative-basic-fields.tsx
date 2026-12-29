@@ -46,6 +46,7 @@ export function RepresentativeBasicFields({
             <span className="d-label">创建者身份简介</span>
             <textarea
               rows={7}
+              id="owner-config-identity"
               maxLength={1200}
               value={draft.knowledgePack.identitySummary}
               onChange={(e) => onChange({ identitySummary: e.target.value })}
@@ -74,6 +75,7 @@ export function RepresentativeBasicFields({
             <span className="d-label">对外代理名称</span>
             <input
               required
+              id="owner-config-name"
               maxLength={60}
               value={draft.name}
               onChange={(e) => onChange({ name: e.target.value })}
@@ -104,6 +106,7 @@ export function RepresentativeBasicFields({
           <label className="d-field">
             <span className="d-label">支持语言</span>
             <select
+              id="owner-config-languages"
               value={draft.languages.join(",")}
               onChange={(e) =>
                 onChange({ languages: e.target.value.split(",") })

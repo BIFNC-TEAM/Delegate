@@ -1,4 +1,5 @@
 "use client";
+import { AssistantAnswer } from "./assistant-answer";
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowDown,
@@ -21,7 +22,10 @@ import type { OwnerDialogResult } from "@delegate/model-runtime";
 import { RepresentativeAvatar } from "./representative-avatar-editor";
 import {
   examples,
-  parseOwnerCommand,
+  parseDirectOwnerCommand,
+  parseRuleOrStyle,
+  proposeField,
+  type parseOwnerCommand,
   proposeBoundary,
   proposeFaq,
   type Suggestion,
@@ -187,8 +191,15 @@ export function OwnerDialog({
     }
     // The editor has one shared rule for meetings and appointments. Require a
     // scope choice even if the model would only ask a free-form follow-up.
-    const parsed = parseOwnerCommand(value, draft);
-    if (parsed.clarify && !/假设|模拟|怎么|如何|为什么|试问|帮我回答|解释/.test(value)) {
+    const direct = parseDirectOwnerCommand(value, draft);
+    if (direct) {
+      accept(direct);
+      return;
+    }
+    const parsed = parseRuleOrStyle(value, draft);
+    const instruction = !/假设|假如|模拟|试聊|怎么|如何|为什么|试问|帮我回答|解释|请问|吗[。！!]*$|[?？]/.test(value)
+      && /以后|都|设置|改成|改为|审批|拒绝|先让我|转人工|接手|不提供|先问我|不接受/.test(value);
+    if (instruction && (parsed.clarify || parsed.proposal?.change.kind === "boundary" || parsed.handled)) {
       accept(parsed);
       return;
     }
@@ -236,6 +247,10 @@ export function OwnerDialog({
         return;
       }
       const change = result.change;
+      if (/(?:代理|代表|助手|你)(?:的)?(?:名称|名字)|改名|更名/.test(value) && change.kind !== "name") {
+        accept({ message: "无法确认要使用的新名称，草稿未修改。请直接说“把名称改为……”并附上完整名称。" });
+        return;
+      }
       if (change.kind === "boundary") {
         if (parsed.clarify?.ruleId === change.ruleId) {
           accept({ ...parsed, clarify: change });
@@ -244,23 +259,7 @@ export function OwnerDialog({
         accept(proposeBoundary(change, draft));
         return;
       }
-      const isIntro = change.kind === "intro";
-      const before = isIntro ? draft.tagline : draft.tone;
-      if (before === change.value) {
-        accept({ message: "当前草稿已经是这个设置。" });
-        return;
-      }
-      const title = isIntro ? "对外代理简介" : "表达风格";
-      accept({
-        message: "请核对这项修改，确认后再应用。",
-        proposal: {
-          change,
-          title,
-          before,
-          after: change.value,
-          location: "01 基本信息 / " + title,
-        },
-      });
+      accept(proposeField(change, draft));
     } catch (error) {
       setText(value);
       setMessages((previous) => previous.slice(0, -1));
@@ -362,7 +361,7 @@ export function OwnerDialog({
               <Sparkles />
               <h3>用一句话，调整你的对外代理</h3>
               <p>
-                调整服务边界、修改表达风格，或整理一条常见问题。每次修改都会先让你查看。
+                可以修改名称、简介、语言、风格、服务边界和人工接待说明，也可以整理常见问题。每次修改都需你确认。
               </p>
             </div>
             <div className="d-od-suggestions">
@@ -390,7 +389,7 @@ export function OwnerDialog({
             }
           >
             <span className="d-od-avatar">{m.owner ? "我" : <Bot />}</span>
-            <div className="d-od-bubble">{m.text}</div>
+            <div className="d-od-bubble">{m.owner ? m.text : <AssistantAnswer text={m.text} />}</div>
           </div>
         ))}
         {clarify && (

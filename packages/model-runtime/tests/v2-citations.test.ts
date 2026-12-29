@@ -6,6 +6,23 @@ const legal = new Set(["1", "2"]);
 describe("public duration evidence", () => {
   const check = (span: string, body: string, ids = "1") =>
     parseReferences(`前😀<reference source="${ids}">${span}</reference>`, legal, () => body);
+  it.each(["据手册", "据**手册**", "😀据手册", "另据𠮷"])("keeps adjacent prose outside the cited activity (%s)", prefix => {
+    const phrase = "第二部结束后讨论 12  120 分钟";
+    const raw = `${prefix}<reference source="1">${phrase}</reference>`;
+    const source = () => "第二部结束后讨论 12 分钟，所有环节均计入总时长。";
+    const result = parseReferences(raw, legal, source);
+    expect(result.text).toBe(prefix + phrase);
+    expect(result.errors).toEqual([{ code: "ambiguous_duration", offsetSpace: "body", offset: prefix.length, end: result.text.length }]);
+    expect(parseReferences(raw, legal, () => "", phrase).errors).toEqual(result.errors);
+    expect(parseReferences(raw, legal, () => "第二部结束后讨论 12,120 分钟", phrase).errors).toEqual([]);
+  });
+  it("does not infer a conflict across sources, from a suffix alone or within arithmetic", () => {
+    for (const raw of [
+      '<reference source="1">训练</reference><reference source="2">12 120 分钟</reference>',
+      '训<reference source="1">练 12 120 分钟</reference>',
+      '说明 + <reference source="1">训练 12 120 分钟</reference>',
+    ]) expect(parseReferences(raw, legal, () => "训练 12 分钟").errors).toEqual([]);
+  });
   it("locates an ambiguous time at its original UTF-16 offset without changing the text", () => {
     const span = "热身练习 15 150 秒，然后休息。";
     const result = check(span, "热身练习 15 秒，然后休息。");

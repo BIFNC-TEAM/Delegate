@@ -49,7 +49,7 @@ export function readCitationAnswer(raw: string): { text: string; state: "complet
 
 // Inspect ordinary Markdown text only. Preserve the original UTF-16 offsets
 // across emphasis delimiters. Never join across code, cells or paragraphs.
-function durationSpans(text: string, tokens: Array<{ sourceStart: number; sourceEnd: number }>) {
+function durationSpans(text: string, tokens: Array<{ sourceStart: number; sourceEnd: number }>, ranges: CitationRange[]) {
   const offsets: number[] = [];
   let visible = "", previous = 0;
   for (const { sourceStart, sourceEnd } of tokens) {
@@ -68,7 +68,16 @@ function durationSpans(text: string, tokens: Array<{ sourceStart: number; source
     const stop = match.index + phrase.length;
     if (/[+=×÷*/$^<>±−~～–—-] *$/u.test(visible.slice(0, match.index))
       || /^ *(?:[+=×÷*/$^<>±−~～–—-]|[至到] *\d)/u.test(visible.slice(stop))) continue;
-    candidates.push({ phrase, activity, first, second, unit, offset: offsets[match.index]!, end: offsets[stop - 1]! + 1 });
+    // Adjacent prose may be part of the same Han run after tags are removed.
+    // Only the activity inside the reference can be checked against its source.
+    const end = offsets[stop - 1]! + 1;
+    const activityEnd = match.index + activity.length;
+    const range = ranges.find(r => r.start <= offsets[activityEnd - 1]! && r.end >= end);
+    let begin = match.index;
+    if (range) while (begin < activityEnd && offsets[begin]! < range.start) begin++;
+    const citedActivity = visible.slice(begin, activityEnd);
+    if ([...citedActivity].length < 2) continue;
+    candidates.push({ range, phrase: visible.slice(begin, stop), activity: citedActivity, first, second, unit, offset: offsets[begin]!, end });
   }
   return candidates;
 }
@@ -79,11 +88,10 @@ function durationKey(phrase: string) {
 
 /** Check only a directly attributed activity. A space can group thousands,
  * so in that case require a repeated prefix and exclude supported groupings. */
-function ambiguousDuration(spans: ReturnType<typeof durationSpans>, ranges: CitationRange[],
+function ambiguousDuration(spans: ReturnType<typeof durationSpans>,
   body: (id: string) => string | undefined, rejected?: string) {
-  for (const { activity, first, second, unit, offset, end, phrase } of spans) {
+  for (const { range, activity, first, second, unit, offset, end, phrase } of spans) {
     if (second.length === 3 && !second.startsWith(first)) continue;
-    const range = ranges.find(r => r.start <= offset && r.end >= end);
     const source = range?.sourceIds.length === 1
       ? body(range.sourceIds[0]!)?.normalize("NFKC").replace(/ +/g, "") : undefined;
     const grouped = activity + first + second + unit;
@@ -150,7 +158,7 @@ export function parseReferences(raw: string, legalSources: ReadonlySet<string>, 
     if (["strong", "emphasis", "delete", "link", "image", "inlineCode", "code", "html"].includes(node.type)) formatted.push(node);
     if (node.type === "text" && typeof node.value === "string") tokenBoundaries.push(...(mapMarkdownText(text.slice(start(node), end(node)), node.value, start(node)) ?? []));
   });
-  const spans = (publicBody || rejectedDuration) && /\d[*_]* +[*_]*\d/u.test(text) ? durationSpans(text, tokenBoundaries) : [];
+  const spans = (publicBody || rejectedDuration) && /\d[*_]* +[*_]*\d/u.test(text) ? durationSpans(text, tokenBoundaries, ranges) : [];
   for (const range of ranges) {
     const container = containers.find(node => start(node) <= range.start && end(node) >= range.end);
     let invalid = !container || splitsSurrogate(text, range.start) || splitsSurrogate(text, range.end);
@@ -168,7 +176,7 @@ export function parseReferences(raw: string, legalSources: ReadonlySet<string>, 
     if (invalid) errors.push({ offsetSpace: "body", code: "invalid_boundary", offset: range.start });
   }
   if (spans.length && !errors.length && publicBody) {
-    const conflict = ambiguousDuration(spans, ranges, publicBody, rejectedDuration);
+    const conflict = ambiguousDuration(spans, publicBody, rejectedDuration);
     if (conflict) errors.push({ offsetSpace: "body", code: "ambiguous_duration", ...conflict });
   }
   return { text, ranges, errors };

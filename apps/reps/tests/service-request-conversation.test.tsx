@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { ServiceRequestConversation } from "../../../packages/web-ui/src/service-request-workbench";
+import { PublicChatText } from "../app/reps/[slug]/public-chat-text";
 
 type Props = Parameters<typeof ServiceRequestConversation>[0];
 const preparation: Props["preparations"][number] = {
@@ -19,6 +20,26 @@ function render(extra: Partial<Props> = {}) {
   return renderToStaticMarkup(<ServiceRequestConversation messages={draftMessages} preparations={[preparation]} rows={[]} busy={false} perform={async () => undefined} select={() => undefined} {...extra} />);
 }
 describe("request conversation cards", () => {
+  it("renders tables and authorized citation buttons only in ordinary representative replies", () => {
+    const text = "**夜场**\n\n|片名|时长|\n|---|---|\n|短片|34 分钟|\n\n[详情](https://example.com/)\n\n<script>unsafe()</script>";
+    const start = text.indexOf("34 分钟");
+    const markup = render({
+      messages: [
+        { id: "answer", senderType: "representative", text, citationRanges: [{ id: "range", start, end: start + 5 }] },
+        { id: "visitor", senderType: "audience", text: "**visitor**" },
+        { id: "operator", senderType: "operator", text: "**operator**" },
+        { id: "event", senderType: "representative", text: "**event**", serviceRequest: { type: "confirmation" } },
+      ],
+      renderReply: message => <PublicChatText messageId={message.id} representativeSlug="cinema"
+        text={message.text} ranges={message.citationRanges} />,
+    });
+    expect(markup).toContain("<table>");
+    expect(markup).toContain("<strong>夜场</strong>");
+    expect(markup).toContain('data-citation-range="range"');
+    expect(markup).not.toMatch(/https:\/\/example|<script|unsafe\(\)/);
+    for (const name of ["visitor", "operator", "event"]) expect(markup).toContain(`**${name}**`);
+  });
+
   it("keeps the current editor and confirmation inside the latest draft message, never the answer or older question", () => {
     const html = render();
     const old = html.slice(0, html.indexOf('data-message-id="latest-draft"'));

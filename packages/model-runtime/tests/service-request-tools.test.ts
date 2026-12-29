@@ -5,6 +5,8 @@ describe("service request tools", () => {
   it("requires a concrete item and rule even when preparing a clarification", () => {
     const tool = createServiceRequestTools({ query: vi.fn(), submit: vi.fn(), prepare: vi.fn() })
       .find(t => t.name === "prepare_service_requests")!;
+    expect(tool.description).toContain("Omit unstated details");
+    expect(tool.description).toContain("explicitly left them undecided");
     expect(tool.parameters).toMatchObject({
       additionalProperties: false, required: ["overflow", "items"],
       properties: {

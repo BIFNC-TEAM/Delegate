@@ -2,11 +2,10 @@ import { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { commitKnowledgeAnswer } from "../src/knowledge-completion";
 
-const db = vi.hoisted(() => ({ transaction: vi.fn(), trace: vi.fn() }));
+const db = vi.hoisted(() => ({ transaction: vi.fn() }));
 vi.mock("../src/prisma", () => ({ prisma: {
   $extends: () => ({ $transaction: db.transaction }),
 } }));
-vi.mock("@delegate/runtime/local-trace", () => ({ localTraceEvent: db.trace }));
 
 function failure(reason = "Transaction not found. Transaction ID is invalid", code = "P2028") {
   return new Prisma.PrismaClientKnownRequestError("sensitive detail", {
@@ -16,9 +15,9 @@ function failure(reason = "Transaction not found. Transaction ID is invalid", co
 
 describe("Web knowledge answer commit boundary", () => {
   beforeEach(() => {
-    db.trace.mockClear();
     db.transaction.mockReset().mockImplementation(async callback => callback({}));
     vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
   });
   afterEach(() => { vi.restoreAllMocks(); });
 
@@ -37,8 +36,12 @@ describe("Web knowledge answer commit boundary", () => {
     expect(seen.size).toBe(2);
     expect(db.transaction).toHaveBeenCalledTimes(2);
     for (const [, options] of db.transaction.mock.calls) expect(options.isolationLevel).toBe("Serializable");
-    expect(db.trace.mock.calls.map(([, stats]) => stats.result)).toEqual(["P2028", "committed"]);
-    expect(JSON.stringify(db.trace.mock.calls)).not.toContain("sensitive detail");
+    expect(console.warn).toHaveBeenCalledWith("knowledge.completion", {
+      attempt: 1, operations: 0, durationMs: expect.any(Number), result: "P2028",
+    });
+    expect(console.info).toHaveBeenCalledWith("knowledge.completion", {
+      attempt: 2, operations: 0, durationMs: expect.any(Number), result: "committed",
+    });
   });
 
   it("does not replay a commit error, even for the same Prisma code and message", async () => {
@@ -58,6 +61,10 @@ describe("Web knowledge answer commit boundary", () => {
     Object.assign(new Error("Transaction not found."), { code: "P2028" })])("fails closed on other errors", async error => {
     await expect(commitKnowledgeAnswer(async (_, markWeb) => { markWeb(); throw error; })).rejects.toBe(error);
     expect(db.transaction).toHaveBeenCalledTimes(1);
+    expect(console.warn).toHaveBeenCalledWith("knowledge.completion", {
+      attempt: 1, operations: 0, durationMs: expect.any(Number),
+      result: error instanceof Prisma.PrismaClientKnownRequestError ? error.code : "failed",
+    });
   });
 
   it("uses only one expiry retry even after a serialization conflict", async () => {

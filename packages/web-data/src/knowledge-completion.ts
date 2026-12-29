@@ -1,5 +1,4 @@
 import { Prisma } from "@prisma/client";
-import { localTraceEvent } from "@delegate/runtime/local-trace";
 import { prisma } from "./prisma";
 import { POSTGRES_LOCK_NOT_AVAILABLE, runWithPrismaWriteConflictRetry } from "./prisma-write-conflict-retry";
 
@@ -48,13 +47,15 @@ export async function commitKnowledgeAnswer<T>(
       result = "committed";
       return value;
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError) result = error.code;
+      if (error instanceof Prisma.PrismaClientKnownRequestError && /^P\d{4}$/.test(error.code)) result = error.code;
       throw error;
     } finally {
       const durationMs = Math.round(performance.now() - started);
       const stats = { attempt, durationMs, operations, result };
-      localTraceEvent("knowledge.completion", stats);
-      if (durationMs >= 1000 || result === "P2028") console.warn("knowledge.completion", stats);
+      // Local traces may be disabled or redacted. Emit only fixed counters
+      // and outcome codes, never request data, error messages or identifiers.
+      if (durationMs >= 1000 || result !== "committed") console.warn("knowledge.completion", stats);
+      else console.info("knowledge.completion", stats);
     }
   }
   try {

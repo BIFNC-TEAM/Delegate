@@ -3,6 +3,75 @@ import { parseReferences, readCitationAnswer } from "../src/v2/citations";
 import { parseDelegateMarkdown } from "../src/markdown";
 
 const legal = new Set(["1", "2"]);
+describe("public duration evidence", () => {
+  const check = (span: string, body: string, ids = "1") =>
+    parseReferences(`前😀<reference source="${ids}">${span}</reference>`, legal, () => body);
+  it("locates an ambiguous time at its original UTF-16 offset without changing the text", () => {
+    const span = "热身练习 15 150 秒，然后休息。";
+    const result = check(span, "热身练习 15 秒，然后休息。");
+    expect(result.text).toBe("前😀" + span);
+    expect(result.errors).toEqual([{ code: "ambiguous_duration", offsetSpace: "body", offset: "前😀".length, end: "前😀热身练习 15 150 秒".length }]);
+  });
+  it.each([
+    "训练 1 000 分钟", "训练 12 345 分钟", "训练 12,120 分钟", "训练 12 120 分钟",
+    "训练 12 至 120 分钟", "训练 12–120 分钟", "训练 12:00 开始，持续 120 分钟",
+    "训练 2026-12-12 120 分钟", "训练 12 + 120 分钟", "训练 12 120 分钟 ÷ 2",
+    "训练 12 120 分钟至 13 000 分钟", "训练 12 120 分钟 - 10 分钟",
+    "`训练 12 120 分钟`", "训练 12\n120 分钟", "编号 12 120 分钟",
+  ])("preserves a legitimate format or unrelated activity (%s)", span => {
+    expect(check(span, "训练 12 分钟").errors).toEqual([]);
+  });
+  it.each([
+    "训练 12 120 分钟", "训练 12120 分钟", "训练 12 分钟。累计 12,120 分钟。",
+    "训练 12 分钟。另一种训练 15 分钟。", "训练 12 分钟，长课为 120 分钟。",
+    "训练 120 分钟", "训练 12 小时", "说明 12 分钟", "",
+  ])("requires unambiguous support from the cited body (%s)", body => {
+    expect(check("训练 12 120 分钟", body).errors).toEqual([]);
+  });
+  it("abstains for multiple sources, missing evidence and values in separate table cells", () => {
+    expect(check("训练 12 120 分钟", "训练 12 分钟", "1,2").errors).toEqual([]);
+    expect(parseReferences('<reference source="1">训练 12 120 分钟</reference>', legal).errors).toEqual([]);
+    const table = '| 活动 | 时长 |\n| --- | --- |\n| <reference source="1">训练 12</reference> | 120 分钟 |';
+    expect(parseReferences(table, legal, () => "训练 12 分钟").errors).toEqual([]);
+  });
+  it("distinguishes a matching suffix from an independent duration", () => {
+    expect(check("训练 12 2 分钟", "训练 12 分钟").errors[0]?.code).toBe("ambiguous_duration");
+    expect(check("训练 12 2 分钟", "训练 12 分钟，休息 2 分钟").errors).toEqual([]);
+  });
+  it("allows a corrected source that explicitly supports the grouped value", () => {
+    const rejected = "训练 12 120 分钟";
+    const body = (id: string) => id === "1" ? "训练 12 分钟" : "训练 12,120 分钟";
+    const result = parseReferences('<reference source="2">训练 12 120 分钟</reference>', legal, body, rejected);
+    expect(result.errors).toEqual([]);
+  });
+  it("does not accept a relocated citation after spacing changes", () => {
+    const result = parseReferences('训练12 120分钟。<reference source="1">备注。</reference>', legal,
+      () => "训练 12 分钟", "训练 12 120 分钟");
+    expect(result.errors[0]?.code).toBe("ambiguous_duration");
+  });
+  it("does not collapse separate paragraphs or reject code and arithmetic in a correction", () => {
+    const rejected = "训练 12 120 分钟";
+    for (const text of ["训练 12\n\n120 分钟", "`训练 12 120 分钟`", "训练 12 120 分钟 ÷ 2"]) {
+      expect(parseReferences(text, legal, () => "训练 12 分钟", rejected).errors).toEqual([]);
+    }
+  });
+  it.each([
+    "**映后**，训练 12 120 分钟", "总计 2 + 2 分钟，训练 12 120 分钟。",
+    "**训练 12 120 分钟**", "训练 **12 120 分钟**", "训练 **12** 120 分钟",
+  ])("checks the same visible duration across emphasis and unrelated calculations (%s)", span => {
+    const rejected = "训练 12 120 分钟";
+    expect(check(span, "训练 12 分钟").errors[0]?.code).toBe("ambiguous_duration");
+    const retry = parseReferences(`${span}。<reference source="1">另一条规则</reference>`, legal, () => "训练 12 分钟", rejected);
+    expect(retry.errors[0]?.code).toBe("ambiguous_duration");
+  });
+  it("checks the ordinary paragraph even when the same rejected text appears first in code", () => {
+    const rejected = "训练 12 120 分钟";
+    const text = `\`${rejected}\`\n\n${rejected}。<reference source="1">另一条规则</reference>`;
+    const parsed = parseReferences(text, legal, () => "训练 12 分钟", rejected);
+    expect(parsed.errors).toMatchObject([{ code: "ambiguous_duration", offset: text.lastIndexOf(rejected) }]);
+  });
+});
+
 describe("reference parsing against the final Markdown source", () => {
   it("[answer-citations-12/14/15] normalizes LF, deduplicates sources and counts UTF-16 after removing tags", () => {
     const result = parseReferences('前😀\r\n<reference source="1, 2,1">**结论😀**</reference>。', legal);

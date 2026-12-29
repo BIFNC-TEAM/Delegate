@@ -515,24 +515,33 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
     await area.locator("details details summary").filter({ hasText: /^#\d+ · / }).nth(1).click();
     await button("载入编辑区").first().click();
     assert.match(await code.inputValue(), /NEW_DRAFT/);
-    stage = "keyboard knowledge import and focus restoration";
+    stage = "mount knowledge library";
     // Use a new page to avoid navigating away from unsaved instruction text.
     const library = await context.newPage();
     await library.setViewportSize({ width: 390, height: 844 });
-    await library.goto(origin + "/dashboard?view=knowledge&lang=zh&rep=" + slug, { waitUntil: "domcontentloaded" });
-    await library.locator(".knowledge-table-wrap").waitFor();
+    // The table shell is server rendered. Wait for the client effect that
+    // loads this representative before sending the first keyboard event.
+    const [loaded] = await Promise.all([
+      library.waitForResponse(response => new URL(response.url()).pathname === "/api/dashboard/knowledge-assets"
+        && response.request().method() === "GET"),
+      library.goto(origin + "/dashboard?view=knowledge&lang=zh&rep=" + slug, { waitUntil: "domcontentloaded" }),
+    ]);
+    assert.equal(loaded.status(), 200);
+    stage = "open knowledge import with keyboard";
     const trigger = library.locator(".knowledge-page-header button");
     await trigger.focus();
     await trigger.press("Enter");
     const modal = library.getByRole("dialog", { name: "导入知识" });
     await modal.waitFor();
     await library.waitForFunction(() => document.activeElement?.closest(".knowledge-import-dialog") != null);
+    stage = "choose knowledge file with keyboard";
     const chooser = library.waitForEvent("filechooser");
     await modal.getByRole("button", { name: /点击选择/ }).press("Enter");
     await (await chooser).setFiles([{ name: "观影会主持手册".repeat(8) + ".txt", mimeType: "text/plain", buffer: Buffer.from("放映") }]);
     await modal.locator(".knowledge-upload-list article").waitFor();
     assert.equal(await library.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.equal(await modal.locator(".knowledge-upload-list").evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    stage = "restore knowledge import trigger focus";
     await library.keyboard.press("Escape");
     await modal.waitFor({ state: "detached" });
     await library.waitForFunction(() => document.activeElement?.matches(".knowledge-page-header button"));

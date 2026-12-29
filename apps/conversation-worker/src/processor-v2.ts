@@ -555,13 +555,13 @@ export async function processV2ConversationTurn(input: HostInput & {
         ? "你在另一段会话中已有人工接待申请，请回到原会话继续沟通。本次没有重复提交。"
         : "You already have a handoff request in another conversation. Please continue there. No duplicate request was sent.";
     }
-    // A failed lookup is not evidence for a specific warranty, phone number or workflow.
-    // Leave general advice, mixed tool results and verified answers alone.
-    if ((needsServiceEvidence(reply) || knowledgeRead || result.calls.some(call => call.toolName === "retrieve_authorized_knowledge"))
+    // Candidate discovery, passage reads and historical lookups can all finish
+    // without exposing evidence. Keep mixed tool results and verified answers intact.
+    if ((needsServiceEvidence(reply) || knowledgeRead || result.calls.length > 0)
       && !memoryItems.size && !preparedServiceRequest && !serviceHandoffAttempted
-      && result.calls.every(call => call.toolName === "retrieve_authorized_knowledge")
+      && result.calls.every(call => call.category === "knowledge")
       && (unsupportedServiceClaim(reply) || (visitorWeb &&
-        result.calls.some(call => call.toolName === "retrieve_authorized_knowledge" && call.status === "error") &&
+        result.calls.some(call => call.status === "error") &&
         /官网|保修卡|客服通道|official website|warranty card/iu.test(reply)))) {
       reply = chinese
         ? "暂时无法核实这项具体服务政策。"

@@ -1,6 +1,7 @@
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, Type } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import { DelegateAgentV2, createServiceRequestTools, V2Error, V2RecoverableToolError, createV2Capabilities, createV2ConversationHistory, V2_SYSTEM_PROMPT, type V2RunInput, type V2Tool } from "../src/v2";
+import { KNOWLEDGE_ANSWER_INSTRUCTIONS } from "../src/v2/prompt";
 import { toolExecutionRequestSchema } from "../../compute-protocol/src";
 
 const call = (name: string, args: Record<string, unknown> = {}) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
@@ -289,6 +290,49 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     await discover!.execute("search", { query: "退款" }, signal, context);
     expect(search).toHaveBeenCalledExactlyOnceWith({ query: "退款", context, signal });
     expect(readPassage?.name).toBe("read_authorized_knowledge");
+  });
+
+  it.each([true, false])("only adds knowledge instructions after an authorized passage is visible (found=%s)", async found => {
+    const candidate = { candidateId: "warranty", title: "保修手册", memoryUseItemId: "ledger-item" };
+    const query = "整机保修期";
+    const text = "整机保修2年。";
+    const tools = await createV2Capabilities({ publicKnowledge: {
+      search: async () => ({ status: "completed", text: "候选", knowledgeCandidates: [candidate] }),
+      read: async () => found ? {
+        status: "found", text,
+        sources: [{ id: candidate.memoryUseItemId, title: candidate.title, channel: "knowledge" }],
+        sourceContents: [{ sourceId: candidate.memoryUseItemId, text }],
+      } : { status: "not_found", text: "no_relevant_passage" },
+    } }, input([]).context, new AbortController().signal);
+    const prompts: boolean[] = [];
+    const result = await new DelegateAgentV2().run(input([
+      call("retrieve_authorized_knowledge", { query }),
+      ctx => {
+        prompts.push(ctx.systemPrompt!.includes(KNOWLEDGE_ANSWER_INSTRUCTIONS));
+        return call("read_authorized_knowledge", { query, candidateId: candidate.candidateId });
+      },
+      ctx => {
+        prompts.push(ctx.systemPrompt!.includes(KNOWLEDGE_ANSWER_INSTRUCTIONS));
+        return fauxAssistantMessage(found ? '<reference source="1">整机保修2年。</reference>' : "暂时无法核实。");
+      },
+    ], { userText: query, tools, citationSourceNumber: async () => "1",
+      publicKnowledgeDispatch: { reviewBatch: async ids => ids, expose: async ({ itemIds, prepare }) => prepare(itemIds) } }));
+    expect(result.calls.map(c => c.sourceIds.length)).toEqual([0, found ? 1 : 0]);
+    expect(prompts).toEqual([false, found]);
+    expect(result.status).toBe("completed");
+  });
+
+  it.each(["retrieve_authorized_knowledge", "retrieve_recent_cited_knowledge"])("uses visible sources from %s", async name => {
+    const lookup = tool(name, async () => ({ status: "found", text: "整机保修2年。",
+      sources: [{ id: "item", title: "保修手册", channel: "knowledge" }],
+      sourceContents: [{ sourceId: "item", text: "整机保修2年。" }] }));
+    let prompt = "";
+    const result = await new DelegateAgentV2().run(input([call(name), ctx => {
+      prompt = ctx.systemPrompt!;
+      return fauxAssistantMessage('<reference source="1">整机保修2年。</reference>');
+    }], { tools: [lookup], citationSourceNumber: async () => "1" }));
+    expect(result.status).toBe("completed");
+    expect(prompt.includes(KNOWLEDGE_ANSWER_INSTRUCTIONS)).toBe(true);
   });
 
   it.each(["first dispatch", "replay"] as const)("withholds revoked candidate metadata on %s without injecting candidates", async revocation => {

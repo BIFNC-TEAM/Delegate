@@ -1,7 +1,7 @@
 import { publishWorkbenchRelease, restoreWorkbenchRelease, reviewWorkbenchRelease } from "./workbench-release-fixture";
 import { listPublicWorkbenchRepresentatives } from "../src/public-representative-directory";
 import { getPublicRepresentativeRuntime } from "../src/representative-setup";
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyOwnerDialogChange, createRepresentative, getRepresentativeSetupSnapshot, listRepresentativeDirectoryItems, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
 import {getOwnerRepresentativeBillingCatalog, archiveOwnerBillingProduct, restoreOwnerBillingProduct, publishOwnerBillingPriceVersion} from "../src/owner-billing-products";
@@ -60,7 +60,7 @@ if (enabled) {
       ownerId: owner.id, representativeId: a.id, stream: `agents:rep:${a.id}`,
     } })).toBe(1);
     expect(await prisma.representative.count({ where: { ownerId: owner.id } })).toBe(1);
-    await expect(createRepresentative(input, { ownerId: foreign.id })).rejects.toThrow("Invalid creation request");
+    await expect(createRepresentative(input, { ownerId: foreign.id })).rejects.toMatchObject({ statusCode: 409 });
     const saved = await updateRepresentativeSetup({ changedBy: owner.id, operationId: randomUUID(), representativeSlug: a.slug, input: { ...a, tagline: "更新后的产品服务" }, syncOpenViking: false });
     expect((await getRepresentativeSetupSnapshot(a.slug))?.tagline).toBe(saved.tagline);
     expect((await listRepresentativeDirectoryItems(owner.id))[0]?.tagline).toBe(saved.tagline);
@@ -94,6 +94,48 @@ if (enabled) {
       throw new Error("test rollback");
     })).rejects.toThrow("test rollback");
     expect(await prisma.knowledgeAssetRepresentative.count({where:{representativeId:a.id}})).toBe(0);
+  });
+  it("requires an explicit setup save for a pre-receipt wizard draft and never recreates it", async () => {
+    const { id: ownerId, displayName } = await prisma.owner.create({ data: { displayName: "迁移前创建者" } });
+    const requestId = randomUUID();
+    const id = `onboarding-${requestId}`;
+    const slug = String(randomInt(1_000_000, 10_000_000));
+    const title = "原有顾问";
+    const original = await prisma.representative.create({ data: {
+      id, slug, ownerId, lifecycleState: "DRAFT", publicMode: false, accessMode: "FREE",
+      displayName: title, roleSummary: "迁移前服务", tone: "简洁", languages: ["zh"],
+      handoffPrompt: "请联系创建者", freeScope: [], paywalledIntents: [], allowedSkills: [], actionGate: {},
+      knowledgePack: { create: { identitySummary: "原有顾问简介", faq: [], materials: [], policies: [] } },
+    } });
+    const input = { ownerName: displayName, representativeName: title, onboarding: {
+      version: 1 as const, requestId, step: 3, fields: ["产品" as const], customField: "",
+      name: title, services: "另一项服务", tone: 2, avatarUrl: "",
+    } };
+    const scope = { ownerId, representativeSlug: slug };
+    const target = { ...scope, publishedBy: ownerId };
+    const where = { representativeId: id };
+    await expect(createRepresentative(input, { ownerId })).rejects.toMatchObject({ statusCode: 409 });
+    expect(await prisma.representative.findMany({ where: { ownerId } })).toEqual([original]);
+    expect(await prisma.workspaceReceipt.count({ where: { ownerId } })).toBe(0);
+    expect(await prisma.workspaceRevision.count({ where })).toBe(0);
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    try {
+      await expect(reviewWorkbenchRelease(target)).rejects.toMatchObject({ code: "WORKSPACE_SETUP_INCOMPLETE" });
+      const draft = await getRepresentativeSetupSnapshot(slug);
+      if (!draft) throw new Error("Missing pre-receipt draft");
+      const save = { representativeSlug: slug, changedBy: ownerId, operationId: randomUUID(),
+        syncOpenViking: false, input: { ...draft, tagline: "创建者确认的服务" } };
+      await updateRepresentativeSetup(save);
+      await updateRepresentativeSetup(save);
+      expect(await prisma.workspaceRevision.count({ where })).toBe(1);
+      await expect(reviewWorkbenchRelease(target)).resolves.toMatchObject({ previewId: expect.any(String) });
+      expect(await prisma.representative.findUniqueOrThrow({ where: { id } })).toMatchObject({
+        lifecycleState: "CONFIGURING", activeVersionId: null, publicMode: false,
+      });
+      expect(await prisma.representativeVersion.count({ where })).toBe(0);
+      expect(await prisma.billingProduct.count({ where })).toBe(0);
+      await expect(createRepresentative(input, { ownerId })).rejects.toMatchObject({ statusCode: 409 });
+    } finally { vi.unstubAllEnvs(); }
   });
   it("applies only the owner's confirmed change, guarding against stale drafts and versions", async () => {
     const owner = await prisma.owner.create({

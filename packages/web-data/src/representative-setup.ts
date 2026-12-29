@@ -61,7 +61,7 @@ import { resolveChannelAvailability } from "./channel-availability";
 import { acquireRepresentativeKnowledgePackLock } from "./knowledge-pack-lock";
 import { isWorkspaceSkillReleaseRuntimeTrusted } from "./workspace-skills";
 import { platformDefaultSkills } from "@delegate/domain";
-import { beginRepresentativeCreation } from "./workspace/creation-receipt";
+import { beginRepresentativeCreation, RepresentativeCreationConflictError } from "./workspace/creation-receipt";
 export { RepresentativeCreationConflictError } from "./workspace/creation-receipt";
 import { initializeDefaultSkills } from "./workspace/initialize-skills";
 import { verifyWorkspaceClawHubTextContent } from "./workspace-skill-content";
@@ -661,17 +661,19 @@ export async function createRepresentative(
         });
       }
 
-      const draftId = onboarding ? `onboarding-${onboarding.requestId}` : undefined;
+      const draftId = onboarding ? `onboarding-${onboarding.requestId.toLowerCase()}` : undefined;
       if (draftId) {
-        // Serialize allocation and retries. The ID makes a lost-response retry idempotent.
+        // Only the matching creation receipt above proves a replay. Earlier
+        // wizard drafts may have been edited and cannot prove the original input.
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(18001113)`;
-        const existing = await tx.representative.findUnique({ where: { id: draftId }, include: representativeSetupInclude });
-        if (existing) {
-          if (existing.ownerId !== owner.id) throw new Error("Invalid creation request.");
-          return existing;
-        }
+        const existing = await tx.representative.findFirst({
+          where: { id: { equals: draftId, mode: "insensitive" } }, select: { id: true },
+        });
+        if (existing) throw new RepresentativeCreationConflictError();
       }
-      if (onboarding?.avatarUrl && !managedAvatarObjectKey(onboarding.avatarUrl, owner.id)) throw new Error("Invalid avatar reference.");
+      if (onboarding?.avatarUrl && !managedAvatarObjectKey(onboarding.avatarUrl, owner.id)) {
+        throw new z.ZodError([{ code: "custom", path: ["onboarding", "avatarUrl"], message: "Invalid avatar reference." }]);
+      }
       const slug = onboarding ? await reserveNumericRepresentativeSlug(tx) : await reserveRepresentativeSlug(
         tx,
         parsed.slug?.trim() || slugify(parsed.representativeName),

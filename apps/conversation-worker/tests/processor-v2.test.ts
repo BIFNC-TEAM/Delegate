@@ -992,12 +992,36 @@ it.each([
   const result = await mocks.run();
   mocks.run.mockImplementationOnce(async () => {
     mocks.adapters.mock.calls[0]![0].onMemoryUse(undefined, []);
-    return { ...result, text, calls: [{ toolName: "retrieve_authorized_knowledge", status: "error" }] };
+    return { ...result, text, calls: [{ toolName: "retrieve_authorized_knowledge", category: "knowledge", status: "error" }] };
   });
   const host = makeHost();
   host.item.userText = "请帮我了解一下";
   await processV2ConversationTurn(host as never);
   expect(mocks.complete.mock.calls.at(-1)![0].replyText).toBe(keep ? text : "暂时无法核实这项具体服务政策。");
+});
+
+it.each([
+  { path: "candidate then empty read", historical: false, mixed: false, evidence: false, blocked: true },
+  { path: "empty historical lookup", historical: true, mixed: false, evidence: false, blocked: true },
+  { path: "passage delivered", historical: false, mixed: false, evidence: true, blocked: false },
+  { path: "mixed tool results", historical: false, mixed: true, evidence: false, blocked: false },
+])("checks a specific service claim after $path", async ({ historical, mixed, evidence, blocked }) => {
+  const result = await mocks.run();
+  const text = "整机保修2年。";
+  mocks.run.mockImplementationOnce(async args => {
+    if (!historical) mocks.adapters.mock.calls[0]![0].onMemoryUse("run", []);
+    if (evidence) await args.publicKnowledgeDispatch.expose({ itemIds: ["warranty"], prepare: () => ({ accepted: true }) });
+    const calls = historical
+      ? [{ toolName: "retrieve_recent_cited_knowledge", category: "knowledge", status: "error" }]
+      : [{ toolName: "retrieve_authorized_knowledge", category: "knowledge", status: "ok" },
+         { toolName: "read_authorized_knowledge", category: "knowledge", status: evidence ? "ok" : "error" }];
+    if (mixed) calls.push({ toolName: "search_current_web", category: "web", status: "ok" });
+    return { ...result, text, calls };
+  });
+  const host = makeHost();
+  host.item.userText = "保修期是多久？";
+  await processV2ConversationTurn(host as never);
+  expect(mocks.complete.mock.calls.at(-1)![0].replyText).toBe(blocked ? "暂时无法核实这项具体服务政策。" : text);
 });
 
 it.each([true, false])("delivers the exact published featured answer with model enabled=%s", async enabled => {
@@ -1080,7 +1104,7 @@ it.each([
 it("does not invent phone numbers when lookup fails before any ledger result", async () => {
   const result = await mocks.run();
   mocks.run.mockResolvedValueOnce({ ...result, text: "拨打400-800-1797客服热线",
-    calls: [{ toolName: "retrieve_authorized_knowledge", status: "error" }] });
+    calls: [{ toolName: "retrieve_authorized_knowledge", category: "knowledge", status: "error" }] });
   const host = makeHost();
   host.item.userText = "维修要多久？";
   await processV2ConversationTurn(host as never);

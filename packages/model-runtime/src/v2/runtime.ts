@@ -201,7 +201,7 @@ export class DelegateAgentV2 {
         tool: call.toolName, status: call.status, sourceCount: (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length,
       })),
       attachments: input.context.attachments, remainingBudget: { ...budgetSummary(), finalAnswerOnly: short || finalMode || citationRecoveryUsed || rewriteRecovery } })}\n${input.instructions ?? ""}${automaticSkillQuery === undefined ? "" : `\n${INITIAL_SKILL_DIRECTORY_INSTRUCTIONS}`}${hasMethod ? `\n${FIXED_SKILL_METHOD_INSTRUCTIONS}` : ""}${calls.some(call =>
-        call.toolName === "retrieve_authorized_knowledge" && (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length > 0
+        call.category === "knowledge" && (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length > 0
       ) ? `\n${KNOWLEDGE_ANSWER_INSTRUCTIONS}` : ""}${short ? `\n${SHORT_ANSWER_INSTRUCTIONS}` : ""}`;
     const authorizeBoundary = async <T>(boundary: Parameters<V2RunInput["authorize"]>[0], check: () => Promise<T>, tool?: V2Tool): Promise<T> => {
       try {

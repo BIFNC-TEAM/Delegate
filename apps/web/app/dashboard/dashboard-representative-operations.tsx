@@ -117,7 +117,7 @@ export function DashboardRepresentativeOperations({
       const next: RepresentativeOperationsSnapshot = await response.json();
       if (id === requestId.current) setSnapshot(next);
     } catch {
-      if (id === requestId.current) setError(zh ? "操作已保存，请刷新查看发布状态。" : "Saved. Refresh to check publication status.");
+      if (id === requestId.current) setError(zh ? "暂时无法读取发布状态，请刷新重试。" : "Unable to load release status. Refresh to retry.");
     }
   }
 
@@ -168,9 +168,19 @@ export function DashboardRepresentativeOperations({
         if (payload.code === "WORKSPACE_NO_RELEASE_CHANGE") throw new Error(zh
           ? "没有需要发布的新版本。仅修改指令或技能补充时，请在高级配置中选择“保存并生效”。"
           : "No versioned changes. Apply instructions or skill additions from advanced settings.");
-        if (zh && payload.code === "WORKSPACE_CONFLICT") throw new Error(mode === "knowledge"
-          ? "请核对公开知识是否有变化、资料是否已审核，以及在线版本是否已更新。"
-          : "配置或在线版本已变化，请核对已保存的草稿后重新预览。");
+        if (payload.code === "knowledge_unchanged") throw new Error(zh
+          ? "公开问答、资料与文件没有变化。其他配置请使用完整发布。"
+          : "No public knowledge changes. Use a full release for other settings.");
+        if (payload.code === "full_release_required") throw new Error(zh
+          ? "身份摘要需要完整发布。请预览完整发布并核对其他待发布变更。"
+          : "The identity summary requires a full release. Review all pending changes first.");
+        if (payload.code === "knowledge_not_ready") {
+          await refreshOperations(false);
+          throw new Error(zh ? "资料尚未就绪，请在发布检查中查看文件。" : "Check the files listed under publish readiness.");
+        }
+        if (payload.code === "WORKSPACE_CONFLICT") throw new Error(zh
+          ? "配置或在线版本已变化，请核对已保存的草稿后重新预览。"
+          : "The draft or release changed. Review it again.");
         if (zh && payload.code === "WORKSPACE_SETUP_INCOMPLETE") throw new Error("请先完成并保存基础配置。");
         if (payload.code === "skill_delivery_budget_exceeded") throw new Error(capacityMessage(zh, payload.source));
         if (zh && payload.code === "skill_verification_unavailable") throw new Error("暂时无法确认技能版本的信任状态，请检查技能来源后再发布。");
@@ -314,7 +324,7 @@ export function DashboardRepresentativeOperations({
         </header>
       ) : null}
 
-      {review && review.slug === activeSlug && <section className="workspace-editor representative-config-form">
+      {review && review.slug === activeSlug && <section className="workspace-editor representative-config-form publication-review">
         <h3>{review.mode === "knowledge" ? zh ? "仅更新公开知识" : "Update public knowledge only" : zh ? "确认完整发布" : "Review full publication"}</h3>
         <p>{review.mode === "knowledge" ? zh ? "保留线上指令、技能、补充和权限。其他草稿不生效。" : "Keep live instructions, skills, additions and permissions."
           : zh ? "将采用以下指令、技能和已保存的发布配置。试用可选。" : "Publish saved settings with these instructions and skills. Trials are optional."}</p>
@@ -349,10 +359,11 @@ export function DashboardRepresentativeOperations({
           {skill.additions.map(layer => <p key={layer.scope} style={{ whiteSpace: "pre-wrap" }}>
             {layer.scope === "owner" ? "Owner" : zh ? "本代表" : "Representative"} · {layer.text}</p>)}</div>)}
         {review.skipped.map((item, i) => <p key={i}>{zh ? "未加入" : "Skipped"} · {item.displayName} · {item.reason}</p>)}
-        <details open={review.mode === "knowledge"}>
-          <summary>{zh ? "公开问答、资料和资产变更" : "Public FAQs, materials and assets"}</summary>
-          {review.before && <KnowledgeReview data={review.before} label={zh ? "目前线上" : "Current"} zh={zh} />}
-          <KnowledgeReview data={review.after} label={zh ? "发布后" : "After publication"} zh={zh} />
+        <p>{zh ? "对外署名" : "Public byline"} · {review.signature}</p>
+        <details open>
+          <summary>{zh ? "公开身份、问答与资料变更" : "Public identity and knowledge changes"}</summary>
+          {review.before && <KnowledgeReview data={review.before} other={review.after} current label={zh ? "目前线上" : "Current"} zh={zh} />}
+          <KnowledgeReview data={review.after} other={review.before} label={zh ? "发布后" : "After publication"} zh={zh} />
         </details>
         {review.mode === "knowledge" && <InstructionTrial key={review.previewId} zh={zh}
           url={`/api/dashboard/representatives/` + encodeURIComponent(activeSlug) + "/workspace"}
@@ -419,11 +430,24 @@ export function DashboardRepresentativeOperations({
             <div className="representative-ops-grid">
               <section className="dashboard-v2-panel representative-readiness-panel">
                 <header><div><p>{zh ? "发布检查" : "Publish readiness"}</p><h2>{completed} / {snapshot.readiness.length} {zh ? "项已完成" : "complete"}</h2></div><span className={readyToPublish ? "is-ready" : undefined}>{readyToPublish ? (zh ? "可以发布" : "Ready") : (zh ? "需要补全" : "Needs work")}</span></header>
+                {snapshot.publicIndex && <PublicIndexStatus index={snapshot.publicIndex} zh={zh} />}
+                <button type="button" className="dashboard-v2-button-secondary" disabled={isPending} onClick={() => void refreshOperations(false)}>
+                  {zh ? "刷新发布状态" : "Refresh release status"}
+                </button>
                 <div className="representative-readiness-list">
                   {snapshot.readiness.map((item, index) => (
                     <article className={item.complete ? "is-complete" : undefined} key={item.id}>
                       <span>{item.complete ? "✓" : String(index + 1).padStart(2, "0")}</span>
-                      <div><strong>{localizeReadiness(item.label, locale)}</strong><small>{localizeReadinessDetail(item.id, item.detail, item.complete, locale)}</small></div>
+                      <div><strong>{localizeReadiness(item.label, locale)}</strong><small>{item.id === "knowledge" && snapshot.knowledgeBlockers?.length
+                        ? snapshot.knowledgeBlockers.map(({ title, version, reason }, position) => {
+                            const status = zh
+                              ? { restricted: "未授权", archived: "已归档", processing: "处理中", failed: "处理失败", pending: "待审核", rejected: "审核未通过", invalid: "缺少有效正文，请重新处理" }
+                              : { restricted: "Restricted", archived: "Archived", processing: "Processing", failed: "Processing failed", pending: "Pending approval", rejected: "Rejected", invalid: "Invalid content, reprocess this file" };
+                            return <span className="knowledge-blocker" key={position}>
+                              <b>{status[reason]}</b> · {title}{version != null && ` · v${version}`}
+                            </span>;
+                          })
+                        : localizeReadinessDetail(item.id, item.detail, item.complete, locale)}</small></div>
                       {item.id === "channel" ? (
                         <a href={buildChannelsHref(activeSlug, locale)}>
                           {zh ? "管理" : "Manage"} →
@@ -613,7 +637,7 @@ function localizeReadiness(value: string, locale: Locale) {
 
 function localizeReadinessDetail(id: string, fallback: string, complete: boolean, locale: Locale) {
   if (locale === "en") return fallback;
-  const labels: Record<string, string> = { identity: "名称、角色说明与表达语气已配置。", knowledge: "至少包含一份已审核知识或知识包。", handoff: "人工介入路径和提示已经明确。", skills: complete ? "已启用技能通过当前治理检查。" : "存在尚未满足治理或连接要求的技能绑定。", channel: "至少启用了一个公开或已连接渠道。" };
+  const labels: Record<string, string> = { identity: "名称、角色说明与表达语气已配置。", knowledge: complete ? "已核对资料处理状态与审核范围。" : "请添加已就绪的公开资料或知识包。", handoff: "人工介入路径和提示已经明确。", skills: complete ? "已启用技能通过当前治理检查。" : "存在尚未满足治理或连接要求的技能绑定。", channel: "至少启用了一个公开或已连接渠道。" };
   return labels[id] || fallback;
 }
 
@@ -621,10 +645,36 @@ function buildChannelsHref(representativeSlug: string, locale: Locale) {
   return `/dashboard?rep=${encodeURIComponent(representativeSlug)}&view=channels&lang=${locale}`;
 }
 
-function KnowledgeReview({ data, label, zh }: { data: Review["after"]; label: string; zh: boolean }) {
-  const names = zh ? ["常见问答", "公开资料", "知识资产"] : ["FAQs", "Materials", "Assets"];
-  return <div><strong>{label}</strong>
-    {[data.faq, data.materials, data.knowledgeAssets].map((list, index) => <details key={index}>
+function PublicIndexStatus({ index, zh }: { index: NonNullable<RepresentativeOperationsSnapshot["publicIndex"]>; zh: boolean }) {
+  const messages = {
+    empty: ["暂无可检索的公开资料", "No searchable public material"],
+    preparing: ["版本已发布，正在准备访客检索。稍后刷新查看进度。", "Published. Search is being prepared. Refresh for progress."],
+    failed: ["公开索引失败，请检查知识处理日志并联系管理员重试同步。", "Indexing failed. Check processing logs and ask an administrator to retry sync."],
+    unknown: ["无法确认公开检索状态，请刷新重试。", "Search status is unknown. Refresh to retry."],
+    ready: ["公开索引已就绪", "Public index ready"],
+  };
+  return <p className="publication-index" role="status">{messages[index.status][zh ? 0 : 1]}
+    {index.expected > 0 && ` · ${index.projected}/${index.expected}`}
+    {index.missing.length > 0 && <small> · {zh ? "待确认" : "Pending"} · {index.missing.join("、")}</small>}
+  </p>;
+}
+
+type KnowledgeView = Review["after"];
+function KnowledgeReview({ data, other, current, label, zh }: {
+  data: KnowledgeView; other: KnowledgeView | null; current?: boolean; label: string; zh: boolean;
+}) {
+  const names = zh ? ["常见问答", "公开资料"] : ["FAQs", "Materials"];
+  const byId = new Map(other?.knowledgeAssets.map(asset => [asset.assetId, asset]));
+  return <div className="publication-knowledge"><strong>{label} · {data.name}</strong>
+    <p>{zh ? "身份摘要" : "Identity summary"} · {data.summary || "—"}</p>
+    {data.knowledgeAssets.map(asset => {
+      const pair = byId.get(asset.assetId);
+      const change = !pair ? current ? (zh ? "移除" : "Removed") : (zh ? "新增" : "Added")
+        : pair.checksum !== asset.checksum || pair.processingVersion !== asset.processingVersion || pair.title !== asset.title
+          ? (zh ? "变更" : "Changed") : (zh ? "未变" : "Unchanged");
+      return <p key={asset.assetId}>{change} · {asset.title || (zh ? "未记录标题" : "No title recorded")} · v{asset.processingVersion} · {asset.checksum.slice(0, 10)}</p>;
+    })}
+    {[data.faq, data.materials].map((list, index) => <details key={index}>
       <summary>{names[index]} · {list.length}</summary>
       {list.map((item, n) => <div key={n} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
         {typeof item === "object" && item ? Object.entries(item).map(([k, v]) =>

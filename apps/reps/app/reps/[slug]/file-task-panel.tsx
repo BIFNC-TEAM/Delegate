@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import type { FileTask, FileOperation } from "./file-task-composer";
+import { csvUploadState, type FileTask, type FileOperation } from "./file-task-composer";
 import type { useFileTasks } from "./use-file-tasks";
 import "./file-task-panel.css";
 
@@ -19,13 +19,19 @@ const status = {
   paused:["已暂停，人工接待结束后可手动继续","Paused. Resume after human assistance ends."],
   version_changed:["代表已换版。确认后将使用原文件重新发起。","The representative changed. Confirm to start over with this file."],
   credit_required:["服务额度不足，补足后可继续","More service credits are needed to continue."],
-  blocked:["无法使用此文件，请重新选择或上传","Access unavailable. Choose or upload a file again."],
+  blocked:["当前无法继续此文件任务。","This file task is currently unavailable."],
 } as const;
 const actions = {
   mean:["求均值","Average"], weekly:["每周均值报告","Weekly averages"],
   count:["记录数","Count rows"], edges:["首尾值","First and last"],
 } as const;
 const messages: Record<string, readonly [string,string]> = {
+  compute_disabled:["此对外代理暂不支持 CSV 计算。","CSV calculations are not available for this representative."],
+  preparation_only:["可上传 CSV 并设置参数，暂不能执行计算。","You can upload a CSV and set options. Calculations are not yet available."],
+  unsupported_csv_operation:["该操作需要的列在文件中不可用，请核对日期列或数值列。","This operation needs compatible date or numeric columns."],
+  session_changed:["登录状态已变化，请刷新页面。","Sign-in changed. Reload this page."],
+  sign_in:["请先登录再上传 CSV。","Sign in before uploading a CSV."],
+  checking:["正在核对 CSV 上传条件…","Checking CSV availability…"],
   single:["请单独上传一份不超过 1 MB 的 CSV。","Upload one CSV at a time, up to 1 MB."],
   invalid_request:["请检查文件名、文字长度或所选操作。","Check the file name, message length or action."],
   too_large:["文件过大，请上传不超过 1 MB 的 CSV。","Choose a CSV up to 1 MB."],
@@ -54,6 +60,12 @@ function display(key:string, value:string, locale:Locale) {
     ? translations[value] ?? value : value;
 }
 
+export function CsvUploadHint({ locale, state }: { locale: Locale; state: ReturnType<typeof csvUploadState> }) {
+  return <p id="csv-upload-hint" role="status" className="sr-muted">
+    {(messages[state] ?? messages.unavailable!)[locale === "zh" ? 0 : 1]}
+  </p>;
+}
+
 export function FileTaskPanel({files, locale}: {files:Controller; locale:Locale}) {
   const {tasks = [], busy, notice} = files;
   const task = tasks.find(t => t.id === files.selected) ?? tasks.find(t => t.status === "waiting_user") ?? tasks[0];
@@ -64,14 +76,16 @@ export function FileTaskPanel({files, locale}: {files:Controller; locale:Locale}
       <strong>{zh ? "文件任务" : "File tasks"}</strong>
       <button type="button" onClick={files.toggle}>{zh ? "收起" : "Close"}</button>
     </header>
-    {files.invalid ? <p role="alert">{zh ? "登录状态已变化，请刷新页面。" : "Sign-in changed. Reload this page."}</p> : <>
+    {files.invalid ? <p role="alert">{messages.session_changed![i]}</p> : <>
       <div className="sr-actions">
         <button type="button" onClick={() => void files.refresh()} disabled={busy}>{zh ? "刷新" : "Refresh"}</button>
         <button type="button" onClick={files.recover} disabled={busy}>{zh ? "找回其他会话的任务" : "Recover tasks from other conversations"}</button>
       </div>
-      {notice && <p role="alert" className="representative-request-error">{(messages[notice] ?? messages.retry!)[i]}</p>}
+      {notice && <p id="file-task-notice" role="alert" className="representative-request-error">{(messages[notice] ?? messages.retry!)[i]}</p>}
       {!files.tasks && !notice && <p role="status">{messages.unavailable![i]}</p>}
-      {files.tasks && !task && <p>{zh ? "还没有文件任务。添加一份 CSV 后可直接上传，无需输入文字。" : "No file tasks. Attach a CSV to upload it without a message."}</p>}
+      {files.tasks && !task && !notice && !files.csvPending && <p role="status">
+        {messages[csvUploadState([], true, files)]![i]}
+      </p>}
       {task && <>
         {tasks.length > 1 && <label className="representative-request-target">
           {zh ? "选择任务" : "Choose a task"}

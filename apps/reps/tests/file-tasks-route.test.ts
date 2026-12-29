@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  principal: vi.fn(), revalidate: vi.fn(), runtime: vi.fn(), network: vi.fn(), admission: vi.fn(),
+  availability: vi.fn(), principal: vi.fn(), revalidate: vi.fn(), runtime: vi.fn(), network: vi.fn(), admission: vi.fn(),
   contact: vi.fn(), conversation: vi.fn(), list: vi.fn(), change: vi.fn(), submit: vi.fn(),
   store: vi.fn(), cookie: vi.fn(), chat: vi.fn(),
 }));
@@ -13,7 +13,7 @@ vi.mock("../app/reps/[slug]/public-principal", async original => ({
 }));
 vi.mock("@delegate/web-data", async original => ({
   ...(await original<typeof import("@delegate/web-data")>()),
-  getPublicRepresentativeAccess: mocks.runtime, enforcePublicChatNetworkAdmission: mocks.network,
+  getFileUploadAvailability: mocks.availability, getPublicRepresentativeAccess: mocks.runtime, enforcePublicChatNetworkAdmission: mocks.network,
   enforcePublicChatPrincipalAdmission: mocks.admission, resolveWebAudienceContact: mocks.contact,
   resolveWebAudienceConversation: mocks.conversation, listFileTasks: mocks.list,
   changeFileTask: mocks.change, submitFileTask: mocks.submit, writeArtifactObject: mocks.store,
@@ -59,6 +59,7 @@ describe("private file task requests", () => {
     mocks.contact.mockResolvedValue({ id: "contact", audienceIdentityId: actor.identityId });
     mocks.conversation.mockResolvedValue({ id: "conversation", audienceIdentityId: actor.identityId });
     mocks.list.mockResolvedValue([task]);
+    mocks.availability.mockResolvedValue('preparation_only');
     mocks.change.mockResolvedValue(task);
     mocks.submit.mockImplementation(async (_actor, _data, persist) => { await persist(); return task; });
   });
@@ -74,6 +75,64 @@ describe("private file task requests", () => {
     await read("?recover=1");
     expect(mocks.list).toHaveBeenLastCalledWith(actor, true);
     expect(mocks.contact).not.toHaveBeenCalled();
+  });
+
+  it("reports upload availability on demand without creating a conversation or blocking recovery", async () => {
+    const ordinary = await read();
+    expect(await ordinary.json()).not.toHaveProperty("upload");
+    expect(mocks.availability).not.toHaveBeenCalled();
+    mocks.availability.mockResolvedValueOnce("disabled");
+    const result = await read("?recover=1&upload=1");
+    expect(await result.json()).toEqual({ session: expect.any(String), tasks: [task], upload: "disabled" });
+    expect(mocks.list).toHaveBeenLastCalledWith(actor, true);
+    expect(mocks.contact).not.toHaveBeenCalled();
+    expect(mocks.conversation).not.toHaveBeenCalled();
+  });
+
+  it("keeps history and cancellation usable when the capability check is down", async () => {
+    mocks.availability.mockRejectedValue(new Error("private internal error"));
+    const snapshot = await (await read("?upload=1")).json();
+    expect(snapshot).toEqual({ session: expect.any(String), tasks: [task], upload: "unavailable" });
+    const result = await post({ action: "cancel", taskId: task.id, session: snapshot.session });
+    expect(result.status).toBe(200);
+    expect(mocks.availability).toHaveBeenCalledTimes(1);
+    expect(mocks.change).toHaveBeenCalledWith(actor, { action: "cancel", taskId: task.id });
+  });
+
+  it.each(["请统计该 CSV 的记录数，不含表头。", "请统计报名总人数、到场总人数和整体到场率。", "按场次编号去重，排除取消场次，按主题和场地分组，计算加权到场率和净收入。"])(
+    "rechecks disabled uploads before any contact, conversation or object creation for %s", async text => {
+      const snapshot = await (await read("?upload=1")).json();
+      expect(snapshot.upload).toBe("preparation_only");
+      const form = await upload();
+      form.set("text", text);
+      mocks.availability.mockResolvedValueOnce("disabled");
+      const response = await post(form);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ code: "compute_disabled" });
+      expect(mocks.network).toHaveBeenCalledTimes(1);
+      expect(mocks.admission).toHaveBeenCalledTimes(1);
+      expect(mocks.contact).not.toHaveBeenCalled();
+      expect(mocks.conversation).not.toHaveBeenCalled();
+      expect(mocks.submit).not.toHaveBeenCalled();
+      expect(mocks.store).not.toHaveBeenCalled();
+      expect(mocks.chat).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects unknown upload availability before any write", async () => {
+    mocks.availability.mockResolvedValueOnce("unavailable");
+    expect((await post(await upload())).status).toBe(503);
+    expect(mocks.contact).not.toHaveBeenCalled();
+    expect(mocks.conversation).not.toHaveBeenCalled();
+    expect(mocks.submit).not.toHaveBeenCalled();
+  });
+
+  it("preserves the final transaction check after a positive preflight", async () => {
+    mocks.submit.mockRejectedValueOnce(new FileTaskError("blocked"));
+    const response = await post(await upload());
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ code: "blocked" });
+    expect(mocks.store).not.toHaveBeenCalled();
   });
 
   it("denies anonymous reads and uploads before processing input", async () => {
@@ -188,10 +247,14 @@ describe("private file task requests", () => {
     expect(mocks.submit).not.toHaveBeenCalled();
   });
 
-  it("does not parse an unauthorized conversation's upload", async () => {
+  it("rejects malformed request bytes before resolving or creating any contact or conversation", async () => {
     const form = await upload("a,a\n1,2\n");
     mocks.conversation.mockResolvedValueOnce({ id: "other", audienceIdentityId: "other" });
-    expect((await post(form)).status).toBe(401);
+    const result = await post(form);
+    expect(result.status).toBe(422);
+    expect(await result.json()).toEqual({ code: "invalid_csv" });
+    expect(mocks.contact).not.toHaveBeenCalled();
+    expect(mocks.conversation).not.toHaveBeenCalled();
     expect(mocks.submit).not.toHaveBeenCalled();
   });
 
@@ -199,7 +262,7 @@ describe("private file task requests", () => {
     mocks.submit.mockRejectedValueOnce(new Error("unsupported_csv_operation"));
     const result = await post(await upload());
     expect(result.status).toBe(422);
-    expect(await result.json()).toEqual({ code: "invalid_csv" });
+    expect(await result.json()).toEqual({ code: "unsupported_csv_operation" });
   });
 
   it("sanitizes backend failures and propagates rate limit timing", async () => {

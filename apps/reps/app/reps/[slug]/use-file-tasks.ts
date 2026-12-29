@@ -3,9 +3,9 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { isRequestConfirmationText } from "./request-text-confirmation";
 import { fileSessionExit } from "./file-session-link";
-import { fileRequestKey, isCsv, needsFileSelection, routeFileInput, shouldCheckFileInput, trackFileDraft, type FileDraft, type FileTask, type FileOperation } from "./file-task-composer";
+import { fileRequestKey, isCsv, needsFileSelection, routeFileInput, shouldCheckFileInput, trackFileDraft, type FileDraft, type FileTask, type FileOperation, type UploadAvailability } from "./file-task-composer";
 
-type Snapshot = { session: string; tasks: FileTask[] };
+type Snapshot = { session: string; tasks: FileTask[]; upload?: UploadAvailability };
 type Action =
   | { action: "upload"; file: File; text: string }
   | { action: "answer"; taskId: string; version: number; choices: Record<string,string>; text: string }
@@ -31,7 +31,7 @@ async function encodeAction(command: Action, session: string) {
     body:JSON.stringify({...command, session, requestId:key?.id}) }, key };
 }
 
-export function useFileTasks(slug: string, authenticated: boolean, clearDraft: () => void, draft: string) {
+export function useFileTasks(slug: string, authenticated: boolean, clearDraft: () => void, draft: string, csvPending: boolean) {
   const endpoint = `/reps/${encodeURIComponent(slug)}/chat/file-tasks`;
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [open, setOpen] = useState(false);
@@ -40,6 +40,7 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
   const [selected, setSelected] = useState("");
   const [invalid, setInvalid] = useState(false);
   const includeHistory = useRef(false);
+  const checkUpload = useRef(false);
   const session = useRef("");
   const active = useRef(false);
   const previous = useRef<FileTask[] | null>(null);
@@ -69,7 +70,10 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
   // A single in-flight operation per tab. A navigation, logout or replacement
   // read invalidates even a response that was already delivered to fetch().
   const read = useCallback(async (controller: AbortController) => {
-    const url = endpoint + (includeHistory.current ? "?recover=1" : "");
+    const query = new URLSearchParams();
+    if (includeHistory.current) query.set("recover", "1");
+    if (checkUpload.current) query.set("upload", "1");
+    const url = query.size ? endpoint + "?" + query : endpoint;
     const response = await fetch(url, {signal: controller.signal, cache:"no-store"});
     const result = await response.json();
     if (controller.signal.aborted || !active.current) return null;
@@ -138,6 +142,14 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
     };
   }, [authenticated, endpoint, invalidate, refresh, clearDraft]);
 
+  // No file bytes accompany the capability check. Opening a task, selecting
+  // a CSV and refocusing this page reuse the signed task list request.
+  useLayoutEffect(() => {
+    checkUpload.current = csvPending || open;
+    if (checkUpload.current) void refresh();
+    else setSnapshot(value => value?.upload ? { session: value.session, tasks: value.tasks } : value);
+  }, [csvPending, open, refresh]);
+
   const fast = snapshot?.tasks.some(task => task.status === "queued" || task.status === "processing");
   useLayoutEffect(() => {
     if (!authenticated || invalid) return;
@@ -178,6 +190,7 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
         if (current()) { setOpen(true); setNotice("unavailable"); }
         return "blocked";
       }
+      if (command.action === "upload" && snapshot.upload !== "preparation_only") return "blocked";
       const {init, key} = await encodeAction(command, snapshot.session);
       if (!current()) return "blocked";
       const response = await fetch(endpoint, {...init,method:"POST",signal:controller.signal,cache:"no-store"});
@@ -240,7 +253,8 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
   }
 
   return {
-    tasks:snapshot?.tasks, open, invalid, busy, notice, selected, compose, submit,
+    tasks:snapshot?.tasks, upload:snapshot?.upload, csvPending, open, invalid, busy, notice, selected, compose, submit,
+    clearNotice() { setNotice(""); },
     toggle() {
       setOpen(!open);
       setNotice("");
@@ -249,7 +263,6 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
         setSnapshot(previous => previous && {...previous, tasks:previous.tasks.filter(task => task.current)});
         setSelected("");
       }
-      if (!open) void refresh();
     },
     recover() { includeHistory.current = true; setNotice(""); void refresh(); },
     select(id: string) { setSelected(id); setNotice(""); },

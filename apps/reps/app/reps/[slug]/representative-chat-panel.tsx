@@ -209,7 +209,10 @@ export function RepresentativeChatPanel(props: {
   const [progressNow, setProgressNow] = useState(Date.now());
   const [streamingReply, setStreamingReply] = useState("");
   const [streamingPhase, setStreamingPhase] = useState<"generating" | "verifying" | "revising" | "withheld" | null>(null);
-  const [usage, setUsage] = useState<PublicChatUsage>({
+  // Local defaults support the existing composer logic. A wallet update alone
+  // cannot confirm how many free replies this conversation has left.
+  const usageScope = JSON.stringify([props.representativeSlug, Boolean(props.audienceAuthenticated)]);
+  const [usage, setUsage] = useState<PublicChatUsage & { confirmedFor?: string }>({
     freeRepliesUsed: 0,
     freeRepliesRemaining: props.freeReplyLimit,
     serviceCreditsAvailable: 0,
@@ -220,6 +223,15 @@ export function RepresentativeChatPanel(props: {
     accessMode: props.accessMode,
     unlimitedFreeAccess: props.accessMode === "FREE",
   });
+  const acceptUsage = useCallback((snapshot: PublicChatUsage) => {
+    if (!snapshot || ![
+      snapshot.freeRepliesRemaining,
+      snapshot.serviceCreditsAvailable,
+      snapshot.serviceCreditsReserved,
+      snapshot.serviceCreditsPurchased,
+    ].every(value => Number.isSafeInteger(value) && value >= 0)) return;
+    setUsage({ ...snapshot, confirmedFor: usageScope });
+  }, [usageScope]);
   const [humanActive, setHumanActive] = useState(false);
   const [conversationState, setConversationState] = useState("new");
   const [busy, setBusy] = useState(false);
@@ -419,7 +431,7 @@ export function RepresentativeChatPanel(props: {
         }
         setConversationState(payload.state);
         setHumanActive(payload.humanActive);
-        setUsage(payload.usage);
+        acceptUsage(payload.usage);
       })
       .catch((historyError) => {
         if (!controller.signal.aborted) {
@@ -431,7 +443,7 @@ export function RepresentativeChatPanel(props: {
         if (!controller.signal.aborted) setHydrating(false);
       });
     return () => controller.abort();
-  }, [props.representativeSlug, t.errorGeneric]);
+  }, [acceptUsage, props.representativeSlug, t.errorGeneric]);
 
   useEffect(() => {
     if (hydrating) return;
@@ -467,7 +479,7 @@ export function RepresentativeChatPanel(props: {
         }
         setConversationState(payload.state);
         setHumanActive(payload.humanActive);
-        setUsage(payload.usage);
+        acceptUsage(payload.usage);
         if (payload.humanActive || payload.state === "human_active") {
           settleActiveRun();
         }
@@ -486,7 +498,7 @@ export function RepresentativeChatPanel(props: {
       }
     });
     return () => source.close();
-  }, [hydrating, props.representativeSlug]);
+  }, [acceptUsage, hydrating, props.representativeSlug]);
 
   useEffect(() => {
     displayAckMountedRef.current = true;
@@ -842,7 +854,7 @@ export function RepresentativeChatPanel(props: {
           return;
         }
         if (rejection === "service_credit_required" && payload.usage) {
-          setUsage(payload.usage);
+          acceptUsage(payload.usage);
           const nextStep = resolvePublicChatServiceCreditNextStep({
             serviceCreditsAvailable: payload.usage.serviceCreditsAvailable,
             serviceCreditsReserved: payload.usage.serviceCreditsReserved,
@@ -877,7 +889,7 @@ export function RepresentativeChatPanel(props: {
       setSelectedSkill("");
       setPendingAttachments([]);
       if (attachmentInputRef.current) attachmentInputRef.current.value = "";
-      if (payload.usage) setUsage(payload.usage);
+      if (payload.usage) acceptUsage(payload.usage);
       if (payload.reply) {
         appendAssistant({
           id: `assistant-${Date.now()}`,
@@ -1184,9 +1196,16 @@ export function RepresentativeChatPanel(props: {
   const remainingAllowance = usage.freeRepliesRemaining
     + usage.serviceCreditsAvailable
     + usage.serviceCreditsReserved;
-  const allowancePresentation = accessMode === "FREE"
-    ? t.unlimitedRemaining
-    : t.remainingAllowance(remainingAllowance, totalAllowance);
+  const { known: allowanceKnown, label: allowancePresentation } = sessionAllowancePresentation({
+    locale: props.locale,
+    hydrating,
+    invalid: files.invalid,
+    scope: usageScope,
+    confirmedFor: usage.confirmedFor,
+    label: accessMode === "FREE"
+      ? t.unlimitedRemaining
+      : t.remainingAllowance(remainingAllowance, totalAllowance),
+  });
   const sendLabel = hydrating ? t.loadingHistory : busy || files.busy ? t.sending : csvPending ? t.uploadCsv : t.send;
   const serviceAttentionRequired =
     accessMode === "CREDITS_ONLY"
@@ -1214,7 +1233,8 @@ export function RepresentativeChatPanel(props: {
     && usage.serviceCreditsAvailable === 0
     && props.serviceCreditPurchaseEnabled;
   const serviceGateCoversError = Boolean(
-    serviceAttentionRequired
+    allowanceKnown
+    && serviceAttentionRequired
     && error
     && [
       t.serviceCreditRequired,
@@ -1633,7 +1653,7 @@ export function RepresentativeChatPanel(props: {
                 ) : null}
               </div>
             ) : null}
-            {serviceCreditsPending ? (
+            {allowanceKnown && serviceCreditsPending ? (
               <div className="representative-chat-continuation is-pending" role="status">
                 <div>
                   <span className="panel-title">{t.continuationEyebrow}</span>
@@ -1641,7 +1661,7 @@ export function RepresentativeChatPanel(props: {
                   <p>{t.servicePendingDetail}</p>
                 </div>
               </div>
-            ) : servicePurchaseRequired ? (
+            ) : allowanceKnown && servicePurchaseRequired ? (
               <div className="representative-chat-continuation" role="status">
                 <div>
                   <span className="panel-title">{t.continuationEyebrow}</span>
@@ -1672,7 +1692,7 @@ export function RepresentativeChatPanel(props: {
                   </button>
                 ) : null}
               </div>
-            ) : lastFreeReply ? (
+            ) : allowanceKnown && lastFreeReply ? (
               <div className="representative-chat-usage-note" role="status">
                 <span>{t.lastFreeReplyDetail}</span>
                 <button onClick={(event) => openProfileSection("services", event.currentTarget)} type="button">
@@ -1768,17 +1788,21 @@ export function RepresentativeChatPanel(props: {
               <small>{allowancePresentation}</small>
             </summary>
             <div className="representative-session-panel-body">
-              <div className="representative-session-row">
-                <span>{accessPresentation.label}</span>
-                {accessPresentation.value ? <strong>{accessPresentation.value}</strong> : null}
-              </div>
-              <div className="representative-session-row is-purchased-credits">
-                <span>{t.purchasedServiceCreditsLabel}</span>
-                <strong>{t.purchasedServiceCredits(
-                  remainingPurchasedCredits,
-                  totalCredits,
-                )}</strong>
-              </div>
+              {allowanceKnown ? (
+                <>
+                  <div className="representative-session-row">
+                    <span>{accessPresentation.label}</span>
+                    {accessPresentation.value ? <strong>{accessPresentation.value}</strong> : null}
+                  </div>
+                  <div className="representative-session-row is-purchased-credits">
+                    <span>{t.purchasedServiceCreditsLabel}</span>
+                    <strong>{t.purchasedServiceCredits(
+                      remainingPurchasedCredits,
+                      totalCredits,
+                    )}</strong>
+                  </div>
+                </>
+              ) : null}
               {props.hasPublicCommerce ? (
                 <div className="representative-session-actions">
                   <button
@@ -1802,6 +1826,22 @@ export function RepresentativeChatPanel(props: {
       </div>
     </section>
   );
+}
+
+export function sessionAllowancePresentation(input: {
+  locale: "zh" | "en";
+  hydrating: boolean;
+  invalid: boolean;
+  scope: string;
+  confirmedFor: string | undefined;
+  label: string;
+}) {
+  const t = input.locale === "zh" ? zhCopy : enCopy;
+  if (input.hydrating) return { known: false, label: t.allowanceLoading };
+  if (input.invalid || input.confirmedFor !== input.scope) {
+    return { known: false, label: t.allowanceUnavailable };
+  }
+  return { known: true, label: input.label };
 }
 
 function getVisitorMessageStatus(status: string | undefined, locale: "zh" | "en") {
@@ -2116,6 +2156,8 @@ const zhCopy = {
   closeProfilePanel: "关闭代表资料",
   unlimitedFreeAccess: "永久免费",
   unlimitedAccessValue: "不限",
+  allowanceLoading: "正在读取额度…",
+  allowanceUnavailable: "额度暂不可用",
   unlimitedRemaining: "剩余额度 不限",
   creditsOnlyAccess: "使用服务额度",
   freeAllowanceLabel: "本次会话免费剩余额度",
@@ -2202,6 +2244,8 @@ const enCopy = {
   closeProfilePanel: "Close profile",
   unlimitedFreeAccess: "Always free",
   unlimitedAccessValue: "Unlimited",
+  allowanceLoading: "Loading balance…",
+  allowanceUnavailable: "Balance unavailable",
   unlimitedRemaining: "Unlimited remaining",
   creditsOnlyAccess: "Uses service credits",
   freeAllowanceLabel: "Free replies left in this conversation",

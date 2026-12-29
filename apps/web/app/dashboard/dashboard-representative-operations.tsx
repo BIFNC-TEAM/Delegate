@@ -14,6 +14,7 @@ import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
 
 import { publicationReadiness } from "./publication-readiness";
 import { PublicationDetails } from "./publication-details";
+import { WorkbenchRetrieval } from "./workbench-retrieval";
 import { InstructionTrial } from "./workspace-trial";
 import { DashboardRepresentativeDirectory } from "./dashboard-representative-directory";
 import {
@@ -79,6 +80,10 @@ export function DashboardRepresentativeOperations({
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
+  // The legacy DTO has no gate. A workbench release requires an explicit
+  // unrestricted response, including when the history page is opened directly.
+  const workbench = snapshot?.representative.id.startsWith("onboarding-") ?? false;
+  const readOnly = workbench && snapshot?.publicationRestriction !== null;
   const { completed, required, optional, ready: readyToPublish } =
     publicationReadiness(snapshot?.representative.id ?? "", snapshot?.readiness ?? []);
   const requestedSection = resolveRepresentativeSection(
@@ -127,12 +132,13 @@ export function DashboardRepresentativeOperations({
       const next: RepresentativeOperationsSnapshot = await response.json();
       if (id === requestId.current) setSnapshot(next);
     } catch {
-      if (id === requestId.current) setError(zh ? "操作已保存，请刷新查看发布状态。" : "Saved. Refresh to check publication status.");
+      if (id === requestId.current) setError(zh ? "请刷新页面核对当前发布状态。" : "Refresh the page to check publication status.");
     }
   }
 
   const knowledgeSummary = "Public knowledge update.";
   function publishVersion(mode: Review["mode"], confirmation?: Review, latestOwner = false) {
+    if (readOnly) return;
     if (confirmation && confirmation.slug !== activeSlug) return;
     if (!confirmation) setReview(undefined);
     setHistory(undefined);
@@ -172,6 +178,7 @@ export function DashboardRepresentativeOperations({
         });
         const payload = (await response.json()) as { error?: string; code?: string; source?: string; version?: { versionNumber: number }; review?: Review };
         if (!response.ok && response.status < 500) setReview(undefined);
+        if (workbench && response.status === 409) await refreshOperations(false);
         if (payload.code === "WORKSPACE_NO_RELEASE_CHANGE") throw new Error(zh
           ? "没有需要发布的新版本。仅修改指令或技能补充时，请在高级配置中选择“保存并生效”。"
           : "No versioned changes. Apply instructions or skill additions from advanced settings.");
@@ -197,6 +204,7 @@ export function DashboardRepresentativeOperations({
   }
 
   function activateVersion(versionId: string, snapshotId?: string, confirm?: RestoreReview) {
+    if (readOnly && (snapshotId || confirm)) return;
     setReview(undefined);
     if (!snapshot) return;
     setMessage(null);
@@ -222,6 +230,7 @@ export function DashboardRepresentativeOperations({
       const data = await response.json();
       if (!response.ok) {
         if (response.status < 500) setHistory(current => current && { slug, versionId, revisions: current.revisions });
+        if (workbench && response.status === 409) await refreshOperations(false);
         if (data.code === "skill_delivery_budget_exceeded") throw new Error(capacityMessage(zh, data.source));
         if (data.code === "capability") throw new Error(zh ? "恢复会放宽现有限制。请核对权限后重新发布。" : "Review and republish to increase access.");
         if (data.code === "asset") throw new Error(zh ? "该版本引用的资料已变更或撤销。请核对资料。" : "A referenced asset changed or was withdrawn.");
@@ -236,6 +245,7 @@ export function DashboardRepresentativeOperations({
           const revisions: Revision[] = history?.slug === slug && history.versionId === versionId && snapshotId
             ? history.revisions : (await send({ action: "list" })).revisions;
           setHistory({ slug, versionId, revisions });
+          if (readOnly) return;
           const { review } = await send({ action: "preview", snapshotId });
           if (!review?.previewId || review.id !== versionId || (snapshotId && review.snapshotId !== snapshotId))
             throw new Error(zh ? "请重新预览。" : "Review again.");
@@ -247,8 +257,12 @@ export function DashboardRepresentativeOperations({
           previewId: confirm.previewId, operationId: confirm.operationId });
         if (version?.snapshotId !== confirm.snapshotId) throw new Error(zh ? "请核对恢复结果。" : "Check the result.");
         setHistory(undefined);
-        setMessage(zh ? `已恢复 v${version.versionNumber} · ${version.snapshotId}，草稿保留。`
-          : `Restored v${version.versionNumber} · ${version.snapshotId}. Drafts preserved.`);
+        const result = zh ? `已恢复 v${version.versionNumber} · ${version.snapshotId}，草稿保留。`
+          : `Restored v${version.versionNumber} · ${version.snapshotId}. Drafts preserved.`;
+        setMessage(workbench && confirm.change === "version"
+          ? result + (zh ? "知识同步需要另行确认，请在当前版本下查看检索状态。"
+            : " Knowledge sync requires separate consent. Check retrieval for the active version.")
+          : result);
         // A replay may refer to a version that is no longer live.
         await refreshOperations(true);
       } catch (e) {
@@ -306,16 +320,16 @@ export function DashboardRepresentativeOperations({
                 {zh ? "发布后可测试" : "Publish before testing"}
               </button>
             )}
-            <button className="dashboard-v2-button-primary" disabled={!readyToPublish || isPending} onClick={() => publishVersion("full")} type="button">{isPending ? (zh ? "发布中…" : "Publishing…") : (zh ? "预览完整发布" : "Review publication")}</button>
+            <button className="dashboard-v2-button-primary" disabled={readOnly || !readyToPublish || isPending} onClick={() => publishVersion("full")} type="button">{isPending && !readOnly ? (zh ? "发布中…" : "Publishing…") : (zh ? "预览完整发布" : "Review publication")}</button>
             {!!snapshot.representative.activeVersion && !snapshot.representative.id.startsWith("demo-") &&
-              <button className="dashboard-v2-button-secondary" disabled={isPending} type="button" onClick={() => publishVersion("knowledge")}>
+              <button className="dashboard-v2-button-secondary" disabled={readOnly || isPending} type="button" onClick={() => publishVersion("knowledge")}>
                 {zh ? "只发布公开知识" : "Review knowledge update"}
               </button>}
           </div>
         </header>
       ) : null}
 
-      {review && review.slug === activeSlug && <section className="workspace-editor representative-config-form">
+      {!readOnly && review && review.slug === activeSlug && <section className="workspace-editor representative-config-form">
         <h3>{review.mode === "knowledge" ? zh ? "仅更新公开知识" : "Update public knowledge only" : zh ? "确认完整发布" : "Review full publication"}</h3>
         <p>{review.mode === "knowledge" ? zh ? "保留线上指令、技能、补充和权限。其他草稿不生效。" : "Keep live instructions, skills, additions and permissions."
           : zh ? "将采用以下指令、技能和已保存的发布配置。试用可选。" : "Publish saved settings with these instructions and skills. Trials are optional."}</p>
@@ -373,6 +387,10 @@ export function DashboardRepresentativeOperations({
           </div>
 
           <div className="representative-section-panel" hidden={activeSection !== "operations"}>
+            {readOnly && <div className="representative-ops-banner" role="status">
+              {zh ? (snapshot.publicationRestriction || "暂时无法确认新版发布是否已开放。") + "仅可查看版本和修订记录，不能发布或恢复。"
+                : "Publication is unavailable. You can view releases and revisions, but cannot publish or restore."}
+            </div>}
             {message ? <div className="representative-ops-banner is-success">{message}</div> : null}
             {error ? <div className="representative-ops-banner is-error">{error}</div> : null}
 
@@ -397,7 +415,7 @@ export function DashboardRepresentativeOperations({
 
             <div className="representative-ops-grid">
               <section className="dashboard-v2-panel representative-readiness-panel">
-                <header><div><p>{zh ? "发布检查" : "Publish readiness"}</p><h2>{completed} / {required} {zh ? "项必填检查已完成" : "required checks complete"}</h2></div><span className={readyToPublish ? "is-ready" : undefined}>{readyToPublish ? (zh ? "可以发布" : "Ready") : (zh ? "需要补全" : "Needs work")}</span></header>
+                <header><div><p>{zh ? "发布检查" : "Publish readiness"}</p><h2>{completed} / {required} {zh ? "项必填检查已完成" : "required checks complete"}</h2></div><span className={!readOnly && readyToPublish ? "is-ready" : undefined}>{readOnly ? (zh ? "仅可查看" : "View only") : readyToPublish ? (zh ? "可以发布" : "Ready") : (zh ? "需要补全" : "Needs work")}</span></header>
                 <div className="representative-readiness-list">
                   {snapshot.readiness.map((item, index) => (
                     <article className={item.complete ? "is-complete" : undefined} key={item.id}>
@@ -446,11 +464,11 @@ export function DashboardRepresentativeOperations({
             </div>
 
             <section className="dashboard-v2-panel representative-version-panel">
-              <header><div><p>{zh ? "版本历史" : "Version history"}</p><h2>{zh ? "每次发布都可追踪、可回滚" : "Every release is traceable and reversible"}</h2></div></header>
+              <header><div><p>{zh ? "版本历史" : "Version history"}</p><h2>{zh ? "发布记录与修订" : "Releases and revisions"}</h2></div></header>
               <div className="representative-version-list">
                 {snapshot.versions.length ? snapshot.versions.map(version => {
                   const selected = history?.slug === activeSlug && history.versionId === version.id ? history : null;
-                  const restore = selected?.review;
+                  const restore = readOnly ? undefined : selected?.review;
                   const demo = snapshot.representative.id.startsWith("demo-");
                   return <div key={version.id}>
                     <article className={version.active ? "is-active" : undefined}>
@@ -458,7 +476,12 @@ export function DashboardRepresentativeOperations({
                       <div>
                         <strong>{version.changeSummary || (zh ? "未填写变更摘要" : "No change summary")}</strong>
                         <small>{formatVersionDateTime(version.publishedAt, locale, snapshot.representative.timeZone)} · {version.publishedBy || "Owner"}</small>
-                        {version.active && <small>{zh ? "当前版本" : "Active"} · {zh ? "知识同步" : "Knowledge sync"} · {version.syncStatus ?? "—"}</small>}
+                        {version.active && <small>{zh ? "当前版本" : "Active"}
+                          {!workbench && <> · {zh ? "知识同步" : "Knowledge sync"} · {version.syncStatus ?? "—"}</>}
+                        </small>}
+                        {version.active && workbench && !readOnly && <WorkbenchRetrieval slug={activeSlug} locale={locale}
+                          key={version.id} expectedVersion={version.versionNumber}
+                          pendingConsent={version.syncStatus === "disabled" && !!snapshot.canAuthorizeKnowledgeSync} />}
                         {version.currentSnapshotId && <small style={{ overflowWrap: "anywhere" }}>
                           {version.currentSnapshotId === version.publishedSnapshotId ? zh ? "发布原件" : "Original" : zh ? "后续修订" : "Revision"}
                           {" · "}{version.currentSnapshotId}
@@ -468,9 +491,9 @@ export function DashboardRepresentativeOperations({
                         {demo ? zh ? "重新激活" : "Reactivate" : zh ? "查看修订" : "Review history"}
                       </button>}
                     </article>
-                    {selected && <section className="representative-config-form" aria-label={zh ? "恢复预览" : "Review restore"}>
+                    {selected && <section className="representative-config-form" aria-label={readOnly ? zh ? "修订记录" : "Revisions" : zh ? "恢复预览" : "Review restore"}>
                       <div className="workspace-row">
-                        {selected.revisions.map((r, i) => <button key={r.id} disabled={isPending} type="button"
+                        {selected.revisions.map((r, i) => <button key={r.id} disabled={readOnly || isPending} type="button"
                           className={restore?.snapshotId === r.id ? "button-primary" : "button-secondary"}
                           aria-pressed={restore?.snapshotId === r.id} onClick={() => activateVersion(version.id, r.id)}>
                           {r.published ? zh ? "发布时" : "Original" : zh ? `修订 ${i + 1}` : `Revision ${i + 1}`}
@@ -482,7 +505,9 @@ export function DashboardRepresentativeOperations({
                       </div>
                       {restore && <>
                         <p>{zh ? "仅影响本代表。保留未发布草稿和已排队任务。" : "Only this representative changes. Drafts and queued work stay intact."}</p>
-                        <p>{restore.change === "version" ? zh ? "切换正式版本并同步知识" : "Switch release and sync knowledge"
+                        <p>{restore.change === "version" ? workbench
+                          ? zh ? "切换正式版本，恢复后需另行确认知识同步" : "Switch release. Knowledge sync requires separate consent after restore."
+                          : zh ? "切换正式版本并同步知识" : "Switch release and sync knowledge"
                           : restore.change === "runtime" ? zh ? "切换本版指令和技能补充" : "Change instructions and skill additions"
                           : restore.change === "basis" ? zh ? "只还原已确认的来源选择" : "Restore source choices only"
                           : zh ? "已是当前配置" : "Already current"} · {restore.snapshotId}</p>

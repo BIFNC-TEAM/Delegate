@@ -18,6 +18,7 @@ import { lockKnowledgeBindings, refreshKnowledgeBindings } from "./knowledge-lib
 import { originalChecksum, switchOriginalGrants } from "./workbench-original-pins";
 import { countFreeRepliesInFlight } from "./free-replies-in-flight";
 import type { listWorkbenchOriginals } from "./workbench-originals";
+import { hasOwnerOrganizationPermission, ownerPermissionSelect } from "./owner-access";
 import { ownerVersionTrigger, publishedVersionSyncAllowed } from "./workbench-retrieval";
 import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
 import { boundaryPresets } from "@delegate/domain/representative-knowledge-settings";
@@ -1930,7 +1931,7 @@ export async function getRepresentativeOperationsSnapshot(
         // Only return the preview profile when explicitly requested below.
         activeVersion: { select: { id: true, versionNumber: true, snapshot: true } },
         runtimePolicyOverlays: { where: { enabled: true }, select: { enabled: true, priority: true, startsAt: true, expiresAt: true, payload: true } },
-        owner: { select: { timezone: true, displayName: true, accountDisplayName: true } },
+        owner: { select: { timezone: true, displayName: true, accountDisplayName: true, ...ownerPermissionSelect } },
         versions: { orderBy: { versionNumber: "desc" }, select: {
           id: true, versionNumber: true, changeSummary: true, publishedBy: true, publishedAt: true,
           workspaceVersion: { select: { currentId: true, publishedId: true } },
@@ -2002,7 +2003,8 @@ export async function getRepresentativeOperationsSnapshot(
     return {
       ...(representative.id.startsWith("onboarding-") ? {
         publicationRestriction: workbenchPublicationRestriction(), publicWebAvailable,
-        canAuthorizeKnowledgeSync: !!ownerId && representative.openvikingEnabled && publishedVersionSyncAllowed(),
+        canAuthorizeKnowledgeSync: !!ownerId && representative.openvikingEnabled && publishedVersionSyncAllowed()
+          && hasOwnerOrganizationPermission(representative.owner, "canManagePolicies"),
       } : {}),
       ...(isJsonRecord(representative.activeVersion?.snapshot) && typeof representative.activeVersion.snapshot.workbenchDraftRevision === "number" ? {publishedDraftRevision: representative.activeVersion.snapshot.workbenchDraftRevision} : {}),
       ...(representative.activeVersion && representative.id.startsWith("onboarding-") ? {

@@ -1,6 +1,8 @@
 import { resolveOpenVikingEnv } from "@delegate/openviking";
 import { Prisma } from "@prisma/client";
 import { prisma } from "./prisma";
+import { hasOwnerOrganizationPermission, ownerPermissionSelect } from "./owner-access";
+import { lockManagedWorkspace } from "./workspace/scope";
 
 // The local launcher may enable one explicitly confirmed release. This never
 // enables the automatic publish/backfill queue or a remote database.
@@ -57,7 +59,7 @@ export async function workbenchRetrieval(slug: string, ownerId: string, expected
   return prisma.$transaction(async tx => {
     const rep = await tx.representative.findFirst({
       where: {slug, ownerId, id: {startsWith: "onboarding-"}, lifecycleState: "PUBLISHED"},
-      select: {id: true, activeVersion: {select: {id: true, status: true, versionNumber: true}},
+      select: {id: true, owner: { select: ownerPermissionSelect }, activeVersion: {select: {id: true, status: true, versionNumber: true}},
         openvikingEnabled: true, openvikingAutoRecall: true, openvikingLastSyncStatus: true,
         openvikingLastSyncJobId: true, openvikingLastSyncItemCount: true}
     });
@@ -79,9 +81,14 @@ export async function workbenchRetrieval(slug: string, ownerId: string, expected
     const trigger = publishedVersionSyncAllowed() ? ownerVersionTrigger
       : localVersionSyncAllowed() ? localVersionTrigger : null;
     const canSync = rep.openvikingEnabled && !!trigger && !busy && !indexed;
-    if (expectedVersion === undefined) return {version, busy, canSync, indexed,
+    if (expectedVersion === undefined) return {version, busy, indexed,
+      canSync: canSync && hasOwnerOrganizationPermission(rep.owner, "canManagePolicies"),
       recall: rep.openvikingEnabled && rep.openvikingAutoRecall, status};
     if (!canSync || !trigger || expectedVersion !== version) return null;
+    // The route can authorize the caller before a concurrent revocation.
+    // Hold the same representative and organization grant locks as publication
+    // until the job, requester and release reference have committed together.
+    await lockManagedWorkspace(tx, ownerId, rep.id);
     // Lock this release before issuing a job. Concurrent submissions and
     // publications must still match both the version and the previous job.
     const lock = await tx.representative.updateMany({

@@ -83,6 +83,13 @@ describe("owner-scoped representative dashboard reads", () => {
               timezone: true,
               displayName: true,
               accountDisplayName: true,
+              organizationId: true,
+              organizationMember: { select: {
+                organizationId: true,
+                canApproveCompute: true,
+                canManageBilling: true,
+                canManagePolicies: true,
+              } },
             },
           },
         }),

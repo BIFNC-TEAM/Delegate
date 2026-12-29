@@ -2,6 +2,10 @@
 # Isolated local profile, onboarding and dashboard browser regression.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --release ) ]]; then
+  echo "Usage: bash scripts/tests/c018-creation.sh [--release]" >&2
+  exit 2
+fi
 db=delegate_post_test
 password="$(node -p 'require("node:crypto").randomBytes(24).toString("hex")')"
 container="$(docker run --rm --detach --pull=never --tmpfs /var/lib/postgresql/data:rw \
@@ -20,4 +24,8 @@ export DATABASE_URL="postgresql://postgres:$password@$address/$db"
 export DELEGATE_WORKBENCH_PUBLICATION=true DELEGATE_LOCAL_TRACE_ENABLED=0
 export COMPUTE_BROKER_INTERNAL_TOKEN="c018-broker-$password" PUBLIC_CHAT_RATE_LIMIT_SECRET="c018-chat-$password"
 pnpm exec prisma migrate deploy --schema prisma/schema.prisma | tail -n 2
-NODE_ENV=development pnpm exec tsx --tsconfig tsconfig.base.json scripts/tests/c018-creation-http.mts
+if [[ ${1:-} == --release ]]; then
+  NODE_ENV=development pnpm exec tsx --tsconfig tsconfig.base.json scripts/tests/c018-release-runner.mts
+else
+  NODE_ENV=development pnpm exec tsx --tsconfig tsconfig.base.json scripts/tests/c018-creation-http.mts
+fi

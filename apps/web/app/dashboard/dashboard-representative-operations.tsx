@@ -1,7 +1,7 @@
 "use client";
 
 import { usePathname, useSearchParams } from "next/navigation";
-import { useEffect, useRef, useState, useTransition } from "react";
+import { useLayoutEffect, useMemo, useState, useTransition } from "react";
 
 import type {
   previewRepresentativeVersion,
@@ -24,6 +24,7 @@ import {
   type RepresentativeSection,
 } from "./representative-section-navigation";
 import { formatVersionDateTime } from "./dashboard-time";
+import { createPublicationReader, currentPublicationError, needsPublicationRefresh, type PublicationError } from "./representative-publication-refresh";
 
 type RevisionResult = Awaited<ReturnType<typeof listRepresentativeRevisions>>[number];
 type Revision = Omit<RevisionResult, "createdAt"> & { createdAt: string };
@@ -66,11 +67,17 @@ export function DashboardRepresentativeOperations({
   const searchParams = useSearchParams();
   const [snapshot, setSnapshot] = useState(initialSnapshot);
   const [releaseEpoch, setReleaseEpoch] = useState(0);
-  const requestId = useRef(0);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [unverified, setUnverified] = useState(false);
   const [history, setHistory] = useState<History>();
   const [review, setReview] = useState<Review>();
   const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PublicationError | null>(null);
+  const reader = useMemo(() => createPublicationReader(activeSlug, next => {
+    setSnapshot(next);
+    setUnverified(false);
+    setError(previous => currentPublicationError(previous, next));
+  }, setRefreshFailed), [activeSlug]);
   const [isPending, startTransition] = useTransition();
   const completed = snapshot?.readiness.filter((item) => item.complete).length ?? 0;
   const readyToPublish = Boolean(snapshot && completed === snapshot.readiness.length);
@@ -79,15 +86,23 @@ export function DashboardRepresentativeOperations({
     ? requestedSection
     : "directory";
   const requestedSetupSection = parseSetupSection(searchParams.get("setupSection"));
+  const waiting = snapshot?.representative.slug === activeSlug && needsPublicationRefresh(snapshot, unverified);
 
-  useEffect(() => {
-    requestId.current++;
+  useLayoutEffect(() => {
     setSnapshot(initialSnapshot);
+    setRefreshFailed(false);
+    setUnverified(false);
     setHistory(undefined);
     setReview(undefined);
     setMessage(null);
     setError(null);
-  }, [activeSlug, initialSnapshot]);
+    return reader.cancel;
+  }, [reader, initialSnapshot]);
+
+  useLayoutEffect(() => {
+    if (activeSection !== "operations" || review || history || isPending) return;
+    return waiting ? reader.watch() : reader.cancel;
+  }, [activeSection, review, history, isPending, waiting, reader, initialSnapshot]);
 
   function navigateSection(
     section: RepresentativeSection,
@@ -108,17 +123,12 @@ export function DashboardRepresentativeOperations({
     commitRepresentativeSectionNavigation(window.history, navigation);
   }
 
-  async function refreshOperations(released: boolean) {
-    const id = ++requestId.current;
-    if (released) setReleaseEpoch(epoch => epoch + 1);
-    try {
-      const response = await fetch(`/api/dashboard/representatives/` + encodeURIComponent(activeSlug) + "/versions", { cache: "no-store" });
-      if (!response.ok) throw new Error();
-      const next: RepresentativeOperationsSnapshot = await response.json();
-      if (id === requestId.current) setSnapshot(next);
-    } catch {
-      if (id === requestId.current) setError(zh ? "暂时无法读取发布状态，请刷新重试。" : "Unable to load release status. Refresh to retry.");
+  function refreshOperations(released: boolean) {
+    if (released) {
+      setReleaseEpoch(epoch => epoch + 1);
+      setUnverified(true);
     }
+    return reader.refresh();
   }
 
   const fileStates = zh
@@ -126,7 +136,8 @@ export function DashboardRepresentativeOperations({
     : { unselected: "Not selected", off: "Selected, file off", on: "On", empty: "On, empty" };
   const knowledgeSummary = "Public knowledge update.";
   function publishVersion(mode: Review["mode"], confirmation?: Review, latestOwner = false) {
-    if (confirmation && confirmation.slug !== activeSlug) return;
+    if (unverified || (confirmation && confirmation.slug !== activeSlug)) return;
+    reader.cancel();
     if (!confirmation) setReview(undefined);
     setHistory(undefined);
     if (!snapshot) return;
@@ -175,8 +186,10 @@ export function DashboardRepresentativeOperations({
           ? "身份摘要需要完整发布。请预览完整发布并核对其他待发布变更。"
           : "The identity summary requires a full release. Review all pending changes first.");
         if (payload.code === "knowledge_not_ready") {
+          setError({ code: payload.code, message: zh ? "资料尚未就绪，请在发布检查中查看文件。" : "Check the files listed under publish readiness." });
+          setUnverified(true);
           await refreshOperations(false);
-          throw new Error(zh ? "资料尚未就绪，请在发布检查中查看文件。" : "Check the files listed under publish readiness.");
+          return;
         }
         if (payload.code === "answer_policy_unsupported") {
           await refreshOperations(false);
@@ -200,12 +213,14 @@ export function DashboardRepresentativeOperations({
         setMessage(zh ? `已发布 v${payload.version?.versionNumber}。` : `Published v${payload.version?.versionNumber}.`);
         await refreshOperations(true);
       } catch (nextError) {
-        setError(nextError instanceof Error ? nextError.message : "Failed to publish representative.");
+        setError({ message: nextError instanceof Error ? nextError.message : "Failed to publish representative." });
       }
     });
   }
 
   function activateVersion(versionId: string, snapshotId?: string, confirm?: RestoreReview) {
+    if (unverified) return;
+    reader.cancel();
     setReview(undefined);
     if (!snapshot) return;
     setMessage(null);
@@ -261,7 +276,7 @@ export function DashboardRepresentativeOperations({
         // A replay may refer to a version that is no longer live.
         await refreshOperations(true);
       } catch (e) {
-        setError(e instanceof Error ? e.message : "Failed to restore.");
+        setError({ message: e instanceof Error ? e.message : "Failed to restore." });
       }
     });
   }
@@ -321,9 +336,9 @@ export function DashboardRepresentativeOperations({
                 {zh ? "发布后可测试" : "Publish before testing"}
               </button>
             )}
-            <button className="dashboard-v2-button-primary" disabled={!readyToPublish || isPending} onClick={() => publishVersion("full")} type="button">{isPending ? (zh ? "发布中…" : "Publishing…") : (zh ? "预览完整发布" : "Review publication")}</button>
+            <button className="dashboard-v2-button-primary" disabled={!readyToPublish || isPending || unverified} onClick={() => publishVersion("full")} type="button">{isPending ? (zh ? "发布中…" : "Publishing…") : (zh ? "预览完整发布" : "Review publication")}</button>
             {!!snapshot.representative.activeVersion && !snapshot.representative.id.startsWith("demo-") &&
-              <button className="dashboard-v2-button-secondary" disabled={isPending} type="button" onClick={() => publishVersion("knowledge")}>
+              <button className="dashboard-v2-button-secondary" disabled={isPending || unverified} type="button" onClick={() => publishVersion("knowledge")}>
                 {zh ? "只发布公开知识" : "Review knowledge update"}
               </button>}
           </div>
@@ -412,7 +427,10 @@ export function DashboardRepresentativeOperations({
 
           <div className="representative-section-panel" hidden={activeSection !== "operations"}>
             {message ? <div className="representative-ops-banner is-success">{message}</div> : null}
-            {error ? <div className="representative-ops-banner is-error">{error}</div> : null}
+            {error ? <div className="representative-ops-banner is-error">{error.message}</div> : null}
+            {refreshFailed && !error && <div className="representative-ops-banner is-error" role="status">
+              {zh ? "暂时无法读取发布状态，已保留上次结果。可手动刷新。" : "Unable to update release status. Showing the last result. You can refresh manually."}
+            </div>}
 
             <section className="representative-hero-card">
               <div className="representative-hero-identity">
@@ -435,8 +453,8 @@ export function DashboardRepresentativeOperations({
 
             <div className="representative-ops-grid">
               <section className="dashboard-v2-panel representative-readiness-panel">
-                <header><div><p>{zh ? "发布检查" : "Publish readiness"}</p><h2>{completed} / {snapshot.readiness.length} {zh ? "项已完成" : "complete"}</h2></div><span className={readyToPublish ? "is-ready" : undefined}>{readyToPublish ? (zh ? "可以发布" : "Ready") : (zh ? "需要补全" : "Needs work")}</span></header>
-                {snapshot.publicIndex && <PublicIndexStatus index={snapshot.publicIndex} zh={zh} />}
+                <header><div><p>{zh ? "发布检查" : "Publish readiness"}</p><h2>{completed} / {snapshot.readiness.length} {zh ? "项已完成" : "complete"}</h2></div><span className={readyToPublish && !unverified ? "is-ready" : undefined}>{unverified ? (zh ? "待核对发布状态" : "Checking release status") : readyToPublish ? (zh ? "可以发布" : "Ready") : (zh ? "需要补全" : "Needs work")}</span></header>
+                {!unverified && snapshot.publicIndex && <PublicIndexStatus index={snapshot.publicIndex} zh={zh} />}
                 <button type="button" className="dashboard-v2-button-secondary" disabled={isPending} onClick={() => void refreshOperations(false)}>
                   {zh ? "刷新发布状态" : "Refresh release status"}
                 </button>
@@ -515,7 +533,7 @@ export function DashboardRepresentativeOperations({
                           {" · "}{version.currentSnapshotId}
                         </small>}
                       </div>
-                      {(!demo || !version.active) && <button disabled={isPending} onClick={() => activateVersion(version.id)} type="button">
+                      {(!demo || !version.active) && <button disabled={isPending || unverified} onClick={() => activateVersion(version.id)} type="button">
                         {demo ? zh ? "重新激活" : "Reactivate" : zh ? "查看修订" : "Review history"}
                       </button>}
                     </article>
@@ -659,7 +677,7 @@ function buildChannelsHref(representativeSlug: string, locale: Locale) {
 function PublicIndexStatus({ index, zh }: { index: NonNullable<RepresentativeOperationsSnapshot["publicIndex"]>; zh: boolean }) {
   const messages = {
     empty: ["暂无可检索的公开资料", "No searchable public material"],
-    preparing: ["版本已发布，正在准备访客检索。稍后刷新查看进度。", "Published. Search is being prepared. Refresh for progress."],
+    preparing: ["版本已发布，正在准备访客检索。停留在此页可自动查看进度。", "Published. Search is being prepared. Progress updates automatically on this page."],
     failed: ["公开索引失败，请检查知识处理日志并联系管理员重试同步。", "Indexing failed. Check processing logs and ask an administrator to retry sync."],
     unknown: ["无法确认公开检索状态，请刷新重试。", "Search status is unknown. Refresh to retry."],
     ready: ["公开索引已就绪", "Public index ready"],

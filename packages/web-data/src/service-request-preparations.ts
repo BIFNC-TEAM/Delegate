@@ -364,6 +364,16 @@ function publishedHandoffReview(snapshot: unknown) {
 
 // Use the same follow-up as the existing bot. Its only due action for an
 // open request is an internal owner audit. It does not accept or expire it.
+export async function schedulePublishedWebHandoffReview(
+  tx: Tx,
+  conversation: { id: string; contactId: string; representativeId: string; representative: { slug: string } },
+  request: { id: string; createdAt: Date },
+  snapshot: unknown,
+) {
+  const { handoffWindowHours } = publishedHandoffReview(snapshot);
+  if (handoffWindowHours) await scheduleWebReview(tx, conversation, request, handoffWindowHours);
+}
+
 async function scheduleWebReview(
   tx: Tx,
   conversation: { id: string; contactId: string; representativeId: string; representative: { slug: string } },

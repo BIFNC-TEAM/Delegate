@@ -100,7 +100,7 @@ describe("public chat presentation", () => {
     expect(panelSource).toContain('className={service ? undefined : "representative-chat-composer-body"}');
     expect(panelSource).toContain("event.nativeEvent.isComposing");
     expect(panelSource).toContain("const attachmentsOnly = service ? submittedAttachments.length > 0 : csvPending");
-    expect(panelSource).toContain("if ((!text && !attachmentsOnly) || busy || hydrating || files.busy) return");
+    expect(panelSource).toContain("if ((!text && !attachmentsOnly) || busy || hydrating || files.busy || requestingHandoff.current || handoffControlBusy) return");
     expect(panelSource).toContain("const submittedAttachments = shortcut ? [] : [...pendingAttachments]");
     expect(panelSource).toContain("if (!shortcut && props.audienceAuthenticated)");
     expect(panelSource).toContain("(!input.trim() && !csvPending)");

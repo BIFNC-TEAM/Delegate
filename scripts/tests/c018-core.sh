@@ -40,16 +40,19 @@ status=0
 pnpm exec vitest run --no-file-parallelism -t C018 \
   apps/conversation-worker/tests/agent-capabilities.test.ts \
   apps/web/tests/faq-suggestions-route.test.ts \
+  apps/web/tests/dashboard-conversation-handoff-route.test.ts \
   apps/reps/tests/plaza-recommend-route.test.ts \
   apps/reps/tests/public-original-download-route.test.ts \
+  apps/reps/tests/public-handoff-request.test.ts \
   packages/web-data/tests/appointment-date.test.ts \
   packages/web-data/tests/postgres-{representative-onboarding,workbench-inbox,commerce-closure,v2-approval}.integration.test.ts \
   || status=1
 
-# In the red phase the first suite is expected to fail. Still run both suites.
+# Keep all browser surfaces covered even when a different slice is still red.
 if [[ ${1:-} == --browser ]]; then
-  node --test apps/reps/tests/public-handoff.browser.mjs || status=1
+  node --test --test-concurrency=1 apps/reps/tests/public-handoff.browser.mjs \
+    apps/web/tests/{representative-pricing,workbench-inbox-handoff}.browser.mjs || status=1
 else
-  echo "Browser tests omitted. Re-run with --browser to include the handoff panel." >&2
+  echo "Browser tests omitted. Re-run with --browser to include handoff and pricing." >&2
 fi
 exit "$status"

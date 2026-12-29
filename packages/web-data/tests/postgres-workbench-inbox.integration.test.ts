@@ -17,8 +17,11 @@ import {
   getOwnerRepresentativeBillingCatalog,
   publishOwnerBillingPriceVersion,
   updateOwnerRepresentativeCommerceSettings,
+  updateOwnerBillingProduct,
+  restoreOwnerBillingProduct,
   type OwnerBillingProduct,
 } from "../src/owner-billing-products";
+import { listPublicCommerceProducts } from "../src/billing-products";
 import { prisma } from "../src/prisma";
 import { WorkbenchPublicationConflict } from "../src/workbench-publication";
 import { currentWorkbenchRetrieval, workbenchRetrieval } from "../src/workbench-retrieval";
@@ -123,7 +126,7 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
   }
   describe("C018 paid handoff on a published representative", () => {
     async function catalogFixture() {
-      const { owner, rep } = await publish();
+      const { owner, rep, version } = await publish();
       const scope = { ownerId: owner.id, representativeSlug: rep.slug };
       const metadata = () => ({ ...scope, requestId: randomUUID(), idempotencyKey: randomUUID() });
       const read = () => getOwnerRepresentativeBillingCatalog(scope);
@@ -157,17 +160,21 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
           },
         });
       };
-      return { read, initial, only: paid[0]!, plain, archive, reprice, offersHandoff, metadata };
+      const offers = () => listPublicCommerceProducts({ representativeId: rep.id });
+      return { read, initial, only: paid[0]!, plain, archive, reprice, offersHandoff, metadata, offers, version };
     }
 
     it.each(["archive", "remove benefit"] as const)(
       "rejects %s of the last purchasable handoff and rolls back the catalog", async change => {
-        const { initial, read, archive, reprice, only } = await catalogFixture();
+        const { initial, read, archive, reprice, only, offers } = await catalogFixture();
+        const visible = await offers();
         const result = change === "archive" ? archive(only) : reprice(only, false);
         await expect(result).rejects.toMatchObject({
           code: "billing_product_conflict", message: expect.stringContaining("人工"),
         });
+        await expect(result).rejects.toThrow(/5 元.*19 元.*增加人工权益.*调整人工接待/);
         expect(await read()).toEqual(initial);
+        expect(await offers()).toEqual(visible);
       },
     );
 
@@ -187,6 +194,86 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
         status: "rejected", reason: expect.objectContaining({ code: "billing_product_conflict" }),
       }));
       expect((await read()).products.filter(offersHandoff)).toHaveLength(1);
+    });
+
+    it("allows a rename, price-only edit and restoring an archived handoff offer", async () => {
+      const { only, plain, metadata, offers, archive, reprice } = await catalogFixture();
+      const renamed = await updateOwnerBillingProduct({ ...metadata(), productId: only.id,
+        product: { name: "新名称", expectedRevision: only.revision } });
+      const active = renamed.activePriceVersion!;
+      const adjusted = await publishOwnerBillingPriceVersion({ ...metadata(), productId: renamed.id,
+        priceVersion: { expectedRevision: renamed.revision, expectedActivePriceVersionId: active.id,
+          price: { amountMinor: active.amountMinor + 1, entitlementUnits: active.entitlementUnits,
+            handoffAllowance: active.handoffAllowance, handoffUnits: active.handoffUnits,
+            handoffServiceLevel: active.handoffServiceLevel, handoffValidityDays: active.handoffValidityDays } } });
+      expect((await offers()).find(p => p.productId === only.id)).toMatchObject({
+        name: "新名称", amountCents: active.amountMinor + 1, handoffUnits: active.handoffUnits,
+      });
+      await reprice(plain, true);
+      const archived = await archive(adjusted);
+      const restore = () => restoreOwnerBillingProduct({ ...metadata(), productId: archived.id,
+        restore: { expectedRevision: archived.revision } });
+      await expect(restore()).resolves.toMatchObject({ status: "ACTIVE", activePriceVersion: {
+        handoffAllowance: active.handoffAllowance, handoffUnits: active.handoffUnits, amountMinor: active.amountMinor + 1,
+      } });
+      await expect(restore()).rejects.toMatchObject({ code: "billing_product_conflict" });
+      expect((await offers()).filter(p => p.handoffAllowance !== "NONE")).toHaveLength(2);
+    });
+
+    it("requires one confirmed price when switching back from free handoff, without changing AI terms", async () => {
+      const { only, plain, metadata, offers, read, reprice } = await catalogFixture();
+      const target = (p: OwnerBillingProduct) => ({ productId: p.id, expectedRevision: p.revision,
+        expectedActivePriceVersionId: p.activePriceVersion!.id });
+      await updateOwnerRepresentativeCommerceSettings({ ...metadata(), settings: {
+        handoffAccessMode: "FREE", removeHandoffFrom: [target(only)],
+      } });
+      const revised = await reprice(plain, false);
+      const prior = await read();
+      const terms = { expectedHumanInLoop: true, handoffAllowance: "LIMITED", handoffUnits: 3, handoffServiceLevel: "PRIORITY", handoffValidityDays: 8 };
+      const request = metadata();
+      const confirm = (p: OwnerBillingProduct, extra = {}) => updateOwnerRepresentativeCommerceSettings({
+        ...request, settings: { handoffAccessMode: "PACKAGE_REQUIRED", addHandoffTo: { ...target(p), ...terms }, ...extra },
+      });
+      // An old dialog intended to turn service on, but another tab has already made it free.
+      await expect(confirm(revised, { humanInLoop: true,
+        addHandoffTo: { ...target(revised), ...terms, expectedHumanInLoop: false },
+      })).rejects.toMatchObject({ code: "billing_product_conflict" });
+      await expect(confirm(plain)).rejects.toMatchObject({ code: "billing_product_conflict" });
+      await expect(confirm(revised, { accessMode: "FREE" })).rejects.toMatchObject({ code: "billing_product_conflict" });
+      await expect(updateOwnerRepresentativeCommerceSettings({ ...metadata(), settings: { handoffAccessMode: "PACKAGE_REQUIRED" } }))
+        .rejects.toMatchObject({ code: "billing_product_conflict" });
+      expect(await read()).toEqual(prior);
+      await confirm(revised);
+      const current = await read();
+      await confirm(revised);
+      expect(await read()).toEqual(current);
+      expect((await offers()).filter(p => p.handoffAllowance !== "NONE")).toMatchObject([{
+        handoffAllowance: "LIMITED", handoffUnits: 3, handoffServiceLevel: "PRIORITY", handoffValidityDays: 8,
+        productId: revised.id, amountCents: revised.activePriceVersion!.amountMinor,
+        entitlementUnits: revised.activePriceVersion!.entitlementUnits,
+      }]);
+    });
+
+    it("rechecks the live offer when publishing and restoring a version", async () => {
+      const { initial, only, version } = await catalogFixture();
+      const { id: representativeId, slug: representativeSlug } = initial.representative;
+      const { ownerId } = await prisma.representative.findUniqueOrThrow({ where: { id: representativeId } });
+      const scope = { representativeSlug, ownerId };
+      vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+      try {
+        const pack = await prisma.knowledgePack.findUniqueOrThrow({ where: { representativeId } });
+        await saveRepresentativeChannelDraft(representativeSlug, pack.revision,
+          { publicMode: true, groupActivation: "mention_only" }, ownerId);
+        const current = await publishWorkbenchRelease({ ...scope, publishedBy: ownerId });
+        // Emulate a pre-integration catalog with a missing handoff offer.
+        await prisma.representative.update({ where: { id: representativeId }, data: { accessMode: "FREE" } });
+        await expect(previewRepresentativeVersion({ ...scope, mode: "full" })).rejects.toThrow("人工");
+        await expect(previewRepresentativeRestore({ ...scope, versionId: version.id })).rejects.toThrow("人工");
+        expect((await prisma.representative.findUniqueOrThrow({ where: { id: representativeId } })).activeVersionId).toBe(current.id);
+        expect((await prisma.billingPriceVersion.findUniqueOrThrow({ where: { id: only.activePriceVersion!.id } })).status).toBe("ACTIVE");
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
 
     it("rejects switching to free AI when it would hide all paid handoff offers", async () => {

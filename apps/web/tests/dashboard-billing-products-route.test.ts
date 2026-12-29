@@ -343,6 +343,33 @@ describe("dashboard representative billing product routes", () => {
       .not.toHaveBeenCalled();
   });
 
+  it.each(["archive", "catalog price", "price version", "settings"])(
+    "preserves a handoff conflict and its corrective action for %s", async operation => {
+      const base = "http://localhost/api/dashboard/representatives/sktone/billing-products";
+      const ctx = { params: Promise.resolve({ slug: "sktone", productId: "product-1" }) };
+      const priceVersion = { expectedRevision: 2, expectedActivePriceVersionId: "price-2",
+        price: { amountMinor: 4900, entitlementUnits: 5000, handoffAllowance: "NONE" } };
+      const message = "其他套餐不含人工权益。请先给其他在售套餐增加人工权益，或调整人工接待设置。";
+      const conflict = new mocks.OwnerBillingProductError("billing_product_conflict", message, 409);
+      let response: Response;
+      if (operation === "archive") {
+        mocks.archiveOwnerBillingProduct.mockRejectedValueOnce(conflict);
+        response = await archiveProduct(jsonRequest(base + "/product-1/archive", "POST", { expectedRevision: 2 }), ctx);
+      } else if (operation === "settings") {
+        mocks.updateOwnerRepresentativeCommerceSettings.mockRejectedValueOnce(conflict);
+        response = await updateCommerceSettings(jsonRequest(base, "PATCH", { accessMode: "FREE" }), ctx);
+      } else {
+        mocks.publishOwnerBillingPriceVersion.mockRejectedValueOnce(conflict);
+        response = operation === "catalog price"
+          ? await publishCatalogPrice(new Request(base, { method: "PUT", body: JSON.stringify({ productId: "product-1", priceVersion }) }), ctx)
+          : await publishPriceVersion(jsonRequest(base + "/product-1/price-versions", "POST", priceVersion), ctx);
+      }
+      expect(response.status).toBe(409);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      await expect(response.json()).resolves.toEqual({ code: "billing_product_conflict", error: message });
+    },
+  );
+
   it("returns typed validation failures without caching them", async () => {
     mocks.createAndPublishOwnerBillingProduct.mockRejectedValue(
       new mocks.OwnerBillingProductError(

@@ -645,6 +645,7 @@ export type ConversationInboxSnapshot = {
 };
 
 export type ConversationPendingItem = {
+  directHandoff?: boolean;
   id: string;
   conversationId?: string;
   kind?: "handoff" | "approval" | "lead";
@@ -688,6 +689,7 @@ export type ConversationGenerationRuntimeOutcome = {
 };
 
 export type ConversationDetailSnapshot = {
+  activeHandoffId?: string;
   id: string;
   legacyTurns?: boolean;
   contact: {
@@ -859,6 +861,8 @@ export type AcceptInboundMessageInput = {
   /** Trusted provider event time. Web callers must not set this value. */
   occurredAt?: Date;
   queueGeneration?: boolean;
+  /** Server-generated receipt, not visitor-authored text for lead or memory extraction. */
+  controlAction?: "request_handoff";
   walletBilling?: {
     externalUserId: string;
     representativeId: string;
@@ -1393,7 +1397,10 @@ export async function listConversationInboxSnapshot(
         kind: "handoff" as const,
         ...(item.inboxCompletedAt ? {decidedAt:item.inboxCompletedAt.toISOString()} : {}),
         contactName: item.contact.displayName || item.contact.username || `Visitor ${item.contact.id.slice(-5)}`,
-        reason: workbench ? item.reason.split(",").map(key =>
+        ...(item.reason === "web_direct" && { directHandoff: true }),
+        reason: item.reason === "web_direct"
+          ? (item.serviceLevelSnapshot === "PRIORITY" ? "优先人工接待" : "人工接待")
+          : workbench ? item.reason.split(",").map(key =>
           boundaryPresets.find(p => p.id === key)?.name ?? key).join("、") : item.reason,
         summary: item.summary,
         priority: item.recommendedPriority,
@@ -1456,6 +1463,21 @@ export async function listConversationInboxSnapshot(
   }
 }
 
+const currentDirectHandoff = {
+  where: {
+    reason: "web_direct",
+    status: { in: [HandoffStatus.OPEN, HandoffStatus.REVIEWING, HandoffStatus.ACCEPTED] },
+  },
+  select: { id: true, episodeId: true, status: true },
+  take: 1,
+} satisfies Prisma.HandoffRequestFindManyArgs;
+
+function checkOperatorHandoffTarget(expected: string | null | undefined, current?: { id: string }) {
+  if ((expected ?? null) !== (current?.id ?? null)) {
+    throw new InboxActionError("人工申请已变化，请刷新会话后重新确认。");
+  }
+}
+
 export async function getConversationDetailSnapshot(
   representativeSlug: string,
   conversationId: string,
@@ -1483,6 +1505,7 @@ export async function getConversationDetailSnapshot(
       include: {
         representative: { select: { slug: true, displayName: true, owner:{select:{id:true,displayName:true}} } },
         contact: true,
+        handoffRequests: currentDirectHandoff,
         episodes: {
           include: { representativeVersion: { select: { versionNumber: true } } },
           orderBy: { sequence: "desc" },
@@ -1621,6 +1644,7 @@ export async function getConversationDetailSnapshot(
             },
           }
         : {}),
+      ...(conversation.handoffRequests?.[0] && { activeHandoffId: conversation.handoffRequests[0].id }),
       ...(assignment
         ? { assignment: { operatorId: assignment.operatorId, operatorName: assignment.operatorName } }
         : {}),
@@ -2477,7 +2501,9 @@ async function acceptConversationInput(
       update: {},
     });
 
-    if (!reusedAnswer) {
+    const handoffReceipt = normalizedChannel === "web" && input.queueGeneration === false
+      && input.controlAction === "request_handoff";
+    if (!reusedAnswer && !handoffReceipt) {
       if (conversation.representative.id.startsWith("onboarding-") && message.text && !message.redactedAt) {
         await recordCommercialLead(tx, {
           representativeId: conversation.representative.id,
@@ -9402,6 +9428,12 @@ export async function getPublicConversationHistory(input: {
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         take: Math.max(1, Math.min(200, input.limit || 100)),
       },
+      handoffRequests: {
+        where: { audienceIdentityId: input.audienceIdentityId, reason: "web_direct",
+          status: { in: [HandoffStatus.OPEN, HandoffStatus.REVIEWING, HandoffStatus.ACCEPTED] } },
+        select: { id: true },
+        take: 1,
+      },
       assignments: {
         where: { status: ConversationAssignmentStatus.ACTIVE },
         orderBy: { assignedAt: "desc" },
@@ -9435,6 +9467,7 @@ export async function getPublicConversationHistory(input: {
   return {
     state: conversation.state.toLowerCase(),
     humanActive: Boolean(conversation.assignments[0]),
+    ...(conversation.handoffRequests?.[0] && { handoffId: conversation.handoffRequests[0].id }),
     freeRepliesUsed: conversation.freeRepliesUsed,
     messages: [...conversation.messages]
       .reverse()
@@ -11685,6 +11718,7 @@ export async function sendOperatorConversationMessage(input: {
 }
 
 export async function setConversationResolution(input: {
+  expectedHandoffId?: string | null;
   representativeSlug: string;
   conversationId: string;
   operatorId: string;
@@ -11695,15 +11729,29 @@ export async function setConversationResolution(input: {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${input.conversationId}))`;
     const conversation = await tx.conversation.findFirst({
       where: { id: input.conversationId, representative: { slug: input.representativeSlug } },
-      include: { episodes: { orderBy: { sequence: "desc" }, take: 1 } },
+      include: { episodes: { orderBy: { sequence: "desc" }, take: 1 }, handoffRequests: currentDirectHandoff },
     });
     if (!conversation) throw new Error("Conversation not found.");
+    checkOperatorHandoffTarget(input.expectedHandoffId, conversation.handoffRequests?.[0]);
     const episode = conversation.episodes[0];
     if (!episode) throw new Error("Conversation has no active episode.");
     const targetState: ConversationEpisodeState = input.resolved ? "resolved" : "active";
+    const direct = conversation.handoffRequests?.[0];
+    if (direct && (direct.episodeId !== episode.id || !input.resolved || direct.status === HandoffStatus.ACCEPTED
+        || conversation.assignedOperatorId || conversation.state !== "NEEDS_HUMAN" || episode.status !== "NEEDS_HUMAN")) {
+      throw new InboxActionError("人工接待状态已变化，请先处理当前人工申请或将会话交还给代表。");
+    }
     assertConversationEpisodeTransition(episodeStateMap[episode.status], targetState);
     const now = new Date();
 
+    if (direct) {
+      await resolveHandoffRequestInTransaction({
+        handoffRequestId: direct.id, status: HandoffStatus.CLOSED, reason: "operator_resolved",
+      }, tx);
+      await cancelAudienceHandoffWorkflowsInTransaction(tx, {
+        handoffId: direct.id, resolvedAt: now, outcome: "operator_resolved",
+      });
+    }
     if (input.resolved) await closeV2Episode(tx, conversation.id, episode.id);
     await tx.conversationEpisode.update({
       where: { id: episode.id },
@@ -11910,6 +11958,7 @@ export async function ensureConversationLeadAndHandoffInTransaction(
 }
 
 export async function assignConversationOperator(input: {
+  expectedHandoffId?: string | null;
   representativeSlug: string;
   conversationId: string;
   operatorId: string;
@@ -11921,9 +11970,10 @@ export async function assignConversationOperator(input: {
     `;
     const conversation = await tx.conversation.findFirst({
       where: { id: input.conversationId, representative: { slug: input.representativeSlug } },
-      include: { episodes: { orderBy: { sequence: "desc" }, take: 1 } },
+      include: { episodes: { orderBy: { sequence: "desc" }, take: 1 }, handoffRequests: currentDirectHandoff },
     });
     if (!conversation) throw new Error("Conversation not found.");
+    checkOperatorHandoffTarget(input.expectedHandoffId, conversation.handoffRequests?.[0]);
     const episode = conversation.episodes[0];
     if (!episode) throw new Error("Conversation has no active episode.");
     // The conversation lock serializes retries from separate workbench tabs.
@@ -11941,10 +11991,14 @@ export async function assignConversationOperator(input: {
       if (active) return active;
     }
     assertConversationEpisodeTransition(episodeStateMap[episode.status], "human_active");
-    await acceptConversationHandoffInTransaction({
+    const accepted = await acceptConversationHandoffInTransaction({
       conversationId: conversation.id,
       representativeId: conversation.representativeId,
     }, tx);
+    if (accepted?.reason === "web_direct" && (accepted.id !== input.expectedHandoffId
+        || accepted.episodeId !== episode.id || episode.status !== "NEEDS_HUMAN")) {
+      throw new InboxActionError("人工申请与当前会话不匹配，请刷新后重试。");
+    }
 
     const runRows = await tx.generationRun.findMany({
       where: {
@@ -12238,6 +12292,7 @@ export async function assignConversationOperator(input: {
 }
 
 export async function returnConversationToAi(input: {
+  expectedHandoffId?: string | null;
   representativeSlug: string;
   conversationId: string;
   operatorId: string;
@@ -12247,14 +12302,27 @@ export async function returnConversationToAi(input: {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${input.conversationId}))`;
     const conversation = await tx.conversation.findFirst({
       where: { id: input.conversationId, representative: { slug: input.representativeSlug } },
-      include: { episodes: { orderBy: { sequence: "desc" }, take: 1 } },
+      include: { episodes: { orderBy: { sequence: "desc" }, take: 1 }, handoffRequests: currentDirectHandoff },
     });
     if (!conversation) throw new Error("Conversation not found.");
+    checkOperatorHandoffTarget(input.expectedHandoffId, conversation.handoffRequests?.[0]);
     const episode = conversation.episodes[0];
     if (!episode) throw new Error("Conversation has no active episode.");
     if (conversation.state === "ACTIVE" && episode.status === "ACTIVE"
         && conversation.assignedOperatorId === null) {
       return { returnedToAi: true };
+    }
+    // A delayed handback cannot dismiss an unaccepted request or reopen
+    // an episode that has already been resolved.
+    if ((episode.endedAt || conversation.state === "NEEDS_HUMAN" || episode.status === "NEEDS_HUMAN")
+      && await tx.handoffRequest.findFirst({
+        where: {
+          conversationId: conversation.id, episodeId: episode.id, reason: "web_direct",
+          ...(episode.endedAt ? {} : { status: { in: [HandoffStatus.OPEN, HandoffStatus.REVIEWING] } }),
+        },
+        select: { id: true },
+      })) {
+      throw new InboxActionError("当前会话不在人工接待中，请刷新后重试。");
     }
     assertConversationEpisodeTransition(episodeStateMap[episode.status], "active");
 
@@ -12324,6 +12392,7 @@ export async function controlPublicAudienceHandoff(input: {
   audienceIdentityId: string;
   audienceId: string;
   action: "cancel_request" | "end_human_service";
+  expectedHandoffId?: string | null;
 }) {
   return runConversationWriteTransaction(async (tx) => {
     const conversationScope = {
@@ -12380,6 +12449,17 @@ export async function controlPublicAudienceHandoff(input: {
     const now = new Date();
     const actorId = input.audienceIdentityId;
 
+    // Bind a Web confirmation to the request the visitor saw, even after a
+    // cancellation or another tab taking over. Legacy controls have no receipt.
+    const checkTarget = (target: { id: string; reason: string } | null) => {
+      const expected = input.expectedHandoffId;
+      if (expected === undefined || (expected === null && target?.reason !== "web_direct")) return;
+      if (expected !== target?.id) {
+        throw new PublicAudienceHandoffControlError(
+          "handoff_request_changed", "Human service has changed. Refresh and confirm again.",
+        );
+      }
+    };
     if (input.action === "cancel_request") {
       if (
         conversation.assignments[0]
@@ -12398,6 +12478,7 @@ export async function controlPublicAudienceHandoff(input: {
         },
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       });
+      checkTarget(handoff);
       if (!handoff) {
         return {
           action: input.action,
@@ -12473,6 +12554,7 @@ export async function controlPublicAudienceHandoff(input: {
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     });
+    checkTarget(acceptedHandoff);
     if (!assignment && !acceptedHandoff) {
       return {
         action: input.action,

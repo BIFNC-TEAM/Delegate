@@ -37,6 +37,12 @@ if (enabled) {
     ]);
     const pro=catalog.products[2]!;
     expect(pro.activePriceVersion).toMatchObject({handoffUnits:2,handoffValidityDays:30,handoffServiceLevel:"PRIORITY"});
+    const advanced = catalog.products[1]!;
+    await publishOwnerBillingPriceVersion({ ...metadata(), productId: advanced.id, priceVersion: {
+      expectedRevision: advanced.revision, expectedActivePriceVersionId: advanced.activePriceVersion!.id,
+      price: { amountMinor: 1900, entitlementUnits: 2000, handoffAllowance: "LIMITED",
+        handoffUnits: 1, handoffValidityDays: 7, handoffServiceLevel: "STANDARD" },
+    } });
     const changed=await publishOwnerBillingPriceVersion({...metadata(),productId:pro.id,priceVersion:{expectedRevision:pro.revision,expectedActivePriceVersionId:pro.activePriceVersion!.id,price:{amountMinor:5100,entitlementUnits:5000,handoffAllowance:"NONE"}}});
     const archived=await archiveOwnerBillingProduct({...metadata(),productId:pro.id,archive:{expectedRevision:changed.revision}});
     await expect(prisma.billingProduct.update({

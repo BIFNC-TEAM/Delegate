@@ -1,0 +1,105 @@
+// Mount both inboxes against intercepted HTTP. The task list and the detail
+// may be refreshed independently, so a task can outlive its application.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const { chromium } = await import(process.env.HANDOFF_PLAYWRIGHT_MODULE || "playwright");
+const { build } = createRequire(new URL("../../auth-experience/package.json", import.meta.url))("esbuild");
+const base = "/api/dashboard/representatives/1234567/conversations";
+let browser, bundle;
+before(async () => {
+  const result = await build({
+    stdin: {
+      contents: `
+        import { createRoot } from "react-dom/client";
+        import { InboxThread } from "./app/dashboard/workbench-inbox-thread";
+        import { DashboardInbox } from "./app/dashboard/dashboard-inbox";
+        const { base, legacy, detail, task } = window.fixture;
+        const noop = () => {};
+        const snapshot = { representative: { displayName:"测试", timeZone:"Asia/Shanghai" },
+          metrics:{}, conversations:[], pending:[], leads:[] };
+        createRoot(document.getElementById("root")).render(legacy
+          ? <DashboardInbox activeSlug="1234567" locale="zh" initialSnapshot={snapshot} initialDetail={detail} />
+          : <InboxThread base={base} contact={{id:"c", contactName:"访客", channel:"web"}}
+              zone="Asia/Shanghai" locale="zh" initial={null} ownerId="owner" revision={0} refresh={noop}
+              drafts={new Map()} pending={task ? [task] : []} handled={[]} mobileOpen markRead={false}
+              selectedTask={task?.id} onBack={noop} onTask={noop} onConversation={noop} />);
+      `,
+      resolveDir: fileURLToPath(new URL("../", import.meta.url)), loader: "tsx",
+    },
+    bundle: true, write: false, jsx: "automatic", loader: { ".css": "empty" },
+    define: { "process.env.NODE_ENV": '"production"', "process.env": "{}" },
+  });
+  bundle = result.outputFiles[0].text;
+  browser = await chromium.launch({ headless: true, executablePath: process.env.HANDOFF_CHROMIUM_PATH });
+});
+after(async () => browser?.close());
+
+async function click(t, name, { legacy, human, resolved, task, activeHandoffId }) {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(4000);
+  const detail = {
+    id: "c", contact: { displayName: "访客" }, episode: { status: resolved ? "resolved" : "active" },
+    ...(human ? { assignment: { operatorId: "owner", operatorName: "Owner" } } : {}),
+    activeHandoffId, messages: [], runs: [], notes: [],
+  };
+  const writes = [];
+  await page.route("**/*", route => {
+    const request = route.request();
+    if (request.isNavigationRequest()) return route.fulfill({ contentType: "text/html", body: '<meta charset="utf-8"><div id="root"></div>' });
+    if (new URL(request.url()).pathname !== base + "/c") return route.abort();
+    if (request.method() === "GET") return route.fulfill({ json: detail });
+    writes.push({ method: request.method(), body: request.postDataJSON() });
+    return route.fulfill({ status: 409, json: { error: "申请已变化，请刷新。" } });
+  });
+  await page.goto("https://dashboard.test/");
+  await page.evaluate(fixture => { window.fixture = fixture; }, { base, legacy, detail, task });
+  await page.addScriptTag({ content: bundle });
+  await page.getByRole("button", { name, exact: true }).click();
+  await page.getByRole("alert").filter({ hasText: "申请已变化" }).waitFor();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].method, "PATCH");
+  return writes[0].body;
+}
+
+for (const [legacy, name, action] of [
+  [false, "人工接管", "assign"], [false, "交还对外代理", "return_to_ai"],
+  [true, "人工接管", "assign"], [true, "归还 AI", "return_to_ai"],
+  [true, "解决", "resolve"], [true, "重新打开", "reopen"],
+]) {
+  test((legacy ? "legacy" : "workbench") + " binds " + action + " to the displayed detail", async t => {
+    const body = await click(t, name, { legacy, human: action === "return_to_ai", resolved: action === "reopen", activeHandoffId: "viewed" });
+    assert.deepEqual(body, { action, handoffId: "viewed" });
+  });
+}
+
+const task = { id: "older", kind: "handoff", status: "open", summary: "申请人工",
+  createdAt: "2026-01-01T00:00:00Z", directHandoff: true };
+test("a handoff card keeps its own request when detail polling finds a newer one", async t => {
+  const body = await click(t, "接管会话", { task, activeHandoffId: "newer" });
+  assert.deepEqual(body, { action: "assign", handoffId: "older" });
+});
+
+test("returning from a selected handoff does not release a newer one", async t => {
+  const body = await click(t, "交还对外代理", { task: { ...task, status: "accepted" }, activeHandoffId: "newer", human: true });
+  assert.deepEqual(body, { action: "return_to_ai", handoffId: "older" });
+});
+
+test("an approval is not a handoff receipt", async t => {
+  const approval = { ...task, id: "approval", kind: "approval", directHandoff: false };
+  const body = await click(t, "先接管沟通", { task: approval, activeHandoffId: "viewed" });
+  assert.deepEqual(body, { action: "assign", handoffId: "viewed" });
+});
+
+test("a legacy handoff card never targets a newer direct request", async t => {
+  const body = await click(t, "接管会话", { task: { ...task, directHandoff: false }, activeHandoffId: "newer" });
+  assert.deepEqual(body, { action: "assign" });
+});
+
+test("completing a historical task still references the selected task", async t => {
+  const body = await click(t, "标记已处理", { task: { ...task, status: "closed" }, activeHandoffId: "newer", human: true });
+  assert.deepEqual(body, { action: "complete_handoff", handoffId: "older" });
+});

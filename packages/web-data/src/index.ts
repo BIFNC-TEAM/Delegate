@@ -70,6 +70,7 @@ export * from "./deliverable-insights";
 export * from "./deliverables";
 export * from "./governed-actions";
 export * from "./handoff-entitlements";
+export { requestPublicAudienceHandoff } from "./public-handoff";
 export * from "./knowledge-library";
 export * from "./knowledge-storage";
 export * from "./knowledge-vector";

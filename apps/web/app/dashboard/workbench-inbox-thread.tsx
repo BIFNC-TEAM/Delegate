@@ -349,6 +349,14 @@ export function InboxThread({
     setText(value);
     drafts.set(contact.id, { text: value, key: crypto.randomUUID() });
   }
+  // The list and detail poll independently. A selected handoff identifies
+  // its own request, even if the detail now describes a newer application.
+  function handoffReceipt(task?: Inbox["pending"][number]) {
+    if (task?.kind === "handoff") return task.directHandoff ? task.id : undefined;
+    return detail?.activeHandoffId;
+  }
+  const selectedRequest = pending.find(task => task.id === selectedTask)
+    ?? handled.find(task => task.id === selectedTask);
   async function act(
     action: "assign" | "return_to_ai" | "reply" | "complete_handoff",
     handoffId?: string,
@@ -448,7 +456,7 @@ export function InboxThread({
             <button
               className="d-button"
               disabled={busy || !detail || (human && !mine)}
-              onClick={() => act(human ? "return_to_ai" : "assign")}
+              onClick={() => act(human ? "return_to_ai" : "assign", handoffReceipt(selectedRequest))}
             >
               {human ? <Bot /> : <UserRound />}
               {human ? "交还对外代理" : "人工接管"}
@@ -668,7 +676,7 @@ export function InboxThread({
                               <button
                                 className="d-button d-ghost"
                                 disabled={busy}
-                                onClick={() => act("assign")}
+                                onClick={() => act("assign", handoffReceipt(r))}
                               >
                                 先接管沟通
                               </button>
@@ -701,7 +709,7 @@ export function InboxThread({
                             <button
                               className="d-button d-primary"
                               disabled={busy || human || !detail}
-                              onClick={() => act("assign")}
+                              onClick={() => act("assign", handoffReceipt(r))}
                             >
                               <UserRound /> 接管会话
                             </button>

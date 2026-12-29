@@ -10,13 +10,9 @@ const { chromium } = await import(process.env.HANDOFF_PLAYWRIGHT_MODULE || "play
 const { build } = createRequire(new URL("../../auth-experience/package.json", import.meta.url))("esbuild");
 const slug = "1234567";
 const path = `/reps/${slug}`;
-// Provisional transport adapter. A chat message, tracking field, or PATCH
-// that cancels an existing handoff cannot consume a new entitlement.
 function isHandoffRequest(method, pathname, payload) {
-  if (method !== "POST") return false;
-  if (pathname === path + "/handoff") return !payload.action || payload.action === "request";
-  return pathname === path + "/chat" &&
-    [payload.action, payload.intent, payload.kind].includes("request_handoff");
+  return method === "POST" && pathname === path + "/handoff" && payload.action === "request"
+    && /^[a-f0-9-]{36}$/i.test(payload.requestId) && Object.keys(payload).length === 2;
 }
 const question = "怎么预约咨询？";
 const usage = {
@@ -26,7 +22,7 @@ const usage = {
 };
 const props = {
   representativeSlug: slug, representativeName: "咨询顾问", ownerName: "林",
-  audienceAuthenticated: true, humanInLoop: true, accessMode: usage.accessMode,
+  checkoutScope: "page-visitor", audienceAuthenticated: true, humanInLoop: true, accessMode: usage.accessMode,
   service: { slug, name: "咨询顾问", intro: "咨询预约", owner: "林", zh: true, handoff: true, avatar: null, offers: [] },
   faqQuestions: [question], hasPublicCommerce: true, hasServicePackages: true, locale: "zh",
   freeReplyLimit: 4, computeEnabled: false, serviceCreditPurchaseEnabled: true,
@@ -108,11 +104,15 @@ for (const scenario of ["FAQ only", "direct handoff", "handoff after a rejected 
       assert.equal(entitlement.limitedRemainingUses, 1);
       if (scenario === "FAQ only") return;
     }
+    const draft = "我想保留的草稿";
+    await page.locator("#representative-chat-input").fill(draft);
     const status = await click("申请人工");
     assert.deepEqual(submissions, scenario === "direct handoff" ? ["human handoff"] : ["AI credit check", "human handoff"]);
     assert.equal(status, 200);
     assert.equal(entitlement.limitedRemainingUses, 0);
     await page.getByText("等待真人接入", { exact: true }).waitFor();
+    assert.equal(await page.locator("#representative-chat-input").inputValue(), draft);
+    assert.equal(await page.getByText("免费试用已结束", { exact: true }).count(), 0);
   });
 }
 
@@ -147,3 +147,112 @@ test("queries an original task without changing the active handoff", async t => 
   await page.locator(`a[href="${url}"]`).waitFor();
   assert.equal(await waiting.isVisible(), true);
 });
+
+for (const scenario of ["retry", "expired", "exhausted"]) {
+  test(`human handoff ${scenario} keeps AI and human access separate`, async t => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    page.setDefaultTimeout(5000);
+    const requests = [];
+    const cancellations = [];
+    const available = scenario === "expired" ? 10 : 0;
+    await page.route("**/*", async route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.origin !== "https://delegate.test") return route.abort();
+      if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
+      if (url.pathname === path + "/chat/events") return route.fulfill({ status: 204 });
+      if (url.pathname === path + "/chat" && request.method() === "GET") {
+        return route.fulfill({ json: { state: "active", humanActive: false, messages: [],
+          usage: { ...usage, serviceCreditsAvailable: available } } });
+      }
+      if (url.pathname === path + "/chat" && request.method() === "POST" && available) {
+        return route.fulfill({ json: { reply: { role: "assistant", text: "普通咨询成功" } } });
+      }
+      if (url.pathname === path + "/handoff" && request.method() === "PATCH") {
+        cancellations.push(request.postDataJSON());
+        return route.fulfill({ json: { conversationState: "active" } });
+      }
+      if (url.pathname !== path + "/handoff" || !isHandoffRequest(request.method(), url.pathname, request.postDataJSON())) return route.abort();
+      assert.equal(request.headers()["x-delegate-checkout-scope"], "page-visitor");
+      requests.push(request.postDataJSON().requestId);
+      if (scenario === "retry") {
+        if (requests.length === 1) return route.abort();
+        return route.fulfill({ json: { status: "waiting_human", replayed: true, handoffId: "first" } });
+      }
+      return route.fulfill({ status: 402, json: { code: "handoff_entitlement_required" } });
+    });
+    await page.goto("https://delegate.test" + path);
+    await page.addScriptTag({ content: bundle });
+    const button = page.getByRole("button", { name: "申请人工", exact: true });
+    await button.click();
+    if (scenario === "retry") {
+      await page.getByText(/未能确认人工申请/).waitFor();
+      await button.click();
+      await page.getByText("等待真人接入", { exact: true }).waitFor();
+      assert.equal(requests.length, 2);
+      assert.equal(requests[1], requests[0]);
+      await page.getByRole("button", { name: "取消接管请求" }).click();
+      await page.getByRole("button", { name: "确认取消", exact: true }).click();
+      await button.waitFor();
+      assert.deepEqual(cancellations, [{ action: "cancel_request", handoffId: "first" }]);
+    } else {
+      await page.getByText(/人工权益.*用完或已过期/).waitFor();
+      assert.equal(requests.length, 1);
+      if (available) {
+        await page.getByRole("button", { name: question, exact: true }).click();
+        await page.getByText("普通咨询成功", { exact: true }).waitFor();
+      } else await page.getByText("免费试用已结束", { exact: true }).waitFor();
+    }
+  });
+}
+
+for (const operation of ["request", "cancel_request"]) {
+  test("stream wins over a late " + operation + " receipt", async t => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    page.setDefaultTimeout(4000);
+    const active = { state: "active", humanActive: false, messages: [], usage };
+    const waiting = { ...active, state: "needs_human", handoffId: "A" };
+    const cancel = operation === "cancel_request";
+    let snapshot = cancel ? waiting : active;
+    let unblock;
+    const delayed = new Promise(resolve => { unblock = resolve; });
+    await page.route("**/*", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.origin !== "https://delegate.test") return route.abort();
+      if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
+      if (url.pathname === path + "/chat") return route.fulfill({ json: snapshot });
+      if (url.pathname !== path + "/handoff") return route.abort();
+      await delayed;
+      return route.fulfill({ json: cancel
+        ? { conversationState: "active" } : { status: "waiting_human", handoffId: "A" } });
+    });
+    await page.goto("https://delegate.test" + path);
+    await page.evaluate(() => {
+      window.EventSource = class extends EventTarget {
+        constructor() { super(); window.stream = this; }
+        close() {}
+      };
+    });
+    await page.addScriptTag({ content: bundle });
+    const button = name => page.getByRole("button", { name, exact: true });
+    const sent = page.waitForRequest(r => r.url().endsWith("/handoff"));
+    if (cancel) await button("取消接管请求").click();
+    await button(cancel ? "确认取消" : "申请人工").click();
+    await sent;
+    snapshot = cancel ? { ...waiting, handoffId: "B" } : active;
+    await page.evaluate(states => {
+      for (const state of states) {
+        window.stream.dispatchEvent(new MessageEvent("conversation", { data: JSON.stringify(state) }));
+      }
+    }, [cancel ? active : waiting, snapshot]);
+    unblock();
+    const expected = button(cancel ? "取消接管请求" : "申请人工");
+    await expected.waitFor();
+    await page.waitForFunction(() => !document.querySelector("button.representative-handoff-control-trigger:disabled")
+      && ![...document.querySelectorAll("button:disabled")].some(b => b.textContent.includes("申请人工")));
+    assert.equal(await expected.isVisible(), true);
+  });
+}

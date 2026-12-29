@@ -1,6 +1,24 @@
 import type { OwnerBillingCatalog } from "./owner-billing-products";
 
+export function handoffOfferIssue(catalog: OwnerBillingCatalog) {
+  const settings = catalog.representative;
+  if (!settings.id.startsWith("onboarding-") || !settings.humanInLoop ||
+      settings.handoffAccessMode !== "PACKAGE_REQUIRED") return "";
+  if (settings.accessMode === "FREE")
+    return "AI 免费时访客无法购买套餐。请保留收费或试用方式，或先调整人工接待设置。";
+  if (catalog.hasPurchasableHandoff) return "";
+  const plain = catalog.products.filter(p => p.status === "ACTIVE" && p.kind === "SERVICE_PACKAGE"
+    && p.activePriceVersion?.handoffAllowance === "NONE");
+  const examples = plain.slice(0, 3).map(p =>
+    `「${p.name}」(${p.activePriceVersion!.amountMinor / 100} 元)`).join("、");
+  return "人工接待要求套餐，需保留至少一款访客可购买的人工套餐。" +
+    (examples ? examples + "不含人工权益。" : "") +
+    "请先给其他在售套餐增加人工权益，或调整人工接待设置。";
+}
+
 export function pricingIssue(catalog: OwnerBillingCatalog) {
+  const handoff = handoffOfferIssue(catalog);
+  if (handoff) return handoff;
   const settings = catalog.representative;
   const active = catalog.products.filter((p) => p.status === "ACTIVE");
   const packages = active.filter((p) => p.kind === "SERVICE_PACKAGE");

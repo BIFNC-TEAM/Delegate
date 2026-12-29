@@ -84,6 +84,7 @@ type PublicChatUsage = PublicChatResponse["usage"] & {
   unlimitedFreeAccess: boolean;
 };
 type PublicChatHistory = {
+  handoffId?: string;
   state: string;
   humanActive: boolean;
   messages: Array<ChatMessage & { senderType: string; createdAt: string }>;
@@ -136,6 +137,7 @@ export function RepresentativeChatPanel(props: {
   representativeSlug: string;
   audienceAuthenticated?: boolean;
   serviceAccountMissing?: boolean;
+  checkoutScope?: string | null;
   representativeName: string;
   ownerName: string;
   humanInLoop: boolean;
@@ -261,9 +263,14 @@ export function RepresentativeChatPanel(props: {
   const [taskControlBusy, setTaskControlBusy] = useState(false);
   const [hydrating, setHydrating] = useState(true);
   const [handoffControlBusy, setHandoffControlBusy] = useState(false);
-  const [handoffConfirmation, setHandoffConfirmation] = useState<
-    "cancel_request" | "end_human_service" | null
-  >(null);
+  const handoffRequestId = useRef<string | null>(null);
+  const requestingHandoff = useRef(false);
+  const historyEvents = useRef(0);
+  const [activeHandoffId, setActiveHandoffId] = useState<string | undefined>();
+  const [handoffConfirmation, setHandoffConfirmation] = useState<{
+    action: "cancel_request" | "end_human_service";
+    handoffId: string | undefined;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [copyFailedMessageId, setCopyFailedMessageId] = useState<string | null>(null);
@@ -460,6 +467,7 @@ export function RepresentativeChatPanel(props: {
         }
         setConversationState(payload.state);
         setHumanActive(payload.humanActive);
+        setActiveHandoffId(payload.handoffId);
         setUsage(payload.usage);
       })
       .catch((historyError) => {
@@ -508,8 +516,10 @@ export function RepresentativeChatPanel(props: {
               : {}),
           })));
         }
+        historyEvents.current++;
         setConversationState(payload.state);
         setHumanActive(payload.humanActive);
+        setActiveHandoffId(payload.handoffId);
         setUsage(payload.usage);
         if (payload.humanActive || payload.state === "human_active" || payload.state === "needs_human" || payload.state === "waiting_human") {
           settleActiveRun();
@@ -785,7 +795,7 @@ export function RepresentativeChatPanel(props: {
     const text = value.trim();
     const submittedAttachments = shortcut ? [] : [...pendingAttachments];
     const attachmentsOnly = service ? submittedAttachments.length > 0 : csvPending;
-    if ((!text && !attachmentsOnly) || busy || hydrating || files.busy) return;
+    if ((!text && !attachmentsOnly) || busy || hydrating || files.busy || requestingHandoff.current || handoffControlBusy) return;
     if (service && text.length > 2000) {
       setError(zh ? "单条消息不能超过 2000 字。" : "Use at most 2,000 characters.");
       return;
@@ -1023,9 +1033,31 @@ export function RepresentativeChatPanel(props: {
     setError(null);
   }
 
+  function handoffHeaders() {
+    return { "Content-Type": "application/json",
+      ...(props.checkoutScope ? { "X-Delegate-Checkout-Scope": props.checkoutScope } : {}) };
+  }
+
+  // A delayed mutation response may describe an older request than the stream.
+  // Only a racing event needs a fresh read. Never overwrite a newer stream event.
+  async function refreshRacingHandoff(before: number) {
+    const revision = historyEvents.current;
+    if (before === revision) return false;
+    const response = await fetch(`/reps/${props.representativeSlug}/chat`, { cache: "no-store" });
+    if (!response.ok) throw new Error(t.handoffControlFailed);
+    const latest = await response.json() as PublicChatHistory;
+    if (historyEvents.current === revision) {
+      setConversationState(latest.state);
+      setHumanActive(latest.humanActive);
+      setActiveHandoffId(latest.handoffId);
+      setUsage(latest.usage);
+    }
+    return true;
+  }
+
   async function confirmHandoffControl() {
-    const action = handoffConfirmation;
-    if (!action || handoffControlBusy) return;
+    if (!handoffConfirmation || handoffControlBusy) return;
+    const before = historyEvents.current;
     setHandoffControlBusy(true);
     setError(null);
     try {
@@ -1033,18 +1065,27 @@ export function RepresentativeChatPanel(props: {
         `/reps/${props.representativeSlug}/handoff`,
         {
           method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action }),
+          headers: handoffHeaders(),
+          body: JSON.stringify(handoffConfirmation),
         },
       );
       const payload = (await response.json().catch(() => ({}))) as {
         conversationState?: string;
         message?: { id: string; text: string; createdAt: string };
         error?: string;
+        code?: string;
       };
+      if (payload.code === "handoff_request_changed" || payload.code === "audience_changed") {
+        setHandoffConfirmation(null);
+        throw new Error(zh ? "人工接待状态已变化，请刷新后重新确认。" : "Human service has changed. Refresh and confirm again.");
+      }
       if (!response.ok) {
         throw new Error(payload.error || t.handoffControlFailed);
       }
+      handoffRequestId.current = null;
+      setHandoffConfirmation(null);
+      if (await refreshRacingHandoff(before)) return;
+      setActiveHandoffId(undefined);
       setHumanActive(false);
       setConversationState(payload.conversationState || "active");
       settleActiveRun();
@@ -1062,7 +1103,6 @@ export function RepresentativeChatPanel(props: {
           status: "completed",
         });
       }
-      setHandoffConfirmation(null);
     } catch (caught) {
       setError(
         caught instanceof Error ? caught.message : t.handoffControlFailed,
@@ -1268,8 +1308,9 @@ export function RepresentativeChatPanel(props: {
     || props.hasServicePackages
     || usage.serviceCreditsAvailable > 0
   );
+  const awaitingHuman = humanActive || ["human_active", "needs_human", "waiting_human"].includes(conversationState);
   const continuationBlocked =
-    supportsPaidContinuation
+    !awaitingHuman && supportsPaidContinuation
     && serviceContentVisible
     && usage.serviceCreditsAvailable === 0;
   const serviceCreditsPending =
@@ -1277,7 +1318,7 @@ export function RepresentativeChatPanel(props: {
   const servicePurchaseRequired =
     continuationBlocked && usage.serviceCreditsReserved === 0;
   const lastFreeReply =
-    accessMode === "TRIAL_THEN_CREDITS"
+    !awaitingHuman && accessMode === "TRIAL_THEN_CREDITS"
     && usage.freeRepliesRemaining === 1
     && usage.serviceCreditsAvailable === 0
     && props.serviceCreditPurchaseEnabled;
@@ -1307,7 +1348,57 @@ export function RepresentativeChatPanel(props: {
       : responder.kind === "error"
         ? t.failedReplyDetail
         : null;
-  const requestHuman = () => submitMessage(zh ? "我希望由负责人本人接待，请帮我转人工。" : "Please connect me with a human representative.", true);
+  async function requestHuman() {
+    if (!props.audienceAuthenticated || props.serviceAccountMissing) {
+      setLoginNotice(n => n + 1);
+      return;
+    }
+    if (busy || hydrating || awaitingHuman || handoffControlBusy || requestingHandoff.current) return;
+    requestingHandoff.current = true;
+    const before = historyEvents.current;
+    setHandoffControlBusy(true);
+    setError(null);
+    try {
+      // Retry a lost response with the same id. Do not send the chat draft or attachments.
+      const requestId = handoffRequestId.current ??= crypto.randomUUID();
+      const response = await fetch(`/reps/${props.representativeSlug}/handoff`, {
+        method: "POST", headers: handoffHeaders(),
+        body: JSON.stringify({ action: "request", requestId }),
+      });
+      const result = await response.json() as { status?: string; code?: string; handoffId?: string };
+      if (!response.ok) {
+        if (response.status < 500 && response.status !== 429) handoffRequestId.current = null;
+        if (response.status === 401) {
+          setError(zh ? "请重新登录后申请人工接待。" : "Sign in again to request a human.");
+        } else if (result.code === "audience_changed") {
+          setError(zh ? "登录账号已变化，请刷新页面后再申请。" : "Your account has changed. Reload before requesting human service.");
+        } else if (result.code === "handoff_entitlement_required") {
+          setError(zh ? "当前没有可用的人工权益，可能已用完或已过期。请查看含人工接待的套餐。"
+            : "No human support visits are available. Check your remaining visits and expiry date.");
+        } else if (result.code === "active_request_exists") {
+          setError(zh ? "你已有人工申请，请回到原会话查看。" : "Check the existing request in your original conversation.");
+        } else if (result.code === "handoff_disabled" || result.code === "representative_unavailable") {
+          setError(zh ? "当前暂不接受人工申请。" : "Human support is currently unavailable.");
+        } else if (result.code === "handoff_request_closed") {
+          setError(zh ? "上一次人工申请已结束。如仍有需要，请重新申请。" : "Your last request has ended. You can start a new one.");
+        } else if (response.status === 429) {
+          setError(zh ? "申请过于频繁，请稍后重试。" : "Too many requests. Try again later.");
+        } else throw new Error("unconfirmed");
+        return;
+      }
+      if (result.status !== "waiting_human" && result.status !== "human_active") throw new Error("unconfirmed");
+      handoffRequestId.current = null;
+      if (await refreshRacingHandoff(before)) return;
+      setActiveHandoffId(result.handoffId);
+      if (result.status === "human_active") setHumanActive(true);
+      setConversationState(result.status);
+    } catch {
+      setError(zh ? "未能确认人工申请，请重试或刷新查看接待状态。" : "Could not confirm your request. Retry or refresh to check its status.");
+    } finally {
+      requestingHandoff.current = false;
+      setHandoffControlBusy(false);
+    }
+  }
   const canAskHuman = service?.handoff && !["human", "waiting"].includes(responder.kind);
   const skillAction = !humanActive && !servicePurchaseRequired ? (
     <button className={service ? "d-button d-ghost" : "button-secondary"} disabled={busy || hydrating || files.busy}
@@ -1613,11 +1704,10 @@ export function RepresentativeChatPanel(props: {
                 <button
                   className="representative-handoff-control-trigger"
                   disabled={handoffControlBusy || hydrating}
-                  onClick={() => setHandoffConfirmation(
-                    responder.kind === "human"
-                      ? "end_human_service"
-                      : "cancel_request",
-                  )}
+                  onClick={() => setHandoffConfirmation({
+                    action: responder.kind === "human" ? "end_human_service" : "cancel_request",
+                    handoffId: activeHandoffId,
+                  })}
                   type="button"
                 >
                   {responder.kind === "human"
@@ -1634,11 +1724,11 @@ export function RepresentativeChatPanel(props: {
               >
                 <div>
                   <strong id="representative-handoff-confirmation-title">
-                    {handoffConfirmation === "cancel_request"
+                    {handoffConfirmation.action === "cancel_request"
                       ? t.cancelHandoffTitle
                       : t.endHumanServiceTitle}
                   </strong>
-                  <p>{handoffConfirmation === "cancel_request"
+                  <p>{handoffConfirmation.action === "cancel_request"
                     ? t.cancelHandoffDetail
                     : t.endHumanServiceDetail}</p>
                 </div>
@@ -1659,7 +1749,7 @@ export function RepresentativeChatPanel(props: {
                   >
                     {handoffControlBusy
                       ? t.updatingHumanService
-                      : handoffConfirmation === "cancel_request"
+                      : handoffConfirmation.action === "cancel_request"
                         ? t.confirmCancelHandoff
                         : t.confirmEndHumanService}
                   </button>
@@ -1805,7 +1895,7 @@ export function RepresentativeChatPanel(props: {
               <button type="button" className="d-button d-public-attach-button" disabled={busy || hydrating || pendingAttachments.length >= PUBLIC_CHAT_ATTACHMENT_MAX_FILES}
                 onClick={() => attachmentInputRef.current?.click()}><Paperclip/>{t.attach}</button>
               <div>
-                {canAskHuman && <button className="d-button d-ghost" type="button" disabled={busy || hydrating} onClick={requestHuman}><UserRound/>{zh?"申请人工":"Request a human"}</button>}
+                {canAskHuman && <button className="d-button d-ghost" type="button" disabled={busy || hydrating || handoffControlBusy} onClick={requestHuman}><UserRound/>{zh?"申请人工":"Request a human"}</button>}
                 {activeTaskId && <button type="button" className="d-button" disabled={taskControlBusy || hydrating} onClick={() => void stopActiveTask()}>{taskControlBusy?t.stoppingTask:t.stopTask}</button>}
                 {skillAction}
                 <button type="submit" className="d-button d-primary" disabled={busy || hydrating || files.busy || (!input.trim() && !pendingAttachments.length)}>

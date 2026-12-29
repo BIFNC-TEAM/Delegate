@@ -116,6 +116,9 @@ describe("inline Web citations", () => {
     const systemPrompt = stream.mock.calls[1]?.[1].systemPrompt;
     expect(systemPrompt).toContain("直接在正文原位置用 reference 标签包住该句");
     expect(systemPrompt).toContain("同一条结论只写一次");
+    expect(systemPrompt).toContain("先扣除例外组");
+    expect(systemPrompt).toContain("组数乘每组数量再相加");
+    expect(systemPrompt).toContain("并行步骤不要重复累加");
     expect(systemPrompt).toContain("标签内的文字就是用户看到的正文");
     expect(systemPrompt).toContain('<reference source="1">办理需要两天。</reference>');
     expect(systemPrompt).toContain('- **时长**：<reference source="1">两天</reference>');

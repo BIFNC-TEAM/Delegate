@@ -1,5 +1,7 @@
 import type { OwnerBillingCatalog } from "./owner-billing-products";
 
+export const restrictedPriceConflict = "价格或人工权益校验未通过，请联系账务管理员。";
+
 export function handoffOfferIssue(catalog: OwnerBillingCatalog) {
   const settings = catalog.representative;
   if (!settings.id.startsWith("onboarding-") || !settings.humanInLoop ||

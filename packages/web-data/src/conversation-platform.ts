@@ -32,8 +32,7 @@ import { readPublicSuggestedActions, type PublicSuggestedAction, readPublicAgent
 import { createHash, randomUUID } from "node:crypto";
 import { acquireRepresentativeKnowledgePackLock } from "./knowledge-pack-lock";
 import { getOwnerRepresentativeBillingCatalog } from "./owner-billing-products";
-import { pricingIssue } from "./workbench-price-check";
-import { workbenchGroupActivation, prepareWorkbenchPublication, syncWorkbenchPublishedLinks, workbenchPublicationRestriction, WorkbenchPublicationConflict } from "./workbench-publication";
+import { publicationPricingIssue, readPublicationPricing, workbenchGroupActivation, prepareWorkbenchPublication, syncWorkbenchPublishedLinks, workbenchPublicationRestriction, WorkbenchPublicationConflict } from "./workbench-publication";
 
 import {
   isAgentBehaviorSupportedByV2,
@@ -770,6 +769,7 @@ export type ConversationDetailSnapshot = {
 };
 
 export type RepresentativeOperationsSnapshot = {
+  publicationPricing?: Awaited<ReturnType<typeof readPublicationPricing>>;
   publicationRestriction?: string | null;
   canAuthorizeKnowledgeSync?: boolean;
   publishedDraftRevision?: number;
@@ -2027,6 +2027,9 @@ export async function getRepresentativeOperationsSnapshot(
     return {
       ...(representative.id.startsWith("onboarding-") ? {
         publicationRestriction: workbenchPublicationRestriction(), publicWebAvailable,
+        ...(input.includePublicationPreview && ownerId ? {
+          publicationPricing: await readPublicationPricing({ ownerId, representativeSlug }, representative.owner),
+        } : {}),
         canAuthorizeKnowledgeSync: !!ownerId && representative.openvikingEnabled && publishedVersionSyncAllowed()
           && hasOwnerOrganizationPermission(representative.owner, "canManagePolicies"),
       } : {}),
@@ -12978,7 +12981,7 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
   const representative = await tx.representative.findUnique({
     where: { slug: input.representativeSlug },
     include: {
-      owner: { select: { displayName: true, accountDisplayName: true } },
+      owner: { select: { displayName: true, accountDisplayName: true, ...ownerPermissionSelect } },
       activeVersion: { select: { versionNumber: true } },
       knowledgePack: true,
       knowledgeAssetLinks: {
@@ -13052,8 +13055,8 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
     if (input.expectedActiveVersion !== undefined && input.expectedActiveVersion !== (representative.activeVersion?.versionNumber ?? 0))
       throw new WorkbenchPublicationConflict("发布记录已更新，请重新检查版本。");
     catalog = await getOwnerRepresentativeBillingCatalog(input, tx);
-    const issue = pricingIssue(catalog);
-    if (issue) throw new WorkbenchPublicationConflict(issue);
+    const issue = publicationPricingIssue(catalog, representative.owner);
+    if (issue) throw new WorkbenchPublicationConflict(issue, "publication_price_conflict");
   }
   // Only a full release may approve a changed workbench selection or change access.
   const workbench = full && hasWorkbenchSettings ? await prepareWorkbenchPublication(tx, {

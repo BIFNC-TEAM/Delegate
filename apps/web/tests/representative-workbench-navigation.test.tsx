@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import { RepresentativePricing } from "../app/dashboard/representative-pricing";
 import { RepresentativeWorkbench } from "../app/dashboard/representative-workbench";
 
 const url = vi.hoisted(() => new URLSearchParams());
@@ -33,4 +34,10 @@ describe("C018 workbench management links", () => {
     expect(menu("legacy", false).some(p => p.get("view") === "channels")).toBe(true);
     expect(menu("", false).some(p => p.get("view") === "inbox" || p.has("setupSection"))).toBe(false);
   });
+});
+
+
+it("keeps the hidden billing tab out of the workbench DOM", () => {
+  expect(renderToStaticMarkup(<RepresentativePricing visible={false} slug="1234567" locale="zh"
+    draftDirty={false} onPending={vi.fn()} onSaved={vi.fn()} onBack={vi.fn()} />)).toBe("");
 });

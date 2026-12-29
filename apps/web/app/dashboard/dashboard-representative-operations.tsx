@@ -232,6 +232,7 @@ export function DashboardRepresentativeOperations({
         if (response.status < 500) setHistory(current => current && { slug, versionId, revisions: current.revisions });
         if (workbench && response.status === 409) await refreshOperations(false);
         if (data.code === "skill_delivery_budget_exceeded") throw new Error(capacityMessage(zh, data.source));
+        if (data.code === "publication_price_conflict") throw new Error(data.error);
         if (data.code === "capability") throw new Error(zh ? "恢复会放宽现有限制。请核对权限后重新发布。" : "Review and republish to increase access.");
         if (data.code === "asset") throw new Error(zh ? "该版本引用的资料已变更或撤销。请核对资料。" : "A referenced asset changed or was withdrawn.");
         if (data.code === "skill") throw new Error((zh ? "无法使用该版本的技能 · " : "Unavailable skill · ") + data.item);

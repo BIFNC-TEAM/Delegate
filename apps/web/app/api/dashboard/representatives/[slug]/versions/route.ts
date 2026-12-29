@@ -81,7 +81,9 @@ export async function POST(
     const { id, versionNumber } = await publishRepresentativeVersion({ ...target, ...requestFields, publishedBy: session.ownerId });
     return NextResponse.json({ version: { id, versionNumber } }, { status: 201, headers });
   } catch (error) {
-    if (error instanceof WorkbenchPublicationConflict) return NextResponse.json({error:error.message},{status:409});
+    if (error instanceof WorkbenchPublicationConflict) return NextResponse.json(
+      { code: error.code, error: error.message }, { status: 409, headers: { "Cache-Control": "private, no-store" } },
+    );
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
     if (error instanceof WorkspaceEditorError) {

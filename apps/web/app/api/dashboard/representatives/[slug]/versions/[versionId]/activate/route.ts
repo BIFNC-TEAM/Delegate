@@ -41,7 +41,9 @@ export async function POST(
     const version = await activateRepresentativeVersion({ ...scope, ...body, activatedBy: session.ownerId });
     return NextResponse.json({ version }, { headers });
   } catch (error) {
-    if (error instanceof WorkbenchPublicationConflict) return NextResponse.json({ error: error.message }, { status: 409 });
+    if (error instanceof WorkbenchPublicationConflict) return NextResponse.json(
+      { code: error.code, error: error.message }, { status: 409, headers: { "Cache-Control": "private, no-store" } },
+    );
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
     const budget = deliveryBudgetResponse(error);

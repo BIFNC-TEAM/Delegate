@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { toneModelReply, verifyTone } from "./c018-tone-http.mts";
 import { prisma } from "../../packages/web-data/src/prisma";
-import { DELEGATE_OWNER_AUTH_SESSION_COOKIE, signDelegateAuthSession } from "../../packages/web-data/src/auth-session";
+import { DELEGATE_OWNER_AUTH_SESSION_COOKIE, LEGACY_DELEGATE_AUTH_SESSION_COOKIE, signDelegateAuthSession } from "../../packages/web-data/src/auth-session";
 import { textInstallFixture } from "../../packages/web-data/tests/workspace-skill-fixture";
 import { setDefaultSkill, readSkillSetup } from "../../packages/web-data/src/workspace/skill-defaults";
 
@@ -72,7 +72,8 @@ const origin = "http://127.0.0.1:" + port;
 const next = spawn(process.execPath, ["node_modules/next/dist/bin/next", "dev", "--hostname", "127.0.0.1", "--port", String(port)], {
   cwd: "apps/web", detached: true, stdio: ["ignore", "pipe", "ignore"],
   env: { ...process.env, DELEGATE_AUTH_SESSION_SECRET: secret, DELEGATE_ACCOUNT_SESSION_MODE: "legacy",
-    DELEGATE_DASHBOARD_AUTH_MODE: "required", DELEGATE_AUTH_DEV_LOGIN: "false", NEXT_TELEMETRY_DISABLED: "1",
+    // Connected development must authenticate even with the old optional setting.
+    DELEGATE_DASHBOARD_AUTH_MODE: "optional", DELEGATE_AUTH_DEV_LOGIN: "false", NEXT_TELEMETRY_DISABLED: "1",
     NEXT_PUBLIC_DASHBOARD_URL: origin, KNOWLEDGE_OBJECT_STORE_ENDPOINT: "http://127.0.0.1:9000",
     KNOWLEDGE_OBJECT_STORE_BUCKET: "c018", KNOWLEDGE_OBJECT_STORE_ACCESS_KEY: "test",
     KNOWLEDGE_OBJECT_STORE_SECRET_KEY: secret, KNOWLEDGE_OBJECT_STORE_REGION: "us-east-1",
@@ -219,7 +220,33 @@ try {
     await post(409, { ...body, onboarding: { ...body.onboarding, tone: 3 - body.onboarding.tone } });
     const freshId = randomUUID();
     await post(400, { ...body, onboarding: { ...body.onboarding, requestId: freshId, avatarUrl: foreignAvatar }, operationId: freshId });
-    await api("representatives/" + rep.slug + "/setup", 403, other.id);
+    const draft = "representatives/" + rep.slug + "/setup";
+    const anonymous = await fetch(start, { redirect: "manual" });
+    assert.equal(anonymous.status, 307);
+    const login = new URL(anonymous.headers.get("location")!, origin);
+    assert.equal(login.pathname, "/auth/login");
+    assert.equal(login.searchParams.get("returnTo"), new URL(start).pathname + new URL(start).search);
+    await api(draft, 401, "");
+    await api(draft, 401, "", "PATCH", "{}");
+    await api(draft, 403, other.id);
+    await api(draft, 200, owner.id);
+    // Invalid cookies get past the proxy and must be denied by the route.
+    const expired = signDelegateAuthSession({ version: 1, actor: "owner", provider: "logto",
+      subject: owner.id, ownerId: owner.id, issuedAt: now - 60, expiresAt: now - 1 }, secret);
+    for (const value of ["invalid", expired]) {
+      const denied = await fetch(create + "/" + rep.slug + "/setup", {
+        headers: { cookie: LEGACY_DELEGATE_AUTH_SESSION_COOKIE + "=" + value }, redirect: "manual",
+      });
+      assert.equal(denied.status, 401);
+    }
+    // This route deliberately bypasses Next Proxy for multipart streaming.
+    for (const method of ["GET", "POST"]) {
+      const denied = await fetch(origin + "/api/dashboard/knowledge-assets", {
+        method, headers: { "x-delegate-representative": rep.slug }, redirect: "manual",
+      });
+      assert.equal(denied.status, 401);
+    }
+    console.log("Connected optional mode requires Owner login for pages, draft access and upload routes");
     assert.equal(await prisma.representative.count({ where: { ownerId: owner.id } }), 1);
     const skills = await readSkillSetup({ ownerId: owner.id, slug: rep.slug });
     assert.equal(skills.skipped.length, 1);

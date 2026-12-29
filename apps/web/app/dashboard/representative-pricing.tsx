@@ -199,36 +199,44 @@ export function RepresentativePricing({
   const [reload, setReload] = useState(0);
   const inFlight = useRef(false);
   const pendingEdits = useRef<Partial<Settings>>({});
-  const previousVisible = useRef(visible);
+  // Keep edits in this mounted editor, but never render a previous catalog
+  // until the billing endpoint reauthorizes the member on each visit.
+  const [access, setAccess] = useState<"checking" | "verified" | "denied">("checking");
+  function readBilling<T>(response: Response) {
+    if (response.status === 401 || response.status === 403) setAccess("denied");
+    return readResponse<T>(response);
+  }
   useEffect(() => {
-    if (visible && !previousVisible.current && error && !catalog) {
-      setReload((n) => n + 1);
-    }
-    previousVisible.current = visible;
-  }, [visible, error, catalog]);
-  useEffect(() => {
-    const abort = new AbortController();
+    setAccess("checking");
     setError("");
+    if (!visible) return;
+    const abort = new AbortController();
+    const pending = catalog && settings ? commerceSettingsPatch(catalog.representative, settings) : pendingEdits.current;
     fetch(base, { cache: "no-store", signal: abort.signal })
-      .then(readResponse<OwnerBillingCatalog>)
+      .then(response => {
+        abort.signal.throwIfAborted();
+        return readBilling<OwnerBillingCatalog>(response);
+      })
       .then((data) => {
         if (!abort.signal.aborted) {
           setCatalog(data);
-          setSettings({...data.representative, ...pendingEdits.current});
+          setSettings({...data.representative, ...pending});
           pendingEdits.current = {};
+          setAccess("verified");
         }
       })
       .catch((e) => {
         if (!abort.signal.aborted) setError(localizedError(e, true));
       });
     return () => abort.abort();
-  }, [base, reload]);
+  }, [base, reload, visible]);
   const dirty = staged.length > 0 || (!!settings && !!catalog && Object.keys(commerceSettingsPatch(catalog.representative, settings)).length > 0);
   useEffect(() => { onPending({dirty, busy}); }, [dirty, busy, onPending]);
-  if (!settings || !catalog)
-    return error ? (
+  if (!visible) return null;
+  if (access !== "verified" || !settings || !catalog)
+    return error || access === "denied" ? (
       <WorkbenchNotice kind="error">
-        {error}{" "}
+        {access === "denied" ? "请确认登录状态和账务管理权限。" : error}{" "}
         <button className="d-price-link" onClick={() => setReload((n) => n + 1)}>重试</button>
       </WorkbenchNotice>
     ) : <p role="status">正在读取价格配置…</p>;
@@ -283,7 +291,7 @@ export function RepresentativePricing({
     if (!catalog) return;
     const previous = catalog.representative;
     try {
-      const fresh = await readResponse<OwnerBillingCatalog>(await fetch(base, { cache: "no-store" }));
+      const fresh = await readBilling<OwnerBillingCatalog>(await fetch(base, { cache: "no-store" }));
       setCatalog(fresh);
       // Keep unsaved settings, staged tips and editor fields. Never retarget
       // a pending archive or price change to another version automatically.
@@ -320,7 +328,7 @@ export function RepresentativePricing({
     body: unknown,
     key: string,
   ) {
-    return readResponse<T>(
+    return readBilling<T>(
       await fetch(base + suffix, {
         method,
         headers: { "Content-Type": "application/json", "Idempotency-Key": key },
@@ -350,7 +358,7 @@ export function RepresentativePricing({
       onSaved(representative);
       let next: OwnerBillingCatalog;
       try {
-        next = await readResponse<OwnerBillingCatalog>(await fetch(base, {cache:"no-store"}));
+        next = await readBilling<OwnerBillingCatalog>(await fetch(base, {cache:"no-store"}));
       } catch {
         // The mutation is already committed. Never present the previous paid catalog as current.
         pendingEdits.current = {...patch, handoffAccessMode: representative.handoffAccessMode};

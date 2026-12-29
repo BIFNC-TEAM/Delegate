@@ -95,6 +95,61 @@ async function replacePrice(api: Api, t: Target) {
   assert.equal(changed.product.activePriceVersion.amountMinor, price.amountMinor);
 }
 
+async function verifyPolicyOnlyPublisher(api: Api, t: Target, fields: object, first: Version) {
+  const catalog = await getOwnerRepresentativeBillingCatalog(scope(t));
+  assert.equal(catalog.representative.humanInLoop, true);
+  assert.ok(catalog.hasPurchasableHandoff);
+  assert.equal((await api("versions?preview=1")).publicationPricing, "catalog");
+  const org = await prisma.organization.create({ data: { displayName: "配置团队", slug: randomUUID() } });
+  await prisma.owner.update({ where: { id: t.ownerId }, data: { organizationId: org.id } });
+  const member = await prisma.organizationMember.create({ data: {
+    ownerId: t.ownerId, organizationId: org.id, displayName: "配置成员", canManagePolicies: true, canManageBilling: false,
+  } });
+  const check = async (expected: "passed" | "blocked") => {
+    const info = await api("versions?preview=1");
+    assert.equal(info.publicationPricing, expected);
+    const serialized = JSON.stringify(info);
+    assert.doesNotMatch(serialized, /amountMinor|creatorRevenueShareBps|activePriceVersion|revenueSharePolicy/);
+    for (const product of catalog.products) {
+      for (const secret of [product.id, product.name, product.activePriceVersion?.id]) {
+        if (secret) assert.ok(!serialized.includes(secret), "Unexpected billing information in publication snapshot");
+      }
+    }
+  };
+  await check("passed");
+  await api("billing-products", undefined, 403);
+  await api("billing-products", {}, 403);
+  const commands = [
+    ["versions", fields, await preview(api, fields)],
+    ["versions", { mode: "knowledge" }, await preview(api, { mode: "knowledge" })],
+    [activate(first), {}, await reviewRestore(api, first)],
+  ] as const;
+  await prisma.organizationMember.update({ where: { id: member.id }, data: { canManagePolicies: false } });
+  await checkUnchanged(t, async () => {
+    await api("versions?preview=1", undefined, 403);
+    for (const [path, input, confirm] of commands) {
+      await api(path, { ...input, action: "preview" }, 403);
+      await api(path, confirm, 403);
+    }
+  });
+  await prisma.organizationMember.update({ where: { id: member.id }, data: { canManagePolicies: true } });
+  // Model an older inconsistent representative without editing any price versions.
+  await prisma.representative.update({ where: { id: t.id }, data: { humanInLoop: false } });
+  await check("blocked");
+  await checkUnchanged(t, async () => {
+    for (const [path, input, confirm] of commands) {
+      for (const body of [{ ...input, action: "preview" }, confirm]) {
+        assert.deepEqual(await api(path, body, 409), {
+          code: "publication_price_conflict", error: "价格或人工权益校验未通过，请联系账务管理员。",
+        });
+      }
+    }
+  });
+  await prisma.representative.update({ where: { id: t.id }, data: { humanInLoop: true } });
+  await check("passed");
+  console.log("Configuration-only publisher, grant revocation and sanitized handoff conflicts verified");
+}
+
 async function verifyLegacy(env: Environment) {
   const owner = await prisma.owner.create({ data: { displayName: "历史商店" } });
   let draft = await createRepresentative({ ownerName: owner.displayName, representativeName: "旧版客服" },
@@ -229,6 +284,7 @@ export async function verifyRelease(env: Environment) {
       await api(activate(first), outdated, 409);
       await api("versions", staleKnowledge, 409);
     });
+    await verifyPolicyOnlyPublisher(api, t, fields, first);
     const beforeSwitch = await preview(api, fields);
     await checkUnchanged(t, async () => {
       await api("versions", { ...beforeSwitch, authorizeKnowledgeSync: true }, 409);

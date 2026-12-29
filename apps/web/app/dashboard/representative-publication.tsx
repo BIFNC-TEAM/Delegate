@@ -1,6 +1,6 @@
 "use client";
 
-import { pricingIssue } from "@delegate/web-data/workbench-price-check";
+import { publicationPriceReadiness } from "./publication-readiness";
 import { useEffect, useRef, useState } from "react";
 import {
   CircleAlert,
@@ -102,19 +102,22 @@ export function RepresentativePublication(p: Props) {
         if (data.representative.id !== p.saved.id)
           throw new Error("未能读取当前代表的发布记录，请重新检查。");
         setOps(data);
+        if (data.publicationPricing !== "catalog") return;
+        return fetch(base + "/billing-products", options)
+          .then(readResponse<OwnerBillingCatalog>)
+          .then((catalog) => {
+            if (controller.signal.aborted) return;
+            if (catalog?.representative.id !== p.saved.id)
+              throw new Error("未能读取当前代表的价格配置，请重新检查。");
+            setPrice(catalog);
+          })
+          .catch((error) => {
+            if (!controller.signal.aborted) setPriceError(localizedError(error, true));
+          });
       })
       .catch((error) => {
         if (!controller.signal.aborted)
           setOpsError(localizedError(error, true));
-      });
-    void fetch(base + "/billing-products", options)
-      .then(readResponse<OwnerBillingCatalog>)
-      .then((data) => {
-        if (!controller.signal.aborted) setPrice(data);
-      })
-      .catch((error) => {
-        if (!controller.signal.aborted)
-          setPriceError(localizedError(error, true));
       });
     return () => controller.abort();
   }, [p.slug, p.saved.id, p.saved.knowledgePackRevision, p.saved.ownerName, attempt]);
@@ -137,9 +140,9 @@ export function RepresentativePublication(p: Props) {
   const basicOk = [p.saved.ownerName, p.saved.name, p.saved.tagline].every(
     (v) => v.trim(),
   );
-  const pricing = price
-    ? pricingIssue(price)
-    : priceError || "正在读取价格配置…";
+  const pricing = publicationPriceReadiness(
+    !ops && !opsError ? "loading" : ops?.publicationPricing, price, priceError,
+  );
   const faqCount = p.saved.knowledgePack.faq.length;
   const rows: {
     section: RepresentativeSetupSectionId;
@@ -176,9 +179,9 @@ export function RepresentativePublication(p: Props) {
     {
       section: "pricing",
       name: "价格",
-      waiting: !price && !priceError,
-      ok: !pricing,
-      note: pricing || "当前生效设置无权益冲突",
+      waiting: pricing.waiting,
+      ok: pricing.ok,
+      note: pricing.note,
     },
   ];
   const skills = ops?.readiness.find((item) => item.id === "skills");
@@ -451,18 +454,20 @@ export function RepresentativePublication(p: Props) {
                 <strong>{row.name}</strong>
                 <p role="status" className="d-muted d-small">{row.note}</p>
               </div>
-              <button
-                type="button"
-                className="d-button d-ghost"
-                disabled={p.saving}
-                onClick={() => p.onNavigate(row.section)}
-              >
+              {(row.section !== "pricing" || pricing.catalog) && (
+                <button
+                  type="button"
+                  className="d-button d-ghost"
+                  disabled={p.saving}
+                  onClick={() => p.onNavigate(row.section)}
+                >
                   {row.ok || row.waiting ? "查看" : "去完善"}
-              </button>
+                </button>
+              )}
             </div>
           ))}
           {opsError && <WorkbenchNotice kind="error">{opsError}</WorkbenchNotice>}
-          {(opsError || priceError) && (
+          {(opsError || (!pricing.waiting && !pricing.ok)) && (
             <button
               className="d-button"
               onClick={() => setAttempt((n) => n + 1)}
@@ -635,8 +640,8 @@ export function RepresentativePublication(p: Props) {
           assets={assets} linkedIds={p.linkedIds} representativeBaseUrl={p.representativeBaseUrl} ownerPreview={p.ownerPreview} onAdoptFaq={(q,a,f)=>{closeModal();p.onAdoptFaq(q,a,f)}}
           draft={p.draft}
           dirty={p.dirty}
-          catalog={price}
-          pricingStatus={priceError}
+          catalog={pricing.catalog}
+          pricingStatus={pricing.note}
           onClose={p.ownerPreview?p.onReturnToOwner:closeModal}
         />
       )}

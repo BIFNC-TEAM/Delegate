@@ -2,6 +2,32 @@ import { lockKnowledgeBindings, syncKnowledgeBindings } from "./knowledge-librar
 import type { Prisma } from "@prisma/client";
 import { knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
 
+import { assertOwnerCanManageSkills, hasOwnerOrganizationPermission } from "./owner-access";
+import { getOwnerRepresentativeBillingCatalog, type OwnerBillingCatalog } from "./owner-billing-products";
+import { pricingIssue, restrictedPriceConflict } from "./workbench-price-check";
+
+type OwnerGrants = Parameters<typeof hasOwnerOrganizationPermission>[0];
+
+// Keep details on the billing endpoint. The operations snapshot carries only
+// the outcome of our own check for members who cannot query that endpoint.
+export async function readPublicationPricing(
+  scope: { ownerId: string; representativeSlug: string },
+  owner: OwnerGrants,
+  loadCatalog = getOwnerRepresentativeBillingCatalog,
+): Promise<"catalog" | "passed" | "blocked"> {
+  await assertOwnerCanManageSkills(scope.ownerId, async () => owner);
+  if (hasOwnerOrganizationPermission(owner, "canManageBilling")) return "catalog";
+  const catalog = await loadCatalog(scope);
+  return pricingIssue(catalog) ? "blocked" : "passed";
+}
+
+// Publish and restore both recheck the full catalog under their existing locks.
+// A detailed conflict can include names, prices and handoff terms.
+export function publicationPricingIssue(catalog: OwnerBillingCatalog, owner: OwnerGrants) {
+  const issue = pricingIssue(catalog);
+  return issue && !hasOwnerOrganizationPermission(owner, "canManageBilling") ? restrictedPriceConflict : issue;
+}
+
 export const workbenchGroupActivation = {
   mention_only: "MENTION_ONLY",
   reply_or_mention: "REPLY_OR_MENTION",
@@ -63,5 +89,5 @@ export function workbenchPublicationRestriction(): string | null {
 }
 
 export class WorkbenchPublicationConflict extends Error {
-  constructor(message: string) { super(message); }
+  constructor(message: string, readonly code?: "publication_price_conflict") { super(message); }
 }

@@ -4,6 +4,7 @@ import type { NextRequest } from "next/server";
 import { localeCookieName, normalizeLocale } from "@delegate/web-ui";
 
 import {
+  DASHBOARD_APP_SESSION_COOKIE_NAME,
   DASHBOARD_AUTH_COOKIE_NAME,
   DASHBOARD_LEGACY_AUTH_COOKIE_NAME,
   buildCreatorLoginPath,
@@ -15,6 +16,8 @@ export function proxy(request: NextRequest) {
   if (
     shouldRequireCreatorDashboardAuth() &&
     isCreatorDashboardPath(request.nextUrl.pathname) &&
+    // Only screen for presence here. Pages and routes verify the active session authority.
+    !request.cookies.get(DASHBOARD_APP_SESSION_COOKIE_NAME)?.value &&
     !request.cookies.get(DASHBOARD_AUTH_COOKIE_NAME)?.value &&
     !request.cookies.get(DASHBOARD_LEGACY_AUTH_COOKIE_NAME)?.value
   ) {

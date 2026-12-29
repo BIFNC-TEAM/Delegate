@@ -3,8 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import { knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
 import { getOwnerRepresentativeBillingCatalog } from "../owner-billing-products";
 import { lockKnowledgeBindings, refreshKnowledgeBindings, syncKnowledgeBindings } from "../knowledge-library";
-import { pricingIssue } from "../workbench-price-check";
-import { workbenchGroupActivation, workbenchPublicationRestriction, WorkbenchPublicationConflict } from "../workbench-publication";
+import { ownerPermissionSelect } from "../owner-access";
+import { publicationPricingIssue, workbenchGroupActivation, workbenchPublicationRestriction, WorkbenchPublicationConflict } from "../workbench-publication";
 import { mergedAgentsText } from "./agents-merge";
 import { createHash, randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
@@ -150,6 +150,7 @@ async function plan(tx: Tx, scope: VersionScope, input: Request) {
   const { representativeId, ownerId, versionId } = scope;
   const rep = await tx.representative.findUniqueOrThrow({ where: { id: representativeId, ownerId },
     select: { id: true, ownerId: true, lifecycleState: true, activeVersionId: true, displayName: true,
+      owner: { select: ownerPermissionSelect },
       workspaceAuthoritySequence: true, computeEnabled: true, publicMode: true,
       roleSummary: true, languages: true, tone: true, handoffPrompt: true, workspaceSequence: true, publicationSequence: true,
       activeVersion: { select: { snapshot: true, workspaceVersion: { select: { confirmation: true, currentId: true, basisId: true } } } } },
@@ -194,8 +195,8 @@ async function plan(tx: Tx, scope: VersionScope, input: Request) {
       bindings = { selected, affected, reviewed };
     }
     catalog = await getOwnerRepresentativeBillingCatalog(input, tx);
-    const issue = pricingIssue(catalog);
-    if (issue) throw new WorkbenchPublicationConflict(issue);
+    const issue = publicationPricingIssue(catalog, rep.owner);
+    if (issue) throw new WorkbenchPublicationConflict(issue, "publication_price_conflict");
   }
   const switching = versionId !== rep.activeVersionId;
   if (switching && (((!current.publicMode || !rep.publicMode) && snapshot.publicMode) ||

@@ -27,9 +27,11 @@ before(async () => {
       contents: `
         import { createRoot } from "react-dom/client";
         import { RepresentativePricing } from "./app/dashboard/representative-pricing";
-        createRoot(document.getElementById("root")).render(<RepresentativePricing
-          visible slug="1234567" locale="zh" draftDirty={false} onPending={() => {}}
-          onSaved={() => { window.saved = true }} onBack={() => {}} />);
+        const root = createRoot(document.getElementById("root"));
+        window.showPricing = visible => root.render(<div hidden={!visible}><RepresentativePricing
+          visible={visible} slug="1234567" locale="zh" draftDirty={false} onPending={() => {}}
+          onSaved={() => { window.saved = true }} onBack={() => {}} /></div>);
+        window.showPricing(true);
       `,
       resolveDir: fileURLToPath(new URL("../", import.meta.url)), loader: "tsx",
     },
@@ -41,7 +43,7 @@ before(async () => {
 });
 after(async () => browser?.close());
 
-async function mount(t, { failRefresh = false, stale = false, handoffFree = false, aiFree = false,
+async function mount(t, { denyReload = 0, failRefresh = false, stale = false, handoffFree = false, aiFree = false,
   paused = false, failSwitch = false, tipsEnabledElsewhere = false } = {}) {
   const page = await browser.newPage();
   t.after(() => page.close());
@@ -59,6 +61,7 @@ async function mount(t, { failRefresh = false, stale = false, handoffFree = fals
     if (!url.pathname.startsWith(path)) return route.abort();
     if (req.method() === "GET") {
       reads++;
+      if (denyReload && reads > 1) return route.fulfill({ status: denyReload, json: { error: "Denied." } });
       if (failRefresh && reads === 2) return route.fulfill({ status: 503, json: {} });
       const products = [product(5, false), product(19, switched || (!handoffFree && reads === 1),
         switched || (handoffFree && stale && reads > 1) ? 2 : 1), product(49, !handoffFree, stale && reads > 1 ? 2 : 1)];
@@ -82,6 +85,32 @@ async function mount(t, { failRefresh = false, stale = false, handoffFree = fals
   const row = amount => page.getByRole("row").filter({ hasText: amount + " 元套餐" });
   return { page, button, writes, row, reads: () => reads };
 }
+
+test("switching away from pricing preserves unsaved settings after rechecking access", async t => {
+  const { page, reads, writes } = await mount(t);
+  const replies = page.getByLabel("免费回复次数");
+  await replies.fill("8");
+  await page.evaluate(() => window.showPricing(false));
+  await replies.waitFor({ state: "hidden" });
+  await page.evaluate(() => window.showPricing(true));
+  await replies.waitFor({ state: "visible" });
+  assert.equal(await replies.inputValue(), "8");
+  assert.equal(reads(), 2);
+  assert.deepEqual(writes, []);
+});
+
+for (const status of [401, 403]) test("a denied return to pricing hides the last catalog " + status, async t => {
+  const { page, row, reads, writes } = await mount(t, { denyReload: status });
+  await row(49).waitFor();
+  await page.evaluate(() => window.showPricing(false));
+  await row(49).waitFor({ state: "hidden" });
+  assert.doesNotMatch(await page.locator("#root").textContent(), /49 元套餐/);
+  await page.evaluate(() => window.showPricing(true));
+  await page.getByRole("button", { name: "重试" }).waitFor();
+  assert.doesNotMatch(await page.locator("#root").textContent(), /49 元套餐/);
+  assert.equal(reads(), 2);
+  assert.deepEqual(writes, []);
+});
 
 test("archive conflict keeps the catalog and unsaved policy edits, then refreshes after a failed read", async t => {
   const { page, row, button, writes, reads } = await mount(t, { failRefresh: true });

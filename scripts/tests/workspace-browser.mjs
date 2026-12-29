@@ -60,11 +60,11 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       const name = page.getByRole("textbox", { name: "代表名称", exact: true });
       const expected = await name.inputValue();
       const switchTo = async target => {
-        const menu = page.locator(".dashboard-v2-workspace-switcher");
-        if (!await menu.evaluate(el => el.open)) await menu.locator("summary").click();
-        await menu.locator("a").filter({ has: page.getByText(target, { exact: true }) }).click();
-        await page.waitForURL(url => url.searchParams.get("rep") === target);
-        if (await menu.evaluate(el => el.open)) await menu.locator("summary").click();
+        await page.getByRole("button", { name: "代表列表与创建", exact: true }).click();
+        const link = page.getByRole("link", { name: "继续配置", exact: true })
+          .and(page.locator(`a[href*="rep=${encodeURIComponent(target)}&"]`));
+        await link.click();
+        await page.waitForURL(url => url.searchParams.get("rep") === target && url.searchParams.get("repSection") === "setup");
       };
       // Hold only the parsed response. Both GETs reach the real server;
       // React receives the first response after rendering the second form.
@@ -89,9 +89,10 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
         };
       }, isolation.sibling);
       await switchTo(isolation.sibling);
+      stage = "intercept the sibling's setup before rendering";
       await page.waitForFunction(() => window.delayedSetup.intercepted);
+      stage = "return to the original representative through the directory";
       await Promise.all([mounted(), switchTo(slug)]);
-      await page.getByRole("button", { name: "代表配置", exact: true }).click();
       await name.waitFor();
       assert.equal(await name.inputValue(), expected);
       await page.evaluate(() => window.delayedSetup.release());
@@ -350,7 +351,7 @@ export async function verifyWorkspaceEditor(origin, slug, session, patches = fal
       await save.click();
       await page.getByRole("alert").filter({ hasText: "操作失败" }).first().waitFor();
       await save.click();
-      await page.getByText(/代表配置已保存为草稿/).first().waitFor();
+      await page.getByText("草稿已保存，发布新版本后对访客生效。", { exact: true }).first().waitFor();
       assert.equal(attempts.length, 2);
       assert.equal(attempts[0], attempts[1]);
       const latest = await (await context.request.get(setup)).json();

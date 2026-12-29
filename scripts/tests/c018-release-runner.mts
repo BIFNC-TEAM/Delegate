@@ -103,6 +103,22 @@ async function run(enabled: boolean, preview?: { model: string; verify: (input: 
         assert.equal(await prisma.representativeContextSync.count({ where: { representativeId: rep.id,
           requestedVersionId: rep.activeVersionId, requestedByOwnerId: ownerId, status: "queued",
           trigger: "owner_published_version" } }), 1);
+        let billingRequests = 0;
+        page.on("request", (request: { url(): string }) => {
+          if (new URL(request.url()).pathname.endsWith("/billing-products")) billingRequests++;
+        });
+        await page.goto(origin + "/dashboard?view=representatives&repSection=setup&setupSection=publication&lang=zh&rep=" + slug,
+          { timeout: 60_000 });
+        const price = page.locator(".d-check-row").filter({ hasText: "价格与人工权益校验通过" });
+        await price.waitFor();
+        assert.equal(await price.locator("button").count(), 0);
+        await button("发布新版本").click();
+        await button("确认发布").click();
+        await page.getByText("发布成功", { exact: true }).first().waitFor();
+        const live = await prisma.representative.findUniqueOrThrow({ where: { slug }, include: { activeVersion: true } });
+        assert.equal(live.activeVersion?.versionNumber, 3);
+        assert.equal(billingRequests, 0);
+        console.log("Configuration-only member published through the workbench without requesting billing products");
       } else {
         assert.ok(await original.isDisabled());
         assert.equal(await button("确认恢复").count(), 0);

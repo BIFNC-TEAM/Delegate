@@ -112,13 +112,14 @@ function generationItem(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
-async function capabilitiesFixture() {
+async function capabilitiesFixture(approval?: { v2Approval: boolean; onPendingApproval(id: string): void }) {
   return buildAgentCapabilities({ config, item: generationItem({ audienceIdentityId: "audience-pi" }) as any,
     setup: await mocks.getSetup(), authority: await mocks.getAuthority(),
     leaseGuard: { assertOwned() {}, confirmOwned: async () => undefined } as any,
     workLease: { outboxId: "outbox-pi", leaseAttempt: 1 }, computeAttachments: [],
     onMemoryUse() {}, registerKnowledgeSources: mocks.registerKnowledge, registerToolSource: mocks.registerToolResult,
     onPendingApproval() {},
+    ...approval,
   });
 }
 
@@ -406,6 +407,60 @@ describe("governed V2 host capabilities", () => {
       .toBe("print('ok')\nprint('done')");
   });
 
+
+  describe("C018 browser and MCP approval scope at the worker boundary", () => {
+    it.each([
+      ["browser", true], ["mcp", true], ["browser", false], ["mcp", false],
+    ] as const)("binds %s ASK to the original action when waiting is enabled=%s", async (capability, v2Approval) => {
+      const capabilityModes = {
+        browser: capability === "browser" ? "ask" : "deny",
+        mcp: capability === "mcp" ? "ask" : "deny",
+      };
+      const compute = { enabled: true, baseImage: "synthetic", capabilityModes };
+      mocks.getSetup.mockResolvedValue({ ...await mocks.getSetup(), compute });
+      mocks.getAuthority.mockResolvedValue({ compute, mcpBindings: [{
+        id: "binding", slug: "catalog", serverUrl: "https://example.invalid/mcp",
+        transportKind: "streamable_http", allowedToolNames: ["lookup"], approvalRequired: false,
+        estimatedTokensPerCall: 1, toolDefinitions: [{ exactToolName: "lookup", inputSchema: {}, toolSchemaHash: "a".repeat(64) }],
+      }] });
+      mocks.capabilityPolicy.mockReturnValue({ effect: { mutation: "none" }, idempotency: "naturally_idempotent" });
+      mocks.createSession.mockResolvedValue({ session: { id: "session" } });
+      mocks.executeTool.mockResolvedValue(v2Approval
+        ? { outcome: "pending_approval", approvalRequest: { id: "pending-" + capability } }
+        : { outcome: "blocked" });
+      const onPendingApproval = vi.fn();
+      const adapters = await capabilitiesFixture({ v2Approval, onPendingApproval });
+      const logicalAction = { version: 1 as const, ordinal: 2 };
+      const context = { ...toolContext, logicalAction };
+      const signal = new AbortController().signal;
+      if (capability === "mcp") await adapters.mcp!.listTools({ context, signal });
+      expect(mocks.executeTool).not.toHaveBeenCalled();
+      expect(onPendingApproval).not.toHaveBeenCalled();
+      const result = capability === "browser"
+        ? await adapters.sandbox!.browse!({ url: "https://example.invalid/item", context, signal })
+        : await adapters.mcp!.callTool({
+            server: "catalog", tool: "lookup", arguments: { id: "item" }, idempotencyKey: "lookup", context, signal,
+          });
+      expect(mocks.executeTool).toHaveBeenCalledOnce();
+      const request = mocks.executeTool.mock.calls[0]![1];
+      expect(request).toMatchObject({
+        capability, logicalAction, generationWorkLease: { outboxId: "outbox-pi", leaseAttempt: 1 },
+        ...(capability === "browser" ? { url: "https://example.invalid/item" }
+          : { bindingId: "binding", toolName: "lookup", toolArguments: { id: "item" } }),
+      });
+      if (v2Approval) {
+        expect(request.v2Approval).toBe("required");
+        expect(result.status).toBe("pending_approval");
+        expect(onPendingApproval).toHaveBeenCalledExactlyOnceWith("pending-" + capability);
+      } else {
+        expect(request.rejectApprovalWait).toBe(true);
+        expect(request.v2Approval).toBeUndefined();
+        expect(result.status).toBe("denied");
+        expect(onPendingApproval).not.toHaveBeenCalled();
+      }
+      expect(mocks.publicArtifactDownload).not.toHaveBeenCalled();
+    });
+  });
 
   it.each(["completed", "pending_approval", "unclassified"])("tags search evidence from host policy only: %s", async state => {
     mocks.claimGeneration.mockResolvedValueOnce(generationItem({ audienceIdentityId: "audience-pi" }));

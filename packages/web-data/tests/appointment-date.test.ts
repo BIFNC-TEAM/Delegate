@@ -22,6 +22,20 @@ it.each(["12月24日", "下周三或下周四", "下周三至周五", "下周三
   const payload = { items: [item] };
   expect(alignAppointmentDate(payload, text, sent, "Asia/Shanghai")).toBe(payload);
 });
+it("C018 preserves the proposed Saturday when the visitor rules out Sunday", () => {
+  const proposed = {
+    ...item,
+    content: "2026-12-26（周六）14:00 讨论 QL827 采购",
+    summary: "2026-12-26线上会议",
+  };
+  const monday = new Date("2026-12-14T00:00:00Z");
+  const align = (message: string) => alignAppointmentDate(
+    { items: [{ ...proposed }] }, message, monday, "Asia/Shanghai",
+  ).items[0];
+  expect(align("下周六见面可以吗？")).toEqual(proposed);
+  expect(align("下周日不行，改成周六见面可以吗？")).toEqual(proposed);
+});
+
 it("leaves other categories and multi-item drafts alone", () => {
   for (const items of [[item, item], [{ ...item, ruleIds: ["discount"] }]]) {
     expect(alignAppointmentDate({ items }, "下周三", sent, "Asia/Shanghai").items).toBe(items);

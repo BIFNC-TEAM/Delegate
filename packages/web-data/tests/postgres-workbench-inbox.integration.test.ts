@@ -1,6 +1,8 @@
 import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import { splitKnowledgeVolumes } from "@delegate/domain/knowledge-limits";
 import { extractKnowledgeFile } from "../src/knowledge-library";
+import * as knowledgeStorage from "../src/knowledge-storage";
+import { listWorkbenchDownloads, readWorkbenchDownload } from "../src/workbench-download";
 import { randomUUID, createHash } from "node:crypto";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { readPublishedServiceBoundaries, setServiceBoundaryDraft } from "../src/service-requests";
@@ -8,6 +10,13 @@ import { resolveServiceBoundaryAction } from "../src/service-request-contract";
 import { prepareInitialRequestTool, confirmInitialPreparation, publishConfirmedInitial, requestServiceHandoffs } from "../src/service-request-preparations";
 import { executeConversationRequestOperation } from "../src/conversation-service-request-api";
 import { registeredRequestVisitor } from "./c008-postgres-fixture";
+import {
+  archiveOwnerBillingProduct,
+  getOwnerRepresentativeBillingCatalog,
+  publishOwnerBillingPriceVersion,
+  updateOwnerRepresentativeCommerceSettings,
+  type OwnerBillingProduct,
+} from "../src/owner-billing-products";
 import { prisma } from "../src/prisma";
 import { WorkbenchPublicationConflict } from "../src/workbench-publication";
 import { currentWorkbenchRetrieval, workbenchRetrieval } from "../src/workbench-retrieval";
@@ -56,7 +65,7 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     vi.stubEnv("OPENVIKING_PROVIDER", "openai");
     vi.stubEnv("OPENAI_API_KEY", "test-model-key");
   }
-  async function publish(withFile = false, authorizeKnowledgeSync = false, volumes?: string[]) {
+  async function publish(withFile = false, authorizeKnowledgeSync = false, volumes?: string[], original?: Uint8Array) {
     const owner = await prisma.owner.create({
       data: { displayName: "测试委托人" },
     });
@@ -83,10 +92,16 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     const assets = await Promise.all(files.map((content, i) => prisma.knowledgeAsset.create({ data: {
       ownerId: owner.id, status: "READY", title: "测试文档 " + (i+1), kind: "TEXT", extractedText: content,
       checksum: createHash("sha256").update(content).digest("hex"), processingVersion: 3,
+      ...(original && {
+        sourceObjectBucket: "qa-c018", sourceObjectKey: "original-a",
+        sourceObjectChecksum: knowledgeStorage.checksumKnowledgeSource(original), originalFileName: "report.pdf",
+      }),
     } })));
     const asset = assets[0] ?? null;
+    const knowledgeSettings = defaultKnowledgeSettings(assets.map(file => file.id));
+    if (original) knowledgeSettings.files[0]!.allowDownload = true;
     const staged = asset ? await updateRepresentativeSetup({ representativeSlug: rep.slug,
-      input: { ...rep, knowledgeSettings: defaultKnowledgeSettings(assets.map(file => file.id)) }, syncOpenViking: false }) : rep;
+      input: { ...rep, knowledgeSettings }, syncOpenViking: false }) : rep;
     const draft = await saveRepresentativeChannelDraft(rep.slug, staged.knowledgePackRevision,
       { publicMode: true, groupActivation: "always" });
     const actor = { role: "owner" as const, ownerId: owner.id, representativeId: rep.id };
@@ -102,6 +117,83 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     expect(await readPublishedServiceBoundaries(rep.id, version.id)).toEqual(rules);
     return { owner, rep, actor, version, rules, asset, assets };
   }
+  describe("C018 paid handoff on a published representative", () => {
+    async function catalogFixture() {
+      const { owner, rep } = await publish();
+      const scope = { ownerId: owner.id, representativeSlug: rep.slug };
+      const metadata = () => ({ ...scope, requestId: randomUUID(), idempotencyKey: randomUUID() });
+      const read = () => getOwnerRepresentativeBillingCatalog(scope);
+      const initial = await read();
+      expect(initial.representative).toMatchObject({
+        humanInLoop: true, accessMode: "TRIAL_THEN_CREDITS", handoffAccessMode: "PACKAGE_REQUIRED",
+      });
+      const offersHandoff = (p: OwnerBillingProduct) =>
+        p.kind === "SERVICE_PACKAGE" && p.status === "ACTIVE" && !!p.activePriceVersion
+        && p.activePriceVersion.handoffAllowance !== "NONE";
+      const paid = initial.products.filter(offersHandoff);
+      const plain = initial.products.find(p => p.kind === "SERVICE_PACKAGE" && p.status === "ACTIVE"
+        && p.activePriceVersion?.handoffAllowance === "NONE");
+      expect(paid).toHaveLength(1);
+      if (!plain) throw new Error("expected an active AI-only package");
+      const archive = (p: OwnerBillingProduct) => archiveOwnerBillingProduct({
+        ...metadata(), productId: p.id, archive: { expectedRevision: p.revision },
+      });
+      const reprice = (p: OwnerBillingProduct, withHandoff: boolean) => {
+        const active = p.activePriceVersion!;
+        return publishOwnerBillingPriceVersion({
+          ...metadata(), productId: p.id, priceVersion: {
+            expectedRevision: p.revision, expectedActivePriceVersionId: active.id,
+            price: {
+              amountMinor: active.amountMinor, entitlementUnits: active.entitlementUnits,
+              ...(withHandoff ? {
+                handoffAllowance: "LIMITED", handoffUnits: 1,
+                handoffServiceLevel: "STANDARD", handoffValidityDays: 7,
+              } : { handoffAllowance: "NONE" }),
+            },
+          },
+        });
+      };
+      return { read, initial, only: paid[0]!, plain, archive, reprice, offersHandoff, metadata };
+    }
+
+    it.each(["archive", "remove benefit"] as const)(
+      "rejects %s of the last purchasable handoff and rolls back the catalog", async change => {
+        const { initial, read, archive, reprice, only } = await catalogFixture();
+        const result = change === "archive" ? archive(only) : reprice(only, false);
+        await expect(result).rejects.toMatchObject({
+          code: "billing_product_conflict", message: expect.stringContaining("人工"),
+        });
+        expect(await read()).toEqual(initial);
+      },
+    );
+
+    it("allows replacing the last offer after another live package gains handoff", async () => {
+      const { read, archive, reprice, only, plain, offersHandoff } = await catalogFixture();
+      const replacement = await reprice(plain, true);
+      await expect(archive(only)).resolves.toMatchObject({ status: "ARCHIVED" });
+      expect((await read()).products.filter(offersHandoff).map(p => p.id)).toEqual([replacement.id]);
+    });
+
+    it("serializes removing different handoff offers so one remains purchasable", async () => {
+      const { read, archive, reprice, only, plain, offersHandoff } = await catalogFixture();
+      const other = await reprice(plain, true);
+      const results = await Promise.allSettled([archive(only), reprice(other, false)]);
+      expect.soft(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+      expect.soft(results).toContainEqual(expect.objectContaining({
+        status: "rejected", reason: expect.objectContaining({ code: "billing_product_conflict" }),
+      }));
+      expect((await read()).products.filter(offersHandoff)).toHaveLength(1);
+    });
+
+    it("rejects switching to free AI when it would hide all paid handoff offers", async () => {
+      const { read, initial, metadata } = await catalogFixture();
+      await expect(updateOwnerRepresentativeCommerceSettings({
+        ...metadata(), settings: { accessMode: "FREE" },
+      })).rejects.toMatchObject({ code: "billing_product_conflict" });
+      expect(await read()).toEqual(initial);
+    });
+  });
+
   it("isolates draft channel rules, disables public access and restores the pinned rules", async () => {
     const { owner, rep, version } = await publish();
     const target = { representativeSlug: rep.slug, ownerId: owner.id };
@@ -198,6 +290,31 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
       publishedVersionId:version.id, knowledgeAssetId:asset!.id,
     }})).toMatchObject({contentHash:asset!.checksum});
   });
+  it("C018 does not transfer download consent to a replacement with the same ID and extracted text", async () => {
+    const a = Buffer.from("PDF A");
+    const b = Buffer.from("PDF B");
+    const { rep, asset } = await publish(true, false, undefined, a);
+    // Publication schedules a binding refresh. Model its completion without an index service.
+    await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: { status: "READY" } });
+    const storage = vi.spyOn(knowledgeStorage, "readKnowledgeSource").mockImplementation(async ({ objectKey }) => ({
+      bytes: objectKey === "original-a" ? a : b, contentType: "application/pdf",
+    }));
+    try {
+      const download = () => readWorkbenchDownload(rep.slug, asset!.id);
+      expect(await listWorkbenchDownloads(rep.slug)).toMatchObject([{ id: asset!.id }]);
+      expect((await download()).bytes).toEqual(a);
+      // Both the object and its database checksum change before a new request.
+      // Verifying against only the current asset row would accept this substitution.
+      await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: {
+        sourceObjectKey: "replacement-b", sourceObjectChecksum: knowledgeStorage.checksumKnowledgeSource(b),
+      } });
+      expect.soft(await listWorkbenchDownloads(rep.slug)).toEqual([]);
+      await expect(download()).rejects.toMatchObject({ statusCode: expect.toBeOneOf([403, 404, 410]) });
+    } finally {
+      storage.mockRestore();
+    }
+  });
+
   it("pins approved document bytes before starting a binding-only index refresh", async () => {
     const { rep, version, asset, owner } = await publish(true, true);
     const assetId = asset!.id;
@@ -377,6 +494,29 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     await release();
     await complete(); // An already-completed retry stays idempotent after handback.
     expect((await snapshot())?.pending).toHaveLength(0);
+  });
+
+  it("C018 excludes an unsubmitted application from owner search, previews and pending counts", async () => {
+    const { owner, rep } = await publish();
+    const { context, source, item } = await registeredRequestVisitor(rep);
+    const marker = "仅草稿" + randomUUID().slice(0, 8);
+    const search = (text: string) => findConversationsContainingMessage(rep.slug, owner.id, text);
+    const inbox = () => listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    const before = await inbox();
+    expect(await search("申请商品a八折")).toEqual([context.conversationId]);
+    expect(await search(marker)).toEqual([]);
+    const prep = await prepareInitialRequestTool(context, source.id, {
+      overflow: false, items: [{ ...item, content: item.content + marker }],
+    });
+    const after = await inbox();
+    expect(after?.pending).toEqual(before?.pending);
+    expect(JSON.stringify(after?.conversations)).not.toContain(marker);
+    expect.soft(await search(marker)).toEqual([]);
+
+    const confirmed = await confirmInitialPreparation(context, { id: prep.id, revision: prep.revision });
+    await publishConfirmedInitial(context, prep.id, confirmed.confirmationMessageId!);
+    expect((await inbox())?.pending).toHaveLength(1);
+    expect(await search(marker)).toEqual([context.conversationId]);
   });
 
   it("shows confirmed applications only and delivers the owner decision exactly once", async () => {

@@ -316,6 +316,97 @@ describePostgres("representative commerce PostgreSQL closure", () => {
     expect(userWallet.cashBalanceCents).toBe(0);
   }, 30_000);
 
+  // Exercise both directions against the same order. The commercial terms here
+  // are test inputs, independent of the catalog defaults selected during onboarding.
+  describe("C018 independent AI and priority handoff balances", () => {
+    async function purchaseBundle() {
+      const fixture = await createCommerceFixture("c018-bundle");
+      const terms = {
+        kind: BillingProductKind.SERVICE_PACKAGE, amountMinor: 4_900, entitlementUnits: 5_000,
+        handoffAllowance: BillingHandoffAllowance.LIMITED, handoffUnits: 2,
+        handoffServiceLevel: BillingHandoffServiceLevel.PRIORITY, handoffValidityDays: 30,
+      };
+      const product = await createCommercialProduct(fixture, terms);
+      const order = await createMockRechargeOrder(commercialRechargeInput(fixture, product, "c018-bundle"));
+      const where = { rechargeOrderId: order.id };
+      await completeMockRechargeAndPurchaseAgentTokens({
+        ...where, externalUserId: fixture.externalUserId, representativeId: fixture.representativeId,
+        amountCents: terms.amountMinor, providerEventId: fixture.suffix + ":paid",
+        purchaseIdempotencyKey: fixture.suffix + ":purchase",
+      });
+      const conversation = { id: fixture.conversationId };
+      await prisma.conversation.update({ where: conversation, data: { freeRepliesUsed: 4 } });
+      const scope = await loadHandoffScope(fixture.conversationId);
+      const grant = () => prisma.handoffEntitlementGrant.findUniqueOrThrow({ where });
+      const credits = async () => {
+        const purchase = await prisma.agentTokenPurchase.findFirstOrThrow({ where });
+        return purchase.remainingTokenAmount;
+      };
+      const request = () => prisma.$transaction(tx => createOrReuseHandoffRequestInTransaction(
+        handoffDraft(fixture, scope, "priority"), tx,
+      ));
+      const resolve = (handoffRequestId: string, status: "DECLINED" | "CLOSED") =>
+        prisma.$transaction(tx => resolveHandoffRequestInTransaction({
+          handoffRequestId, status, reason: "c018-bundle",
+        }, tx));
+      async function consume() {
+        const result = await request();
+        if (!result.request) throw new Error("expected a paid handoff request");
+        const handoffRequestId = result.request.id;
+        const accept = () => prisma.$transaction(tx => acceptHandoffRequestInTransaction({ handoffRequestId }, tx));
+        await accept();
+        await accept();
+        await resolve(handoffRequestId, "CLOSED");
+      }
+      async function spendAI(units: number) {
+        const generationRunId = await createGenerationRun(fixture, "c018-usage");
+        const reservation = await reserveConversationWalletUsage({
+          externalUserId: fixture.externalUserId, audienceIdentityId: fixture.audienceIdentityId,
+          representativeId: fixture.representativeId, conversationId: fixture.conversationId,
+          generationRunId, tokenAmount: units, idempotencyKey: fixture.suffix + ":reserve",
+        });
+        await settleConversationWalletUsage({
+          usageChargeId: reservation.usageCharge.id, expectedGenerationRunId: generationRunId,
+          settledTokenAmount: units, providerCostCents: 0, provider: "postgres-c018",
+          idempotencyKey: fixture.suffix + ":settle",
+        });
+      }
+      expect(await credits()).toBe(terms.entitlementUnits);
+      expect(await grant()).toMatchObject({ remainingUses: 2, serviceLevel: "PRIORITY" });
+      return { request, resolve, consume, spendAI, grant, credits, conversation, terms };
+    }
+
+    it("reserves, releases and redeems the last priority use with zero AI credits and no free replies", async () => {
+      const bundle = await purchaseBundle();
+      await bundle.consume();
+      await bundle.spendAI(bundle.terms.entitlementUnits);
+      expect(await bundle.credits()).toBe(0);
+      expect(await bundle.grant()).toMatchObject({ remainingUses: 1, reservedUses: 0, consumedUses: 1 });
+      const [a, b] = await Promise.all([bundle.request(), bundle.request()]);
+      expect(a.request).toMatchObject({ serviceLevelSnapshot: "PRIORITY", entitlementReservationState: "RESERVED" });
+      expect(b.request?.id).toBe(a.request!.id);
+      expect(await bundle.grant()).toMatchObject({ remainingUses: 0, reservedUses: 1, consumedUses: 1 });
+      await bundle.resolve(a.request!.id, "DECLINED");
+      expect(await bundle.grant()).toMatchObject({ remainingUses: 1, reservedUses: 0, consumedUses: 1 });
+      await bundle.consume();
+      expect(await bundle.grant()).toMatchObject({ remainingUses: 0, reservedUses: 0, consumedUses: 2 });
+      expect(await bundle.credits()).toBe(0);
+      expect(await prisma.conversation.findUniqueOrThrow({ where: bundle.conversation }))
+        .toMatchObject({ freeRepliesUsed: 4 });
+    });
+
+    it("refuses a third handoff but still allows paid AI usage after both handoffs have been consumed", async () => {
+      const bundle = await purchaseBundle();
+      await bundle.consume();
+      await bundle.consume();
+      expect(await bundle.request()).toMatchObject({ outcome: "entitlement_required", request: null });
+      expect(await bundle.credits()).toBe(bundle.terms.entitlementUnits);
+      await bundle.spendAI(100);
+      expect(await bundle.credits()).toBe(bundle.terms.entitlementUnits - 100);
+      expect(await bundle.grant()).toMatchObject({ status: "EXHAUSTED", consumedUses: 2, reservedUses: 0 });
+    });
+  });
+
   it("closes ACTIVE and EXPIRED handoff refund transitions with deferred ledger evidence", async () => {
     const fixture = await createCommerceFixture("handoff-refund");
     const activeCommercial = await createCommercialProduct(fixture, {

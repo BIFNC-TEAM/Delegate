@@ -1,13 +1,14 @@
 import { listPublicWorkbenchRepresentatives } from "../src/public-representative-directory";
 import { getPublicRepresentativeRuntime } from "../src/representative-setup";
 import { randomUUID } from "node:crypto";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyOwnerDialogChange, createRepresentative, getRepresentativeSetupSnapshot, listRepresentativeDirectoryItems, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
 import {getOwnerRepresentativeBillingCatalog, archiveOwnerBillingProduct, restoreOwnerBillingProduct, publishOwnerBillingPriceVersion} from "../src/owner-billing-products";
 import { prisma } from "../src/prisma";
 import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import {activateRepresentativeVersion, publishRepresentativeVersion, getRepresentativeOperationsSnapshot } from "../src/conversation-platform";
-import {prepareWorkbenchPublication,syncWorkbenchPublishedLinks} from "../src/workbench-publication";
+import {prepareWorkbenchPublication,syncWorkbenchPublishedLinks, WorkbenchPublicationConflict} from "../src/workbench-publication";
+import { workbenchRetrieval } from "../src/workbench-retrieval";
 
 const enabled = process.env.DELEGATE_ONBOARDING_E2E === "1";
 if (enabled) {
@@ -262,5 +263,160 @@ if (enabled) {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  describe("C018 onboarding and release confirmations", () => {
+    beforeEach(() => {
+      vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    async function onboard() {
+      const owner = await prisma.owner.create({ data: { displayName: "产品负责人" } });
+      const onboarding = {
+        version: 1 as const, requestId: randomUUID(), step: 3,
+        fields: ["产品" as const], customField: "", name: "产品顾问",
+        services: "整理产品需求", tone: 2, avatarUrl: "",
+      };
+      const input = { ownerName: owner.displayName, representativeName: onboarding.name, onboarding };
+      const rep = await createRepresentative(input, { ownerId: owner.id });
+      const scope = { ownerId: owner.id, representativeSlug: rep.slug };
+      return { input, rep, scope };
+    }
+
+    it("replays a lost response across wizard steps without replacing edits, skills or prices", async () => {
+      const { input, rep, scope } = await onboard();
+      const where = { representativeId: rep.id };
+      const skills = () => prisma.representativeSkillPack.findMany({
+        where, select: { id: true, skillPackId: true }, orderBy: { id: "asc" },
+      });
+      const originalSkills = await skills();
+      expect(originalSkills.length).toBeGreaterThan(0);
+      const catalog = await getOwnerRepresentativeBillingCatalog(scope);
+      const edited = await applyOwnerDialogChange({
+        slug: rep.slug, ownerId: scope.ownerId, revision: rep.knowledgePackRevision,
+        activeVersion: 0, change: { kind: "intro", value: "重试前已经保存的新介绍" },
+      });
+      const replay = await createRepresentative({
+        ...input, onboarding: { ...input.onboarding, step: 2 },
+      }, { ownerId: scope.ownerId });
+      expect(replay).toMatchObject({ id: rep.id, slug: rep.slug });
+      expect(await prisma.representative.count({ where: { ownerId: scope.ownerId } })).toBe(1);
+      expect(await prisma.knowledgePack.count({ where })).toBe(1);
+      expect(await getRepresentativeSetupSnapshot(rep.slug)).toMatchObject({
+        tagline: edited.tagline, knowledgePackRevision: edited.knowledgePackRevision,
+      });
+      expect(await skills()).toEqual(originalSkills);
+      expect(await getOwnerRepresentativeBillingCatalog(scope)).toEqual(catalog);
+    });
+
+    it.each([
+      { field: "services", change: { services: "仅提供产品评审" } },
+      { field: "tone", change: { tone: 0 } },
+      { field: "fields", change: { fields: ["教育" as const] } },
+    ])("rejects a reused requestId with different $field and preserves the original draft", async ({ change }) => {
+      const { input, rep, scope } = await onboard();
+      const catalog = await getOwnerRepresentativeBillingCatalog(scope);
+      await expect(createRepresentative({
+        ...input, onboarding: { ...input.onboarding, ...change },
+      }, { ownerId: scope.ownerId })).rejects.toMatchObject({ statusCode: 409 });
+      expect(await prisma.representative.count({ where: { ownerId: scope.ownerId } })).toBe(1);
+      expect(await getRepresentativeSetupSnapshot(rep.slug)).toMatchObject({
+        id: rep.id, tagline: rep.tagline, tone: rep.tone,
+        knowledgePackRevision: rep.knowledgePackRevision,
+        knowledgePack: { identitySummary: rep.knowledgePack.identitySummary },
+      });
+      expect(await getOwnerRepresentativeBillingCatalog(scope)).toEqual(catalog);
+    });
+
+    async function publishFirst() {
+      const { rep, scope } = await onboard();
+      const draft = await saveRepresentativeChannelDraft(rep.slug, rep.knowledgePackRevision, {
+        publicMode: true, groupActivation: "always",
+      });
+      const author = { ...scope, publishedBy: scope.ownerId, expectedOwnerName: draft.ownerName };
+      const first = await publishRepresentativeVersion({
+        ...author, expectedRevision: draft.knowledgePackRevision, expectedLatestVersion: 0, expectedActiveVersion: 0,
+      });
+      return { scope, draft, author, first };
+    }
+
+    it("exposes the three introductory plans and their exact price versions on first publication", async () => {
+      const { scope, draft, first } = await publishFirst();
+      expect(first.versionNumber).toBe(1);
+      const catalog = await getOwnerRepresentativeBillingCatalog(scope);
+      expect(catalog.representative).toMatchObject({
+        humanInLoop: true, handoffAccessMode: "PACKAGE_REQUIRED", freeReplyLimit: 4,
+      });
+      const card = (await listPublicWorkbenchRepresentatives()).find(item => item.slug === draft.slug);
+      expect(card).toMatchObject({
+        intro: draft.tagline, freeReplies: 4, mode: "TRIAL_THEN_CREDITS",
+        offers: [
+          { amountCents: 500, entitlementUnits: 500, isRecommended: false, handoffAllowance: "NONE" },
+          { amountCents: 1900, entitlementUnits: 2000, isRecommended: true, handoffAllowance: "NONE" },
+          {
+            amountCents: 4900, entitlementUnits: 5000, isRecommended: false,
+            handoffAllowance: "LIMITED", handoffUnits: 2, handoffServiceLevel: "PRIORITY", handoffValidityDays: 30,
+          },
+        ],
+      });
+      expect(card?.offers.map(offer => offer.priceVersionId)).toEqual(
+        catalog.products.map(product => product.activePriceVersion?.id),
+      );
+    });
+
+    async function publishTwoVersions() {
+      const { scope, draft, author, first } = await publishFirst();
+      const editIntro = (revision: number, activeVersion: number, value: string) =>
+        applyOwnerDialogChange({
+          slug: draft.slug, ownerId: scope.ownerId, revision, activeVersion,
+          change: { kind: "intro", value },
+        });
+      const edited = await editIntro(draft.knowledgePackRevision, 1, "第二版产品介绍");
+      const second = await publishRepresentativeVersion({
+        ...author, expectedRevision: edited.knowledgePackRevision, expectedLatestVersion: 1, expectedActiveVersion: 1,
+      });
+      const activate = (versionId: string) =>
+        activateRepresentativeVersion({ ...scope, versionId, activatedBy: scope.ownerId });
+      return { scope, author, first, second, edited, editIntro, activate };
+    }
+
+    it.each([
+      { path: "v2 → v1", switchBack: false },
+      { path: "v2 → v1 → v2", switchBack: true },
+    ])("invalidates an unsubmitted publication after $path even when the latest version stays at v2", async ({ switchBack }) => {
+      const { scope, author, first, second, edited, editIntro, activate } = await publishTwoVersions();
+      const pending = await editIntro(edited.knowledgePackRevision, 2, "尚未发布的第三版介绍");
+      const preview = await getRepresentativeOperationsSnapshot({ ...scope, includePublicationPreview: true });
+      expect(preview?.representative.activeVersion).toBe(2);
+      expect(preview?.versions[0]?.versionNumber).toBe(2);
+      const confirmation = {
+        ...author, expectedRevision: pending.knowledgePackRevision,
+        expectedLatestVersion: preview!.versions[0]!.versionNumber,
+        // The workbench form omits the active version. Even supplying it cannot detect a round trip.
+        ...(switchBack ? { expectedActiveVersion: preview!.representative.activeVersion } : {}),
+      };
+      await activate(first.id);
+      if (switchBack) await activate(second.id);
+      await expect(publishRepresentativeVersion(confirmation)).rejects.toBeInstanceOf(WorkbenchPublicationConflict);
+      expect(await prisma.representativeVersion.count({ where: { representativeId: pending.id } })).toBe(2);
+      expect(await prisma.representative.findUniqueOrThrow({ where: { id: pending.id } }))
+        .toMatchObject({ activeVersionId: switchBack ? second.id : first.id });
+      expect(await getRepresentativeSetupSnapshot(pending.slug)).toMatchObject({
+        tagline: pending.tagline, knowledgePackRevision: pending.knowledgePackRevision,
+      });
+    });
+
+    it("restores the selected release without queueing retrieval before owner consent", async () => {
+      const { scope, first, activate } = await publishTwoVersions();
+      const jobs = () => prisma.representativeContextSync.count({ where: { representativeId: first.representativeId } });
+      expect(await jobs()).toBe(0);
+      await activate(first.id);
+      expect(await jobs()).toBe(0);
+      expect(await workbenchRetrieval(scope.representativeSlug, scope.ownerId))
+        .toMatchObject({ version: 1, busy: false, indexed: false });
+    });
   });
 });

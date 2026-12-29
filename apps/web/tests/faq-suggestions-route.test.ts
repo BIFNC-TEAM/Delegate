@@ -6,10 +6,62 @@ vi.mock("@delegate/model-runtime", () => ({ generateFaqSuggestions: mocks.genera
 import { POST } from "../app/api/dashboard/faq-suggestions/route";
 import { RepresentativeAccessError, KnowledgeLibraryError } from "@delegate/web-data";
 const request = (body: unknown) => new Request("http://localhost/api/dashboard/faq-suggestions", { method: "POST", body: JSON.stringify(body) });
+// C018 test adapter. Keep the provisional opt-in in one place until the workbench
+// request contract is integrated. Existing callers omit it.
+const fromDescription = (description: string) => request({
+  assetIds: [], representative: { description }, generateFromDescription: true,
+});
 const asset = (id: string) => ({ id, title: id, status: "READY", extractedText: "资料", updatedAt: new Date("2026-01-01"), processingVersion: 1 });
 beforeEach(() => { vi.resetAllMocks(); mocks.session.mockResolvedValue({ ownerId: "owner" }); mocks.assets.mockImplementation(async (_owner, ids) => ids.map(asset)); mocks.generate.mockResolvedValue({ status: "success", sources: [{ status: "complete" }], suggestions: [{ question: "Q", answer: "A", sourceIds: ["a"] }] }); });
 afterEach(() => vi.unstubAllEnvs());
 describe("FAQ suggestions API", () => {
+  it.each([
+    { scenario: "no selected files", assetIds: [] },
+    { scenario: "only blank documents", assetIds: ["a", "b"] },
+  ])("C018 defaults to a fixed introduction with $scenario", async ({ assetIds }) => {
+    mocks.assets.mockResolvedValue(assetIds.map(id => ({ ...asset(id), extractedText: "  \n " })));
+    const response = await POST(request({ assetIds, representative: { description: "介绍" } }));
+
+    expect(response.status).toBe(200);
+    expect(mocks.generate).not.toHaveBeenCalled();
+    expect(await response.json()).toMatchObject({
+      status: "no_usable_sources",
+      suggestions: [{ question: "当前代表有什么功能或作用？", answer: "介绍", sourceIds: ["representative"] }],
+      results: assetIds.map(id => ({ id, status: "no_usable_sources", usage: "skipped", suggestions: [] })),
+    });
+  });
+
+  it("C018 omits the default introduction for a name without a usable description", async () => {
+    const response = await POST(request({ assetIds: [], representative: { name: "顾问", description: "  " } }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: "no_usable_sources", suggestions: [] });
+    expect(mocks.generate).not.toHaveBeenCalled();
+  });
+
+  it("C018 rejects the whole selection before returning an introduction or generating from an allowed file", async () => {
+    const assetIds = ["a", "foreign"];
+    mocks.assets.mockRejectedValue(new KnowledgeLibraryError("foreign asset exists"));
+    const response = await POST(request({ assetIds, representative: { description: "介绍" } }));
+    expect(mocks.assets).toHaveBeenCalledWith("owner", assetIds, 5);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "One or more knowledge assets are unavailable." });
+    expect(mocks.generate).not.toHaveBeenCalled();
+  });
+
+  it("C018 keeps the fixed introduction separate from a cited document suggestion", async () => {
+    const response = await POST(request({ assetIds: ["a"], representative: { description: "介绍" } }));
+    expect(response.status).toBe(200);
+    expect(mocks.generate).toHaveBeenCalledTimes(1);
+    expect(mocks.generate).toHaveBeenCalledWith(
+      expect.objectContaining({ sources: [{ id: "a", title: "a", text: "资料" }] }),
+      expect.objectContaining({ requireSourceCitation: true }),
+    );
+    expect((await response.json()).suggestions).toEqual([
+      { question: "当前代表有什么功能或作用？", answer: "介绍", sourceIds: ["representative"] },
+      { question: "Q", answer: "A", sourceIds: ["a"] },
+    ]);
+  });
+
   it("does not call the model without usable files or a description", async () => {
     const data=await (await POST(request({assetIds:[]}))).json();
     expect(data.status).toBe("no_usable_sources");expect(mocks.generate).not.toHaveBeenCalled();
@@ -20,10 +72,15 @@ describe("FAQ suggestions API", () => {
     expect(data.suggestions[0].answer).toBe("");
     expect(mocks.generate).toHaveBeenCalledWith(expect.anything(),expect.objectContaining({reviewMode:true,requireSourceCitation:true}));
   });
-  it("reports a basic-information generation failure without pretending to generate a FAQ", async () => {
+  it("C018 reports an explicit introduction generation failure without substituting a fixed FAQ", async () => {
     mocks.generate.mockRejectedValue(new Error("private"));
-    const data=await (await POST(request({assetIds:[],representative:{description:"提供咨询"}}))).json();
-    expect(data.status).toBe("failed");expect(data.suggestions).toEqual([]);expect(JSON.stringify(data)).not.toContain("private");
+    const response = await POST(fromDescription("提供咨询"));
+    expect(response.status).toBe(200);
+    expect(mocks.generate).toHaveBeenCalledOnce();
+    const data = await response.json();
+    expect(data.status).toBe("failed");
+    expect(data.suggestions).toEqual([]);
+    expect(JSON.stringify(data)).not.toContain("private");
   });
   it("requires an authenticated owner", async () => { mocks.session.mockResolvedValue(null); expect((await POST(request({ assetIds: [] }))).status).toBe(401); expect(mocks.assets).not.toHaveBeenCalled(); });
   it("rejects inaccessible assets before generation", async () => { mocks.assets.mockRejectedValue(new KnowledgeLibraryError("denied")); expect((await POST(request({ assetIds: ["a", "b"] }))).status).toBe(400); expect(mocks.generate).not.toHaveBeenCalled(); });
@@ -31,7 +88,18 @@ describe("FAQ suggestions API", () => {
   it("checks all ids but generates only five", async () => { const ids = ["a", "b", "c", "d", "e", "f"]; const response = await POST(request({ assetIds: ids })); const data = await response.json(); expect(mocks.assets).toHaveBeenCalledWith("owner", ids, 5); expect(mocks.generate).toHaveBeenCalledTimes(5); expect(data.ignoredAssetIds).toEqual(["f"]); });
   it("rejects excessive count without invoking model", async () => { const response = await POST(request({ assetIds: ["a", "b", "c"], count: 17 })); expect(response.status).toBe(400); expect((await response.json()).maxCount).toBe(16); expect(mocks.generate).not.toHaveBeenCalled(); });
   it("returns a default FAQ with partial failure", async () => { mocks.generate.mockResolvedValueOnce({ status: "timeout", sources: [], suggestions: [] }); const response = await POST(request({ assetIds: ["a", "b"], representative: { description: "介绍" } })); const data = await response.json(); expect(data.status).toBe("partial_success"); expect(data.suggestions[0].answer).toBe("介绍"); });
-  it("generates from basic information without assets", async () => { const response = await POST(request({ assetIds: [], representative: { description: "介绍" } })); expect((await response.json()).suggestions).toHaveLength(1); expect(mocks.generate).toHaveBeenCalledWith(expect.objectContaining({ sources: [], representative: expect.objectContaining({ description: "介绍" }) }), { reviewMode: true }); });
+  it("C018 generates from the introduction only on explicit opt-in for this request", async () => {
+    const suggestion = { question: "能做什么？", answer: "提供咨询", sourceIds: ["representative"] };
+    mocks.generate.mockResolvedValueOnce({ status: "success", sources: [], suggestions: [suggestion] });
+    const response = await POST(fromDescription("提供咨询"));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: "success", suggestions: [suggestion] });
+    expect(mocks.generate).toHaveBeenCalledWith(expect.objectContaining({
+      sources: [], representative: expect.objectContaining({ description: "提供咨询" }),
+    }), { reviewMode: true });
+    await POST(request({ assetIds: [], representative: { description: "提供咨询" } }));
+    expect(mocks.generate).toHaveBeenCalledOnce();
+  });
   it("rejects duplicates and over 20 ids before lookup", async () => { expect((await POST(request({ assetIds: ["a", "a"] }))).status).toBe(400); expect((await POST(request({ assetIds: Array.from({ length: 21 }, (_, i) => String(i)) }))).status).toBe(400); expect(mocks.assets).not.toHaveBeenCalled(); });
   it("handles empty and truncated content and preserves snapshot metadata", async () => { mocks.assets.mockResolvedValue([ { ...asset("a"), extractedText: "" }, { ...asset("b"), extractedText: "😀".repeat(2001) } ]); mocks.generate.mockResolvedValue({ status: "success", sources: [{ status: "partial" }], suggestions: [] }); const data = await (await POST(request({ assetIds: ["a", "b"], representative: { description: "😀".repeat(501) } }))).json(); expect(data.results[0].usage).toBe("skipped"); expect(data.results[1]).toMatchObject({ usage: "partial", processingVersion: 1 }); expect(data.descriptionTruncated).toBe(true); expect(Array.from(data.suggestions[0].answer)).toHaveLength(500); });
 

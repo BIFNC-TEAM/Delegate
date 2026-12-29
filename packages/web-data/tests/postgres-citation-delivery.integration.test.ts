@@ -19,6 +19,7 @@ import {
   prepareGenerationMessageChannelDelivery,
   recordGenerationMessageProviderAcceptance,
   retryGenerationDelivery,
+  updateGenerationPiProgress,
   withGenerationMessageProviderDeliveryFence,
 } from "../src/conversation-platform";
 import { acknowledgePublicMemoryDisplay } from "../src/public-memory-display";
@@ -34,6 +35,39 @@ if (enabled) {
 const suite = enabled ? describe : describe.skip;
 suite("r003 correction, persistence and delivery on isolated PostgreSQL", () => {
   afterAll(async () => { await prisma.$disconnect(); });
+  it("serializes progress without rewriting the lease or losing other snapshot fields", async () => {
+    const f = await fixture();
+    const version = () => prisma.$queryRaw<{ version: string }[]>`SELECT xmin::text AS version FROM "OutboxEvent" WHERE id = ${f.outboxId}`;
+    const before = await version();
+    const progress = (sequence: number) => updateGenerationPiProgress({ ...f.input, sequence, stage: "knowledge" });
+    await Promise.all([
+      prisma.$executeRaw`UPDATE "GenerationRun" SET "contextSnapshot" = "contextSnapshot" || '{"concurrent":"retained"}'::jsonb WHERE id = ${f.runId}`,
+      progress(3), progress(4), progress(1), progress(2),
+    ]);
+    expect(await version()).toEqual(before);
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } });
+    expect(run.contextSnapshot).toMatchObject({ concurrent: "retained", piProgress: { sequence: 4, leaseAttempt: 1 } });
+  });
+  it("rejects a stale worker and lets the current lease restart progress at one", async () => {
+    const f = await fixture();
+    const write = (leaseAttempt: number, sequence: number) =>
+      updateGenerationPiProgress({ ...f.input, leaseAttempt, sequence, stage: "verifying" });
+    await write(1, 5);
+    await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { attemptCount: 2 } });
+    await expect(write(1, 6)).rejects.toBeInstanceOf(GenerationWorkLeaseLostError);
+    await write(2, 1);
+    try {
+      await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { availableAt: new Date(0) } });
+      await expect(write(2, 2)).rejects.toBeInstanceOf(GenerationWorkLeaseLostError);
+    } finally {
+      // Later tests claim the next eligible event across the entire isolated DB.
+      await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { status: "PROCESSED" } });
+    }
+    await expect(write(2, 3)).rejects.toBeInstanceOf(GenerationWorkLeaseLostError);
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } });
+    expect(run.contextSnapshot).toMatchObject({ piProgress: { sequence: 1, leaseAttempt: 2 } });
+  });
+
   it("cannot reuse the previous attempt's generation lease after rollback", async () => {
     const f = await prepared(true);
     let attempts = 0;

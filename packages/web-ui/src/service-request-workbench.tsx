@@ -202,6 +202,14 @@ async function read(url: string, body?: Record<string, unknown>, signal?: AbortS
   return value;
 }
 
+export async function readRequestSnapshot(endpoint: string, signal?: AbortSignal): Promise<Snapshot> {
+  const result = await read(endpoint, undefined, signal);
+  if (!Array.isArray(result.preparations) || !Array.isArray(result.requests?.items)) {
+    throw new Error("request_workflow_unavailable");
+  }
+  return result;
+}
+
 export async function postRequestOperation(endpoint: string, body: Record<string, unknown>, keys: Map<string, string>) {
   const keyed = ["form", "preview", "clarify"].includes(String(body.operation));
   const result = await read(endpoint, keyed ? { ...body, key: requestOperationKey(keys, body) } : body);
@@ -238,19 +246,19 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   const reload = useCallback(async (source: "manual" | "background" = "background", signal?: AbortSignal) => {
     const generation = ++epoch.current;
     try {
-      const result = await read(endpoint, undefined, signal) as Snapshot;
+      const result = await readRequestSnapshot(endpoint, signal);
       let cursor = result.requests.nextCursor;
       const seen = new Set<string>();
       for (let page = 1; page < loadedPages.current && cursor; page++) {
         if (seen.has(cursor)) throw new Error("invalid_cursor");
         seen.add(cursor);
-        const next = await read(`${endpoint}?${new URLSearchParams({ cursor })}`, undefined, signal) as Snapshot;
+        const next = await readRequestSnapshot(`${endpoint}?${new URLSearchParams({ cursor })}`, signal);
         result.requests.items.push(...next.requests.items);
         cursor = next.requests.nextCursor;
       }
       result.requests.nextCursor = cursor ?? null;
       if (selectedId.current) {
-        const detail = await read(`${endpoint}?${new URLSearchParams({ id: selectedId.current })}`, undefined, signal) as Snapshot;
+        const detail = await readRequestSnapshot(`${endpoint}?${new URLSearchParams({ id: selectedId.current })}`, signal);
         const merged = new Map(result.requests.items.map(row => [row.id, row]));
         detail.requests.items.forEach(row => merged.set(row.id, row));
         result.requests.items = [...merged.values()];
@@ -273,7 +281,8 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     }
   }, [endpoint, role, slug, locale, t.unavailable]);
   useEffect(() => {
-    const controller = new AbortController(); void reload("background", controller.signal);
+    const controller = new AbortController();
+    if (!busyRef.current) void reload("background", controller.signal);
     const timer = setInterval(() => { if (document.visibilityState === "visible" && !busyRef.current) void reload("background", controller.signal); }, 2500);
     return () => { controller.abort(); clearInterval(timer); ++epoch.current; };
   }, [reload]);
@@ -327,7 +336,10 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   }, [timelineVersion, tab]);
   function selectRequest(id: string) {
     if (id !== current?.id) { setNotice(undefined); setError(""); }
-    selectedId.current = id; setSelected(id); void reload();
+    selectedId.current = id; setSelected(id);
+    // A read ahead of an in-flight confirmation could restore the old draft.
+    // The operation's own refresh picks up this selection after its response.
+    if (!busyRef.current) void reload();
   }
   function switchView(view: RequestView) {
     setTab(view);

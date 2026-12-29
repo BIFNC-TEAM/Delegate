@@ -1,10 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { requestErrorsAfterRefresh, requestWorkflowErrorMessage } from "@delegate/web-ui/service-request-errors";
-import { postRequestOperation } from "@delegate/web-ui/service-request-workbench";
+import { postRequestOperation, readRequestSnapshot } from "@delegate/web-ui/service-request-workbench";
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe("visitor follow-up draft recovery", () => {
+  it.each([{ requests: { items: [] } }, { preparations: [] }, { requests: { items: null }, preparations: [] }])(
+    "requires both lists before replacing a draft under review (%j)", async incomplete => {
+      const valid = { requests: { items: [] }, preparations: [] };
+      vi.stubGlobal("fetch", vi.fn()
+        .mockResolvedValueOnce(Response.json(incomplete))
+        .mockResolvedValueOnce(Response.json(valid)));
+      await expect(readRequestSnapshot("/workflow")).rejects.toThrow("request_workflow_unavailable");
+      await expect(readRequestSnapshot("/workflow")).resolves.toEqual(valid);
+    });
+
   it.each(["zh", "en"] as const)("only describes a controlled summary timeout as unsent (%s)", locale => {
     const message = (error: Error) => requestWorkflowErrorMessage(error, locale, "unknown");
     const timeout = message(new Error("request_summary_timeout"));

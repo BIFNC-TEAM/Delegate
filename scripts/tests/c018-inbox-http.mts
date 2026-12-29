@@ -1,0 +1,212 @@
+// Run through c018-flow-http.mts --inbox. The two browser profiles use separate
+// proof-bound Web IDs on the same synthetic registered account.
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { prisma } from "../../packages/web-data/src/prisma";
+import { DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE, signDelegateAuthSession } from "../../packages/web-data/src/auth-session";
+import { registeredRequestVisitor } from "../../packages/web-data/tests/c008-postgres-fixture";
+
+const question = "培训计划安排多少人参加？";
+const answer = "我们计划安排十二人参加";
+const initial = "团队培训可以给八折报价吗？";
+const unrelated = "想预约下周六线下见面";
+const updated = "十二人团队培训申请八折报价";
+type RequestPrompt = { question?: string; businessHistory?: unknown; ownerQuestion?: string; actualReply?: { text: string } };
+export function requestModelFixture() {
+  const prompts: RequestPrompt[] = [];
+  return { prompts, reply(input: RequestPrompt) {
+    prompts.push(input);
+    if (input.question) return { options: ["十人", "二十人"] };
+    return { turns: [{ speaker: "visitor", text: initial }, { speaker: "owner", text: input.ownerQuestion },
+      { speaker: "visitor", text: input.actualReply?.text }], summary: updated };
+  } };
+}
+
+async function api(url: string, cookie: string, expected: number, body?: object, method = body ? "POST" : "GET") {
+  const response = await fetch(url, { method, signal: AbortSignal.timeout(60_000),
+    headers: { cookie, origin: new URL(url).origin, "content-type": "application/json" },
+    ...(body && { body: JSON.stringify(body) }) });
+  const op = new URL(url).pathname.split("/").pop();
+  console.log(method, op, response.status);
+  assert.match(response.headers.get("content-type") ?? "", /application\/json/, method + " " + op + " expected JSON");
+  const result = await response.json();
+  assert.equal(response.status, expected, op + " " + (result.error ?? response.status));
+  return result;
+}
+
+type Visitor = Awaited<ReturnType<typeof registeredRequestVisitor>>;
+export async function verifyInbox({ web, reps, rep, ownerLogin, secret, model }: {
+  web: string; reps: string; rep: { slug: string; id: string }; ownerLogin: string;
+  secret: string; model: ReturnType<typeof requestModelFixture>;
+}) {
+  const one = await registeredRequestVisitor(rep);
+  const stranger = await registeredRequestVisitor(rep);
+  const webId = randomUUID();
+  await prisma.audienceIdentity.create({ data: { audienceKey: "web:" + webId,
+    status: "MERGED", mergedIntoId: one.audience.id } });
+  const now = Math.floor(Date.now() / 1000);
+  const session = (v: Visitor, audienceId = v.audienceId) => signDelegateAuthSession({
+    actor: "audience", provider: "logto", version: 1, issuedAt: now - 1, expiresAt: now + 1200,
+    issuer: "https://synthetic.invalid", subject: v.audienceId, audienceId, audienceIdentityId: v.audience.id,
+  }, secret);
+  const cookie = (v: Visitor, audienceId?: string) => DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE + "=" + session(v, audienceId);
+  const visitorPage = reps + "/reps/" + rep.slug;
+  const workflow = visitorPage + "/request-workflow";
+  const dashboard = web + "/api/dashboard/representatives/" + rep.slug;
+  const ownerWorkflow = dashboard + "/request-workflow";
+  const inbox = dashboard + "/conversations";
+  const conversationId = one.context.conversationId;
+  const detail = inbox + "/" + conversationId;
+  const owner = (body: object, expected = 200) => api(ownerWorkflow, ownerLogin, expected, body);
+  const first = cookie(one), second = cookie(one, webId), other = cookie(stranger);
+  const { chromium } = await import(process.env.HANDOFF_PLAYWRIGHT_MODULE || "playwright");
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.HANDOFF_CHROMIUM_PATH });
+  try {
+    async function visit(id: string) {
+      const context = await browser.newContext({ locale: "zh-CN" });
+      await context.route("**/*", route => new URL(route.request().url()).origin === reps ? route.continue() : route.abort());
+      await context.addCookies([{ name: DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE, value: session(one, id), url: reps, httpOnly: true }]);
+      const page = await context.newPage();
+      page.setDefaultTimeout(15_000);
+      const result = await page.goto(visitorPage + "/requests?lang=zh", { timeout: 60_000, waitUntil: "domcontentloaded" });
+      assert.equal(result?.status(), 200);
+      await page.getByRole("tab", { name: /申请记录/ }).waitFor();
+      return page;
+    }
+    const a = await visit(one.audienceId);
+    const form = { operation: "form", key: randomUUID(), items: [
+      { content: initial, ruleIds: ["discount"], options: [] },
+      { content: unrelated, ruleIds: ["appointment"], options: [] },
+    ] };
+    const submit = await a.evaluate(async ({ workflow, form }) => {
+      const response = await fetch(workflow, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(form) });
+      return { status: response.status, data: await response.json() };
+    }, { workflow, form });
+    assert.equal(submit.status, 200, submit.data.error);
+    const [root, untouched] = submit.data.results.map((r: { request: { id: string } }) => r.request.id);
+    assert(root && untouched && root !== untouched);
+    const requests = () => prisma.serviceRequest.findMany({ where: { representativeId: rep.id } });
+    const secondBefore = await prisma.serviceRequest.findUniqueOrThrow({ where: { id: untouched } });
+    const replay = await api(workflow, first, 200, form);
+    assert.deepEqual(replay.results.map((r: { request: { id: string } }) => r.request.id), [root, untouched]);
+    await api(workflow, first, 409, { ...form, items: [form.items[0]] });
+    assert.equal((await requests()).length, 2);
+    assert.equal((await api(inbox, ownerLogin, 200)).pending.length, 2);
+    const preview = { operation: "preview", key: randomUUID(), parentId: root, text: question };
+    const proposal = await owner(preview);
+    assert.equal((await owner(preview)).id, proposal.id);
+    assert(!JSON.stringify(await api(workflow, first, 200)).includes(question));
+    const ask = { operation: "confirm", id: proposal.id, revision: proposal.revision };
+    const [q, qReplay] = await Promise.all([owner(ask), owner(ask)]);
+    assert.equal(q.id, qReplay.id);
+    assert.equal(q.parentId, root);
+    await owner({ ...preview, key: randomUUID() }, 409);
+    await a.getByRole("tab", { name: /申请记录/ }).click();
+    await a.getByRole("button", { name: new RegExp(question) }).first().waitFor();
+    const b = await visit(webId);
+    const fresh = await api(workflow, second, 200);
+    assert.equal(fresh.conversationId, null);
+    assert.deepEqual(fresh.preparations, []);
+    assert(fresh.requests.items.some((item: { id: string }) => item.id === q.id));
+    const attempt = { operation: "preview", parentId: q.id, selectedOptionId: "other", key: randomUUID(), text: answer };
+    await api(workflow, "", 401, attempt);
+    await api(workflow, other, 404, attempt);
+    assert(!JSON.stringify(await api(workflow, other, 200)).includes(question));
+    await b.getByRole("tab", { name: /申请记录/ }).click();
+    await b.locator(".sr-request-list button").filter({ hasText: question }).click();
+    await b.locator(".sr-detail button[data-action=other]").click();
+    await b.getByLabel("请填写你的补充信息").fill(answer);
+    const capture = (operation: string) => b.waitForResponse(r => r.url() === workflow && r.request().method() === "POST"
+      && r.request().postDataJSON().operation === operation, { timeout: 30_000 });
+    const draftResponse = capture("preview");
+    await b.getByRole("button", { name: "生成草稿，检查后发送" }).click();
+    const response = await draftResponse;
+    const draft = await response.json();
+    assert.equal(response.status(), 200, draft.error);
+    assert.equal(draft.parentId, q.id);
+    const browserState = await api(workflow, second, 200);
+    assert(browserState.conversationId && browserState.conversationId !== conversationId);
+    assert(browserState.preparations.some((p: { id: string }) => p.id === draft.id));
+    assert(!JSON.stringify(await api(workflow, first, 200)).includes(draft.id));
+    assert(!JSON.stringify(await api(ownerWorkflow, ownerLogin, 200)).includes(answer));
+    assert.deepEqual(await api(inbox + "?messageQuery=" + encodeURIComponent(answer), ownerLogin, 200), []);
+    const confirm = { operation: "confirm", id: draft.id, revision: draft.revision };
+    await api(workflow, first, 404, confirm);
+    await api(workflow, other, 404, confirm);
+    await api(workflow, second, 409, { ...confirm, revision: draft.revision + 1 });
+    await b.getByRole("button", { name: /返回对话，继续/ }).click();
+    const submitResponse = capture("confirm");
+    await b.getByRole("button", { name: "确认并发送申请" }).click();
+    const accepted = await submitResponse;
+    const child = await accepted.json();
+    assert.equal(accepted.status(), 200, child.error);
+    assert.equal(child.conversationId, conversationId);
+    assert.equal(child.parentId, q.id);
+    assert.equal((await api(workflow, second, 200, confirm)).id, child.id);
+    await api(workflow, first, 409, attempt);
+    const chain = (await api(workflow + "?id=" + q.id, first, 200)).requests.items;
+    assert.deepEqual(chain.map((r: { id: string }) => r.id), [root, q.id, child.id]);
+    assert.equal((await requests()).length, 4);
+    assert.deepEqual(await prisma.serviceRequest.findUnique({ where: { id: untouched } }), secondBefore);
+    const list = await api(inbox, ownerLogin, 200);
+    assert.deepEqual(list.pending.map((p: { id: string }) => p.id).sort(), ["service:" + untouched, "service:" + child.id].sort());
+    assert.equal(model.prompts.length, 2);
+    assert.equal(model.prompts[1]?.actualReply?.text, answer);
+    assert(!JSON.stringify(model.prompts).includes(unrelated));
+    assert.equal(await prisma.generationRun.count(), 0);
+    assert.equal(await prisma.agentUsageCharge.count(), 0);
+    assert.equal(await prisma.handoffEntitlementLedgerEntry.count(), 0);
+    console.log("Two browser profiles, two requests, one confirmed answer and no duplicate charges verified");
+  } finally {
+    await browser.close();
+  }
+  await verifyFeedback({ inbox, detail, ownerLogin, visitorPage, first, other, one });
+}
+
+async function verifyFeedback({ inbox, detail, ownerLogin, visitorPage, first, other, one }: {
+  inbox: string; detail: string; ownerLogin: string; visitorPage: string; first: string; other: string; one: Visitor;
+}) {
+  const conversationId = one.context.conversationId;
+  const episode = await prisma.conversationEpisode.findFirstOrThrow({ where: { conversationId } });
+  const target = await prisma.message.create({ data: { conversationId, episodeId: episode.id, senderType: "REPRESENTATIVE",
+    deliveryStatus: "SENT", text: "资料可保留六天" } });
+  const action = (body: object, expected = 200) => api(detail + "/inbox-actions", ownerLogin, expected, body);
+  const history = (login = first) => api(visitorPage + "/chat", login, 200);
+  const suggestion = { action: "suggestion", requestKey: randomUUID(), messageId: target.id,
+    revision: 0, text: "内部修改方向", note: "仅内部可见的建议" };
+  const correction = { ...suggestion, action: "correction", requestKey: randomUUID(), text: "资料可保留七天", note: "" };
+  await action(suggestion);
+  const [r1, r2] = await Promise.all([action(correction), action(correction)]);
+  assert.equal(r1.id, r2.id);
+  await action({ ...correction, requestKey: randomUUID(), text: "来自旧页面的修改" }, 409);
+  await action({ ...correction, text: "相同请求号不同内容" }, 409);
+  const own = JSON.stringify(await history());
+  assert(own.includes(correction.text));
+  assert(!own.includes(suggestion.note) && !own.includes(suggestion.text));
+  assert(!JSON.stringify(await history(other)).includes(correction.text));
+  assert(JSON.stringify(await api(detail, ownerLogin, 200)).includes(suggestion.note));
+  assert.deepEqual(await api(inbox + "?messageQuery=" + encodeURIComponent(correction.text), ownerLogin, 200), [conversationId]);
+  assert.deepEqual(await api(inbox + "?messageQuery=" + encodeURIComponent(suggestion.note), ownerLogin, 200), []);
+  const lead = await prisma.lead.findFirstOrThrow({ where: { conversationId, source: "访客消息" } });
+  const promote = { action: "promote", leadId: lead.id };
+  const [t1, t2] = await Promise.all([action(promote), action(promote)]);
+  assert.equal(t1.id, t2.id);
+  const task = { action: "finish_lead", taskId: t1.id };
+  await action(task, 409);
+  // A commercial lead cannot bypass the package gate. Exercise free reception
+  // separately with an explicit fixture change, without altering any entitlement.
+  await api(detail, ownerLogin, 409, { action: "assign" }, "PATCH");
+  await prisma.representative.update({ where: { id: one.context.actor.representativeId }, data: { handoffAccessMode: "FREE" } });
+  const assign = () => api(detail, ownerLogin, 200, { action: "assign" }, "PATCH");
+  await Promise.all([assign(), assign()]);
+  await action(task, 409);
+  const manual = { kind: "reply", clientMessageId: randomUUID(), text: "已收到你的培训咨询" };
+  const send = () => api(detail, ownerLogin, 201, manual);
+  await Promise.all([send(), send()]);
+  assert.equal((await history()).messages.filter((m: { text: string }) => m.text === manual.text).length, 1);
+  assert.equal((await action(task)).id, t1.id);
+  assert.equal((await action(task)).id, t1.id);
+  await api(detail, ownerLogin, 200, { action: "return_to_ai" }, "PATCH");
+  assert.equal((await history()).messages.filter((m: { text: string }) => m.text === manual.text).length, 1);
+  console.log("Feedback privacy, lead completion, takeover, Web reply and handback verified");
+}

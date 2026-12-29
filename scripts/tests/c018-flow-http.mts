@@ -1,5 +1,6 @@
 // Run only on a migrated disposable database. Model traffic is served by the local stub.
 import assert from "node:assert/strict";
+import { requestModelFixture, verifyInbox } from "./c018-inbox-http.mts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -23,13 +24,18 @@ async function main() {
   const secret = randomBytes(32).toString("hex");
   type Prompt = { representative?: { name: string; description: string }; sources: { id: string; text: string }[]; count: number };
   const prompts: Prompt[] = [];
+  const inboxModel = process.argv.includes("--inbox") ? requestModelFixture() : null;
   let outcome: "success" | "empty" | "invalid" | "failure" = "success";
   const model = createServer(async (req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url !== "/v1/chat/completions") return res.writeHead(404).end("{}");
     let body = "";
     for await (const chunk of req) body += chunk;
-    const input: Prompt = JSON.parse(JSON.parse(body).messages[1].content);
+    const input = JSON.parse(JSON.parse(body).messages[1].content);
+    if (inboxModel) {
+      const content = JSON.stringify(inboxModel.reply(input));
+      return res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content } }] }));
+    }
     prompts.push(input);
     if (outcome === "failure") return res.writeHead(500).end('{"error":"synthetic-provider-detail"}');
     const id = outcome === "invalid" ? "unapproved" : input.sources[0]?.id ?? "representative";
@@ -61,6 +67,7 @@ async function main() {
     const child = spawn(process.execPath, ["node_modules/next/dist/bin/next", "dev", "--hostname", "127.0.0.1", "--port", String(bound.port)], {
       cwd: "apps/" + app, detached: true, stdio: ["ignore", "pipe", "ignore"],
       env: { ...process.env, DELEGATE_MODEL_PROVIDER: "agicto", DELEGATE_MODEL_FALLBACK_PROVIDER: "",
+        DELEGATE_V2_MODEL_BASE_URL: provider, DELEGATE_V2_MODEL_ID: "c018-stub", DELEGATE_V2_MODEL_API_KEY: "test",
         DELEGATE_AGICTO_BASE_URL: provider, DELEGATE_AGICTO_MODEL: "c018-stub", DELEGATE_AGICTO_API_KEY: "test",
         DELEGATE_ACCOUNT_SESSION_MODE: "legacy", DELEGATE_AUTH_SESSION_SECRET: secret,
         DELEGATE_DASHBOARD_AUTH_MODE: "required", DELEGATE_AUTH_DEV_LOGIN: "false", NEXT_TELEMETRY_DISABLED: "1",
@@ -99,6 +106,10 @@ async function main() {
     const ownerLogin = DELEGATE_OWNER_AUTH_SESSION_COOKIE + "=" + signDelegateAuthSession({ ...session,
       actor: "owner", subject: owner.id, ownerId: owner.id }, secret);
     const web = await start("web");
+    if (inboxModel) {
+      await verifyInbox({ web, reps: await start("reps"), rep, ownerLogin, secret, model: inboxModel });
+      return;
+    }
     const endpoint = web + "/api/dashboard/faq-suggestions";
     async function check(label: string, url: string, cookie: string, status: number, body?: object) {
       const start = Date.now();

@@ -27,7 +27,7 @@ before(async () => {
           ? <DashboardInbox activeSlug="1234567" locale="zh" initialSnapshot={snapshot} initialDetail={detail} />
           : <InboxThread base={base} contact={{id:"c", contactName:"访客", channel:"web"}}
               zone="Asia/Shanghai" locale="zh" initial={null} ownerId="owner" revision={0} refresh={noop}
-              drafts={new Map()} pending={task ? [task] : []} handled={[]} mobileOpen markRead={false}
+              draft={undefined} onEdit={noop} onSent={noop} pending={task ? [task] : []} handled={[]} mobileOpen markRead={false}
               selectedTask={task?.id} onBack={noop} onTask={noop} onConversation={noop} />);
       `,
       resolveDir: fileURLToPath(new URL("../", import.meta.url)), loader: "tsx",
@@ -156,3 +156,123 @@ test("completing a historical task still references the selected task", async t 
   const body = await click(t, "标记已处理", { task: { ...task, status: "closed" }, activeHandoffId: "newer", human: true });
   assert.deepEqual(body, { action: "complete_handoff", handoffId: "older" });
 });
+
+async function mountInbox(t, { mobile = false, reply } = {}) {
+  const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 780 } : { width: 1240, height: 840 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(8000);
+  const conversations = ["甲", "乙"].map((name, index) => ({
+    id: index === 0 ? "a" : "b", contactName: "访客" + name, channel: "web", lastMessage: "上一条消息",
+    lastMessageAt: task.createdAt, lastSenderType: "audience", unreadCount: 0,
+    ...(!mobile || index === 1 ? { assignedOperatorName: "Owner" } : {}),
+  }));
+  const inbox = {
+    representative: { slug: "1234567", displayName: "测试", timeZone: "Asia/Shanghai" },
+    metrics: { unread: 0, pending: mobile ? 2 : 0 }, conversations, leads: [],
+    pending: mobile ? conversations.map(c => ({
+      ...task, id: "request-" + c.id, conversationId: c.id, contactName: c.contactName,
+      status: c.assignedOperatorName ? "accepted" : "open",
+    })) : [],
+  };
+  await page.route("**/*", route => {
+    const request = route.request(), url = new URL(request.url());
+    if (request.isNavigationRequest()) return route.fulfill({ contentType: "text/html",
+      body: '<meta charset="utf-8"><div id="root" class="representative-workbench"></div>' });
+    if (url.pathname === base) return route.fulfill({ json: inbox });
+    const contact = conversations.find(c => url.pathname === base + "/" + c.id);
+    if (!contact) return route.abort();
+    if (request.method() === "POST" && reply) return reply(route, contact.id);
+    if (request.method() !== "GET") return route.abort();
+    return route.fulfill({ json: {
+      id: contact.id, contact: { displayName: contact.contactName }, episode: { status: "active" },
+      ...(contact.assignedOperatorName ? { assignment: { operatorId: "owner", operatorName: "Owner" } } : {}),
+      messages: [], runs: [], notes: [],
+    } });
+  });
+  await page.goto("https://dashboard.test/");
+  await page.evaluate(inbox => { window.fixture = { inbox }; }, inbox);
+  if (mobile) await page.addStyleTag({ path: fileURLToPath(new URL("../app/dashboard/workbench-inbox.css", import.meta.url)) });
+  await page.addScriptTag({ content: bundle });
+  const choose = async name => {
+    await page.locator(".d-inbox-contact").filter({ hasText: "访客" + name }).click();
+    await page.getByRole("region", { name: "访客" + name + "的会话" }).waitFor();
+  };
+  return { page, inbox, choose };
+}
+
+for (const next of ["另一条回复", "原回复", null]) {
+  test("C018 delayed reply after remount with " + (next ?? "unchanged draft"), async t => {
+    const gate = Promise.withResolvers();
+    t.after(() => gate.resolve());
+    const writes = [];
+    const { page, choose } = await mountInbox(t, { reply: async (route, id) => {
+      writes.push({ id, ...route.request().postDataJSON() });
+      if (writes.length === 1) await gate.promise;
+      else if (writes.length === 2) return route.fulfill({ status: 500, json: { error: "回复失败" } });
+      return route.fulfill({ status: 201, json: { message: { id: "sent" } } });
+    } });
+    const editor = page.getByLabel("以本人身份回复");
+    const send = page.getByRole("button", { name: "发送", exact: true });
+    await choose("甲");
+    await editor.fill("原回复");
+    const posted = page.waitForRequest(r => r.method() === "POST");
+    await send.evaluate(button => { button.click(); button.click(); });
+    await posted;
+    await choose("乙");
+    await editor.fill("乙的草稿");
+    await choose("甲");
+    assert.equal(await editor.inputValue(), "原回复");
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].id, "a");
+    assert.ok(writes[0].clientMessageId);
+    if (next) {
+      await editor.fill("正在改写");
+      await editor.fill(next);
+      // Observe the new draft's key before the delayed receipt. A later
+      // retry must use the exact same key, even for identical text.
+      await send.click();
+      await page.getByRole("alert").filter({ hasText: "回复失败" }).waitFor();
+      assert.equal(writes[1].id, "a");
+      assert.equal(writes[1].text, next);
+      assert.ok(writes[1].clientMessageId);
+      assert.notEqual(writes[1].clientMessageId, writes[0].clientMessageId);
+    }
+    const refreshed = page.waitForResponse(r => r.url().includes("?poll=1"));
+    gate.resolve();
+    await refreshed;
+    assert.equal(await editor.inputValue(), next ?? "");
+    await choose("乙");
+    assert.equal(await editor.inputValue(), "乙的草稿");
+    await choose("甲");
+    assert.equal(await editor.inputValue(), next ?? "");
+    if (!next) return;
+    await send.click();
+    await page.waitForFunction(() => document.querySelector("#workbench-inbox-reply")?.value === "");
+    assert.equal(writes.length, 3);
+    assert.deepEqual(writes[2], writes[1]);
+  });
+}
+
+for (const change of ["completion", "filter"]) {
+  test("C018 mobile pending detail returns to the list on " + change, async t => {
+    const { page, inbox, choose } = await mountInbox(t, { mobile: true });
+    await page.getByRole("navigation", { name: "会话视图" }).getByRole("button", { name: /待处理/ }).click();
+    await choose("甲");
+    const list = page.getByRole("complementary", { name: "会话列表" });
+    const takeover = page.getByRole("button", { name: "接管会话", exact: true });
+    await takeover.waitFor();
+    assert.equal(await list.isVisible(), false);
+    if (change === "completion") {
+      inbox.handled = [inbox.pending.shift()];
+      inbox.metrics.pending = 1;
+      await page.waitForResponse(r => r.url().includes("?poll=1"));
+    } else {
+      await page.getByLabel("筛选会话").selectOption("human");
+    }
+    await list.waitFor();
+    assert.equal(await takeover.count(), 0);
+    assert.equal(await list.locator(".d-inbox-contact").count(), 1);
+    await choose("乙");
+    await page.getByRole("button", { name: "标记已处理" }).waitFor();
+  });
+}

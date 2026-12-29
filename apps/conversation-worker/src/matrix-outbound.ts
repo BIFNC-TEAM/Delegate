@@ -1,5 +1,8 @@
 import type { ConversationWorkerConfig } from "./config";
 import {
+  checkFollowUpBeforeDispatch,
+  FollowUpDispatchSkippedError,
+  type FollowUpLease,
   GenerationMemoryDeliveryBlockedError,
   GenerationPlanDeliverySupersededError,
   getMatrixRoomSecuritySnapshot,
@@ -25,7 +28,9 @@ export async function sendMatrixRepresentativeMessage(input: {
     outputMessageId: string;
     deliveryAdmission: GenerationMessageDeliveryAdmission;
   };
+  followUp?: FollowUpLease;
   onProviderRequestStart?: () => void;
+  onProviderAccepted?: (externalMessageId: string) => void;
   text: string;
 }) {
   if (!input.config.matrixHomeserverUrl || !input.config.matrixApplicationServiceToken) {
@@ -96,8 +101,13 @@ export async function sendMatrixRepresentativeMessage(input: {
           } catch (error) {
             throw new MatrixProviderOutcomeUnknownError(error);
           }
-          return readMatrixDeliveryResponse(response);
+          const eventId = await readMatrixDeliveryResponse(response);
+          input.onProviderAccepted?.(eventId);
+          return eventId;
         };
+        if (input.followUp && !await checkFollowUpBeforeDispatch(input.followUp, tx)) {
+          return { executed: false as const, reason: "follow_up_skipped" as const };
+        }
         if (!input.generationDelivery) {
           return { executed: true as const, value: await send() };
         }
@@ -128,6 +138,7 @@ export async function sendMatrixRepresentativeMessage(input: {
   if (!providerDelivery.executed) {
     // The channel transaction must commit the cancellation before callers
     // observe this terminal error.
+    if (providerDelivery.reason === "follow_up_skipped") throw new FollowUpDispatchSkippedError();
     if (
       providerDelivery.reason === "turn_plan_superseded_before_delivery"
     ) {
@@ -157,7 +168,7 @@ async function readMatrixDeliveryResponse(response: Response) {
     }
     throw new MatrixProviderOutcomeUnknownError(error);
   }
-  if (typeof data.event_id !== "string" || !data.event_id) {
+  if (typeof data.event_id !== "string" || !data.event_id.trim()) {
     throw new MatrixProviderOutcomeUnknownError(
       new Error("Matrix accepted the request without returning an event id."),
     );

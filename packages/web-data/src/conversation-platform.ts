@@ -1,3 +1,4 @@
+import { ownerEventFilter } from "./workbench-inbox-visibility";
 import { readClosedV2TaskResult } from "./v2-task-results";
 import { closeV2Episode, currentV2Delivery, stopV2Run, v2Binding, v2UnsentResult } from "./v2-approval-control";
 import { applyReleasedAccess, readAccessDraft } from "./representative-setup";
@@ -24,6 +25,7 @@ import { readRequestOptions, type RequestOption } from "./conversation-service-r
 import { InboxActionError, requireDeliveredInboxReply, recordCommercialLead, feedbackFields, feedbackRecord, visibilityFields, readableMessage } from "./workbench-inbox-actions";
 import { defaultKnowledgeSettings, knowledgeSettingsSchema, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import { readRequestInteraction, requestInteractionDisplayText } from "./conversation-service-request-contract";
+import { lockNotificationRequest, notificationKind } from "./service-request-notification-guard";
 import { clarificationRetryRunKey, readClarificationRetryBinding, type ClarificationRetryBinding } from "./clarification-retry-run";
 import { readPublicSuggestedActions, type PublicSuggestedAction, readPublicAgentProgress, readPublicAnswerSources, readPublicExecution, type PublicExecutionCall, type PublicAnswerSource, type PublicAgentStage } from "./public-agent-presentation";
 import { createHash, randomUUID } from "node:crypto";
@@ -1191,29 +1193,9 @@ function markGenerationWalletSettled(
   } as Prisma.InputJsonObject;
 }
 
-// Client-chosen IDs on audience messages cannot identify a private reply.
-// Check the server-written interaction, including ordinary messages without metadata.
-const ownerEventFilter: Prisma.MessageWhereInput = {
-  AND: [
-    { OR: [
-      { clientMessageId: null },
-      { senderType: { notIn: ["SYSTEM", "REPRESENTATIVE"] } },
-      { NOT: [
-        { clientMessageId: { startsWith: "service:draft:" } },
-        { clientMessageId: { startsWith: "service:clarification:" } },
-      ] },
-    ] },
-    { OR: [
-      { senderType: { not: "AUDIENCE" } },
-      { content: { path: ["serviceRequest", "type"], equals: Prisma.AnyNull } },
-      { content: { path: ["serviceRequest", "type"], not: "clarification_answer" } },
-    ] },
-  ],
-};
-
 function ownerMessageFilter(): Prisma.MessageWhereInput {
   return {
-    ...ownerEventFilter,
+    ...ownerEventFilter(),
     OR: [{ retentionExpiresAt: null }, { retentionExpiresAt: { gt: new Date() } }],
   };
 }
@@ -1305,7 +1287,7 @@ export async function listConversationInboxSnapshot(
       prisma.lead.findMany({
         where: {
           representativeId: representative.id,
-          OR: [{ evidenceMessageId: null }, { evidenceMessage: ownerEventFilter }],
+          OR: [{ evidenceMessageId: null }, { evidenceMessage: ownerEventFilter() }],
           ...(workbench ? {} : { status: { notIn: [LeadStatus.WON, LeadStatus.LOST, LeadStatus.ARCHIVED] } }),
         },
         include: { contact: true, inboxTask:{select:{id:true}}, evidenceMessage:{select:{id:true,text:true,createdAt:true,...visibilityFields}} },
@@ -1321,7 +1303,7 @@ export async function listConversationInboxSnapshot(
       workbench ? prisma.inboxTask.findMany({
         where: {
           conversation: { representativeId: representative.id },
-          OR: [{ messageId: null }, { message: ownerEventFilter }],
+          OR: [{ messageId: null }, { message: ownerEventFilter() }],
         },
         include: { message: { select: { ...visibilityFields, id: true, text: true, attachments: { select: { fileName: true } } } } },
         orderBy: { createdAt: "desc" },
@@ -1596,7 +1578,7 @@ export async function getConversationDetailSnapshot(
           id: message.id,
           senderType: normalizeSenderType(message.senderType),
           ...(message.senderDisplayName ? { senderDisplayName: message.senderDisplayName } : {}),
-          text: message.redactedAt ? "Message redacted" : (readableMessage(message) ? message.inboxFeedback?.find(r=>r.kind==="correction")?.after : undefined) ?? message.text ?? "",
+          text: message.redactedAt ? "Message redacted" : (readableMessage(message) && ["SENT","EDITED"].includes(message.deliveryStatus) ? message.inboxFeedback?.find(r=>r.kind==="correction")?.after : undefined) ?? message.text ?? "",
           ...(readableMessage(message) && (message.senderType !== "REPRESENTATIVE" || ["SENT","EDITED"].includes(message.deliveryStatus)) ? {publicText:message.inboxFeedback?.find(r=>r.kind==="correction")?.after ?? renderPublicConversationMessageText(message)}:{}),
           ...(message.senderType==="REPRESENTATIVE" && readableMessage(message) && ["SENT","EDITED"].includes(message.deliveryStatus)?{canGiveFeedback:true,feedback:(message.inboxFeedback??[]).map(r=>({...feedbackRecord(r),authorName:r.author===conversation.representative.owner?.id?conversation.representative.owner.displayName??"委托人":"委托人"}))}:{}),
           ...(message.feedbackNotice && readableMessage(message.feedbackNotice.message) && readableMessage(message)?{notice:feedbackRecord(message.feedbackNotice)}:{}),
@@ -6955,6 +6937,22 @@ function readGenerationProviderAcceptance(attempt: {
   return null;
 }
 
+function channelRetryAt(input: {
+  leaseAttempt: number;
+  providerRejected?: boolean;
+  providerRetryAfterMs?: number;
+}, deadLetter: boolean) {
+  const backoffMs = Math.min(60_000, 2 ** input.leaseAttempt * 1_000);
+  const scheduledAt = Date.now();
+  const delay = input.providerRetryAfterMs;
+  if (!deadLetter && input.providerRejected && typeof delay === "number"
+    && Number.isSafeInteger(delay) && delay > backoffMs) {
+    const retryAt = new Date(scheduledAt + delay);
+    if (Number.isFinite(retryAt.getTime())) return retryAt;
+  }
+  return new Date(scheduledAt + backoffMs);
+}
+
 export async function retryGenerationDelivery(input: {
   runId: string;
   outboxId: string;
@@ -7051,17 +7049,7 @@ export async function retryGenerationDelivery(input: {
         failureReason: input.errorMessage,
       });
     }
-    const backoffMs = Math.min(60_000, 2 ** input.leaseAttempt * 1_000);
-    const scheduledAt = Date.now();
-    const availableAt = new Date(scheduledAt + backoffMs);
-    const providerDelay = input.providerRetryAfterMs;
-    if (!deadLetter && input.providerRejected && typeof providerDelay === "number" &&
-      Number.isSafeInteger(providerDelay) && providerDelay > backoffMs) {
-      const providerAvailableAt = scheduledAt + providerDelay;
-      if (Number.isFinite(new Date(providerAvailableAt).getTime())) {
-        availableAt.setTime(providerAvailableAt);
-      }
-    }
+    const availableAt = channelRetryAt(input, deadLetter);
     const failedOutbox = await tx.outboxEvent.updateMany({
       where: {
         id: input.outboxId,
@@ -7773,7 +7761,66 @@ export async function enqueueConversationMessageDeliveryInTransaction(
   return outbox;
 }
 
+async function cancelObsoleteFollowUp(
+  tx: Prisma.TransactionClient,
+  input: { outboxId: string; leaseAttempt: number; messageId: string },
+) {
+  await terminalizeConversationMessageDeliveryInTransaction(tx, {
+    outboxId: input.outboxId,
+    attemptNumber: input.leaseAttempt,
+    messageId: input.messageId,
+    outboxStatuses: ["PROCESSING"],
+    messageStatus: MessageDeliveryStatus.CANCELED,
+    attemptStatus: MessageDeliveryAttemptStatus.CANCELED,
+    failureCode: "service_request_notification_obsolete",
+    failureReason: "The request notification is no longer current.",
+  });
+}
+
+// The caller holds the expired outbox row lock. A saved provider receipt is
+// terminal evidence even on the last allowed attempt. Reconcile against the
+// original dispatch snapshots, never a newly assigned live channel.
+async function reconcileQueuedMessageReceipt(
+  tx: Prisma.TransactionClient,
+  candidate: { id: string; aggregateId: string; attemptCount: number },
+  kind: "operator" | "conversation",
+) {
+  const now = new Date();
+  const matched = await tx.$executeRaw`
+    UPDATE "Message" m
+    SET "deliveryStatus" = 'SENT', "failureCode" = NULL, "failureReason" = NULL, "updatedAt" = ${now}
+    FROM "OutboxEvent" o JOIN "MessageDeliveryAttempt" a
+      ON a."messageId" = o."aggregateId" AND a."attemptNumber" = o."attemptCount"
+    WHERE o.id = ${candidate.id} AND o.status = 'PROCESSING' AND o."attemptCount" = ${candidate.attemptCount}
+      AND o."aggregateType" = ${kind + "_message"} AND o."eventType" = ${kind + ".message.requested"}
+      AND a."idempotencyKey" = ${`${kind}-message:${candidate.aggregateId}:attempt:${candidate.attemptCount}`}
+      AND m.id = o."aggregateId" AND m."deliveryStatus" = 'PROCESSING'
+      AND m."conversationId" = o."conversationId" AND a."conversationId" = m."conversationId"
+      AND a."channelBindingId" = m."channelBindingId"
+      AND a."transport" IS NOT DISTINCT FROM o."transport"
+      AND a."sourceProvider" IS NOT DISTINCT FROM o."sourceProvider"
+      AND a."connectionId" IS NOT DISTINCT FROM o."connectionId"
+      AND a.status = 'PROVIDER_ACCEPTED' AND a."failureCode" IS NULL
+      AND a."externalMessageId" = m."externalMessageId" AND btrim(a."externalMessageId") <> ''
+  `;
+  if (matched !== 1) {
+    // Keep both records for investigation. Conflicting evidence authorizes
+    // neither a resend nor marking the message as successfully delivered.
+    await tx.message.updateMany({
+      where: { id: candidate.aggregateId, deliveryStatus: "PROCESSING" },
+      data: { deliveryStatus: "FAILED", failureCode: "channel_receipt_mismatch",
+        failureReason: "The stored receipt does not match its delivery attempt." },
+    });
+  }
+  await tx.outboxEvent.update({
+    where: { id: candidate.id },
+    data: { status: matched === 1 ? "PROCESSED" : "DEAD_LETTER", processedAt: now,
+      lastError: matched === 1 ? null : "channel_receipt_mismatch" },
+  });
+}
+
 export type ClaimedConversationMessageDeliveryWorkItem = {
+  followUpRequestId?: string;
   outboxId: string;
   leaseAttempt: number;
   messageId: string;
@@ -7823,6 +7870,10 @@ export async function claimNextConversationMessageDeliveryWorkItem(
         },
         select: { status: true },
       });
+      if (uncertainAttempt?.status === MessageDeliveryAttemptStatus.PROVIDER_ACCEPTED) {
+        await reconcileQueuedMessageReceipt(tx, candidate, "conversation");
+        return null;
+      }
       if (uncertainAttempt?.status === MessageDeliveryAttemptStatus.PROCESSING) {
         await terminalizeConversationMessageDeliveryInTransaction(tx, {
           outboxId: candidate.id,
@@ -7994,6 +8045,29 @@ export async function claimNextConversationMessageDeliveryWorkItem(
       });
       return null;
     }
+    // A Web request event may be claimed before its notification is flushed.
+    // Private-channel reminders have a separate message linked by messageId.
+    let followUpRequestId: string | undefined;
+    if (deliveryKind === "system_notification" && message.senderType === "SYSTEM") {
+      const interaction = readRequestInteraction(message.content);
+      const notification = await tx.serviceRequestNotification.findUnique({
+        where: interaction?.type === "request" && interaction.requestId
+          ? { requestId: interaction.requestId } : { messageId: message.id },
+        select: { requestId: true, conversationId: true },
+      });
+      if (notification) {
+        const request = await lockNotificationRequest(tx, notification.requestId, message.conversationId);
+        const kind = notificationKind(request);
+        if (kind === "canceled" || notification.conversationId !== message.conversationId
+          || message.redactedAt || (message.retentionExpiresAt && message.retentionExpiresAt <= new Date())) {
+          await cancelObsoleteFollowUp(tx, {
+            outboxId: outbox.id, leaseAttempt: outbox.attemptCount, messageId: message.id,
+          });
+          return null;
+        }
+        if (kind === "follow_up") followUpRequestId = notification.requestId;
+      }
+    }
     const binding = message.channelBinding;
     const channel = binding
       ? binding.kind === RepresentativeChannelKind.MATRIX
@@ -8161,6 +8235,7 @@ export async function claimNextConversationMessageDeliveryWorkItem(
       text: message.text,
       senderType: message.senderType,
       senderName: message.senderDisplayName || "Delegate",
+      ...(followUpRequestId ? { followUpRequestId } : {}),
       deliveryKind,
       channel,
       ...(binding && channel !== "web"
@@ -8179,13 +8254,62 @@ export async function claimNextConversationMessageDeliveryWorkItem(
   });
 }
 
-export async function completeConversationMessageDelivery(input: {
+export class FollowUpDispatchSkippedError extends Error {
+  readonly code = "follow_up_dispatch_skipped";
+}
+
+export type FollowUpLease = {
   outboxId: string;
   leaseAttempt: number;
   messageId: string;
+  followUpRequestId?: string;
+};
+
+async function followUpStillPending(
+  tx: Prisma.TransactionClient,
+  input: FollowUpLease,
+  atProviderBoundary = false,
+) {
+  if (!input.followUpRequestId) return true;
+  // Lock in claim order. Lost leases and accepted messages must never be
+  // canceled by a delayed worker, even if the question has since been answered.
+  const [message] = await tx.$queryRaw<Array<{ conversationId: string; expired: boolean }>>`
+    SELECT m."conversationId",
+      (m."redactedAt" IS NOT NULL OR m."retentionExpiresAt" <= clock_timestamp()) AS expired
+    FROM "OutboxEvent" o JOIN "Message" m ON m.id = o."aggregateId"
+    WHERE o.id = ${input.outboxId} AND m.id = ${input.messageId}
+      AND o."eventType" = 'conversation.message.requested' AND o.status = 'PROCESSING'
+      AND o."attemptCount" = ${input.leaseAttempt} AND o."availableAt" > clock_timestamp()
+      AND m."deliveryStatus" = 'PROCESSING' AND m."externalMessageId" IS NULL
+    FOR UPDATE OF o, m
+  `;
+  if (!message) return false;
+  // The channel fence spans the HTTP request. Take the last committed request
+  // state after locking the lease, without blocking visitor answers during I/O.
+  // For Web and early checks we still serialize the decision with the answer.
+  const request = atProviderBoundary
+    ? (await tx.serviceRequest.findFirst({
+        where: { id: input.followUpRequestId, conversationId: message.conversationId },
+        select: { direction: true, status: true },
+      })) ?? undefined
+    : await lockNotificationRequest(tx, input.followUpRequestId, message.conversationId);
+  if (!message.expired && notificationKind(request) === "follow_up") return true;
+  await cancelObsoleteFollowUp(tx, input);
+  return false;
+}
+
+export async function checkFollowUpBeforeDispatch(input: FollowUpLease, channelTx?: Prisma.TransactionClient) {
+  if (channelTx) return followUpStillPending(channelTx, input, true);
+  return prisma.$transaction(tx => followUpStillPending(tx, input));
+}
+
+export async function completeConversationMessageDelivery(input: FollowUpLease & {
   externalMessageId?: string;
 }) {
   return prisma.$transaction(async (tx) => {
+    // The Web visibility transition is the delivery itself. For external
+    // channels a provider receipt has precedence over later request changes.
+    if (!input.externalMessageId && !await followUpStillPending(tx, input)) return false;
     const deliveredAt = new Date();
     const completedOutbox = await tx.outboxEvent.updateMany({
       where: {
@@ -8306,6 +8430,8 @@ export async function retryConversationMessageDelivery(input: {
   leaseAttempt: number;
   messageId: string;
   errorMessage: string;
+  providerRejected?: boolean;
+  providerRetryAfterMs?: number;
   providerOutcomeUnknown?: boolean;
   providerOutcomeCode?:
     | "telegram_provider_outcome_unknown"
@@ -8332,9 +8458,7 @@ export async function retryConversationMessageDelivery(input: {
         status: deadLetter ? "DEAD_LETTER" : "FAILED",
         processedAt: deadLetter ? failedAt : null,
         lastError: failureCode,
-        availableAt: new Date(
-          Date.now() + Math.min(60_000, 2 ** input.leaseAttempt * 1_000),
-        ),
+        availableAt: channelRetryAt(input, deadLetter),
       },
     });
     if (failedOutbox.count !== 1) return false;
@@ -8418,6 +8542,10 @@ export async function claimNextOperatorMessageWorkItem(
         },
         select: { status: true },
       });
+      if (uncertainAttempt?.status === MessageDeliveryAttemptStatus.PROVIDER_ACCEPTED) {
+        await reconcileQueuedMessageReceipt(tx, candidate, "operator");
+        return null;
+      }
       if (uncertainAttempt?.status === MessageDeliveryAttemptStatus.PROCESSING) {
         await terminalizeOperatorMessageDeliveryInTransaction(tx, {
           outboxId,
@@ -8898,6 +9026,8 @@ export async function retryOperatorMessageDelivery(input: {
   messageId: string;
   errorMessage: string;
   providerOutcomeUnknown?: boolean;
+  providerRejected?: boolean;
+  providerRetryAfterMs?: number;
   providerOutcomeCode?:
     | "telegram_provider_outcome_unknown"
     | "matrix_provider_outcome_unknown";
@@ -8923,9 +9053,7 @@ export async function retryOperatorMessageDelivery(input: {
         status: deadLetter ? "DEAD_LETTER" : "FAILED",
         processedAt: deadLetter ? failedAt : null,
         lastError: failureCode,
-        availableAt: new Date(
-          Date.now() + Math.min(60_000, 2 ** input.leaseAttempt * 1_000),
-        ),
+        availableAt: channelRetryAt(input, deadLetter),
       },
     });
     if (failedOutbox.count !== 1) return false;
@@ -9501,14 +9629,28 @@ export async function getPublicConversationHistory(input: {
     freeRepliesUsed: conversation.freeRepliesUsed,
     messages: [...conversation.messages]
       .reverse()
-      .filter((message) => !(
-        message.senderType === MessageSenderType.REPRESENTATIVE && (
-          message.failureCode === GENERATION_MEMORY_DELIVERY_BLOCKED_ERROR
-          || isUnpublishedGenerationOutput(message)
-        )
-      ))
+      .filter((message) => {
+        if (message.senderType === MessageSenderType.REPRESENTATIVE) {
+          return message.failureCode !== GENERATION_MEMORY_DELIVERY_BLOCKED_ERROR
+            && !isUnpublishedGenerationOutput(message);
+        }
+        // A visitor's own submission is local history immediately. A question
+        // from the owner becomes chat history only after Web delivery.
+        if (message.senderType === MessageSenderType.SYSTEM) {
+          const event = readRequestInteraction(message.content);
+          if (event?.type === "request") {
+            const request = requestById.get(event.requestId ?? "");
+            if (!request) return false;
+            if (request.direction === "owner_to_visitor") {
+              return ["SENT", "EDITED"].includes(message.deliveryStatus) && readableMessage(message);
+            }
+          }
+        }
+        return true;
+      })
       .map((message) => {
-      const correction = readableMessage(message) ? message.inboxFeedback?.[0] : undefined;
+      const correction = readableMessage(message) && ["SENT", "EDITED"].includes(message.deliveryStatus)
+        ? message.inboxFeedback?.[0] : undefined;
       const notice = message.feedbackNotice;
       const interaction = message.redactedAt ? null : readRequestInteraction(message.content);
       const displayRunId = message.citations.find(

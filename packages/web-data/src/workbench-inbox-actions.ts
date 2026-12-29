@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
+import { ownerEventFilter } from "./workbench-inbox-visibility";
 import {
   boundaryPresets,
   knowledgeSettingsSchema,
@@ -47,14 +48,18 @@ export async function requireDeliveredInboxReply(
   operatorId: string,
   openedAt: Date,
 ) {
-  const reply = await tx.message.findFirst({
-    where: {
-      conversationId, senderType: "OPERATOR", senderId: operatorId,
-      clientMessageId: { not: null }, deliveryStatus: { in: ["SENT", "EDITED"] },
-      createdAt: { gt: openedAt }, redactedAt: null, text: { not: "" },
-    },
-    select: { id: true },
-  });
+  // Web replies are delivered locally. An external channel also needs a
+  // nonblank provider receipt, even if an older sender marked the row SENT.
+  const [reply] = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT m.id FROM "Message" m JOIN "Conversation" c ON c.id = m."conversationId"
+    WHERE m."conversationId" = ${conversationId} AND m."senderType" = 'OPERATOR' AND m."senderId" = ${operatorId}
+      AND m."clientMessageId" IS NOT NULL AND m."deliveryStatus" IN ('SENT', 'EDITED')
+      AND m."createdAt" > ${openedAt} AND m."redactedAt" IS NULL AND m."failureCode" IS NULL
+      AND m.text ~ '[^[:space:]]'
+      AND (lower(trim(coalesce(c."sourceChannel", 'web'))) NOT IN ('telegram', 'matrix')
+           OR m."externalMessageId" ~ '[^[:space:]]')
+    LIMIT 1
+  `;
   if (!reply) throw new InboxActionError("请先回复访客，消息送达后再标记此事项已处理。");
 }
 
@@ -105,6 +110,7 @@ export async function recordWorkbenchApproval(input: {
   return runConversationWriteTransaction(async (tx) => {
     const message = await tx.message.findFirst({
       where: {
+        ...ownerEventFilter(),
         id: input.messageId,
         conversationId: input.conversationId,
         senderType: "AUDIENCE",
@@ -258,6 +264,7 @@ export async function performInboxAction(
     if ("messageId" in action) {
       const target = await tx.message.findFirst({
         where: {
+          ...ownerEventFilter(),
           id: action.messageId,
           conversationId,
           senderType: "REPRESENTATIVE",
@@ -348,6 +355,7 @@ export async function performInboxAction(
         where: {
           id: action.leadId,
           conversationId,
+          OR: [{ evidenceMessageId: null }, { evidenceMessage: { ...ownerEventFilter(), conversationId } }],
           representativeId: conversation.representativeId,
         },
         include: { inboxTask: true, evidenceMessage: true },
@@ -394,6 +402,7 @@ export async function performInboxAction(
       where: {
         id: action.taskId,
         conversationId,
+        OR: [{ messageId: null }, { message: { ...ownerEventFilter(), conversationId } }],
         kind: action.action === "decide" ? "approval" : "lead",
       },
     });

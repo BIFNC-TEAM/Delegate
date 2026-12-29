@@ -40,6 +40,7 @@ import {
 import { buildWebConversationThreadId } from "../src/web-audience";
 import {
   performInboxAction,
+  requireDeliveredInboxReply,
   recordWorkbenchApproval,
   commercialIntent,
 } from "../src/workbench-inbox-actions";
@@ -862,7 +863,9 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     await expect(complete()).rejects.toThrow("请先回复访客");
     await prisma.message.update({ where: { id: waiting.id }, data: { deliveryStatus: "FAILED" } });
     await expect(complete()).rejects.toThrow("请先回复访客");
-    await prisma.message.update({ where: { id: waiting.id }, data: { deliveryStatus: "SENT", senderId: randomUUID() } });
+    await prisma.message.update({ where: { id: waiting.id }, data: { deliveryStatus: "SENT", failureCode: "delivery_unknown" } });
+    await expect(complete()).rejects.toThrow("请先回复访客");
+    await prisma.message.update({ where: { id: waiting.id }, data: { deliveryStatus: "SENT", failureCode: null, senderId: randomUUID() } });
     await expect(complete()).rejects.toThrow("请先回复访客");
     await prisma.message.update({ where: { id: waiting.id }, data: { senderId: owner.id, redactedAt: new Date() } });
     await expect(complete()).rejects.toThrow("请先回复访客");
@@ -1048,6 +1051,58 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
       });
     return { owner, rep, chat, episodeId, act, history };
   }
+  it.each(["matrix", "telegram"])("C018 requires a real %s receipt to finish an inbox item", async sourceChannel => {
+    const { owner, chat, episodeId } = await fixture();
+    await prisma.conversation.update({ where: { id: chat.id }, data: { sourceChannel } });
+    const reply = await prisma.message.create({ data: {
+      conversationId: chat.id, episodeId, senderType: "OPERATOR", senderId: owner.id, deliveryStatus: "SENT",
+      text: "这周可以安排", clientMessageId: randomUUID(),
+    } });
+    const check = () => prisma.$transaction(tx => requireDeliveredInboxReply(tx, chat.id, owner.id, new Date(0)));
+    await expect.soft(check()).rejects.toThrow("送达");
+    await prisma.message.update({ where: { id: reply.id }, data: { externalMessageId: "   " } });
+    await expect.soft(check()).rejects.toThrow("送达");
+    await prisma.message.update({ where: { id: reply.id }, data: { externalMessageId: sourceChannel === "matrix" ? "$notice" : "123" } });
+    await check();
+  });
+
+  it.each(["draft", "clarification"])("C018 rejects feedback on a private %s even with a known message ID", async type => {
+    const { chat, episodeId, act } = await fixture();
+    const original = await prisma.message.create({ data: {
+      conversationId: chat.id, episodeId, senderType: "REPRESENTATIVE", deliveryStatus: "SENT",
+      text: "访客独有的申请内容", clientMessageId: `service:${type}:${randomUUID()}:1`,
+    } });
+    for (const action of ["suggestion", "correction"] as const) {
+      await expect.soft(act({ action, messageId: original.id, requestKey: randomUUID(),
+        revision: 0, text: "错误覆盖", note: "" })).rejects.toMatchObject({ status: 409 });
+    }
+    expect(await prisma.inboxFeedback.count({ where: { messageId: original.id } })).toBe(0);
+    expect(await prisma.message.count({ where: { conversationId: chat.id } })).toBe(1);
+  });
+
+  it("C018 rejects stale actions targeting private clarification evidence", async () => {
+    const { rep, chat, episodeId, act } = await fixture();
+    const evidence = await prisma.message.create({ data: {
+      conversationId: chat.id, episodeId, senderType: "AUDIENCE", deliveryStatus: "SENT",
+      content: { serviceRequest: { type: "clarification_answer" } }, text: "私有回复",
+    } });
+    await expect.soft(recordWorkbenchApproval({ conversationId: chat.id, messageId: evidence.id, ruleId: "discount" }))
+      .rejects.toMatchObject({ status: 409 });
+    const lead = await prisma.lead.create({ data: {
+      representativeId: rep.id, contactId: chat.contactId, conversationId: chat.id,
+      evidenceMessageId: evidence.id, title: "历史线索", source: "访客消息",
+    } });
+    const task = await prisma.inboxTask.create({ data: {
+      conversationId: chat.id, messageId: evidence.id, kind: "approval", sourceKey: randomUUID(),
+      title: "历史事项", summary: "旧页面",
+    } });
+    await expect.soft(act({ action: "promote", leadId: lead.id })).rejects.toMatchObject({ status: 404 });
+    await expect.soft(act({ action: "decide", taskId: task.id, outcome: "accept", text: "不应发出" }))
+      .rejects.toMatchObject({ status: 404 });
+    expect(await prisma.inboxTask.count({ where: { conversationId: chat.id } })).toBe(1);
+    expect(await prisma.message.count({ where: { conversationId: chat.id } })).toBe(1);
+  });
+
   it("C018 never falls back to expired messages or their mirrored turns", async () => {
     const { owner, rep, chat, episodeId } = await fixture();
     const text = "最后一条过期消息" + randomUUID().slice(0, 8);
@@ -1085,8 +1140,36 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     expect(await findConversationsContainingMessage(rep.slug, randomUUID(), corrected)).toEqual([]);
     expect(await findConversationsContainingMessage("other-" + rep.slug, owner.id, corrected)).toEqual([]);
     const where = { id: target.id };
+    const feedback = await prisma.inboxFeedback.findFirstOrThrow({ where: { messageId: target.id, kind: "correction" } });
+    expect(feedback.noticeId).toBeTruthy();
+    // Unlike Web placeholders, external notices carry the correction in plain text.
+    await prisma.message.update({ where: { id: feedback.noticeId! }, data: {
+      text: "委托人修正了一条回复。\n" + corrected,
+    } });
+    const assertHidden = async () => {
+      expect.soft(await search(corrected)).toEqual([]);
+      expect.soft(JSON.stringify(await listConversationInboxSnapshot(rep.slug, owner.id, owner.id))).not.toContain(corrected);
+      const thread = await getConversationDetailSnapshot(rep.slug, chat.id, owner.id, undefined, feedback.noticeId!);
+      expect.soft(thread?.messages).toEqual([]);
+    };
+    for (const data of [
+      { deliveryStatus: "PROCESSING" as const },
+      { deliveryStatus: "SENT" as const, failureCode: "delivery_failed" },
+      { failureCode: null, retentionExpiresAt: new Date(0) },
+      { retentionExpiresAt: null, redactedAt: new Date() },
+    ]) {
+      await prisma.message.update({ where, data });
+      await assertHidden();
+    }
+    await prisma.message.update({ where, data: { redactedAt: null } });
+    expect(await search(corrected)).toEqual([chat.id]);
     await prisma.message.update({ where, data: { clientMessageId: "service:draft:historical" } });
     expect.soft(await search(corrected)).toEqual([]);
+    const detail = await getConversationDetailSnapshot(rep.slug, chat.id, owner.id);
+    expect.soft(JSON.stringify(detail)).not.toContain(original);
+    expect.soft(JSON.stringify(detail)).not.toContain(corrected);
+    const byNotice = await getConversationDetailSnapshot(rep.slug, chat.id, owner.id, undefined, feedback.noticeId!);
+    expect.soft(byNotice?.messages).toEqual([]);
     await prisma.message.update({ where, data: { clientMessageId: null, deliveryStatus: "CANCELED" } });
     expect.soft(await search(corrected)).toEqual([]);
     await prisma.message.update({ where, data: { deliveryStatus: "SENT", retentionExpiresAt: new Date(0) } });

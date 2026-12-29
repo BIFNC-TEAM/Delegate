@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Run from a checkout with dependencies and the Prisma client already installed.
-# The optional browser tests use Playwright and Chromium (see public-handoff.browser.mjs).
+# --browser adds component tests. --inbox runs the extended PostgreSQL and live Next/Chromium checks.
+# Both modes use Playwright and Chromium (see public-handoff.browser.mjs).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --browser ) ]]; then
-  echo "Usage: bash scripts/tests/c018-core.sh [--browser]" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --browser && $1 != --inbox ) ]]; then
+  echo "Usage: bash scripts/tests/c018-core.sh [--browser|--inbox]" >&2
   exit 2
 fi
 
@@ -35,6 +36,28 @@ export DELEGATE_POSTGRES_E2E=1 DELEGATE_INBOX_E2E=1 DELEGATE_ONBOARDING_E2E=1
 export DELEGATE_V2_APPROVAL_POSTGRES_E2E=1 DELEGATE_LOCAL_DOCKER_APPROVAL_E2E=0
 export DELEGATE_WORKBENCH_PUBLICATION=false SANDBOX_PROVIDER=tencent SANDBOX_ROUTING_MODE=legacy
 export COMPUTE_BROKER_INTERNAL_TOKEN="c018-broker-$password" PUBLIC_CHAT_RATE_LIMIT_SECRET="c018-chat-$password"
+
+if [[ ${1:-} == --inbox ]]; then
+  # Workers claim the oldest job globally. Clone the freshly migrated empty
+  # database before writing any fixture so no suite can claim another's work.
+  for target in c018_reminders_test c018_channels_test c018_flow_http_test; do
+    docker exec "$container" createdb -U postgres -T "$db" "$target"
+  done
+  export DELEGATE_SERVICE_REQUEST_E2E=1 DELEGATE_LOCAL_TRACE_ENABLED=0
+  tests=(pnpm exec vitest run --no-file-parallelism --testTimeout=30000 --hookTimeout=30000)
+  "${tests[@]}" packages/web-data/tests/postgres-{workbench-inbox,c008-review-fixes,service-requests,conversation-service-requests,c008-policy-recovery}.integration.test.ts
+  DATABASE_URL="${DATABASE_URL%/*}/c018_reminders_test" "${tests[@]}" \
+    packages/web-data/tests/postgres-c018-reminders.integration.test.ts \
+    apps/workflow-runner/tests/postgres-c018-follow-up.integration.test.ts
+  DATABASE_URL="${DATABASE_URL%/*}/c018_channels_test" DELEGATE_C018_CHANNEL_TEST=1 \
+    MATRIX_HOMESERVER_URL=http://127.0.0.1:1 "${tests[@]}" \
+    scripts/tests/c018-channel-delivery.postgres.test.ts \
+    apps/bot/tests/postgres-telegram-mention.integration.test.ts \
+    packages/web-data/tests/postgres-private-channel-replay.integration.test.ts
+  DATABASE_URL="${DATABASE_URL%/*}/c018_flow_http_test" DELEGATE_WORKBENCH_PUBLICATION=true \
+    NODE_ENV=development pnpm exec tsx --tsconfig tsconfig.base.json scripts/tests/c018-flow-http.mts --inbox
+  exit 0
+fi
 
 status=0
 pnpm exec vitest run --no-file-parallelism -t C018 \

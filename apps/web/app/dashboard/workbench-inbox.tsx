@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -27,7 +27,7 @@ import {
   type InboxTab,
   type LeadFilter,
 } from "./workbench-inbox-list";
-import { InboxThread } from "./workbench-inbox-thread";
+import { InboxThread, type ReplyDraft } from "./workbench-inbox-thread";
 import "./workbench-inbox.css";
 
 export function WorkbenchInbox({
@@ -52,7 +52,20 @@ export function WorkbenchInbox({
   const [error, setError] = useState(""),
     [searchError, setSearchError] = useState(""),
     [revision, setRevision] = useState(0);
-  const drafts = useRef(new Map<string, { text: string; key: string }>());
+  const [drafts, setDrafts] = useState(() => new Map<string, ReplyDraft>());
+  function editReply(id: string, text: string) {
+    const draft = { text, key: crypto.randomUUID() };
+    setDrafts(current => new Map(current).set(id, draft));
+  }
+  function acknowledgeReply(id: string, key: string) {
+    // The sender may have unmounted and a new draft may already exist.
+    setDrafts(current => {
+      if (current.get(id)?.key !== key) return current;
+      const next = new Map(current);
+      next.delete(id);
+      return next;
+    });
+  }
   const base =
     "/api/dashboard/representatives/" +
     encodeURIComponent(initial.representative.slug) +
@@ -170,6 +183,7 @@ export function WorkbenchInbox({
     setFilter("all");
     setLeadFilter("active");
     setChosen("");
+    setMobileDetail(false);
   }
   const active = data.pending.filter(
     (r) => contact && r.conversationId === contact.id,
@@ -306,6 +320,7 @@ export function WorkbenchInbox({
               onChange={(e) => {
                 setLeadFilter(e.target.value as LeadFilter);
                 setChosen("");
+                setMobileDetail(false);
               }}
             >
               {Object.entries({
@@ -327,6 +342,7 @@ export function WorkbenchInbox({
               onChange={(e) => {
                 setFilter(e.target.value as InboxFilter);
                 setChosen("");
+                setMobileDetail(false);
               }}
             >
               {Object.entries({
@@ -482,7 +498,9 @@ export function WorkbenchInbox({
             ownerId={ownerId}
             revision={revision}
             refresh={refresh}
-            drafts={drafts.current}
+            draft={drafts.get(contact.id)}
+            onEdit={text => editReply(contact.id, text)}
+            onSent={key => acknowledgeReply(contact.id, key)}
             pending={active}
             handled={history}
             lead={selected?.lead}

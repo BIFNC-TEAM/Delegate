@@ -4,7 +4,7 @@ import type { GenerationItem } from "../src/generation-lease";
 
 const mocks = vi.hoisted(() => ({
   prepare: vi.fn(), render: vi.fn(), sendMatrix: vi.fn(), complete: vi.fn(),
-  admit: vi.fn(), recordAcceptance: vi.fn(), resolveTelegramCredential: vi.fn(),
+  admit: vi.fn(), recordAcceptance: vi.fn(), resolveTelegramCredential: vi.fn(), checkFollowUp: vi.fn(),
 }));
 
 vi.mock("@delegate/web-data", async original => ({
@@ -16,9 +16,10 @@ vi.mock("@delegate/web-data", async original => ({
   recordGenerationMessageProviderAcceptance: mocks.recordAcceptance,
   markGenerationDeliveryComplete: mocks.complete,
   resolveTelegramBotRuntimeCredential: mocks.resolveTelegramCredential,
+  checkFollowUpBeforeDispatch: mocks.checkFollowUp,
   hasPersistedTelegramBotConnections: vi.fn(async () => true),
-  withActiveTelegramRepresentativeChannelFence: async (_: unknown, operation: () => Promise<unknown>) =>
-    ({ executed: true, value: await operation() }),
+  withActiveTelegramRepresentativeChannelFence: async (_: unknown, operation: (tx: unknown) => Promise<unknown>) =>
+    ({ executed: true, value: await operation({ channel: "telegram" }) }),
   withGenerationMessageProviderDeliveryFence: async (_: unknown, __: unknown, send: () => Promise<unknown>) =>
     ({ executed: true, value: await send() }),
 }));
@@ -26,7 +27,7 @@ vi.mock("@delegate/web-data", async original => ({
 vi.mock("../src/matrix-outbound", () => ({ sendMatrixRepresentativeMessage: mocks.sendMatrix }));
 
 import { privateChannelSourceVerificationUnavailableStatement } from "@delegate/web-data";
-import { buildProviderOutcomeUnknownRetry, deliverGenerationOutput, GenerationProviderPreSendError } from "../src/generation-delivery";
+import { buildProviderOutcomeUnknownRetry, deliverGenerationOutput, GenerationProviderPreSendError, sendTelegramMessage } from "../src/generation-delivery";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -36,6 +37,46 @@ afterEach(() => {
 function acceptedTelegramReply(chatId = 4321) {
   return Response.json({ ok: true, result: { message_id: 1234, chat: { id: chatId } } });
 }
+
+describe("C018 Telegram operator and follow-up delivery", () => {
+  const config = { port: 4040, pollMs: 500, telegramConversationPlatformMode: "worker" as const };
+  const input = { config, conversationId: "conversation", chatId: "4321", connectionId: "123", text: "Reply" };
+  const followUp = { outboxId: "outbox", leaseAttempt: 1, messageId: "message", followUpRequestId: "ask" };
+
+  it("revalidates after resolving credentials and skips stale requests before marking a provider attempt", async () => {
+    mocks.resolveTelegramCredential.mockResolvedValueOnce({ token: "123:synthetic-test", botId: "123" });
+    mocks.checkFollowUp.mockResolvedValueOnce(false);
+    const fetchStub = vi.fn();
+    const onProviderRequestStart = vi.fn();
+    vi.stubGlobal("fetch", fetchStub);
+    await expect(sendTelegramMessage({ ...input, followUp, onProviderRequestStart }))
+      .rejects.toMatchObject({ code: "follow_up_dispatch_skipped" });
+    expect(mocks.resolveTelegramCredential).toHaveBeenCalledBefore(mocks.checkFollowUp);
+    expect(mocks.checkFollowUp).toHaveBeenCalledWith(followUp, { channel: "telegram" });
+    expect(onProviderRequestStart).not.toHaveBeenCalled();
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["operator", { message_id: 1234, chat: { id: 9999 } }],
+    ["operator", { message_id: 1234 }],
+    ["follow-up", { message_id: 1234, chat: { id: 9999 } }],
+    ["follow-up", { message_id: 1234 }],
+  ] as const)("treats a missing or mismatched %s chat as unknown even with a message ID", async (kind, result) => {
+    mocks.resolveTelegramCredential.mockResolvedValueOnce({ token: "123:synthetic-test", botId: "123" });
+    mocks.checkFollowUp.mockResolvedValue(true);
+    const fetchStub = vi.fn().mockResolvedValueOnce(Response.json({ ok: true, result }));
+    vi.stubGlobal("fetch", fetchStub);
+    const onProviderAccepted = vi.fn();
+    const error = await sendTelegramMessage({ ...input, onProviderAccepted, ...(kind === "operator" ? {} : { followUp }) })
+      .then(() => null, (failure: unknown) => failure);
+    expect(onProviderAccepted).not.toHaveBeenCalled();
+    expect(buildProviderOutcomeUnknownRetry(error)).toEqual({
+      providerOutcomeUnknown: true, providerOutcomeCode: "telegram_provider_outcome_unknown",
+    });
+    expect(fetchStub).toHaveBeenCalledOnce();
+  });
+});
 
 describe("delivery of an incomplete public knowledge answer", () => {
   it.each(["matrix", "telegram"] as const)("keeps the stored notice once on first send and retry in %s", async channel => {

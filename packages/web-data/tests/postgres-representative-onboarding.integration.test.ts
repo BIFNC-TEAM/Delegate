@@ -463,6 +463,40 @@ if (enabled) {
       expect(await readWorkspaceDraft(target)).toEqual(initial);
     });
 
+    it("C018 rejects the first workbench settings on a legacy representative and still permits a normal save and release", async () => {
+      vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "false");
+      const { id: ownerId, displayName } = await prisma.owner.create({ data: { displayName: "旧版创建者" } });
+      const rep = await createRepresentative({ ownerName: displayName, representativeName: "旧版顾问" }, { ownerId });
+      const params = { representativeSlug: rep.slug, changedBy: ownerId, operationId: randomUUID(), syncOpenViking: false };
+      const stored = () => prisma.representative.findUniqueOrThrow({
+        where: { id: rep.id },
+        select: { displayName: true, workspaceAccessDraft: true,
+          knowledgePack: { select: { revision: true, workbenchSettings: true, serviceBoundaries: true } } },
+      });
+      const before = await stored();
+      expect(before.knowledgePack?.workbenchSettings).toBeNull();
+      await expect(updateRepresentativeSetup({
+        ...params, input: { ...rep, name: "不得部分保存", knowledgeSettings: {
+          ...defaultKnowledgeSettings(), channels: { publicMode: true, groupActivation: "always" },
+        } },
+      })).rejects.toThrow(/旧版/);
+      expect(await stored()).toEqual(before);
+      expect(await prisma.workspaceReceipt.findUnique({
+        where: { ownerId_operationId: { ownerId, operationId: params.operationId } },
+      })).toBeNull();
+
+      const saved = await updateRepresentativeSetup({
+        ...params, input: { ...rep, name: "售后顾问", publicMode: true,
+          knowledgePack: { ...rep.knowledgePack, faq: [{ kind: "faq", id: "returns", title: "退货期限", summary: "七天" }] },
+        },
+      });
+      expect(saved.knowledgeSettings).toBeUndefined();
+      await publishWorkbenchRelease({ representativeSlug: rep.slug, ownerId, publishedBy: ownerId });
+      expect(await getPublicRepresentativeRuntime(rep.slug)).toMatchObject({
+        status: "available", setup: { id: rep.id, name: "售后顾问" },
+      });
+    });
+
     it("checks current organization policy and avatar ownership before provisioning or replaying a wizard", async () => {
       const origin = "https://dashboard.example.test";
       vi.stubEnv("NEXT_PUBLIC_DASHBOARD_URL", origin);

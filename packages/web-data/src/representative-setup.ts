@@ -1401,6 +1401,11 @@ export async function updateRepresentativeSetup(
         throw new Error("Invalid avatar reference.");
       }
       if (input.knowledgeSettings) {
+        // A normal setup save must not migrate a legacy representative onto
+        // the gated publication path. Preserve existing mixed-version drafts.
+        if (!representative.id.startsWith("onboarding-") && !representative.knowledgePack?.workbenchSettings) {
+          throw new Error("此代表使用旧版知识配置。");
+        }
         const ids = input.knowledgeSettings.files.map(f => f.id);
         const count = await tx.knowledgeAsset.count({ where: { id: { in: ids }, ownerId, archivedAt: null } });
         if (count !== ids.length) throw new Error("部分文件已不可用，请刷新知识库列表后重新选择。");

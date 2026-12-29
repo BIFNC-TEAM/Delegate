@@ -115,3 +115,24 @@ it("distinguishes unavailable human service credits from a missing login", () =>
   expect(guard.invalidHandoffExplanation("错误代码 entitlement_required，请拨打热线。")).toBe(true);
   expect(guard.invalidHandoffExplanation("当前没有可用的人工服务次数。")).toBe(false);
 });
+
+it.each([
+  "提交人工请求仅表示进入受理流程，不等于维修已获批准。",
+  "提交申请不代表报修申请已经获批，费用需人工核实。",
+  "如果您已提交申请，请勿重复申请。",
+  "提交成功后，请等待人工接待。",
+])("permits conditional guidance without a status receipt: %s", text => {
+  expect(createServiceRequestReceiptGuard().permits(text)).toBe(true);
+});
+
+it.each([
+  "维修已获批准。",
+  "您的申请已提交，不等于维修已获批准。",
+  "不代表维修已获批准，但您的申请已获批。",
+  "如果您已提交申请，请勿重复提交。我已为您登记。",
+  "提交成功后，真人已经加入。",
+  "我已提交成功后才通知您。",
+  "申请已批准，提交不等于维修已获批。",
+])("still checks each affirmative status claim: %s", text => {
+  expect(createServiceRequestReceiptGuard().permits(text)).toBe(false);
+});

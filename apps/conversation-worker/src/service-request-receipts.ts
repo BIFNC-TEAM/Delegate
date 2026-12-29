@@ -18,6 +18,15 @@ function claimsApplicationDraft(text: string, linkedApplication: boolean) {
   return false;
 }
 
+// Ignore only explicit non-assertions in procedural guidance, keeping any
+// other status claims in the same sentence subject to the receipt check.
+function statusClaims(text: string) {
+  return text
+    .replace(/不(?:等于|代表|意味着|表示)(?:您的|你的)?(?:该|本次)?(?:维修|报修|服务|退款)?(?:请求|申请|工单)?已(?:经)?(?:获批准?|批准)/gu, " ")
+    .replace(/(?:如果|假如|若|如)(?:您|你)?已(?:经)?提交(?:了)?(?:维修|报修|服务|人工)?(?:申请|请求|工单)(?=[，,：:\s])/gu, " ")
+    .replace(/提交成功(?:之|以)?后/gu, "提交后");
+}
+
 /** Inspect only host-produced status fields, never prose returned in content/reply. */
 export function createServiceRequestReceiptGuard() {
   let submitted = false;
@@ -55,8 +64,9 @@ export function createServiceRequestReceiptGuard() {
     },
     permits(text: string, linkedApplication = false) {
       if (this.needsPreparation(text, linkedApplication)) return false;
-      if (/已(?:经|成功)?(?:为您|为你|帮您|帮你)?(?:提交|登记|发布|发起)|(?:提交|登记|发布|发起)(?:了|成功)|已更新(?:申请|为)|申请已(?:经)?更新|(?:request|application) (?:has been |was )?(?:submitted|published|created)/i.test(text) && !submitted) return false;
-      if (/已(?:经)?(?:批准|获批)|申请已(?:经)?接受|owner已(?:经)?接受|(?:request|application) (?:has been |was )?approved/i.test(text) && !approved) return false;
+      const claims = statusClaims(text);
+      if (/已(?:经|成功)?(?:为您|为你|帮您|帮你)?(?:提交|登记|发布|发起)|(?:提交|登记|发布|发起)(?:了|成功)|已更新(?:申请|为)|申请已(?:经)?更新|(?:request|application) (?:has been |was )?(?:submitted|published|created)/i.test(claims) && !submitted) return false;
+      if (/已(?:经)?(?:批准|获批)|申请已(?:经)?接受|owner已(?:经)?接受|(?:request|application) (?:has been |was )?approved/i.test(claims) && !approved) return false;
       // A handoff registration is never proof that a person has joined.
       if (/真人已(?:经)?(?:加入|接入)|本人已(?:经)?接手|human (?:has )?joined/i.test(text)) return false;
       return true;

@@ -42,6 +42,17 @@ type Faq = {
 import { FileProgress, useWorkbenchFiles, type WorkbenchFile as Asset } from "./workbench-files";
 type Candidate = Faq & { selected: boolean; source: string };
 
+function introductionFeedback(status: string | undefined) {
+  switch (status) {
+    case "timeout": return "生成超时，请稍后重试。";
+    case "invalid_output": return "模型输出不完整或格式无效，请重试。";
+    case "no_valid_suggestions": return "建议未通过内容或来源校验，请重试。";
+    case "insufficient_material": return "没有新的有效建议，请补充代表简介后重试。";
+    case "success": return "生成的问题已存在，无需重复采用。";
+    default: return "根据简介生成失败，请稍后重试。";
+  }
+}
+
 type Props = {
   hasPublishedVersion?: boolean;
   initialTab?:"files"|"faq"|"boundaries";
@@ -154,6 +165,8 @@ export function RepresentativeKnowledgeRules(p: Props) {
     [note, setNote] = useState("");
   const [sources, setSources] = useState<string[]>([]),
     [includeIntro, setIncludeIntro] = useState(true);
+  const [noUsableText, setNoUsableText] = useState(false);
+  const hasDescription = Boolean(p.description.trim());
   const [rules, setRules] = useState(p.settings.boundaries);
   const [editing, setEditing] = useState<Faq | null>(null);
   const mounted = useRef(true),
@@ -299,8 +312,15 @@ export function RepresentativeKnowledgeRules(p: Props) {
       activity(false);
     }
   }
-  async function generate(ids: string[], intro: boolean, review: boolean) {
-    if (busy) return;
+  async function generate(
+    ids: string[],
+    { intro = true, review = true, fromDescription = false } = {},
+  ) {
+    if (busy || activeRequest.current) return;
+    if (!ids.length && intro && !hasDescription) {
+      setError("请先补充代表简介，或选择有正文的资料。");
+      return;
+    }
     if (!ids.length && !intro) {
       setError("请至少选择一项信息来源。");
       return;
@@ -319,26 +339,33 @@ export function RepresentativeKnowledgeRules(p: Props) {
         body: JSON.stringify({
           assetIds: ids.slice(0, 5),
           count: 3,
+          ...(fromDescription && { generateFromDescription: true }),
           ...(intro
             ? { representative: { name: p.name, description: p.description } }
             : {}),
         }),
       });
       const body = await r.json();
+      if (!mounted.current || controller.signal.aborted) return;
       if (!r.ok)
         throw Error(
           r.status === 401
             ? "请先登录后生成常见问题。"
             : body.error || "生成失败，请重试。",
         );
+      if (!fromDescription) setNoUsableText(body.status === "no_usable_sources");
       const seen = new Set(
         latest.current.faq.map((q) => normalizeFaqQuestion(q.title)),
       );
       const rows: Candidate[] = [];
       for (const item of body.suggestions ?? []) {
+        if (!item.sourceIds?.length || !item.sourceIds.every((id: string) =>
+          id === "representative" ? intro : ids.includes(id))) continue;
         const key = normalizeFaqQuestion(item.question);
         if (seen.has(key)) continue;
         seen.add(key);
+        const introSource = fromDescription || item.sourceIds.length > 1
+          ? "代表简介 · AI 生成" : "代表简介 · 固定模板";
         rows.push({
           id: crypto.randomUUID(),
           kind: "faq",
@@ -347,7 +374,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
           source: (item.sourceIds ?? [])
             .map((id: string) =>
               id === "representative"
-                ? "基本信息"
+                ? introSource
                 : assets.find((a) => a.id === id)?.title || "所选资料",
             )
             .join("、"),
@@ -358,18 +385,25 @@ export function RepresentativeKnowledgeRules(p: Props) {
       const failed = (body.results ?? []).filter((result: { status: string }) => !["success", "insufficient_material", "no_usable_sources"].includes(result.status));
       const empty = (body.results ?? []).filter((result: { status: string }) => ["insufficient_material", "no_usable_sources"].includes(result.status));
       // A failed retry must not erase previously reviewed, unsaved candidates.
+      if (fromDescription && !rows.length) {
+        const result = body.results?.find((r: { id: string }) => r.id === "representative");
+        setError(introductionFeedback(result?.status));
+        return;
+      }
       if (!rows.length && failed.length) {
         setError(`生成未完成：${failed.map((r: { title: string }) => r.title).join("、")}。原候选已保留，请稍后重试。`);
         return;
       }
       if (rows.length) setCandidates(rows);
       setNote([
+        body.status === "no_usable_sources" && rows.length ? "没有可用的资料正文，已按固定模板准备介绍，未调用模型。" : "",
+        body.descriptionTruncated ? "本次仅使用简介的前 500 字。" : "",
         rows.length ? "请核对答案与来源，确认后再采用。" : "没有新的可用建议，可以调整来源或补充资料后重试。",
         rows.some(q => !q.summary.trim()) ? "缺少可靠答案的条目未默认勾选，请补充答案后采用。" : "",
         failed.length ? `未完成生成：${failed.map((r: { title: string }) => r.title).join("、")}。可在调整来源中仅选择这些资料重试。` : "",
         empty.length ? `暂无可用问答：${empty.map((r: { title: string }) => r.title).join("、")}。` : "",
         (body.results ?? []).some((item: { usage: string }) => item.usage === "partial")
-          ? "较长资料仅参考了前 2,000 字。" : !ids.length ? "本次仅依据基本信息生成。" : "",
+          ? "较长资料仅参考了前 2,000 字。" : fromDescription ? "本次仅依据代表简介生成。" : "",
       ].filter(Boolean).join(" "));
       if (review && rows.length) setModal("review");
       else if (review && !rows.length) setError("没有新的可用建议，请调整来源或补充资料后重试。");
@@ -384,16 +418,19 @@ export function RepresentativeKnowledgeRules(p: Props) {
         );
     } finally {
       clearTimeout(timeout);
-      if (mounted.current) activity(false);
+      if (activeRequest.current === controller) {
+        activeRequest.current = null;
+        if (mounted.current) activity(false);
+      }
     }
   }
   useEffect(() => {
     if (tab === "faq" && !loading && !autoStarted.current && !p.faq.length) {
       autoStarted.current = true;
+      if (!ready.length && !hasDescription) return;
       void generate(
         ready.slice(0, 5).map((a) => a.id),
-        Boolean(p.description.trim()),
-        false,
+        { intro: hasDescription, review: false },
       );
     }
   }, [tab, loading]); // One automatic preparation per mounted representative, never re-run on edits.
@@ -530,7 +567,10 @@ export function RepresentativeKnowledgeRules(p: Props) {
         : error instanceof Error && !(error instanceof TypeError) ? error.message : "读取文档失败，请重试。");
     } finally {
       clearTimeout(timeout);
-      if (mounted.current && activeRequest.current === controller) activity(false);
+      if (activeRequest.current === controller) {
+        activeRequest.current = null;
+        if (mounted.current) activity(false);
+      }
     }
   }
   const errorNode = error ? (
@@ -694,12 +734,8 @@ export function RepresentativeKnowledgeRules(p: Props) {
                   <Icon name="sparkles" />
                 </span>
                 <div>
-                  <h3>
-                    {p.faq.length
-                      ? "让 AI 继续补充常见问题"
-                      : "先让 AI 帮你整理常见问题"}
-                  </h3>
-                  <p>根据基本信息和已关联资料准备建议，你确认后再加入。</p>
+                  <h3>{p.faq.length ? "补充常见问题" : "准备常见问题"}</h3>
+                  <p>有可用资料时由 AI 整理问答，没有正文时默认使用固定介绍。确认采用后才会加入草稿。</p>
                 </div>
               </div>
               <div className="d-faq-inputs">
@@ -729,19 +765,22 @@ export function RepresentativeKnowledgeRules(p: Props) {
                   ))}
                 </div>
               )}
+              {(!ready.length || noUsableText) && !loading && (
+                <p className="d-help" id="faq-introduction-notice">
+                  {hasDescription
+                    ? "选择“根据简介生成”会将代表名称和简介（最多 500 字）发送给 AI 模型，仅限本次，不发送文件。"
+                    : "请先补充代表简介，或选择有正文的资料。"}
+                </p>
+              )}
               <div className="d-faq-suggestion-actions">
                 <button
                   type="button"
                   className="d-button d-primary"
-                  disabled={busy}
+                  disabled={busy || loading || (!candidates.length && !hasDescription && !ready.length)}
                   onClick={() =>
                     candidates.length
                       ? setModal("review")
-                      : void generate(
-                          ready.slice(0, 5).map((a) => a.id),
-                          true,
-                          true,
-                        )
+                      : void generate(ready.slice(0, 5).map((a) => a.id))
                   }
                 >
                   <Icon name="sparkles" />
@@ -749,10 +788,19 @@ export function RepresentativeKnowledgeRules(p: Props) {
                     ? "正在准备建议…"
                     : candidates.length
                       ? `检查并采用（${candidates.length}）`
-                      : p.faq.length
-                        ? "生成补充建议"
-                        : "检查并采用"}
+                      : !ready.length ? "准备固定介绍" : "生成补充建议"}
                 </button>
+                {hasDescription && (!ready.length || noUsableText) && !loading && (
+                  <button
+                    type="button"
+                    className="d-button d-ghost"
+                    aria-describedby="faq-introduction-notice"
+                    disabled={busy}
+                    onClick={() => void generate([], { fromDescription: true })}
+                  >
+                    根据简介生成
+                  </button>
+                )}
                 <button
                   type="button"
                   className="d-button d-ghost"
@@ -1036,7 +1084,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                   type="button"
                   className="d-button d-primary"
                   disabled={busy}
-                  onClick={() => void generate(sources, includeIntro, true)}
+                  onClick={() => void generate(sources, { intro: includeIntro })}
                 >
                   生成建议
                 </button>
@@ -1169,7 +1217,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
           {modal === "sources" && (
             <>
               <p className="d-faq-modal-intro">
-                默认参考基本信息和已关联的知识文件，每次最多5份资料。
+                有正文时，AI 参考所选资料和勾选的基本信息。仅有简介时，默认准备固定介绍，不调用模型。
               </p>
               <label className="d-faq-source-option">
                 <input

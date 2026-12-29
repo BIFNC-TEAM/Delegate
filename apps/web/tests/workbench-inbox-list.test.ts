@@ -105,6 +105,14 @@ describe("会话与待处理", () => {
       inboxRows(inbox, "handled", "all", "active", "", new Set()).rows[0]?.id,
     ).toBe("4");
   });
+  it("C018 过期前缓存的会话摘要不能绕过服务端消息筛选，线索和事项仍可按标题查找", () => {
+    for (const tab of ["all", "leads", "pending", "handled"] as const) {
+      expect(inboxRows(inbox, tab, "all", "all", "你好", new Set()).rows).toEqual([]);
+    }
+    expect(inboxRows(inbox, "all", "all", "all", "你好", new Set(["甲"])).rows.map(r => r.id)).toEqual(["甲"]);
+    expect(inboxRows(inbox, "leads", "all", "all", "项目", new Set()).rows.map(r => r.id)).toEqual(["l"]);
+    expect(inboxRows(inbox, "handled", "all", "all", "报价", new Set()).rows.map(r => r.id)).toEqual(["4"]);
+  });
 });
 
 

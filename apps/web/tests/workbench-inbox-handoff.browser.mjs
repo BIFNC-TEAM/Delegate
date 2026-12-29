@@ -14,13 +14,16 @@ before(async () => {
     stdin: {
       contents: `
         import { createRoot } from "react-dom/client";
+        import { WorkbenchInbox } from "./app/dashboard/workbench-inbox";
         import { InboxThread } from "./app/dashboard/workbench-inbox-thread";
         import { DashboardInbox } from "./app/dashboard/dashboard-inbox";
         const { base, legacy, detail, task } = window.fixture;
         const noop = () => {};
         const snapshot = { representative: { displayName:"测试", timeZone:"Asia/Shanghai" },
           metrics:{}, conversations:[], pending:[], leads:[] };
-        createRoot(document.getElementById("root")).render(legacy
+        createRoot(document.getElementById("root")).render(window.fixture.inbox
+          ? <WorkbenchInbox initial={window.fixture.inbox} initialDetail={null} ownerId="owner" locale="zh" />
+          : legacy
           ? <DashboardInbox activeSlug="1234567" locale="zh" initialSnapshot={snapshot} initialDetail={detail} />
           : <InboxThread base={base} contact={{id:"c", contactName:"访客", channel:"web"}}
               zone="Asia/Shanghai" locale="zh" initial={null} ownerId="owner" revision={0} refresh={noop}
@@ -36,6 +39,56 @@ before(async () => {
   browser = await chromium.launch({ headless: true, executablePath: process.env.HANDOFF_CHROMIUM_PATH });
 });
 after(async () => browser?.close());
+
+test("refreshes search results when the inbox changes and clears them after a failed retry", async t => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 700 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(8000);
+  const inbox = { representative: { slug: "1234567", displayName: "测试", timeZone: "Asia/Shanghai" },
+    metrics: { unread: 0, pending: 0 }, pending: [], leads: [], conversations: [{
+      id: "c", contactName: "访客", channel: "web", lastMessage: "最近的消息",
+      lastMessageAt: "2026-12-28T00:00:00Z", lastSenderType: "audience", unreadCount: 0,
+    }] };
+  let polls = 0, hits = true, fail = false;
+  await page.route("**/*", route => {
+    const r = route.request(), url = new URL(r.url());
+    if (r.isNavigationRequest()) return route.fulfill({ contentType: "text/html", body: '<meta charset="utf-8"><div id="root"></div>' });
+    if (url.pathname === base + "/c") return route.fulfill({ json: {
+      id: "c", contact: { displayName: "访客" }, episode: { status: "active" }, messages: [], runs: [], notes: [],
+    } });
+    if (url.pathname !== base) return route.abort();
+    if (url.searchParams.has("messageQuery")) return fail
+      ? route.fulfill({ status: 500, json: {} }) : route.fulfill({ json: hits ? ["c"] : [] });
+    polls++;
+    return route.fulfill({ json: inbox });
+  });
+  await page.goto("https://dashboard.test/");
+  await page.evaluate(inbox => { window.fixture = { inbox }; }, inbox);
+  await page.addScriptTag({ content: bundle });
+  const input = page.getByLabel("搜索用户或消息");
+  const match = page.locator(".d-inbox-contact-preview");
+  await input.fill("历史唯一词");
+  await match.waitFor({ state: "hidden" });
+  await match.waitFor();
+  await match.click();
+  const thread = await page.getByRole("region", { name: "访客的会话" }).elementHandle();
+  // A poll that still matches must not remount the open editor.
+  await page.waitForResponse(r => r.url().includes("messageQuery=") && polls >= 2);
+  const stayedOpen = await thread.evaluate(element => element.isConnected);
+  hits = false;
+  await page.waitForResponse(r => r.url().includes("messageQuery=") && polls >= 3);
+  await page.getByText("没有符合条件的会话").waitFor();
+  assert.deepEqual([stayedOpen, await page.locator(".d-inbox-workspace").getAttribute("data-detail")],
+    [true, "closed"]);
+  hits = true;
+  await input.fill("另一次搜索");
+  await match.waitFor();
+  fail = true;
+  await input.fill("");
+  await input.fill("另一次搜索");
+  await page.getByText("历史消息搜索失败，请重试。").waitFor();
+  assert.equal(await match.count(), 0);
+});
 
 async function click(t, name, { legacy, human, resolved, task, activeHandoffId }) {
   const page = await browser.newPage();

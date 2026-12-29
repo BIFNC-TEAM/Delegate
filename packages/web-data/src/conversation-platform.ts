@@ -861,8 +861,8 @@ export type AcceptInboundMessageInput = {
   /** Trusted provider event time. Web callers must not set this value. */
   occurredAt?: Date;
   queueGeneration?: boolean;
-  /** Server-generated receipt, not visitor-authored text for lead or memory extraction. */
-  controlAction?: "request_handoff";
+  /** Server-only events excluded from lead and memory extraction. */
+  controlAction?: "request_handoff" | "clarification_answer";
   walletBilling?: {
     externalUserId: string;
     representativeId: string;
@@ -1191,16 +1191,35 @@ function markGenerationWalletSettled(
   } as Prisma.InputJsonObject;
 }
 
-// writeInteractionMessage assigns service:draft:<preparation>:<revision>.
-// Exclude these visitor-only events before pagination, including historical
-// drafts. A missing client id is normal for other system messages.
-const ownerMessageFilter: Prisma.MessageWhereInput = {
-  OR: [
-    { clientMessageId: null },
-    { clientMessageId: { not: { startsWith: "service:draft:" } } },
-    { senderType: { notIn: ["SYSTEM", "REPRESENTATIVE"] } },
+// Client-chosen IDs on audience messages cannot identify a private reply.
+// Check the server-written interaction, including ordinary messages without metadata.
+const ownerEventFilter: Prisma.MessageWhereInput = {
+  AND: [
+    { OR: [
+      { clientMessageId: null },
+      { senderType: { notIn: ["SYSTEM", "REPRESENTATIVE"] } },
+      { NOT: [
+        { clientMessageId: { startsWith: "service:draft:" } },
+        { clientMessageId: { startsWith: "service:clarification:" } },
+      ] },
+    ] },
+    { OR: [
+      { senderType: { not: "AUDIENCE" } },
+      { content: { path: ["serviceRequest", "type"], equals: Prisma.AnyNull } },
+      { content: { path: ["serviceRequest", "type"], not: "clarification_answer" } },
+    ] },
   ],
 };
+
+function ownerMessageFilter(): Prisma.MessageWhereInput {
+  return {
+    ...ownerEventFilter,
+    OR: [{ retentionExpiresAt: null }, { retentionExpiresAt: { gt: new Date() } }],
+  };
+}
+
+// Modern conversations can retain a mirror of a hidden message in the legacy table.
+const legacyConversation = { messages: { none: {} } } satisfies Prisma.ConversationWhereInput;
 
 export async function listConversationInboxSnapshot(
   representativeSlug: string,
@@ -1249,12 +1268,13 @@ export async function listConversationInboxSnapshot(
           take: 1,
         },
         messages: {
-          where: ownerMessageFilter,
+          where: ownerMessageFilter(),
           select: {text:true,redactedAt:true,senderType:true,createdAt:true},
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: 1,
         },
         turns: {
+          where: { conversation: legacyConversation },
           select: {messageText:true,direction:true,createdAt:true},
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: 1,
@@ -1285,6 +1305,7 @@ export async function listConversationInboxSnapshot(
       prisma.lead.findMany({
         where: {
           representativeId: representative.id,
+          OR: [{ evidenceMessageId: null }, { evidenceMessage: ownerEventFilter }],
           ...(workbench ? {} : { status: { notIn: [LeadStatus.WON, LeadStatus.LOST, LeadStatus.ARCHIVED] } }),
         },
         include: { contact: true, inboxTask:{select:{id:true}}, evidenceMessage:{select:{id:true,text:true,createdAt:true,...visibilityFields}} },
@@ -1297,7 +1318,14 @@ export async function listConversationInboxSnapshot(
           ruleIds: true, options: true, reply: true, createdAt: true, resolvedAt: true },
         orderBy: { createdAt: "desc" },
       }) : [],
-      workbench ? prisma.inboxTask.findMany({where:{conversation:{representativeId:representative.id}},include:{message:{select:{...visibilityFields,id:true,text:true,attachments:{select:{fileName:true}}}}},orderBy:{createdAt:"desc"}}) : [],
+      workbench ? prisma.inboxTask.findMany({
+        where: {
+          conversation: { representativeId: representative.id },
+          OR: [{ messageId: null }, { message: ownerEventFilter }],
+        },
+        include: { message: { select: { ...visibilityFields, id: true, text: true, attachments: { select: { fileName: true } } } } },
+        orderBy: { createdAt: "desc" },
+      }) : [],
     ]);
 
     const items = conversations.map<ConversationInboxItem>((conversation) => {
@@ -1518,7 +1546,7 @@ export async function getConversationDetailSnapshot(
         },
         messages: {
           where: {
-            AND: [ownerMessageFilter],
+            AND: [ownerMessageFilter()],
             ...(messageId ? { id: messageId } : {}),
             ...(before ? { OR: [{ createdAt: { lt: before.at } }, { createdAt: before.at, id: { lt: before.id } }] } : {}),
           },
@@ -1541,7 +1569,10 @@ export async function getConversationDetailSnapshot(
           take: 200,
         },
         turns: {
-          ...(before ? { where: { OR: [{ createdAt: { lt: before.at } }, { createdAt: before.at, id: { lt: before.id } }] } } : {}),
+          where: {
+            conversation: legacyConversation,
+            ...(before ? { OR: [{ createdAt: { lt: before.at } }, { createdAt: before.at, id: { lt: before.id } }] } : {}),
+          },
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: 200,
         },
@@ -1559,8 +1590,7 @@ export async function getConversationDetailSnapshot(
 
     const episode = conversation.episodes[0];
     const assignment = conversation.assignments[0];
-    const legacyTurns = !messageId && !conversation.messages.length && (!before || (before.legacyTurns &&
-      !await prisma.message.findFirst({ where: { conversationId: conversation.id }, select: { id: true } })));
+    const legacyTurns = !messageId && !conversation.messages.length && conversation.turns.length > 0 && (!before || !!before.legacyTurns);
     const messages = !legacyTurns
       ? conversation.messages.reverse().map((message) => ({
           id: message.id,
@@ -2503,7 +2533,8 @@ async function acceptConversationInput(
 
     const handoffReceipt = normalizedChannel === "web" && input.queueGeneration === false
       && input.controlAction === "request_handoff";
-    if (!reusedAnswer && !handoffReceipt) {
+    const privateClarification = normalizedChannel === "web" && input.controlAction === "clarification_answer";
+    if (!reusedAnswer && !handoffReceipt && !privateClarification) {
       if (conversation.representative.id.startsWith("onboarding-") && message.text && !message.redactedAt) {
         await recordCommercialLead(tx, {
           representativeId: conversation.representative.id,
@@ -2659,7 +2690,7 @@ async function acceptConversationInput(
         data: {
           activeEpisodeId: episode.id,
           state: "AI_QUEUED",
-          ...(!reusedAnswer ? { unreadCount: { increment: 1 }, lastMessageAt: createdAt } : {}),
+          ...(!reusedAnswer && !privateClarification ? { unreadCount: { increment: 1 }, lastMessageAt: createdAt } : {}),
         },
       });
 
@@ -2684,8 +2715,7 @@ async function acceptConversationInput(
             : run
               ? "AI_QUEUED"
               : conversation.state,
-        unreadCount: { increment: 1 },
-        lastMessageAt: createdAt,
+        ...(!privateClarification ? { unreadCount: { increment: 1 }, lastMessageAt: createdAt } : {}),
       },
     });
 
@@ -11520,13 +11550,26 @@ export async function markConversationRead(input: {
 }
 
 export async function findConversationsContainingMessage(representativeSlug: string, ownerId: string, query: string) {
+  const contains = { contains: query, mode: "insensitive" } as const;
   const rows = await prisma.conversation.findMany({
     where: {
       representative: { slug: representativeSlug, ownerId },
-      messages: { some: { redactedAt: null, AND: [
-        {OR:[{text:{contains:query,mode:"insensitive"}},{inboxFeedback:{some:{kind:"correction",after:{contains:query,mode:"insensitive"}}}}]},
-        {OR:[{retentionExpiresAt:null},{retentionExpiresAt:{gt:new Date()}}]},
-      ]} },
+      OR: [
+        { ...legacyConversation, turns: { some: { messageText: contains } } },
+        { messages: { some: {
+          redactedAt: null,
+          AND: [ownerMessageFilter()],
+          OR: [
+            { text: contains },
+            {
+              senderType: "REPRESENTATIVE",
+              deliveryStatus: { in: ["SENT", "EDITED"] },
+              failureCode: null,
+              inboxFeedback: { some: { kind: "correction", after: contains } },
+            },
+          ],
+        } } },
+      ],
     },
     select: { id: true },
   });

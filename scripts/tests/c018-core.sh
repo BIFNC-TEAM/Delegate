@@ -40,6 +40,8 @@ status=0
 pnpm exec vitest run --no-file-parallelism -t C018 \
   apps/conversation-worker/tests/agent-capabilities.test.ts \
   apps/web/tests/faq-suggestions-route.test.ts \
+  apps/web/tests/workbench-inbox-list.test.ts \
+  packages/model-runtime/tests/faq-suggestions.test.ts \
   apps/web/tests/dashboard-conversation-handoff-route.test.ts \
   apps/reps/tests/plaza-recommend-route.test.ts \
   apps/reps/tests/public-original-download-route.test.ts \
@@ -51,8 +53,8 @@ pnpm exec vitest run --no-file-parallelism -t C018 \
 # Keep all browser surfaces covered even when a different slice is still red.
 if [[ ${1:-} == --browser ]]; then
   node --test --test-concurrency=1 apps/reps/tests/public-handoff.browser.mjs \
-    apps/web/tests/{representative-pricing,workbench-inbox-handoff}.browser.mjs || status=1
+    apps/web/tests/{representative-pricing,workbench-inbox-handoff,faq-suggestions}.browser.mjs || status=1
 else
-  echo "Browser tests omitted. Re-run with --browser to include handoff and pricing." >&2
+  echo "Browser tests omitted. Re-run with --browser to include handoff, pricing and FAQ." >&2
 fi
 exit "$status"

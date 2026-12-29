@@ -21,7 +21,9 @@ function bodyOfSize(bytes: number) {
 
 function request(chunks: Uint8Array[], declaredLength?: number) {
   let index = 0;
+  const cancel = vi.fn();
   const body = new ReadableStream<Uint8Array>({
+    cancel,
     pull(controller) {
       const chunk = chunks[index++];
       if (chunk) controller.enqueue(chunk);
@@ -35,7 +37,7 @@ function request(chunks: Uint8Array[], declaredLength?: number) {
       ...(declaredLength === undefined ? {} : { "content-length": String(declaredLength) }),
     },
   };
-  return { req: new Request(origin + "/plaza/recommend", init), reads: () => index };
+  return { req: new Request(origin + "/plaza/recommend", init), reads: () => index, cancel };
 }
 
 describe("C018 plaza recommendation request size", () => {
@@ -55,7 +57,7 @@ describe("C018 plaza recommendation request size", () => {
     expect(await response.json()).toMatchObject({ results: [{ card }] });
   });
 
-  it.each([undefined, 5000, 5001])("rejects 5001 bytes with Content-Length %s before lookup", async length => {
+  it.each([undefined, 1, 5000, 5001])("rejects 5001 bytes with Content-Length %s before lookup", async length => {
     const bytes = bodyOfSize(5001);
     const { req } = request([bytes.slice(0, 5000), bytes.slice(5000)], length);
     const response = await POST(req);
@@ -66,10 +68,35 @@ describe("C018 plaza recommendation request size", () => {
 
   it("stops reading as soon as the cumulative size exceeds 5000 bytes", async () => {
     const bytes = bodyOfSize(5001);
-    const { req, reads } = request([bytes.slice(0, 4999), bytes.slice(4999), new Uint8Array(1024)]);
+    const { req, reads, cancel } = request([bytes.slice(0, 4999), bytes.slice(4999), new Uint8Array(1024)]);
     const response = await POST(req);
     expect([400, 413]).toContain(response.status);
     expect(reads()).toBe(2);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(req.body?.locked).toBe(false);
+    expect(mocks.directory).not.toHaveBeenCalled();
+    expect(mocks.judge).not.toHaveBeenCalled();
+  });
+
+  it("cancels a declared oversized body without pulling any bytes", async () => {
+    const { req, reads, cancel } = request([bodyOfSize(5001)], 5001);
+    expect([400, 413]).toContain((await POST(req)).status);
+    expect(reads()).toBe(0);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(mocks.directory).not.toHaveBeenCalled();
+    expect(mocks.judge).not.toHaveBeenCalled();
+  });
+
+  it("rejects a large first chunk and still enforces the task limit on small JSON bodies", async () => {
+    const { req, reads, cancel } = request([bodyOfSize(5001), bodyOfSize(5000)]);
+    expect([400, 413]).toContain((await POST(req)).status);
+    expect(reads()).toBe(1);
+    expect(cancel).toHaveBeenCalledOnce();
+    for (const input of [JSON.stringify({ task: "问".repeat(601) }), "{", "null"]) {
+      const { req } = request([new TextEncoder().encode(input)]);
+      expect((await POST(req)).status).toBe(400);
+      expect(req.body?.locked).toBe(false);
+    }
     expect(mocks.directory).not.toHaveBeenCalled();
     expect(mocks.judge).not.toHaveBeenCalled();
   });

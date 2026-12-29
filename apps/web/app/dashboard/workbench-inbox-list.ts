@@ -110,14 +110,17 @@ export function inboxRows(
       (filter === "ai" && (!c || c.assignedOperatorName))
     )
       return false;
+    // Message previews can be older than the server's visibility check.
+    // Only localized system labels need a lookup the raw message query cannot do.
+    const systemLabel = c?.lastSenderType === "system" ? inboxPreviewText(c, locale) : undefined;
     return (
       !query ||
       (c && matchingMessages.has(c.id)) ||
       [
         name,
-        summary,
+        request || lead ? summary : undefined,
         c?.contactHandle,
-        c ? inboxPreviewText(c, locale) : undefined,
+        systemLabel !== c?.lastMessage ? systemLabel : undefined,
         request?.reason,
         lead?.summary,
         lead?.kind,

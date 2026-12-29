@@ -6,8 +6,7 @@ vi.mock("@delegate/model-runtime", () => ({ generateFaqSuggestions: mocks.genera
 import { POST } from "../app/api/dashboard/faq-suggestions/route";
 import { RepresentativeAccessError, KnowledgeLibraryError } from "@delegate/web-data";
 const request = (body: unknown) => new Request("http://localhost/api/dashboard/faq-suggestions", { method: "POST", body: JSON.stringify(body) });
-// C018 test adapter. Keep the provisional opt-in in one place until the workbench
-// request contract is integrated. Existing callers omit it.
+// Only the explicit workbench action opts this one request into generation.
 const fromDescription = (description: string) => request({
   assetIds: [], representative: { description }, generateFromDescription: true,
 });
@@ -37,6 +36,92 @@ describe("FAQ suggestions API", () => {
     expect(await response.json()).toMatchObject({ status: "no_usable_sources", suggestions: [] });
     expect(mocks.generate).not.toHaveBeenCalled();
   });
+
+  it("C018 keeps an explicit false on the fixed introduction path", async () => {
+    const response = await POST(request({
+      assetIds: [], representative: { description: "介绍" }, generateFromDescription: false,
+    }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      status: "no_usable_sources", suggestions: [{ sourceIds: ["representative"], answer: "介绍" }],
+    });
+    expect(mocks.generate).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, { name: "顾问", description: "  " }])(
+    "C018 requires a real description for the explicit action (%j)", async representative => {
+      const response = await POST(request({ assetIds: [], representative, generateFromDescription: true }));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: expect.stringContaining("简介") });
+      expect(mocks.generate).not.toHaveBeenCalled();
+    },
+  );
+
+  it("C018 rejects truthy non-boolean flags before lookup or generation", async () => {
+    const response = await POST(request({
+      assetIds: [], representative: { description: "介绍" }, generateFromDescription: "true",
+    }));
+    expect(response.status).toBe(400);
+    expect(mocks.assets).not.toHaveBeenCalled();
+    expect(mocks.generate).not.toHaveBeenCalled();
+  });
+
+  it("C018 checks even ignored files before allowing explicit description generation", async () => {
+    const ids = ["a", "b", "c", "d", "e", "denied"];
+    mocks.assets.mockRejectedValue(new KnowledgeLibraryError("unavailable asset details"));
+    const response = await POST(request({
+      assetIds: ids, representative: { description: "介绍" }, generateFromDescription: true,
+    }));
+    expect(mocks.assets).toHaveBeenCalledWith("owner", ids, 5);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "One or more knowledge assets are unavailable." });
+    expect(mocks.generate).not.toHaveBeenCalled();
+  });
+
+  it("C018 sends only bounded representative fields when the selected files are blank", async () => {
+    const suggestion = { question: "做什么？", answer: "提供咨询", sourceIds: ["representative"] };
+    mocks.assets.mockResolvedValue([{ ...asset("a"), extractedText: "  " }]);
+    mocks.generate.mockResolvedValue({ status: "success", suggestions: [suggestion], sources: [] });
+    const response = await POST(request({
+      assetIds: ["a"], count: 2, generateFromDescription: true,
+      representative: { name: " 顾问 ", description: "😀".repeat(501), internalNote: "hidden" },
+    }));
+    expect(response.status).toBe(200);
+    expect(mocks.generate).toHaveBeenCalledOnce();
+    expect(mocks.generate).toHaveBeenCalledWith({
+      sources: [], count: 2, representative: { name: "顾问", description: "😀".repeat(500) },
+    }, { reviewMode: true });
+    expect(await response.json()).toMatchObject({
+      status: "success", descriptionTruncated: true, suggestions: [suggestion],
+      results: [{ id: "a", usage: "skipped" }, { id: "representative", title: "代表简介", suggestions: [suggestion] }],
+    });
+  });
+
+  it("C018 preserves the citation requirement when documents are usable despite the opt-in", async () => {
+    const response = await POST(request({
+      assetIds: ["a"], representative: { description: "介绍" }, generateFromDescription: true,
+    }));
+    expect(response.status).toBe(200);
+    expect(mocks.generate).toHaveBeenCalledOnce();
+    expect(mocks.generate).toHaveBeenCalledWith(expect.objectContaining({
+      sources: [{ id: "a", title: "a", text: "资料" }],
+    }), expect.objectContaining({ requireSourceCitation: true }));
+    expect((await response.json()).suggestions).toEqual([
+      { question: "当前代表有什么功能或作用？", answer: "介绍", sourceIds: ["representative"] },
+      { question: "Q", answer: "A", sourceIds: ["a"] },
+    ]);
+  });
+
+  it.each(["insufficient_material", "no_valid_suggestions", "timeout"])(
+    "C018 preserves %s without adding a template to a description generation result", async status => {
+      mocks.generate.mockResolvedValue({ status, suggestions: [], sources: [], reason: "本次没有可用候选" });
+      const response = await POST(fromDescription("提供咨询"));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        results: [{ id: "representative", status, reason: "本次没有可用候选" }], suggestions: [],
+      });
+    },
+  );
 
   it("C018 rejects the whole selection before returning an introduction or generating from an allowed file", async () => {
     const assetIds = ["a", "foreign"];

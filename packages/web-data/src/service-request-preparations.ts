@@ -245,7 +245,7 @@ export async function prepareWebServiceRequestContext(input: { slug: string; aud
   return { actor: { role: "visitor" as const, representativeId: representative.id, contactId: contact.id, audienceIdentityId: input.audienceIdentityId }, conversationId: conversation.id,
     representativeVersionId: episode?.representativeVersionId ?? representative.activeVersionId };
 }
-async function ensureSource(tx: Tx, context: PreparationContext, text: string, clientMessageId: string, queueGeneration = false) {
+async function ensureSource(tx: Tx, context: PreparationContext, text: string, clientMessageId: string, queueGeneration = false, controlAction?: "clarification_answer") {
   {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${context.conversationId}))`;
     const existing = await tx.message.findUnique({ where: { conversationId_clientMessageId: { conversationId: context.conversationId, clientMessageId } } });
@@ -257,7 +257,11 @@ async function ensureSource(tx: Tx, context: PreparationContext, text: string, c
     }
   }
   const representative = await tx.representative.findUniqueOrThrow({ where: { id: context.actor.representativeId }, select: { slug: true } });
-  return acceptInboundConversationMessage({ representativeSlug: representative.slug, conversationId: context.conversationId, text, clientMessageId, channel: "web", queueGeneration, ...(context.sourceIdentityLinkId ? { sourceIdentityLinkId: context.sourceIdentityLinkId } : {}) }, tx);
+  return acceptInboundConversationMessage({
+    representativeSlug: representative.slug, conversationId: context.conversationId, text, clientMessageId,
+    channel: "web", queueGeneration, ...(controlAction ? { controlAction } : {}),
+    ...(context.sourceIdentityLinkId ? { sourceIdentityLinkId: context.sourceIdentityLinkId } : {}),
+  }, tx);
 }
 export async function beginRequestIntake(context: PreparationContext, input: { text: string; key: string }) {
   return prisma.$transaction(async tx => {
@@ -519,7 +523,7 @@ export async function answerClarification(context: PreparationContext, input: { 
     if (choice?.requiresText && !input.text?.trim()) throw new ServiceRequestError("additional_information_required", 400);
     const answer = [choice?.label, input.text?.trim()].filter(Boolean).join("；");
     if (!answer || answer.length > 8000) throw new ServiceRequestError("invalid_answer", 400);
-    const result = await ensureSource(tx, context, `对于“${payload.question}”的回答：${answer}`, sourceKey, true);
+    const result = await ensureSource(tx, context, `对于“${payload.question}”的回答：${answer}`, sourceKey, true, "clarification_answer");
     const interaction = { version: 1, type: "clarification_answer", preparationId: row.id, revision: row.revision + 1, text: answer };
     await tx.message.update({ where: { id: result.message.id }, data: { content: { ...(result.message.content as object ?? {}), serviceRequest: interaction, serviceRequestAnswerHash: inputHash } } });
     const answers = [...(payload.answers ?? []), { question: payload.question!, answer }];

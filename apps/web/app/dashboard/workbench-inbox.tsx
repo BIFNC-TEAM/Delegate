@@ -46,10 +46,7 @@ export function WorkbenchInbox({
     [filter, setFilter] = useState<InboxFilter>("all"),
     [leadFilter, setLeadFilter] = useState<LeadFilter>("active");
   const [query, setQuery] = useState(""),
-    [matches, setMatches] = useState<{ query: string; ids: string[] }>({
-      query: "",
-      ids: [],
-    });
+    [matches, setMatches] = useState<{ query: string; ids: string[] } | null>(null);
   const [chosen, setChosen] = useState(initialDetail?.id ?? ""),
     [mobileDetail, setMobileDetail] = useState(false);
   const [error, setError] = useState(""),
@@ -107,8 +104,13 @@ export function WorkbenchInbox({
     const key = query.trim(),
       abort = new AbortController();
     setSearchError("");
+    // Keep the active thread mounted while rechecking the same search
+    // against a fresh snapshot. Drop old IDs on a new query or on failure.
+    if (!key || tab === "leads") {
+      setMatches(null);
+      return;
+    }
     const timer = setTimeout(async () => {
-      if (!key || tab === "leads") return;
       try {
         const ids = await inboxRequest<string[]>(
           base + "?messageQuery=" + encodeURIComponent(key),
@@ -116,14 +118,17 @@ export function WorkbenchInbox({
         );
         if (!abort.signal.aborted) setMatches({ query: key, ids });
       } catch {
-        if (!abort.signal.aborted) setSearchError("历史消息搜索失败，请重试。");
+        if (!abort.signal.aborted) {
+          setMatches(null);
+          setSearchError("历史消息搜索失败，请重试。");
+        }
       }
     }, 200);
     return () => {
       clearTimeout(timer);
       abort.abort();
     };
-  }, [base, query, tab, revision]);
+  }, [base, query, tab, revision, data]);
   const results = useMemo(
     () =>
       inboxRows(
@@ -132,7 +137,7 @@ export function WorkbenchInbox({
         filter,
         leadFilter,
         query,
-        new Set(matches.query === query.trim() ? matches.ids : []),
+        new Set(matches?.query === query.trim() ? matches.ids : []),
         locale,
       ),
     [data, tab, filter, leadFilter, query, matches, locale],
@@ -150,6 +155,9 @@ export function WorkbenchInbox({
     (tab === "all" && filter === "unread"
       ? data.conversations.find((c) => c.id === chosen)
       : undefined);
+  useEffect(() => {
+    if (mobileDetail && !contact && !selected) setMobileDetail(false);
+  }, [mobileDetail, contact, selected]);
   function switchTo(next: InboxTab, mode: InboxFilter = "all") {
     setTab(next);
     setFilter(mode);
@@ -284,7 +292,9 @@ export function WorkbenchInbox({
               }
               value={query}
               onChange={(e) => {
+                setMatches(null);
                 setQuery(e.target.value);
+                setMobileDetail(false);
                 setChosen("");
               }}
             />

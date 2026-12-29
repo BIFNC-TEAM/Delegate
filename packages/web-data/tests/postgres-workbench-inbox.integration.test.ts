@@ -9,7 +9,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { readPublishedServiceBoundaries, setServiceBoundaryDraft } from "../src/service-requests";
 import { resolveServiceBoundaryAction } from "../src/service-request-contract";
-import { prepareInitialRequestTool, confirmInitialPreparation, publishConfirmedInitial, requestServiceHandoffs } from "../src/service-request-preparations";
+import { answerClarification, prepareInitialRequestTool, confirmInitialPreparation, publishConfirmedInitial, requestServiceHandoffs } from "../src/service-request-preparations";
 import { executeConversationRequestOperation } from "../src/conversation-service-request-api";
 import { registeredRequestVisitor } from "./c008-postgres-fixture";
 import {
@@ -883,23 +883,92 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     const { owner, rep } = await publish();
     const { context, source, item } = await registeredRequestVisitor(rep);
     const marker = "仅草稿" + randomUUID().slice(0, 8);
+    // The submitted timeline event contains the summary, not the draft text.
+    const submitted = "正式摘要" + randomUUID().slice(0, 8);
     const search = (text: string) => findConversationsContainingMessage(rep.slug, owner.id, text);
     const inbox = () => listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    const detail = (messageId?: string) =>
+      getConversationDetailSnapshot(rep.slug, context.conversationId, owner.id, undefined, messageId);
     const before = await inbox();
     expect(await search("申请商品a八折")).toEqual([context.conversationId]);
     expect(await search(marker)).toEqual([]);
     const prep = await prepareInitialRequestTool(context, source.id, {
-      overflow: false, items: [{ ...item, content: item.content + marker }],
+      overflow: false, items: [{ ...item, content: item.content + marker + submitted, summary: item.summary + submitted }],
     });
+    const draft = await prisma.message.findFirstOrThrow({
+      where: { conversationId: context.conversationId, clientMessageId: { startsWith: "service:draft:" + prep.id } },
+    });
+    expect(draft.text).toContain(marker);
     const after = await inbox();
     expect(after?.pending).toEqual(before?.pending);
+    expect(after?.metrics).toEqual(before?.metrics);
+    expect(after?.conversations[0]?.lastMessage).toBe(source.text);
     expect(JSON.stringify(after?.conversations)).not.toContain(marker);
+    expect((await detail(draft.id))?.messages).toEqual([]);
+    expect(JSON.stringify((await detail())?.messages)).not.toContain(marker);
     expect.soft(await search(marker)).toEqual([]);
+    expect.soft(await search(submitted)).toEqual([]);
 
     const confirmed = await confirmInitialPreparation(context, { id: prep.id, revision: prep.revision });
     await publishConfirmedInitial(context, prep.id, confirmed.confirmationMessageId!);
     expect((await inbox())?.pending).toHaveLength(1);
-    expect(await search(marker)).toEqual([context.conversationId]);
+    const receipt = (await detail())!.messages.find(m => m.text.includes(submitted))!;
+    expect(receipt.id).not.toBe(draft.id);
+    expect(await search(marker)).toEqual([]);
+    expect(await search(submitted)).toEqual([context.conversationId]);
+    await prisma.message.update({ where: { id: receipt.id }, data: { redactedAt: new Date() } });
+    expect(await search(submitted)).toEqual([]);
+  });
+
+  it("C018 hides application clarification events but preserves visitor messages with similar IDs", async () => {
+    const { owner, rep } = await publish();
+    const { context, source, item, audience, audienceId } = await registeredRequestVisitor(rep);
+    const { conversationId } = context;
+    const question = "澄清哪一种" + randomUUID().slice(0, 8);
+    const answer = "我们需要团队培训" + randomUUID().slice(0, 8);
+    const before = await listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    const prep = await prepareInitialRequestTool(context, source.id, { overflow: false, items: [item], question });
+    const result = await answerClarification(context, { id: prep.id, revision: prep.revision, text: answer, key: randomUUID() });
+    expect(result.runId).toBeTruthy();
+    const history = await getPublicConversationHistory({ representativeSlug: rep.slug, audienceIdentityId: audience.id, audienceId });
+    expect(history.messages.some(m => m.text === question)).toBe(true);
+    expect(history.messages.some(m => m.id === result.messageId && m.text.includes(answer))).toBe(true);
+    const search = (text: string) => findConversationsContainingMessage(rep.slug, owner.id, text);
+    expect.soft(await search(question)).toEqual([]);
+    expect.soft(await search(answer)).toEqual([]);
+    const list = await listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    expect.soft(list?.conversations[0]?.lastMessage).toBe(source.text);
+    expect.soft(list?.metrics.unread).toBe(before?.metrics.unread);
+    expect.soft(list?.leads).toEqual([]);
+    expect.soft(JSON.stringify(list)).not.toContain(answer);
+    expect(list?.metrics.pending).toBe(0);
+    const detail = await getConversationDetailSnapshot(rep.slug, conversationId, owner.id);
+    expect.soft(detail?.messages.map(m => m.id)).toEqual([source.id]);
+    expect.soft((await getConversationDetailSnapshot(rep.slug, conversationId, owner.id, undefined, result.messageId))?.messages).toEqual([]);
+    const evidenceMessageId = result.messageId;
+    expect.soft(await prisma.lead.count({ where: { evidenceMessageId } })).toBe(0);
+    // Older builds could already have linked a lead and task to the draft reply.
+    const lead = await prisma.lead.upsert({
+      where: { evidenceMessageId }, update: {},
+      create: { representativeId: rep.id, contactId: context.actor.contactId, conversationId, evidenceMessageId, title: "团队培训" },
+    });
+    await prisma.inboxTask.create({ data: {
+      conversationId, messageId: evidenceMessageId, leadId: lead.id, sourceKey: randomUUID(), kind: "lead", title: lead.title, summary: answer,
+    } });
+    const historical = await listConversationInboxSnapshot(rep.slug, owner.id, owner.id);
+    expect.soft(historical?.leads).toEqual([]);
+    expect.soft(historical?.pending).toEqual([]);
+    expect.soft(JSON.stringify(historical)).not.toContain(answer);
+    await prisma.message.createMany({ data: [
+      { conversationId, senderType: "AUDIENCE", clientMessageId: "service:draft:visitor", text: "普通访客发言" },
+      { conversationId, senderType: "AUDIENCE", clientMessageId: "clarification:visitor", text: "对于“同前缀”的回答：普通聊天", content: { text: "普通聊天" } },
+      { conversationId, senderType: "SYSTEM", clientMessageId: null, text: "历史系统通知" },
+      { conversationId, senderType: "SYSTEM", clientMessageId: "service:draft:old", text: "历史私有草稿" },
+    ] });
+    expect(await search("普通访客发言")).toEqual([conversationId]);
+    expect(await search("同前缀")).toEqual([conversationId]);
+    expect(await search("历史系统通知")).toEqual([conversationId]);
+    expect(await search("历史私有草稿")).toEqual([]);
   });
 
   it("shows confirmed applications only and delivers the owner decision exactly once", async () => {
@@ -979,6 +1048,55 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
       });
     return { owner, rep, chat, episodeId, act, history };
   }
+  it("C018 never falls back to expired messages or their mirrored turns", async () => {
+    const { owner, rep, chat, episodeId } = await fixture();
+    const text = "最后一条过期消息" + randomUUID().slice(0, 8);
+    const preview = async () => (await listConversationInboxSnapshot(rep.slug, owner.id, owner.id))?.conversations[0];
+    const detail = (id?: string) => getConversationDetailSnapshot(rep.slug, chat.id, owner.id, undefined, id);
+    const search = () => findConversationsContainingMessage(rep.slug, owner.id, text);
+    await prisma.conversationTurn.create({ data: { conversationId: chat.id, direction: "inbound", messageText: text } });
+    expect((await preview())?.lastMessage).toBe(text);
+    expect((await detail())?.messages[0]?.text).toBe(text);
+    expect.soft(await search()).toEqual([chat.id]);
+    const expired = await prisma.message.create({ data: {
+      conversationId: chat.id, episodeId, senderType: "AUDIENCE", deliveryStatus: "SENT", text, retentionExpiresAt: new Date(0),
+    } });
+    expect(await search()).toEqual([]);
+    expect.soft((await preview())?.lastMessage).toBe("No messages yet");
+    expect.soft((await detail())?.messages).toEqual([]);
+    expect.soft((await detail(expired.id))?.messages).toEqual([]);
+    const prior = await prisma.message.create({ data: {
+      conversationId: chat.id, episodeId, senderType: "AUDIENCE", text: "前一条可见消息", createdAt: new Date(0),
+    } });
+    expect((await preview())?.lastMessage).toBe(prior.text);
+    expect((await detail())?.messages.map(m => m.id)).toEqual([prior.id]);
+  });
+
+  it("C018 searches corrections only within the visible reply, representative and owner", async () => {
+    const { owner, rep, chat, episodeId, act } = await fixture();
+    const original = "原答复" + randomUUID().slice(0, 8);
+    const corrected = "正式修正" + randomUUID().slice(0, 8);
+    const target = await prisma.message.create({ data: {
+      conversationId: chat.id, episodeId, senderType: "REPRESENTATIVE", deliveryStatus: "SENT", text: original,
+    } });
+    await act({ action: "correction", messageId: target.id, revision: 0, requestKey: randomUUID(), text: corrected, note: "" });
+    const search = (text: string) => findConversationsContainingMessage(rep.slug, owner.id, text);
+    expect(await search(corrected)).toEqual([chat.id]);
+    expect(await findConversationsContainingMessage(rep.slug, randomUUID(), corrected)).toEqual([]);
+    expect(await findConversationsContainingMessage("other-" + rep.slug, owner.id, corrected)).toEqual([]);
+    const where = { id: target.id };
+    await prisma.message.update({ where, data: { clientMessageId: "service:draft:historical" } });
+    expect.soft(await search(corrected)).toEqual([]);
+    await prisma.message.update({ where, data: { clientMessageId: null, deliveryStatus: "CANCELED" } });
+    expect.soft(await search(corrected)).toEqual([]);
+    await prisma.message.update({ where, data: { deliveryStatus: "SENT", retentionExpiresAt: new Date(0) } });
+    expect(await search(original)).toEqual([]);
+    expect(await search(corrected)).toEqual([]);
+    await prisma.message.update({ where, data: { retentionExpiresAt: null, redactedAt: new Date() } });
+    expect(await search(original)).toEqual([]);
+    expect(await search(corrected)).toEqual([]);
+  });
+
   it("preserves original replies, isolates private suggestions and pins each notice to its revision", async () => {
     const { owner, rep, chat, episodeId, act, history } = await fixture();
     const target = await prisma.message.create({

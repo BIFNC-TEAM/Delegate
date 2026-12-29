@@ -155,6 +155,8 @@ describe("V2 worker integration", () => {
       const request = mocks.run.mock.calls.at(-1)![0];
       expect(request.instructions).not.toMatch(/CARD_|publishedRole|Published response languages/);
       expect(request.instructions).toContain("PUBLISHED_CAPABILITY_DATA");
+      expect(request.instructions).toContain("show the arithmetic directly and do not call a sandbox");
+      expect(request.instructions).toContain("does not apply to attachments");
       expect(JSON.stringify(mocks.complete.mock.calls)).not.toContain("PINNED_TASK");
       return request;
     };
@@ -558,6 +560,47 @@ describe("V2 worker integration", () => {
     expect(mocks.allocate).toHaveBeenCalledWith({ runId: "run", outboxId: "outbox", leaseAttempt: 1,
       source: { id: "artifact", title: "Web", channel: "web" }, receiptReference: "execution:revision" });
   });
+  it.each([{ attempts: 16 }, { modelTurns: 8 }, { tokens: 200_000 }, { tokens: 199_999 }])("starts a fresh turn after a spent read-only clarification (%j)", async spent => {
+    mocks.prior.mockResolvedValue({ record: { taskId: "spent", inputMessageIds: ["prior"], usage: { ...usage, ...spent }, attemptedWrites: [] },
+      messages: [{ id: "prior", text: "上一问", createdAt: new Date(3) }] });
+    await processV2ConversationTurn(makeHost() as any);
+    expect(mocks.run.mock.calls[0]![0].session).toBeUndefined();
+    expect(mocks.safeHistory).toHaveBeenCalledWith(expect.objectContaining({ excludeInputIds: [] }));
+    expect(mocks.complete.mock.calls[0]![0].agentTrace.v2Task).toMatchObject({ taskId: "run", inputMessageIds: ["message"], usage });
+  });
+  it.each([
+    { attemptedWrites: ["a".repeat(64)], hasServiceInteraction: false, attempts: 16 },
+    { attemptedWrites: [], hasServiceInteraction: true, attempts: 16 },
+    { attemptedWrites: [], hasServiceInteraction: false, attempts: 1 },
+  ])("does not reset protected tasks or treat per-turn elapsed time as exhausted (%j)", async row => {
+    const priorUsage = { ...usage, attempts: row.attempts, activeMs: 120_001 };
+    mocks.prior.mockResolvedValue({ record: { taskId: "old", inputMessageIds: ["prior"], usage: priorUsage, attemptedWrites: row.attemptedWrites },
+      hasServiceInteraction: row.hasServiceInteraction, messages: [{ id: "prior", text: "原问题", createdAt: new Date(3) }] });
+    await processV2ConversationTurn(makeHost() as any);
+    expect(mocks.run.mock.calls[0]![0].session).toMatchObject({ taskId: "old", usage: priorUsage, attemptedWrites: row.attemptedWrites });
+    expect(Boolean(mocks.run.mock.calls[0]![0].restartSpentReadOnlyTask)).toBe(!row.attemptedWrites.length && !row.hasServiceInteraction);
+  });
+  it("drops prior task identifiers on a first-dispatch admission reset", async () => {
+    const result = await mocks.run();
+    mocks.run.mockClear();
+    mocks.run.mockResolvedValueOnce({ ...result, restartedTask: true });
+    mocks.prior.mockResolvedValue({ record: { taskId: "old", inputMessageIds: ["prior"], usage: { ...usage, tokens: 199_488 }, attemptedWrites: [] },
+      hasServiceInteraction: false, messages: [{ id: "prior", text: "原问题", createdAt: new Date(3) }] });
+    await processV2ConversationTurn(makeHost() as any);
+    expect(mocks.run).toHaveBeenCalledOnce();
+    expect(mocks.run.mock.calls[0]![0].restartSpentReadOnlyTask).toBe(true);
+    expect(mocks.complete.mock.calls[0]![0].agentTrace.v2Task).toMatchObject({ taskId: "run", inputMessageIds: ["message"], usage });
+  });
+  it.each([true, false])("charges for useful partial answers but not host failure notices (notice=%s)", async notice => {
+    const normalResult = await mocks.run();
+    mocks.run.mockClear();
+    mocks.run.mockResolvedValueOnce({ ...normalResult, status: "partial", text: "文字并非计次依据",
+      ...(notice ? { failureNoticeOnly: true, error: "budget_exhausted" } : {}) });
+    await processV2ConversationTurn(makeHost() as any);
+    expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
+      countUsage: !notice, deliveryKind: notice ? "other_notice" : "answer", inputTokens: 8, outputTokens: 2,
+    }));
+  });
   it("merges resumed Web task inputs with paired history without resetting writes or usage", async () => {
     mocks.safeHistory.mockResolvedValue({ messages: [{ id: "old-user", role: "user", text: "旧问题", timestamp: 1 }, { id: "old-reply", role: "assistant", text: "安全历史回答", timestamp: 2 }], proof: { pairs: [{}] } });
     mocks.prior.mockResolvedValue({ record: { taskId: "active-task", inputMessageIds: ["active-input"], usage, attemptedWrites: ["a".repeat(64)] },
@@ -863,7 +906,9 @@ it("binds service tools to the published version and host input message rather t
   expect(call.instructions).toContain("max independent requests per user message=5");
   const tool = call.tools.find((entry: any) => entry.name === "prepare_service_requests");
   expect(tool).toBeTruthy();
-  await tool.execute("submit", { overflow: false, items: [] }, new AbortController().signal, {});
+  await tool.execute("submit", { overflow: false, items: [
+    { itemId: "1", summary: "优惠", content: "咨询优惠", ruleIds: ["discount"] },
+  ] }, new AbortController().signal, {});
   expect(mocks.servicePrepare.mock.calls[0]![1]).toBe("message");
   expect(mocks.servicePrepare.mock.calls[0]![0].actor.role).toBe("visitor");
 });
@@ -927,8 +972,22 @@ it.each(["submission", "approval"])("uses compact completed query evidence for %
   });
   await processV2ConversationTurn(makeHost() as any);
   expect(mocks.serviceQuery).toHaveBeenCalledTimes(1);
+  expect(mocks.complete.mock.calls[0]![0]).toMatchObject({ countUsage: claim === "submission",
+    deliveryKind: claim === "submission" ? "answer" : "other_notice" });
   expect(mocks.complete.mock.calls[0]![0].replyText).toBe(claim === "submission"
     ? text : "本次尚未取得能够确认该申请状态的业务回执，请查询申请状态后再确认。");
+});
+
+it.each(["retrieve_authorized_knowledge", "read_authorized_knowledge", "retrieve_recent_cited_knowledge"])(
+  "blocks unverified submission prose after %s without suggesting a nonexistent application", async toolName => {
+  mocks.serviceRules.mockResolvedValue({ version: 1, boundaries: [] });
+  const base = await mocks.run();
+  mocks.run.mockClear();
+  mocks.run.mockResolvedValueOnce({ ...base, text: "现在已发布《周六包场》，申请编号001。",
+    calls: [{ toolName, status: "ok", attempts: 1 }] });
+  await processV2ConversationTurn(makeHost() as any);
+  expect(mocks.complete.mock.calls[0]![0]).toMatchObject({ countUsage: false, deliveryKind: "other_notice",
+    replyText: "本次检索未能核实所问内容。这条提示不计入回复次数。" });
 });
 
 it("never exposes a publish tool for model-forged confirmation arguments", async () => {
@@ -952,6 +1011,7 @@ it.each([
   const input = mocks.run.mock.calls[0]![0];
   expect(input.finalFeedback(text)).toContain("no host receipt");
   expect(mocks.complete.mock.calls[0]![0].replyText).toBe("本次尚未保存申请草稿。");
+  expect(mocks.complete.mock.calls[0]![0]).toMatchObject({ countUsage: false, deliveryKind: "other_notice" });
   expect(mocks.servicePrepare).not.toHaveBeenCalled();
 });
 it("asks the existing model to persist service clarification even without an intake binding", async () => {

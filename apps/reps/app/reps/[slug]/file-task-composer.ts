@@ -5,6 +5,7 @@ export type FileOperation = "mean" | "weekly" | "count" | "edges";
 export type FileTask = {
   id: string;
   fileName: string;
+  requestText?: string;
   createdAt: string;
   status: "uploaded" | "waiting_user" | "queued" | "processing" | "unavailable" | "expired" |
     "restarted" | "cancelled" | "paused" | "version_changed" | "credit_required" | "blocked";
@@ -18,6 +19,13 @@ export type FileTask = {
   human: boolean;
   current: boolean;
 };
+
+export function resolveVisibleFileTask(tasks: FileTask[], selected: string) {
+  return tasks.find(t => t.id === selected)
+    ?? tasks.find(t => t.current && t.status === "waiting_user")
+    ?? tasks.find(t => t.current)
+    ?? tasks[0];
+}
 
 export function isCsv(file: Pick<File, "name" | "type">) {
   return /\.csv$/i.test(file.name) || file.type.toLowerCase() === "text/csv";

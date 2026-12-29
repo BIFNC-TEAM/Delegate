@@ -4,6 +4,13 @@ import { knowledgePassageTerms, selectKnowledgePassage } from "../src/knowledge-
 const filler = "Warehouse navigation and archive instructions. 本段为索引。 ".repeat(105);
 
 describe("published knowledge passages", () => {
+  it.each(["单片夜场 主持", "沿用推迟后的开场，改成以自然声为主的单片夜场，算上主持，一共多久、几点结束？"])(
+    "recovers the original short phrase lost to single-character segmentation in %s", query => {
+      const guide = "## 时间安排\n双片夜场先用 5 分钟介绍片目。单片夜场先用 4 分钟导入，映后交流 9 分钟，不换场。";
+      expect(selectKnowledgePassage(guide, query)?.text).toContain("4 分钟导入");
+      expect(selectKnowledgePassage("单片。夜场。", "单片夜场 主持")).toBeNull();
+      expect(selectKnowledgePassage("## 《单片夜场续集》\n片长 46 分钟。", "单片夜场 主持")).toBeNull();
+    });
   it("uses the later section rather than its contents link and retains the next condition", () => {
     const clause = "定制商品尚未发货时，可以退款。";
     const body = `[定制商品未发货退款](#refund)\n${filler}\n## 定制商品退款\n${clause}\n- 适用条件：生产尚未开始。`;
@@ -65,6 +72,37 @@ describe("published knowledge passages", () => {
 });
 
 describe("Chinese titles in authorized passages", () => {
+  const catalog = [
+    "# 公开片目",
+    "## 《借风的窗》", "片长 27 分钟。", "映后提问：如果能把今晚的风寄给一个人，你会寄给谁？",
+    "## 《末班渡船》", "片长 38 分钟。",
+    "## 《潮声留白》", "片长 46 分钟。",
+  ].join("\n");
+
+  it.each([
+    "《借风的窗》《末班渡船》《潮声留白》各自的片长",
+    "《末班渡船》和《潮声留白》的片长",
+    "借风的窗和潮声留白的时长",
+    "《末班渡船》和潮声留白的时长",
+  ])("returns contiguous evidence across all requested headings of one short document for %s", query => {
+    const passage = selectKnowledgePassage(catalog, query);
+    expect(passage?.text).toContain("片长 46 分钟");
+    expect(passage?.text).toContain(query.includes("末班渡船") ? "片长 38 分钟" : "片长 27 分钟");
+    expect(catalog).toContain(passage?.text);
+    expect(passage?.heading).toBeUndefined();
+  });
+
+  it("keeps a single exact title scoped to its section, including with a missing second title", () => {
+    for (const query of ["《借风的窗》的映后提问原话是什么？", "《借风的窗》和《借风的窗续集》的提问原文"]) {
+      const passage = selectKnowledgePassage(catalog, query);
+      expect(passage?.text).toContain("如果能把今晚的风寄给一个人");
+      expect(passage?.text).not.toContain("《末班渡船》");
+    }
+    expect(selectKnowledgePassage(catalog, "《海浪》和《借风的窗续集》片长")).toBeNull();
+    const long = catalog + "\n" + filler;
+    expect(selectKnowledgePassage(long, "《借风的窗》和《末班渡船》")?.text.length).toBeLessThanOrEqual(4_000);
+  });
+
   it("keeps both sections of a short schedule on exact heading, title or body matches", () => {
     const guide = "# 编排指南\n分两场放映。\n## 海边散步\n先放甲。\n## 山间散步\n先放乙。";
     for (const query of ["编排指南", "海边散步的顺序", "海边散步和山间散步", "放映", "《本月场次》"]) {

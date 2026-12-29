@@ -53,6 +53,30 @@ async function fixture() {
   return { target, full, knowledge, command, setup, edit, rep, ownerId, execution, counts, where };
 }
 describe.skipIf(!enabled)("reviewed publication", () => {
+  it("rejects unsupported answer policy in readiness, preview and stale confirmation, then accepts a compatible policy", async () => {
+    const { setup, full, command, rep, ownerId, counts } = await fixture();
+    await setup();
+    const stale = command((await preview(full)).previewId);
+    const before = await counts();
+    const readiness = async () => (await getRepresentativeOperationsSnapshot({
+      ownerId, representativeSlug: rep.slug,
+    }))?.readiness.find(row => row.id === "answer_policy")?.complete;
+    const update = (knowledgePolicy: string) => db.representative.update({ where: { id: rep.id }, data: {
+      agentBehavior: { version: 1, answerScope: "open_public", knowledgePolicy, commitmentPolicy: "information_only" },
+    } });
+    await update("domain_only");
+    expect(await readiness()).toBe(false);
+    await expect(preview(full)).rejects.toMatchObject({ reason: "answer_policy_unsupported" });
+    await expect(publish(stale)).rejects.toMatchObject({ reason: "answer_policy_unsupported" });
+    expect(await counts()).toEqual(before);
+    await update("domain_first");
+    expect(await readiness()).toBe(true);
+    const accepted = command((await preview(full)).previewId);
+    const release = await publish(accepted);
+    expect((await publish(accepted)).id).toBe(release.id);
+    expect(await counts()).toEqual([1, 1, 1, 1, 0]);
+  });
+
   it("replays a committed publication after pausing or archiving without allowing a fresh publication", async () => {
     const { setup, full, command, rep, counts } = await fixture();
     await setup();

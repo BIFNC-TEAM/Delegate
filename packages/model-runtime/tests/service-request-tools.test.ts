@@ -2,6 +2,20 @@ import { describe, expect, it, vi } from "vitest";
 import { createServiceRequestTools } from "../src/v2/service-request-tools";
 import { generateServiceRequestOptions } from "../src/service-request-options";
 describe("service request tools", () => {
+  it("requires a concrete item and rule even when preparing a clarification", () => {
+    const tool = createServiceRequestTools({ query: vi.fn(), submit: vi.fn(), prepare: vi.fn() })
+      .find(t => t.name === "prepare_service_requests")!;
+    expect(tool.parameters).toMatchObject({
+      additionalProperties: false, required: ["overflow", "items"],
+      properties: {
+        question: { minLength: 1, maxLength: 2000 }, choices: { maxItems: 10 },
+        items: { minItems: 1, maxItems: 100, items: {
+          additionalProperties: false, required: ["itemId", "content", "summary", "ruleIds"],
+          properties: { content: { pattern: "\\S" }, ruleIds: { minItems: 1, maxItems: 50 }, options: { maxItems: 10 } },
+        } },
+      },
+    });
+  });
   it("exposes business operations without SQL, owner identity or owner approval", () => {
     const tools = createServiceRequestTools({ query: vi.fn(), submit: vi.fn() });
     const schema = JSON.stringify(tools.map(tool => tool.parameters));

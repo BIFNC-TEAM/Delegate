@@ -566,7 +566,7 @@ export function buildAgentCapabilities(input: {
       generationRunId: input.item.runId,
       queryText: query,
       allowedSourceKinds: ["PUBLIC_KNOWLEDGE"],
-      ...(discoverPublicKnowledge ? { discoverPublicKnowledge } : {}),
+      ...(discoverPublicKnowledge ? { discoverPublicKnowledge, localDiscoveryText: input.item.userText } : {}),
       ...(input.admitPublicKnowledge ? { admitPublicKnowledge: input.admitPublicKnowledge } : {}),
     }).catch(error => {
       localTraceEvent("knowledge.recall_failed", { error });

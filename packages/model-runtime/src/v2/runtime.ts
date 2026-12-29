@@ -10,7 +10,7 @@ import { unquotedTitleRelation } from "../knowledge-title";
 import { PiTelemetry } from "../pi/telemetry";
 import { ModelTransportTiming } from "../pi/transport-timing";
 import type { PiArtifact, PiCapabilityResult, PiSource } from "../pi/types";
-import { PI_THINKING_ANSWER_RESERVE_TOKENS, v2BudgetSchema, v2ModelProfile } from "./config";
+import { PI_THINKING_ANSWER_RESERVE_TOKENS, v2BudgetSchema, v2ModelProfile, type V2Budget } from "./config";
 import { bounded, byteLength, fingerprint, safeError, Semaphore, truncateUtf8 } from "./guards";
 import { readPlatformSystemPrompt } from "./platform-system";
 import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type CitationDiagnostics, type CitationParseResult } from "./citations";
@@ -43,6 +43,21 @@ const FIXED_SKILL_METHOD_INSTRUCTIONS = [
 const OPTIONAL_RESOURCE_INSTRUCTIONS = "For optional files, follow only a direct match in the loaded method. Do not browse for a possible template. If none matches, use the method alone. Finish each needed guide using its listed ID and continuation, then answer.";
 const MIN_OUTPUT_TOKENS = 256;
 const MIN_SHORT_OUTPUT_TOKENS = 64;
+const MODEL_INPUT_OVERHEAD = 128;
+
+// A necessary lower bound, independent of how much history we can compact.
+// The complete, authorized request still goes through calculateModelBudget.
+export function canStartV2ModelTurn(
+  spent: V2Session["usage"], budget: V2Budget,
+  model: V2RunInput["model"], userText: string,
+) {
+  const minimumInput = byteLength(userText) + MODEL_INPUT_OVERHEAD;
+  if (spent.modelTurns >= budget.modelTurns || spent.attempts >= budget.attempts
+    || budget.totalTokens - spent.tokens < minimumInput + MIN_SHORT_OUTPUT_TOKENS) return false;
+  if (budget.costUsd === undefined) return true;
+  const price = model.model.cost;
+  return (budget.costUsd - spent.costUsd) * 1e6 >= minimumInput * price.input + MIN_SHORT_OUTPUT_TOKENS * price.output;
+}
 const MAX_SHORT_OUTPUT_TOKENS = 255;
 const SHORT_CONSULTATION_TAG = '<waiting_user kind="consultation">';
 const SHORT_APPLICATION_TAG = '<partial kind="application">';
@@ -91,8 +106,19 @@ export class DelegateAgentV2 {
     this.active.set(input.sessionId, controller);
     const timer = setTimeout(() => controller.abort(new V2Error("timeout")), budget.activeMs);
     const usage = emptyV2Usage();
-    const prior = input.session?.usage ?? emptyV2Usage();
-    const totals = () => Object.fromEntries(Object.keys(usage).map(k => [k, usage[k as keyof typeof usage] + prior[k as keyof typeof usage]])) as typeof usage;
+    let activeSession = input.session;
+    const noPrior = emptyV2Usage();
+    function restartBeforeFirstModel() {
+      // A new user message can start a new task only after the inherited
+      // allowance actually denies admission. Keep this turn's time, reads
+      // and costs. Never re-execute a tool or reset after model dispatch.
+      if (!input.restartSpentReadOnlyTask || !activeSession || activeSession.attemptedWrites.length
+        || usage.modelTurns || writes.size || signal.aborted || remainingMs() <= budget.finalReserveMs) return false;
+      activeSession = undefined;
+      return true;
+    }
+    const priorUsage = () => activeSession?.usage ?? noPrior;
+    const totals = () => Object.fromEntries(Object.keys(usage).map(k => [k, usage[k as keyof typeof usage] + priorUsage()[k as keyof typeof usage]])) as typeof usage;
     const startedAt = performance.now();
     const telemetry = new PiTelemetry({ runId: input.requestId, ...(input.onEvent ? { onEvent: async event => {
       if (signal.aborted) return;
@@ -218,7 +244,7 @@ export class DelegateAgentV2 {
     const hostPrompt = (traceUpdates?: ReadonlyMap<V2TraceCall, { sourceIds: string[] }>, short = false, hasMethod = false) => `\n\nTrusted host context:\n${JSON.stringify({ currentTime: now, timezone: input.timezone,
       timezonePurpose: "date_interpretation_only_not_user_location",
       authorizedUserLocation: input.authorizedUserLocation ?? null,
-      activeTask: input.session ? { status: "waiting_user" } : null,
+      activeTask: activeSession ? { status: "waiting_user" } : null,
       completedToolResultsThisRequest: calls.filter(call => call.attempts > 0).map(call => ({
         tool: call.toolName, status: call.status, sourceCount: (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length,
       })),
@@ -410,7 +436,7 @@ export class DelegateAgentV2 {
         const timeout = setTimeout(() => local.abort(new V2Error("timeout")), deadline);
         // Stable for infrastructure retries; writes are never retried here.
         const context = { ...input.context, traceId: telemetry.traceId,
-          idempotencyKey: fingerprint([input.scope, input.session?.taskId ?? input.requestId, ordinals.get(callId)]),
+          idempotencyKey: fingerprint([input.scope, activeSession?.taskId ?? input.requestId, ordinals.get(callId)]),
           logicalAction: { version: 1 as const, ordinal: ordinals.get(callId)! } };
         try {
           for (let attempt = 0; ; attempt++) {
@@ -598,6 +624,9 @@ export class DelegateAgentV2 {
           : { query: automaticSkillQuery! };
         const tool = initialSkillTool;
         await authorize("tool", tool, args);
+        if (tool.effect === "read" && (totals().toolCalls >= budget.toolCalls || totals().attempts >= budget.attempts - 1)) {
+          restartBeforeFirstModel();
+        }
         if (totals().toolCalls >= budget.toolCalls || totals().attempts >= budget.attempts - 1
           || remainingMs() <= budget.finalReserveMs) throw new V2Error("budget_exhausted");
         usage.toolCalls++;
@@ -644,8 +673,9 @@ export class DelegateAgentV2 {
           localTraceEvent("model.preflight", { nextTurn: totals().modelTurns + 1, usage: totals(), remaining: budgetSummary(), citationRecoveryUsed });
           try {
             await checkRecordedUsage();
-            finalMode = emptyTruncationFinalization || totals().modelTurns >= budget.modelTurns - 1 || totals().toolCalls >= budget.toolCalls
+            const needsFinalMode = () => emptyTruncationFinalization || totals().modelTurns >= budget.modelTurns - 1 || totals().toolCalls >= budget.toolCalls
               || totals().attempts >= budget.attempts - 1 || remainingMs() <= budget.finalReserveMs;
+            finalMode = needsFinalMode();
             const messages = [...context.messages];
             // Exclude the rejected prose draft. Keep every real tool call and
             // its matching result in place for the normal reauthorization pass.
@@ -675,14 +705,16 @@ export class DelegateAgentV2 {
                 if (allowed) selectedDirectory ??= skillResults.get(callId)?.delivery.completedDirectory;
               }
             }
-            const baseRequest = { ...context, messages, systemPrompt: "",
-              tools: finalMode || citationRecoveryUsed || rewriteRecovery ? [] : (context.tools ?? []).filter(advertiseTool) };
+            const makeBaseRequest = () => ({ ...context, messages: input.session && !activeSession
+              ? [...messages.slice(0, leadingPairCount * 2), ...messages.slice(history.length)] : messages, systemPrompt: "",
+              tools: finalMode || citationRecoveryUsed || rewriteRecovery ? [] : (context.tools ?? []).filter(advertiseTool) });
+            let baseRequest = makeBaseRequest();
             type ModelRequest = typeof baseRequest;
             const calculateModelBudget = (request: ModelRequest, short: boolean) => {
               if (totals().modelTurns >= budget.modelTurns || totals().attempts >= budget.attempts || remainingMs() <= 0) {
                 throw new V2Error("budget_exhausted");
               }
-              const inputCeiling = byteLength(request) + 128;
+              const inputCeiling = byteLength(request) + MODEL_INPUT_OVERHEAD;
               if (inputCeiling > budget.contextBytes) throw new V2ContextLimitError("input_too_long");
               const minimum = short ? MIN_SHORT_OUTPUT_TOKENS : MIN_OUTPUT_TOKENS;
               const tokensLeft = budget.totalTokens - totals().tokens - inputCeiling;
@@ -791,7 +823,7 @@ export class DelegateAgentV2 {
               return { accepted: false as const, error: denial! };
             };
 
-            const dispatch = await authorizeBoundary("model", async () => {
+            const admit = () => authorizeBoundary("model", async () => {
               const reviewed = new Map<string, Set<string>>();
               if (knowledgeDispatch) {
                 for (const [callId, { envelope, bindings, knowledgeCandidates }] of [...pendingPublicKnowledge, ...knowledgeCandidateBatches]) {
@@ -815,6 +847,15 @@ export class DelegateAgentV2 {
                 ? bounded(() => knowledgeDispatch.expose({ itemIds, prepare: prepareEligible }), signal)
                 : prepareEligible([]);
             });
+            let dispatch = await admit();
+            // Run only after all compaction and short-answer projections have
+            // failed. The host may retry its preparation callback in a transaction.
+            if (!dispatch.accepted && dispatch.error instanceof V2Error
+              && dispatch.error.code === "budget_exhausted" && restartBeforeFirstModel()) {
+              finalMode = needsFinalMode();
+              baseRequest = makeBaseRequest();
+              dispatch = await admit();
+            }
             if (!dispatch.accepted) throw dispatch.error;
             const projected = dispatch.request;
             historyPairCount = dispatch.historyPairCount;
@@ -961,7 +1002,7 @@ export class DelegateAgentV2 {
           const canCorrect = isAnswer && !shortAnswerMode && !hostFeedbackUsed && !citationRecoveryUsed
             && totals().modelTurns < budget.modelTurns && totals().attempts < budget.attempts - 1
             && remainingMs() > budget.finalReserveMs && budget.totalTokens - totals().tokens > budget.finalReserveTokens;
-          const unsupported = isAnswer && !input.session && !input.context.attachments.length
+          const unsupported = isAnswer && !activeSession && !input.context.attachments.length
             && deliveredSkillContent.some(part => part.kind === "instructions")
             && unsupportedRewriteClaim(input.userText, draft);
           // Share the existing one-shot host feedback budget. A second bad draft,
@@ -1170,8 +1211,8 @@ export class DelegateAgentV2 {
         if (!referenceProtocol && [...clarification.matchAll(/\[S:([^\]\s]+)\]/g)].some(match => !sources.has(match[1]!))) throw new V2Error("invalid_result");
         answer = clarification;
         usage.activeMs = telemetry.offset();
-        session = { version: 1, scope: input.scope, taskId: input.session?.taskId ?? input.requestId, status: "waiting_user",
-          messages: [...history.filter(m => m.role === "user"), { role: "user", content: input.userText, timestamp: Date.now() },
+        session = { version: 1, scope: input.scope, taskId: activeSession?.taskId ?? input.requestId, status: "waiting_user",
+          messages: [...(input.session && !activeSession ? history.slice(0, leadingPairCount * 2) : history).filter(m => m.role === "user"), { role: "user", content: input.userText, timestamp: Date.now() },
             { role: "assistant", content: [{ type: "text", text: clarification }], api: input.model.model.api,
               provider: input.model.provider, model: input.model.modelId, stopReason: "stop", timestamp: Date.now(),
               usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } }],
@@ -1235,6 +1276,8 @@ export class DelegateAgentV2 {
       telemetry.closeOpen(signal.aborted ? "cancelled" : "error");
     }
     const invalidCitations: string[] = [];
+    let failureNoticeOnly = (referenceProtocol && citationDiagnostics.status === "invalid")
+      || shortResponse?.intent === "application_deferred";
     const cited = new Set<string>();
     if (referenceProtocol) {
       if (citationResult && citationDiagnostics.status === "valid") for (const range of citationResult.ranges) for (const id of range.sourceIds) cited.add(id);
@@ -1244,10 +1287,12 @@ export class DelegateAgentV2 {
         invalidCitations.push(id); return "[来源不可用]";
       });
       if (invalidCitations.length) {
+        failureNoticeOnly = true;
         status = "partial";
         answer = "回答包含未登记的来源引用，因此本次没有交付该回答。需要取得可追溯的获授权资料后继续。";
         cited.clear();
       } else if (shortAnswerMode && shortResponse?.intent !== "application_deferred" && status === "partial" && sources.size > 0 && !cited.size && answer.trim()) {
+        failureNoticeOnly = true;
         answer = CITATION_FAILURE_TEXT;
       }
       // Missing citation fields are a format failure, not a semantic judgment or
@@ -1257,6 +1302,7 @@ export class DelegateAgentV2 {
         answer += "\n\n本次回答未提供可解析的来源引用。";
       }
     }
+    if (!answer) failureNoticeOnly = true;
     if (!answer) answer = status === "cancelled" ? "任务已取消。已发生的操作不会自动撤销。"
       : stopped === "context_unavailable" ? agentContextUnavailableMessage
       : stopped === "context_limit" && contextLimitReason === "input_too_long" ? "本次输入内容过长，请缩小问题或资料范围后再试。"
@@ -1291,11 +1337,13 @@ export class DelegateAgentV2 {
       ...(Object.keys(citedSourceReceipts).length ? { citedSourceReceipts } : {}),
       ...(publicKnowledgeIncomplete ? { publicKnowledgeIncomplete: true } : {}),
       ...(knowledgeNoticeOnly ? { knowledgeNoticeOnly: true } : {}),
+      ...(failureNoticeOnly ? { failureNoticeOnly: true } : {}),
       ...(faqLink?.available && (status === "completed" || status === "partial") ? { publicFaqLink: faqLink.browseOnly ? "browse_only" : "also_answer" } : {}),
       modelProfile: v2ModelProfile(input.model, budget, input.timezone),
       platformSystemRevisions, modelCalls: usage.modelTurns, toolCalls: usage.toolCalls, totalDurationMs: telemetry.offset(),
       costAvailable: input.model.model.cost.input > 0 && input.model.model.cost.output > 0,
       ...(firstTextMs !== undefined ? { firstTextMs } : {}), usage, taskUsage: totals(), ...(session ? { session } : {}),
+      ...(input.session && !activeSession ? { restartedTask: true as const } : {}),
       events: telemetry.events, spans: telemetry.spans, calls, ...(stopped ? { error: stopped } : {}),
       ...(deliveredSkillContent.length ? { deliveredSkillContent } : {}), ...(skillDeliveryIssue ? { skillDeliveryIssue } : {}),
       ...(skillDiscovery ? { skillDiscovery } : {}),

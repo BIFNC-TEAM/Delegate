@@ -178,6 +178,12 @@ export function DashboardRepresentativeOperations({
           await refreshOperations(false);
           throw new Error(zh ? "资料尚未就绪，请在发布检查中查看文件。" : "Check the files listed under publish readiness.");
         }
+        if (payload.code === "answer_policy_unsupported") {
+          await refreshOperations(false);
+          throw new Error(zh
+            ? "当前回答规则不支持发布。请在“身份与表达”中调整回答规则并重新预览完整发布。"
+            : "This answer policy cannot be published. Update it in Identity & voice and review a full release.");
+        }
         if (payload.code === "WORKSPACE_CONFLICT") throw new Error(zh
           ? "配置或在线版本已变化，请核对已保存的草稿后重新预览。"
           : "The draft or release changed. Review it again.");
@@ -560,6 +566,7 @@ export function DashboardRepresentativeOperations({
 
 const readinessSetupSection: Record<string, RepresentativeSetupSectionId> = {
   identity: "basics",
+  answer_policy: "basics",
   knowledge: "knowledge",
   handoff: "pricing",
   pricing: "pricing",
@@ -631,12 +638,16 @@ function formatLifecycle(value: string, locale: Locale) {
 
 function localizeReadiness(value: string, locale: Locale) {
   if (locale === "en") return value;
+  if (value === "Answer policy") return "回答规则";
   const labels: Record<string, string> = { "Identity and role": "身份与角色", "Knowledge scope": "知识范围", "Human handoff": "人工接管", "Pricing and free scope": "价格与免费范围", "Skills and tools": "技能与工具", "Published channel": "发布渠道" };
   return labels[value] || value;
 }
 
 function localizeReadinessDetail(id: string, fallback: string, complete: boolean, locale: Locale) {
   if (locale === "en") return fallback;
+  if (id === "answer_policy") return complete
+    ? "当前版本支持这组回答规则。"
+    : "请在“身份与表达”中将回答范围设为“允许通用问答和公开查询”。专业知识依据可选“先查授权资料”或“通用解释可直答”。";
   const labels: Record<string, string> = { identity: "名称、角色说明与表达语气已配置。", knowledge: complete ? "已核对资料处理状态与审核范围。" : "请添加已就绪的公开资料或知识包。", handoff: "人工介入路径和提示已经明确。", skills: complete ? "已启用技能通过当前治理检查。" : "存在尚未满足治理或连接要求的技能绑定。", channel: "至少启用了一个公开或已连接渠道。" };
   return labels[id] || fallback;
 }

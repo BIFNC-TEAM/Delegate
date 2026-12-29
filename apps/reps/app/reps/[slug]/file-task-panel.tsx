@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { csvUploadState, type FileTask, type FileOperation } from "./file-task-composer";
+import { csvUploadState, resolveVisibleFileTask, type FileTask, type FileOperation } from "./file-task-composer";
 import type { useFileTasks } from "./use-file-tasks";
 import "./file-task-panel.css";
 
@@ -68,7 +68,7 @@ export function CsvUploadHint({ locale, state }: { locale: Locale; state: Return
 
 export function FileTaskPanel({files, locale}: {files:Controller; locale:Locale}) {
   const {tasks = [], busy, notice} = files;
-  const task = tasks.find(t => t.id === files.selected) ?? tasks.find(t => t.status === "waiting_user") ?? tasks[0];
+  const task = resolveVisibleFileTask(tasks, files.selected);
   const zh = locale === "zh";
   const i = zh ? 0 : 1;
   return <section className="representative-request-prompt file-task-panel" aria-label={zh ? "文件任务" : "File tasks"} id="file-tasks">
@@ -125,6 +125,12 @@ export function FileTaskCard({task, locale, busy, submit}: {
   return <article>
     <p><strong>{task.fileName}</strong>{task.operation && <> · {actions[task.operation][i]}</>}</p>
     <p role="status">{statusMessage}</p>
+    {task.current && task.requestText && <details className="file-task-instructions">
+      <summary>{task.status === "uploaded"
+        ? (zh ? "查看上传时的要求（尚未执行）" : "View request (not executed)")
+        : (zh ? "查看任务要求" : "View request")}</summary>
+      <p>{task.requestText}</p>
+    </details>}
     {needsReview && <p>
       {task.status !== "version_changed" && status.version_changed[i]}
       {zh ? `发布修订 ${task.revision}` : `Publication revision ${task.revision}`}

@@ -32,6 +32,14 @@ it("renders the saved answers, remaining fields, deadline, and a combined free t
   expect(en).toContain("Submit answer");
 });
 
+it("lets the visitor check the submitted instructions without rendering HTML or implying execution", () => {
+  const request = { status:"uploaded" as const, operation:null, requestText:"按 <分组> 求和" };
+  expect(render(request)).toContain("按 &lt;分组&gt; 求和");
+  expect(render(request)).toContain("尚未执行");
+  expect(render(request, "en")).toContain("not executed");
+  expect(render({ ...request, current:false })).not.toContain("分组");
+});
+
 it("only permits serving the original task on a recovered conversation", () => {
   expect(render({status:"uploaded"})).toContain("求均值");
   expect(render({status:"uploaded", current:false})).not.toContain("求均值");

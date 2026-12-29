@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { mockPrisma } = vi.hoisted(() => ({
   mockPrisma: {
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(),
     eventAudit: {
       create: vi.fn(),
@@ -61,6 +62,7 @@ describe("durable OpenViking sync jobs", () => {
       callback as (tx: typeof mockPrisma) => Promise<unknown>
     )(mockPrisma));
     mockPrisma.eventAudit.create.mockResolvedValue({ id: "audit-1" });
+    mockPrisma.representativeContextSync.findFirst.mockResolvedValue(null);
     mockPrisma.knowledgeAsset.findMany.mockResolvedValue([]);
     mockPrisma.knowledgeAssetRepresentative.findMany.mockResolvedValue([{ assetId: "asset-1" }]);
     mockPrisma.publicKnowledgeProjectionItem.findMany.mockResolvedValue([]);
@@ -271,6 +273,8 @@ describe("durable OpenViking sync jobs", () => {
         args.select
           ? {
               id: job.id,
+              representativeId: job.representativeId,
+              requestedVersionId: job.requestedVersionId,
               status: "queued",
               attemptCount: 0,
               availableAt: now,
@@ -317,10 +321,18 @@ describe("durable OpenViking sync jobs", () => {
       processingVersion: 4,
       extractedText: "Edited draft body",
     }]);
-    const syncDocument = vi.fn().mockImplementation(async ({ document }) => ({
-      remoteUri: document.uri,
-      contentHash: createHash("sha256").update(document.content).digest("hex"),
-    }));
+    // OpenViking holds an exclusive tree lock even for different files.
+    let writing = false;
+    const syncDocument = vi.fn().mockImplementation(async ({ document }) => {
+      if (writing) throw new Error("ResourceBusy: version root");
+      writing = true;
+      await Promise.resolve();
+      writing = false;
+      return {
+        remoteUri: document.uri,
+        contentHash: createHash("sha256").update(document.content).digest("hex"),
+      };
+    });
 
     const result = await processRepresentativeOpenVikingSyncJob({
       jobId: job.id,
@@ -491,6 +503,8 @@ describe("durable OpenViking sync jobs", () => {
         args.select
           ? {
               id: job.id,
+              representativeId: job.representativeId,
+              requestedVersionId: job.requestedVersionId,
               status: "queued",
               attemptCount: 0,
               availableAt: now,

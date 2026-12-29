@@ -8,7 +8,7 @@ import { InvalidWorkspacePin, readExecution } from "./workspace/history";
 import { stripPublicSkillSelectionPrefix } from "./public-skill-selection";
 export { withSkillSelectionRefresh } from "./skill-publication";
 import { withSkillSelectionRefresh, authorizedSkillSelection, refreshSkillPublication, refreshPinnedSkillPublication, validateSkillPublication, checkPublicationCapacity } from "./skill-publication";
-import { PublicationReviewError, checkPublicationTarget, reviewRequest, commitRequest, knowledgeContentIds, lockPublication, publicationTransaction, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication } from "./workspace/publication";
+import { PublicationReviewError, checkPublicationTarget, reviewRequest, commitRequest, knowledgeContentIds, lockPublication, publicationTransaction, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication, supportsPublicationPolicy } from "./workspace/publication";
 import { createPublishedInstructions } from "./workspace/activation";
 import { lockEditor, WorkspaceEditorError } from "./workspace/editor";
 import { indexClawHubPins } from "./clawhub-runtime-release";
@@ -19,7 +19,6 @@ import { readPublicSuggestedActions, type PublicSuggestedAction, readPublicAgent
 import { createHash, randomUUID } from "node:crypto";
 
 import {
-  isAgentBehaviorSupportedByV2,
   normalizeRepresentativeHandoffPrompt,
   readAgentBehavior,
 } from "@delegate/domain";
@@ -1727,6 +1726,7 @@ export async function getRepresentativeOperationsSnapshot(
     const titles = new Map(representative.knowledgeAssetLinks.filter(l => l.asset.ownerId === ownerId)
       .map(l => ["knowledge/" + l.assetId + ".md", l.asset.title]));
     const readiness = buildRepresentativeReadiness({
+      agentBehavior: representative.agentBehavior,
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
       tone: representative.tone,
@@ -12359,6 +12359,7 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
   const access = input.mode === "full" ? readAccessDraft(representative.workspaceAccessDraft) : null;
   if (input.mode === "full") {
     const readiness = buildRepresentativeReadiness({
+      agentBehavior: representative.agentBehavior,
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
       tone: representative.tone,
@@ -12372,14 +12373,11 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
       skillIssueCount: countRepresentativeSkillIssues(representative.skillPackLinks.filter((link) => link.enabled)),
     });
     const incomplete = readiness.filter((item) => !item.complete);
+    if (incomplete.some(item => item.id === "answer_policy")) throw new PublicationReviewError("answer_policy_unsupported");
     if (incomplete.some(item => item.id === "skills")) throw verificationFailed();
     if (incomplete.length) {
       throw new Error(`Representative is not publish-ready: ${incomplete.map((item) => item.label).join(", ")}.`);
     }
-    if (!isAgentBehaviorSupportedByV2(readAgentBehavior(representative.agentBehavior))) {
-      throw new Error("Representative answer policy is not supported by the current V2 runtime.");
-    }
-
   }
   const draft = input.mode === "knowledge" ? {
     knowledge: { faq: representative.knowledgePack?.faq ?? [], materials: representative.knowledgePack?.materials ?? [] },
@@ -14141,6 +14139,7 @@ function countRepresentativeSkillIssues(links: Array<{
 }
 
 export function buildRepresentativeReadiness(input: {
+  agentBehavior?: unknown;
   displayName: string;
   roleSummary: string;
   tone: string;
@@ -14154,12 +14153,21 @@ export function buildRepresentativeReadiness(input: {
   enabledSkillCount: number;
   skillIssueCount: number;
 }): RepresentativeOperationsSnapshot["readiness"] {
+  const supportedPolicy = supportsPublicationPolicy(input.agentBehavior);
   return [
     {
       id: "identity",
       label: "Identity and role",
       complete: Boolean(input.displayName.trim() && input.roleSummary.trim() && input.tone.trim()),
       detail: "Name, role summary, and response tone are configured.",
+    },
+    {
+      id: "answer_policy",
+      label: "Answer policy",
+      complete: supportedPolicy,
+      detail: supportedPolicy
+        ? "The answer policy is supported."
+        : "Review the answer policy in Identity & voice. Publishing requires general answers and public lookups. For specialty evidence, choose materials first or general explanations.",
     },
     {
       id: "knowledge",

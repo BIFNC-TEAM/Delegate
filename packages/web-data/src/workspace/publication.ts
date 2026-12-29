@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { agentBehaviorSchema, isAgentBehaviorSupportedByV2 } from "@delegate/domain";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { type Composition, publicationBaseline } from "./activation";
@@ -27,9 +28,15 @@ const reviewed = z.strictObject({ representativeId: id, local: id, owner: id.nul
 const completed = z.strictObject({ representativeId: id, versionId: id, snapshotId: id });
 const previewKey = (ownerId: string, previewId: string) => ({ ownerId, operationId: "publication:preview:" + previewId });
 export class PublicationReviewError extends WorkspaceEditorError {
-  constructor(readonly reason: "knowledge_unchanged" | "knowledge_not_ready" | "full_release_required") {
+  constructor(readonly reason: "knowledge_unchanged" | "knowledge_not_ready" | "full_release_required" | "answer_policy_unsupported") {
     super("WORKSPACE_CONFLICT");
   }
+}
+export function supportsPublicationPolicy(value: unknown): boolean {
+  // Absence is valid for legacy representatives. Never default a malformed policy.
+  if (value == null) return true;
+  const policy = agentBehaviorSchema.safeParse(value);
+  return policy.success && isAgentBehaviorSupportedByV2(policy.data);
 }
 function conflict(): never { throw new WorkspaceEditorError("WORKSPACE_CONFLICT"); }
 
@@ -121,6 +128,7 @@ export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Sna
   let snapshot: Snapshot;
   if (pinned) {
     if (!current || !prior) conflict();
+    if (!supportsPublicationPolicy(prior.agentBehavior)) throw new PublicationReviewError("answer_policy_unsupported");
     if (json(publicKnowledge(prior)) === json(publicKnowledge(draft)) &&
       review.draftIdentity !== (object(prior.knowledge ?? {}).identitySummary ?? "")) {
       throw new PublicationReviewError("full_release_required");

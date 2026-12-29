@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
+import { requestNoticeText } from "../../../packages/web-ui/src/service-request-workbench";
 import { requestConversationDisplay, requestConversationCanonical, RequestDetail, PreparationEditor, type Preparation, type RequestRow } from "../../../packages/web-ui/src/service-request-controls";
 import { RequestPromptCard } from "../app/reps/[slug]/representative-request-prompt";
 const raw = "Q: 访客申请商品b优惠9折\n\nA: 商品b最高95折，是否接受？\n\nQ: 访客重新申请商品b优惠95折";
@@ -26,10 +27,52 @@ it("shows the prior fixed-owner transcript correctly to visitors without rewriti
 const item = { itemId: "1", content: raw, summary: "95折", ruleIds: ["discount"], options: [] };
 const preparation: Preparation = { ...names, id: "p", revision: 1, status: "draft", mode: "answer", parentId: "parent", payload: { items: [item] } };
 const row: RequestRow = { ...names, id: "r", direction: "visitor_to_owner", status: "pending", parentId: null, content: raw, summary: "95折", options: [], createdAt: "2026-11-30T00:00:00Z", reply: null };
+it("does not attribute a save or an outdated progress notice to another request", () => {
+  const notice = { requestId: "r", text: "Saved" };
+  expect(requestNoticeText(notice, "r", [])).toBe("Saved");
+  expect(requestNoticeText(notice, "next", [])).toBe("");
+  const pending = { ...notice, confirmationId: preparation.id };
+  expect(requestNoticeText(pending, "r", [{ ...preparation, confirmationPending: true }])).toBe("Saved");
+  expect(requestNoticeText(pending, "r", [])).toBe("");
+  const clarifying = { ...notice, clarificationId: preparation.id };
+  expect(requestNoticeText(clarifying, "r", [{ ...preparation, status: "clarifying", payload: { items: [], awaitingAgent: true } }])).toBe("Saved");
+  expect(requestNoticeText(clarifying, "r", [preparation])).toBe("");
+});
+it("clears an intake notice after a reply, including an unsuccessful preparation", () => {
+  const notice = { requestId: undefined, text: "Waiting", intakeMessageId: "sent" };
+  const messages = [{ id: "before", senderType: "representative", text: "Old" }, { id: "sent", role: "user", text: "New" }];
+  expect(requestNoticeText(notice, undefined, [], messages)).toBe("Waiting");
+  expect(requestNoticeText(notice, undefined, [], [...messages, { id: "result", senderType: "system", text: "Failed" }])).toBe("");
+});
 it("renders owner and visitor request details with opposite relative labels", () => {
   const render = (role: "owner" | "visitor") => renderToStaticMarkup(<RequestDetail row={row} role={role} canAct={false} busy={false} perform={async () => null} rows={[row]} select={() => undefined} />);
   expect(render("owner")).toContain(owner);
   expect(render("visitor")).toContain(visitor);
+});
+it("labels a pending owner question for the actual recipient while an answer draft is open", () => {
+  const question = { ...row, direction: "owner_to_visitor" };
+  const render = (role: "owner" | "visitor", locale: "zh" | "en") => renderToStaticMarkup(
+    <RequestDetail row={question} role={role} locale={locale} canAct={false} busy={false} perform={async () => null} rows={[question]} select={() => undefined} />
+  );
+  expect(render("visitor", "zh")).toContain("请检查并发送你的补充回复");
+  expect(render("visitor", "zh")).not.toContain("等待对方回复");
+  expect(render("owner", "zh")).toContain("向访客补问");
+  expect(render("owner", "zh")).toContain("等待对方回复");
+  expect(render("visitor", "en")).toContain("Review and send your reply");
+  expect(render("owner", "en")).toContain("Question for the visitor");
+});
+it.each(["follow_up", "answer", "unknown_internal_code"])("never prints raw reply actions in history: %s", action => {
+  const archived = { ...row, status: "disabled", reply: { action, text: "现场设备齐全吗？" } };
+  const render = (locale: "zh" | "en") => renderToStaticMarkup(
+    <RequestDetail row={archived} role="visitor" locale={locale} canAct={false} busy={false} perform={async () => null} rows={[archived]} select={() => undefined} />
+  );
+  const html = render("zh");
+  expect(html).not.toContain(action);
+  expect(html).toContain("现场设备齐全吗？");
+  if (action === "follow_up") {
+    expect(html).toContain("补问");
+    expect(render("en")).toContain("Follow-up question");
+  }
 });
 it("uses visitor perspective in the chat draft preview and correct perspective in both draft editors", () => {
   const preview = renderToStaticMarkup(<RequestPromptCard target={{ key: "preparation:p", versionKey: "p:1", label: "草稿", compact: false, preparation }} busy={false} perform={async () => null} />);

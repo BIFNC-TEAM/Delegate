@@ -2,6 +2,7 @@ import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, Type } 
 import { describe, expect, it, vi } from "vitest";
 import { DelegateAgentV2, createServiceRequestTools, V2Error, V2RecoverableToolError, createV2Capabilities, createV2ConversationHistory, V2_SYSTEM_PROMPT, type V2RunInput, type V2Tool } from "../src/v2";
 import { toolExecutionRequestSchema } from "../../compute-protocol/src";
+import { emptyV2Usage } from "../src/v2/types";
 
 const call = (name: string, args: Record<string, unknown> = {}) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
 type Responses = Parameters<ReturnType<typeof fauxProvider>["setResponses"]>[0];
@@ -16,6 +17,59 @@ function input(responses: Responses, extra: Partial<V2RunInput> = {}): V2RunInpu
 const tool = (name = "lookup", execute: V2Tool["execute"] = async () => ({ text: "result" }), effect: V2Tool["effect"] = "read"): V2Tool => ({
   name, label: name, description: "Read controlled fixture evidence.", category: "knowledge", effect,
   parameters: Type.Object({ query: Type.Optional(Type.String()) }), execute,
+});
+
+describe("spent read-only clarification admission", () => {
+  function resumed(spent: Partial<ReturnType<typeof emptyV2Usage>>) {
+    return input([context => {
+      expect(JSON.stringify(context.messages)).not.toContain("stale-question");
+      expect(context.systemPrompt).toContain('"activeTask":null');
+      return fauxAssistantMessage("已回答");
+    }], { restartSpentReadOnlyTask: true,
+      session: { version: 1, taskId: "old", scope: "tenant-user-v1", status: "waiting_user",
+        usage: { ...emptyV2Usage(), ...spent }, attemptedWrites: [],
+        messages: [{ role: "user", content: "stale-question", timestamp: 1 }] } });
+  }
+  it.each([512, 5_000, 14_000])("uses the real first request with %d tokens left", async remaining => {
+    const request = resumed({ tokens: 200_000 - remaining });
+    request.instructions = "host policy ".repeat(1300);
+    const result = await new DelegateAgentV2().run(request);
+    expect(result).toMatchObject({ restartedTask: true, text: "已回答", taskUsage: { modelTurns: 1 } });
+    expect(result.taskUsage).toEqual(result.usage);
+  });
+  it.each([false, true])("does not reset without host permission or across attempted writes (%s)", async writes => {
+    const request = resumed({ tokens: 199_488 });
+    request.restartSpentReadOnlyTask = writes;
+    if (writes) request.session!.attemptedWrites = ["b".repeat(64)];
+    const result = await new DelegateAgentV2().run(request);
+    expect(result.restartedTask).toBeUndefined();
+    expect(result).toMatchObject({ error: "budget_exhausted", usage: { modelTurns: 0 } });
+  });
+  it("reserves the mandatory skill lookup and model attempt without duplicating either", async () => {
+    const request = resumed({ attempts: 15 });
+    const execute = vi.fn(async () => ({ text: "empty" }));
+    request.tools = [{ ...tool("discover_skills", execute), category: "skill", fixedSkillDirectory: true }];
+    const result = await new DelegateAgentV2().run(request);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ restartedTask: true, taskUsage: { attempts: 2, toolCalls: 1, modelTurns: 1 } });
+  });
+  it("preserves a preloaded read when only the subsequent model request exceeds the old budget", async () => {
+    const request = resumed({ tokens: 199_488 });
+    const execute = vi.fn(async () => ({ text: "empty" }));
+    request.tools = [{ ...tool("discover_skills", execute), category: "skill", fixedSkillDirectory: true }];
+    const result = await new DelegateAgentV2().run(request);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ restartedTask: true, taskUsage: { attempts: 2, toolCalls: 1, modelTurns: 1 } });
+  });
+  it("does not renew an admitted task after the first call", async () => {
+    const request = resumed({ modelTurns: 6, attempts: 13 });
+    const run = input([call("lookup"), fauxAssistantMessage("已处理")], {
+      session: request.session!, restartSpentReadOnlyTask: true, tools: [tool()],
+    });
+    const result = await new DelegateAgentV2().run(run);
+    expect(result.restartedTask).toBeUndefined();
+    expect(result.taskUsage).toMatchObject({ modelTurns: 8, attempts: 16 });
+  });
 });
 const citationAnswer: Responses[number] = context => {
   const result = context.messages.filter(m => m.role === "toolResult").at(-1)!;
@@ -229,6 +283,20 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     const invalid = await new DelegateAgentV2().run(input([fauxAssistantMessage("<waiting_user>请核对 [S:invented]")], { saveSession: save }));
     expect(invalid.status).toBe("failed"); expect(save).not.toHaveBeenCalled();
   });
+  it("rejects an empty preparation before dispatch, then writes the corrected clarification just once", async () => {
+    const prepare = vi.fn(async () => ({ status: "clarifying" }));
+    const submit = vi.fn();
+    const tools = createServiceRequestTools({ query: vi.fn(), prepare, submit });
+    const known = { itemId: "1", content: "联办观影会", summary: "联办", ruleIds: ["event"] };
+    const result = await new DelegateAgentV2().run(input([
+      call("prepare_service_requests", { overflow: false, question: "预计多少人？", items: [] }),
+      call("prepare_service_requests", { overflow: false, question: "预计多少人？", items: [known] }),
+      fauxAssistantMessage("预计多少人？"),
+    ], { tools }));
+    expect(result.calls[0]?.status).toBe("blocked");
+    expect(prepare).toHaveBeenCalledExactlyOnceWith({ overflow: false, question: "预计多少人？", items: [known] });
+    expect(submit).not.toHaveBeenCalled();
+  });
   it("gives validation errors back to the model and allows parameter correction", async () => {
     const execute = vi.fn(async () => ({ text: "ok" }));
     const result = await new DelegateAgentV2().run(input([call("lookup", { query: "" }), call("lookup", { query: "fixed" }), fauxAssistantMessage("done")], { tools: [{ ...tool("lookup", execute), parameters: Type.Object({ query: Type.String({ minLength: 2 }) }) }] }));
@@ -437,6 +505,7 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     expect(result.error).toBe("timeout"); expect(result.modelCalls).toBe(0);
     const tokens = await new DelegateAgentV2().run(input([fauxAssistantMessage("should not run")], { budget: { totalTokens: 1024 } }));
     expect(tokens.error).toBe("budget_exhausted"); expect(tokens.modelCalls).toBe(0);
+    expect(tokens.failureNoticeOnly).toBe(true);
   });
   it("does not hang or replay work when the event sink stalls", async () => {
     const start = Date.now();

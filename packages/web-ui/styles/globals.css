@@ -4583,6 +4583,12 @@ button.skill-row:hover {
     linear-gradient(180deg, #f7faf9 0, #ffffff 28%, #f7f8fa 100%);
 }
 
+/* This full-page grid and its centered rails stay still during long chats. */
+.representative-shell.representative-profile-page::before,
+.representative-shell.representative-profile-page::after {
+  animation: none;
+}
+
 .representative-shell.representative-profile-page::before {
   inset: 0;
   z-index: -2;

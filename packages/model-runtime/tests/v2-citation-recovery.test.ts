@@ -998,6 +998,7 @@ describe("reference recovery within the native PI loop", () => {
   it("[citation-recovery-02] does not extend an exhausted attempt budget", async () => {
     const result = await new DelegateAgentV2().run(input([fauxAssistantMessage(answer), fauxAssistantMessage("must not run")], { budget: { attempts: 1 } }));
     expect(result.modelCalls).toBe(1); expect(result.text).toBe(CITATION_FAILURE_TEXT);
+    expect(result.failureNoticeOnly).toBe(true);
     expect(result.citationDiagnostics?.recovery).toBe("budget_exhausted");
   });
   it("does not schedule a third turn when the original turn budget is exhausted", async () => {

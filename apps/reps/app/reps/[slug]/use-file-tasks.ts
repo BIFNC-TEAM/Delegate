@@ -193,6 +193,9 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
       if (command.action === "upload" && snapshot.upload !== "preparation_only") return "blocked";
       const {init, key} = await encodeAction(command, snapshot.session);
       if (!current()) return "blocked";
+      // A tab can be hidden after the server creates a task but before the
+      // verified re-read. Do not pin the previous task through that refresh.
+      if (key) setSelected("");
       const response = await fetch(endpoint, {...init,method:"POST",signal:controller.signal,cache:"no-store"});
       const result = await response.json();
       if (!current()) return "blocked";
@@ -205,6 +208,7 @@ export function useFileTasks(slug: string, authenticated: boolean, clearDraft: (
       if (!latest || !current()) return "blocked";
       setOpen(true);
       if (!response.ok || !result.task || result.session !== latest.session) {
+        if (key && latest.tasks.some(task => task.id === selected)) setSelected(selected);
         setNotice(result.code || "retry");
         return "blocked";
       }

@@ -25,20 +25,77 @@ export function knowledgePassageTerms(query: string) {
   return knowledgeQueryWords(focus).filter(term => !/^\d+$/u.test(term) && !genericTerms.has(term)).slice(0, 48);
 }
 
-// ICU can segment a Chinese proper name entirely into individual characters.
-// Prefer an intact work title in this authorized document over incidental words.
+const quotedTitle = /(^[ \t]{0,3}#{1,6}[ \t]+)?《([^《》\r\n]{2,64})》/gmu;
+
+// Keep quoted and unquoted names in the same request independent. In particular,
+// do not allow an unquoted substring to match inside a quoted sequel's title.
+function titleRequest(query: string) {
+  const focus = normalize(query);
+  const requested = new Set(Array.from(focus.matchAll(quotedTitle), m => m[2]!).slice(0, 12));
+  const unquoted = focus.replace(quotedTitle, " ");
+  const relation = (title: string) => requested.has(title) ? "exact" : unquotedTitleRelation(unquoted, title);
+  return { focus, requested, relation };
+}
+
+// ICU may split a Chinese title entirely into individual characters. Match
+// intact published labels locally, without forwarding user text to the provider.
+export function knowledgeTitleMatcher(query: string, requestText = "") {
+  const { relation } = titleRequest(query);
+  const phrases = fragmentedPhrases(query);
+  const supplemental = fragmentedPhrases(requestText);
+  return (text: string, documentTitle: string) => {
+    const label = normalize(documentTitle.trim());
+    if (label.length >= 3 && relation(label) === "exact") return 3;
+    let mention = false;
+    for (const [, heading, title] of text.matchAll(quotedTitle)) {
+      if (relation(normalize(title!)) !== "exact") continue;
+      if (heading) return 2;
+      mention = true;
+    }
+    if (mention || matchesShortPhrase(text, phrases)) return 1;
+    // Only the visitor mentioned this constraint. Fill spare slots, without
+    // displacing evidence for the specific fact this tool call requested.
+    return matchesShortPhrase(text, supplemental) ? 0.5 : 0;
+  };
+}
+
+// ICU may split an entire constraint into isolated Han characters. Keep
+// adjacent four-character windows, never across punctuation or a work title.
+function fragmentedPhrases(...queries: string[]) {
+  const phrases = new Set<string>();
+  for (const value of queries) {
+    if (!value || /[《》]/u.test(value)) continue;
+    let run: string[] = [];
+    for (const { segment } of segmenter.segment(normalize(value.slice(0, 2000)))) {
+      if (!/^\p{Script=Han}$/u.test(segment)) { run = []; continue; }
+      run.push(segment);
+      if (run.length === 4) {
+        phrases.add(run.join(""));
+        run.shift();
+        if (phrases.size >= 48) return phrases;
+      }
+    }
+  }
+  return phrases;
+}
+
+function matchesShortPhrase(text: string, phrases: Set<string>) {
+  if (!phrases.size || text.length > maxUnitLength) return false;
+  const body = normalize(text).replace(quotedTitle, " ");
+  for (const phrase of phrases) if (body.includes(phrase)) return true;
+  return false;
+}
+
 // Never join across punctuation, lines or otherwise unrelated passages.
 function titleAnchors(query: string, text: string) {
-  const focus = normalize(query);
-  const quoted = /《([^《》\r\n]{2,64})》/gu;
-  const requested = new Set(Array.from(focus.matchAll(quoted), m => m[1]!).slice(0, 12));
+  const { focus, requested, relation } = titleRequest(query);
   const anchors = new Set<string>();
   let differentEdition = false;
-  for (const match of text.matchAll(quoted)) {
-    const title = normalize(match[1]!);
-    const relation = requested.size ? null : unquotedTitleRelation(focus, title);
-    if (relation === "different") differentEdition = true;
-    if (requested.has(title) || relation === "exact") {
+  for (const [, , name] of text.matchAll(quotedTitle)) {
+    const title = normalize(name!);
+    const matchKind = relation(title);
+    if (matchKind === "different") differentEdition = true;
+    if (matchKind === "exact") {
       anchors.add(`《${title}》`);
       if (anchors.size === 12) break;
     }
@@ -52,7 +109,7 @@ function titleAnchors(query: string, text: string) {
 }
 
 /** A bounded excerpt from the authorized publication, preserving line/list breaks. */
-export function selectKnowledgePassage(safeText: string, query: string | readonly string[], allowShortDocument = false, documentTitle?: string) {
+export function selectKnowledgePassage(safeText: string, query: string | readonly string[], allowShortDocument = false, documentTitle?: string, requestText = "") {
   if (!sanitizePublicSafeText(safeText, maxPassageLength)) return null;
   const titles = typeof query === "string" ? titleAnchors(query, safeText) : [];
   if (!titles) return null;
@@ -61,11 +118,19 @@ export function selectKnowledgePassage(safeText: string, query: string | readonl
   // A literal heading or document request is evidence of relevance on its own.
   const focus = typeof query === "string" ? normalize(query) : "";
   const short = safeText.trim().length <= maxUnitLength;
+  // Multiple verified title anchors can be in separate sections. Keep the
+  // original short reference intact instead of returning only the first tie.
+  if (short && titles.length > 1 && titles.every(title => title.startsWith("《"))) {
+    return { text: safeText.trim() };
+  }
   const exactLabel = (label: string) => {
     const key = normalize(label.trim());
     return key.length >= 3 && focus.includes(key);
   };
   if (short && documentTitle && exactLabel(documentTitle) && (!titles.length || titles.includes(normalize(documentTitle)))) {
+    return { text: safeText.trim() };
+  }
+  if (short && !titles.length && typeof query === "string" && matchesShortPhrase(safeText, fragmentedPhrases(query, requestText))) {
     return { text: safeText.trim() };
   }
   if (!terms.length && !titles.length) {

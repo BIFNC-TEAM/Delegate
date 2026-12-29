@@ -1187,6 +1187,7 @@ export function RepresentativeChatPanel(props: {
   const allowancePresentation = accessMode === "FREE"
     ? t.unlimitedRemaining
     : t.remainingAllowance(remainingAllowance, totalAllowance);
+  const sendLabel = hydrating ? t.loadingHistory : busy || files.busy ? t.sending : csvPending ? t.uploadCsv : t.send;
   const serviceAttentionRequired =
     accessMode === "CREDITS_ONLY"
     || (
@@ -1713,13 +1714,13 @@ export function RepresentativeChatPanel(props: {
                   <span>{t.attach}</span>
                 </button>
                 <button
-                  aria-label={hydrating ? t.loadingHistory : busy || files.busy ? t.sending : csvPending ? t.uploadCsv : t.sendMessageAction}
+                  aria-label={sendLabel === t.send ? t.sendMessageAction : undefined}
                   className="button-primary representative-chat-send"
                   aria-describedby={attachmentDescription}
                   disabled={busy || hydrating || files.busy || csvBlocked || (!input.trim() && !csvPending)}
                   type="submit"
                 >
-                  <span>{hydrating ? t.loadingHistory : busy || files.busy ? t.sending : csvPending ? t.uploadCsv : t.send}</span>
+                  <span>{sendLabel}</span>
                   <span aria-hidden="true">&#8593;</span>
                 </button>
                 {activeTaskId ? (
@@ -1762,7 +1763,7 @@ export function RepresentativeChatPanel(props: {
             </button>
           </header>
           <details className="representative-session-panel representative-session-details" open>
-            <summary>
+            <summary aria-label={`${t.sessionLabel} ${allowancePresentation}`}>
               <span>{t.sessionLabel}</span>
               <small>{allowancePresentation}</small>
             </summary>

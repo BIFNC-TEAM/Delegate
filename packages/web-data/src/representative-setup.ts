@@ -1,7 +1,7 @@
 import { RepresentativeAccessError } from "./owner-access";
 import { lockManagedWorkspace, lockWorkspaceManager } from "./workspace/scope";
 import { taskKnowledgeFilter } from "./workspace/public-knowledge";
-import { initializeWorkspaceDraft } from "./workspace/editor";
+import { initializeWorkspaceDraft, stream } from "./workspace/editor";
 import { createHash, randomInt } from "node:crypto";
 import { defaultKnowledgeSettings, knowledgeSettingsSchema, featuredQuestions, normalizeFaqQuestion, type KnowledgeSettings, ownerChangeSchema, type OwnerChange } from "@delegate/domain/representative-knowledge-settings";
 import { onboardingCreateSchema, generateRepresentativeBasics } from "@delegate/domain/representative-onboarding";
@@ -265,13 +265,12 @@ export type RepresentativeSetupUpdateInput = z.infer<typeof representativeSetupU
 export type RepresentativeCreateInput = z.infer<typeof representativeCreateSchema>;
 
 export class RepresentativeSetupConflictError extends Error {
-  readonly code = "KNOWLEDGE_PACK_CONFLICT";
   readonly statusCode = 409;
 
-  constructor() {
-    super(
-      "This representative knowledge draft changed after you opened it. The latest draft must be reloaded before saving.",
-    );
+  constructor(readonly code: "KNOWLEDGE_PACK_CONFLICT" | "WORKSPACE_CONFLICT" = "KNOWLEDGE_PACK_CONFLICT") {
+    super(code === "WORKSPACE_CONFLICT"
+      ? "语气由工作区指令管理。请重新打开语气编辑器，核对最新内容后再保存。"
+      : "This representative knowledge draft changed after you opened it. The latest draft must be reloaded before saving.");
     this.name = "RepresentativeSetupConflictError";
   }
 }
@@ -1226,6 +1225,8 @@ export async function applyOwnerDialogChange(input: {
     if (!target.id.startsWith("onboarding-"))
       throw new Error("此代表使用旧版配置。");
     await lockManagedWorkspace(tx, input.ownerId, target.id);
+    // A knowledge revision cannot authorize a write to a workspace instruction.
+    if (change.kind === "tone") throw new RepresentativeSetupConflictError("WORKSPACE_CONFLICT");
     await acquireRepresentativeKnowledgePackLock(tx, target.id, {
       required: true,
     });
@@ -1246,13 +1247,15 @@ export async function applyOwnerDialogChange(input: {
     const patch: Prisma.KnowledgePackUpdateInput = {
       revision: { increment: 1 },
     };
-    if (change.kind === "intro" || change.kind === "tone") {
+    if (change.kind === "intro") {
+      // A configured historical representative may still derive its task role
+      // from the profile. Pin that role before changing the public introduction.
+      if (rep.lifecycleState !== "DRAFT" || rep.activeVersionId) {
+        await initializeWorkspaceDraft(tx, rep, rep);
+      }
       await tx.representative.update({
         where: { id: rep.id },
-        data:
-          change.kind === "intro"
-            ? { roleSummary: change.value }
-            : { tone: change.value },
+        data: { roleSummary: change.value },
       });
     } else {
       const settings = pack.workbenchSettings
@@ -1407,7 +1410,14 @@ export async function updateRepresentativeSetup(
         if (input.knowledgeSettings.featuredFaqIds.some(id => !faq.some(q => q.id === id))) throw new Error("常见问题展示项已不存在。");
         if (Array.from(input.handoffPrompt).length > 600) throw new Error("人工接管提示语最多600字。");
       }
+      const toneChanged = input.tone !== representative.tone.trim();
       if (representative.id.startsWith("onboarding-")) {
+        // Only a pre-workspace draft's first setup takes instructions from the
+        // submitted profile. Configured historical rows initialize from before.
+        if (toneChanged && (representative.lifecycleState !== "DRAFT" || representative.activeVersionId ||
+          await tx.workspaceRevision.findFirst({ where: stream(representative, "representative"), select: { id: true } }))) {
+          throw new RepresentativeSetupConflictError("WORKSPACE_CONFLICT");
+        }
         const within = (text: string, max: number) => Array.from(text).length <= max;
         if (!within(input.name, 60) || !within(input.tagline, 500) || !within(input.tone, 600) || !within(input.knowledgePack.identitySummary, 1200)) {
           throw new Error("基本信息超过字数上限。");
@@ -1419,7 +1429,7 @@ export async function updateRepresentativeSetup(
           ...(input.avatarUrl !== undefined ? { avatarUrl: input.avatarUrl || null } : {}),
           displayName: input.name,
           roleSummary: input.tagline,
-          tone: input.tone,
+          ...(toneChanged ? { tone: input.tone } : {}),
           ...(input.agentBehavior !== undefined ? { agentBehavior: input.agentBehavior } : {}),
           workspaceAccessDraft: accessDraft,
           // New workbench channels take effect together at publication.

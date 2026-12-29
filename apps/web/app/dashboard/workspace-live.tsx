@@ -11,7 +11,8 @@ type Request = { action: "confirm"; versionId: string; previewId: string; operat
 type LiveTarget = { revisionId: string; patch?: never } |
   { revisionId?: never; patch: { installId: string; releaseId: string; choiceRevision: number; onlineVersionId?: string } };
 
-export function LiveInstructions({ revisionId, locale, url, busy, setBusy, patch }: LiveTarget & {
+export function LiveInstructions({ revisionId, locale, url, busy, setBusy, patch, onConfirmed }: LiveTarget & {
+  onConfirmed?: (() => void) | undefined;
   locale: Locale; url: string; busy: boolean; setBusy: (value: boolean) => void;
 }) {
   const zh = locale === "zh";
@@ -65,8 +66,10 @@ export function LiveInstructions({ revisionId, locale, url, busy, setBusy, patch
       } else if (confirm && result.action === "confirmed" && result.versionId === pending?.versionId) {
         setPending(undefined);
         setReview(undefined);
+        onConfirmed?.();
         setDone(result.change === "runtime"
-          ? zh ? "指令已生效。当前版本的下一条新消息将使用新指令。" : "Applied to new messages on the current release."
+          ? zh ? `本次确认的指令已生效于 v${review?.versionNumber}。请重新预览以核对最新状态。`
+            : `Applied to v${review?.versionNumber}. Preview again to check the latest state.`
           : zh ? "已保存选择。实际指令没有变化。" : "Selections saved. Effective instructions are unchanged.");
       } else throw new Error();
     } catch {

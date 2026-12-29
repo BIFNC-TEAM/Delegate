@@ -10,7 +10,8 @@ import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowle
 import { publishRepresentativeVersion, getRepresentativeOperationsSnapshot } from "../src/conversation-platform";
 import {prepareWorkbenchPublication,syncWorkbenchPublishedLinks} from "../src/workbench-publication";
 import { workbenchRetrieval } from "../src/workbench-retrieval";
-import { readWorkspaceDraft, saveWorkspaceDraft } from "../src/workspace/editor";
+import { readWorkspaceDraft, readWorkspaceTone, saveWorkspaceDraft, saveWorkspaceTone, trialAgentsPrompt } from "../src/workspace/editor";
+import { updateAgentsForm } from "../src/workspace/agents";
 import { readPatch, savePatch } from "../src/workspace/patches";
 import { readSkillSetup, setDefaultSkill } from "../src/workspace/skill-defaults";
 import { bindAtCurrentRevision, textInstallFixture } from "./workspace-skill-fixture";
@@ -105,18 +106,58 @@ if (enabled) {
     })).rejects.toThrow("test rollback");
     expect(await prisma.knowledgeAssetRepresentative.count({where:{representativeId:a.id}})).toBe(0);
   });
-  it("requires an explicit setup save for a pre-receipt wizard draft and never recreates it", async () => {
+  async function historicalWizard(lifecycleState: "DRAFT" | "CONFIGURING") {
     const { id: ownerId, displayName } = await prisma.owner.create({ data: { displayName: "迁移前创建者" } });
     const requestId = randomUUID();
     const id = `onboarding-${requestId}`;
     const slug = String(randomInt(1_000_000, 10_000_000));
     const title = "原有顾问";
     const original = await prisma.representative.create({ data: {
-      id, slug, ownerId, lifecycleState: "DRAFT", publicMode: false, accessMode: "FREE",
+      id, slug, ownerId, lifecycleState, publicMode: false, accessMode: "FREE",
       displayName: title, roleSummary: "迁移前服务", tone: "简洁", languages: ["zh"],
       handoffPrompt: "请联系创建者", freeScope: [], paywalledIntents: [], allowedSkills: [], actionGate: {},
       knowledgePack: { create: { identitySummary: "原有顾问简介", faq: [], materials: [], policies: [] } },
     } });
+    return { ownerId, displayName, requestId, title, id, slug, original };
+  }
+  it("C018 preserves a configured historical wizard's task role across dialog intro edits", async () => {
+    const { ownerId, slug, id, original } = await historicalWizard("CONFIGURING");
+    const target = { ownerId, slug };
+    const before = await readWorkspaceDraft(target);
+    expect(before.representative.text).toContain(original.roleSummary);
+    const revision = (await getRepresentativeSetupSnapshot(slug))!.knowledgePackRevision;
+    const edit = (revision: number, value: string) => applyOwnerDialogChange({
+      ...target, revision, activeVersion: 0, change: { kind: "intro", value },
+    });
+    const count = () => prisma.workspaceRevision.count({ where: { ownerId, representativeId: id } });
+    await expect(edit(revision + 1, "过期建议")).rejects.toMatchObject({ statusCode: 409 });
+    expect(await count()).toBe(0);
+    const first = await edit(revision, "对外介绍一");
+    expect(first.tagline).toBe("对外介绍一");
+    const pinned = await readWorkspaceDraft(target);
+    expect(pinned.representative.text).toBe(before.representative.text);
+    expect(pinned.selection).toEqual(before.selection);
+    const next = await edit(first.knowledgePackRevision, "对外介绍二");
+    expect(next.tagline).toBe("对外介绍二");
+    expect(await count()).toBe(1);
+    expect(await readWorkspaceDraft(target)).toEqual(pinned);
+  });
+  it("C018 keeps a configured pre-receipt wizard's initial instructions when first saving a public edit", async () => {
+    const { ownerId, slug, original } = await historicalWizard("CONFIGURING");
+    const draft = await getRepresentativeSetupSnapshot(slug);
+    if (!draft) throw new Error("Missing historical setup");
+    const params = { representativeSlug: slug, changedBy: ownerId, operationId: randomUUID(), syncOpenViking: false };
+    const input = { ...draft, name: "仅更新公开昵称" };
+    await expect(updateRepresentativeSetup({ ...params, input: { ...input, tone: "不能通过旧列更改" } }))
+      .rejects.toMatchObject({ statusCode: 409, code: "WORKSPACE_CONFLICT" });
+    await updateRepresentativeSetup({ ...params, input });
+    const { representative } = await readWorkspaceDraft({ ownerId, slug });
+    expect(representative.text).toContain(original.displayName);
+    expect(representative.text).toContain(original.tone);
+    expect(representative.text).not.toContain(input.name);
+  });
+  it("C018 requires an explicit setup save for a pre-receipt wizard draft and never recreates it", async () => {
+    const { ownerId, displayName, requestId, title, id, slug, original } = await historicalWizard("DRAFT");
     const input = { ownerName: displayName, representativeName: title, onboarding: {
       version: 1 as const, requestId, step: 3, fields: ["产品" as const], customField: "",
       name: title, services: "另一项服务", tone: 2, avatarUrl: "",
@@ -131,13 +172,21 @@ if (enabled) {
     vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
     try {
       await expect(reviewWorkbenchRelease(target)).rejects.toMatchObject({ code: "WORKSPACE_SETUP_INCOMPLETE" });
-      const draft = await getRepresentativeSetupSnapshot(slug);
-      if (!draft) throw new Error("Missing pre-receipt draft");
+      const draft = await applyOwnerDialogChange({
+        slug, ownerId, activeVersion: 0, revision: (await getRepresentativeSetupSnapshot(slug))!.knowledgePackRevision,
+        change: { kind: "intro", value: "待确认的公开介绍" },
+      });
+      expect(await prisma.workspaceRevision.count({ where })).toBe(0);
+      await expect(reviewWorkbenchRelease(target)).rejects.toMatchObject({ code: "WORKSPACE_SETUP_INCOMPLETE" });
       const save = { representativeSlug: slug, changedBy: ownerId, operationId: randomUUID(),
-        syncOpenViking: false, input: { ...draft, tagline: "创建者确认的服务" } };
+        syncOpenViking: false, input: { ...draft, tagline: "创建者确认的服务", tone: "首次确认的语气" } };
       await updateRepresentativeSetup(save);
       await updateRepresentativeSetup(save);
       expect(await prisma.workspaceRevision.count({ where })).toBe(1);
+      const { text } = (await readWorkspaceDraft({ ownerId, slug })).representative;
+      expect(text).toContain(save.input.tone);
+      expect(text).toContain(save.input.tagline);
+      expect(text).not.toContain(draft.tagline);
       await expect(reviewWorkbenchRelease(target)).resolves.toMatchObject({ previewId: expect.any(String) });
       expect(await prisma.representative.findUniqueOrThrow({ where: { id } })).toMatchObject({
         lifecycleState: "CONFIGURING", activeVersionId: null, publicMode: false,
@@ -147,7 +196,7 @@ if (enabled) {
       await expect(createRepresentative(input, { ownerId })).rejects.toMatchObject({ statusCode: 409 });
     } finally { vi.unstubAllEnvs(); }
   });
-  it("applies only the owner's confirmed change, guarding against stale drafts and versions", async () => {
+  it("C018 applies only the owner's confirmed change, guarding against stale drafts and versions", async () => {
     const owner = await prisma.owner.create({
       data: { displayName: "管理对话测试" },
     });
@@ -202,14 +251,25 @@ if (enabled) {
       knowledgePackRevision: base.revision + 1,
       knowledgePack: rep.knowledgePack,
     });
-    const tone = await applyOwnerDialogChange({
+    const target = { ownerId: owner.id, slug: rep.slug };
+    const valueTone = "简洁直接，先说重点。";
+    await expect(applyOwnerDialogChange({
       ...base,
       revision: updated!.knowledgePackRevision,
-      change: { kind: "tone", value: "简洁直接，先说重点。" },
+      change: { kind: "tone", value: valueTone },
+    })).rejects.toMatchObject({ statusCode: 409, code: "WORKSPACE_CONFLICT" });
+    const previous = await readWorkspaceTone(target);
+    expect(previous).toMatchObject({ value: rep.tone, source: "representative", editable: true });
+    const saved = await saveWorkspaceTone(target, {
+      value: valueTone, expectedRevision: previous.revision, operationId: randomUUID(),
     });
+    expect((await readWorkspaceDraft(target)).representative).toMatchObject({
+      revisionId: saved.revisionId, text: expect.stringContaining(valueTone),
+    });
+    expect(await readWorkspaceTone(target)).toMatchObject({ value: valueTone, source: "representative" });
     const boundary = await applyOwnerDialogChange({
       ...base,
-      revision: tone.knowledgePackRevision,
+      revision: updated!.knowledgePackRevision,
       change: { kind: "boundary", ruleId: "discount", action: "decline" },
     });
     expect(
@@ -233,7 +293,7 @@ if (enabled) {
     });
     expect(faq).toMatchObject({
       tagline: value.value,
-      tone: tone.tone,
+      tone: rep.tone,
       knowledgeSettings: {
         featuredFaqIds: [],
         boundaries: boundary.knowledgeSettings?.boundaries,
@@ -256,6 +316,7 @@ if (enabled) {
     expect(
       (await getRepresentativeSetupSnapshot(rep.slug))?.knowledgePackRevision,
     ).toBe(faq.knowledgePackRevision);
+    expect((await readWorkspaceTone(target)).value).toBe(valueTone);
     expect(
       await prisma.representativeVersion.count({
         where: { representativeId: rep.id },
@@ -352,6 +413,55 @@ if (enabled) {
       const scope = { ownerId: owner.id, representativeSlug: rep.slug };
       return { input, rep, scope };
     }
+
+    it("rejects old tone form edits atomically without losing a selected shared task identity", async () => {
+      const { rep, scope: { ownerId } } = await onboard();
+      const target = { ownerId, slug: rep.slug };
+      const first = await readWorkspaceDraft(target);
+      await saveWorkspaceDraft(target, {
+        action: "save", operationId: randomUUID(), scope: "owner", expectedRevision: first.owner.revisionId,
+        text: "[开]\n# 基础配置\n```yaml\n名称: 共享任务名称\n```",
+      });
+      await saveWorkspaceDraft(target, {
+        action: "save", operationId: randomUUID(), scope: "representative", expectedRevision: first.representative.revisionId,
+        text: updateAgentsForm(first.representative.text, { name: { 继承: "Owner" } }),
+        selection: { owner: true, representative: true },
+      });
+      const before = await readWorkspaceDraft(target);
+      const operationId = randomUUID();
+      const save = (tone: string) => updateRepresentativeSetup({
+        changedBy: ownerId, operationId, representativeSlug: rep.slug, syncOpenViking: false,
+        input: { ...rep, tone, name: "新公开昵称", tagline: "新公开介绍" },
+      });
+      await expect(save("改写旧列")).rejects.toMatchObject({ statusCode: 409, code: "WORKSPACE_CONFLICT" });
+      expect(await prisma.workspaceReceipt.count({ where: { ownerId, operationId } })).toBe(0);
+      expect(await getRepresentativeSetupSnapshot(rep.slug)).toMatchObject({
+        tone: rep.tone, name: rep.name, tagline: rep.tagline, knowledgePackRevision: rep.knowledgePackRevision,
+      });
+      const profile = await save(rep.tone);
+      expect(profile).toMatchObject({ name: "新公开昵称", tagline: "新公开介绍", tone: rep.tone });
+      await applyOwnerDialogChange({
+        ...target, revision: profile.knowledgePackRevision, activeVersion: 0, change: { kind: "intro", value: "仅更新公开介绍" },
+      });
+      expect(await readWorkspaceDraft(target)).toEqual(before);
+      const row = await prisma.representative.findUniqueOrThrow({ where: { id: rep.id } });
+      const { prompt } = await prisma.$transaction(tx => trialAgentsPrompt(tx, row));
+      expect(prompt).toContain("共享任务名称");
+      expect(prompt).not.toMatch(/新公开昵称|新公开介绍|仅更新公开介绍|改写旧列/);
+    });
+
+    it("keeps legacy setup compatible while preserving its original workspace instructions", async () => {
+      const { id: ownerId, displayName } = await prisma.owner.create({ data: { displayName: "旧版创建者" } });
+      const rep = await createRepresentative({ ownerName: displayName, representativeName: "旧版顾问" }, { ownerId });
+      const target = { ownerId, slug: rep.slug };
+      const params = { changedBy: ownerId, representativeSlug: rep.slug, syncOpenViking: false };
+      const saved = await updateRepresentativeSetup({ ...params, operationId: randomUUID(), input: { ...rep, tone: "首次语气" } });
+      const initial = await readWorkspaceDraft(target);
+      expect(initial.representative.text).toContain("首次语气");
+      const legacy = await updateRepresentativeSetup({ ...params, operationId: randomUUID(), input: { ...saved, tone: "保留旧版字段" } });
+      expect(legacy.tone).toBe("保留旧版字段");
+      expect(await readWorkspaceDraft(target)).toEqual(initial);
+    });
 
     it("checks current organization policy and avatar ownership before provisioning or replaying a wizard", async () => {
       const origin = "https://dashboard.example.test";

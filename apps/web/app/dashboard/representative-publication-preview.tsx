@@ -258,6 +258,10 @@ export function PublicationPreview({
       : action === "handoff" ? "请核对需要本人处理的问题，再模拟提交人工接待申请。"
       : known?.summary;
     if (!answer) {
+      if (!usePublished && (!draft.tone.trim() || draft.tone.length > 600)) {
+        setError("请先在高级设置核对语气来源和长度。草稿试聊需要可读取且不超过 600 字的语气。");
+        return;
+      }
       const controller = new AbortController();
       active.current = controller;
       setPending(question);

@@ -8,6 +8,7 @@ import type { Suggestion } from "./representative-owner-commands";
 import { RepresentativeId } from "./representative-id";
 import { DraftStatus, WorkbenchIcon, WorkbenchNotice } from "./representative-workbench";
 import { RepresentativeAvatar } from "./representative-avatar-editor";
+import { ToneField, useWorkspaceTone } from "./workspace-tone";
 import { RepresentativeBasicFields } from "./representative-basic-fields";
 import { RepresentativePublication } from "./representative-publication";
 import { RepresentativePricing } from "./representative-pricing";
@@ -356,6 +357,10 @@ export function DashboardRepresentativeSetup({
   const pendingSetup = useRef<{ key: string; id: string } | null>(null);
   const [incompleteSlug, setIncompleteSlug] = useState<string | null>(null);
   const initializing = incompleteSlug === representativeSlug;
+  const tone = useWorkspaceTone(
+    !initializing && snapshot?.id.startsWith("onboarding-") && snapshot.slug === representativeSlug ? representativeSlug : null,
+    snapshot?.knowledgePackRevision, releaseEpoch,
+  );
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [knowledgeAssets, setKnowledgeAssets] = useState<RepresentativeKnowledgeAsset[]>([]);
@@ -412,6 +417,7 @@ export function DashboardRepresentativeSetup({
   }) : undefined;
   const canOwnerPublish =
     !!activeVersion &&
+    !tone.edit && !tone.saving &&
     !knowledgeAssetsLoading &&
     assetReadError === null &&
     sameStringSet(knowledgeAssetIds, savedKnowledgeAssetIds) &&
@@ -438,7 +444,8 @@ export function DashboardRepresentativeSetup({
       "/api/dashboard/representatives/" +
       encodeURIComponent(representativeSlug);
     const change = proposal.change;
-    if (knowledgeSettings === null && change.kind !== "intro" && change.kind !== "tone")
+    if (change.kind === "tone") throw new Error("请重新核对工作指令后再修改语气。");
+    if (knowledgeSettings === null && change.kind !== "intro")
       throw new Error("请先核对关联资料，再修改知识设置。");
     const response = await fetch(base + "/setup", {
       method: "PATCH",
@@ -471,7 +478,6 @@ export function DashboardRepresentativeSetup({
         knowledgePackRevision: saved.knowledgePackRevision,
       };
       if (change.kind === "intro") next.tagline = saved.tagline;
-      else if (change.kind === "tone") next.tone = saved.tone;
       else if (knowledgeSettings) {
         const settings = current.knowledgeSettings ?? knowledgeSettings;
         if (change.kind === "boundary")
@@ -579,6 +585,10 @@ export function DashboardRepresentativeSetup({
   }
 
   async function persistRepresentativeSetup(showSuccess = true): Promise<boolean> {
+    if (tone.edit || tone.saving) {
+      setError("请先在基本信息中单独保存语气草稿，或放弃这次语气输入。");
+      return false;
+    }
     if (!draft || draft.slug !== representativeSlug) {
       return false;
     }
@@ -736,7 +746,9 @@ export function DashboardRepresentativeSetup({
     <>
       {!initializing && snapshot?.slug === representativeSlug && (
         <div hidden={activeSection !== workspaceSection}>
-          <WorkspaceEditor releaseEpoch={releaseEpoch} key={representativeSlug} slug={representativeSlug} locale={locale} onIncomplete={setIncompleteSlug} />
+          <WorkspaceEditor releaseEpoch={releaseEpoch} key={JSON.stringify([representativeSlug, tone.editorEpoch])}
+            slug={representativeSlug} locale={locale} onIncomplete={setIncompleteSlug}
+            onEditing={tone.setEditorBusy} onSaved={tone.reload} toneSaving={tone.saving} />
         </div>
       )}
       {snapshot?.slug === representativeSlug && <div hidden={activeSection !== workspaceSection}>
@@ -746,11 +758,11 @@ export function DashboardRepresentativeSetup({
   );
   if (draft.id.startsWith("onboarding-")) {
     const advanced = activeSection === "compute" || activeSection === "memory";
-    const draftDirty = JSON.stringify(draft) !== JSON.stringify(snapshot);
+    const draftDirty = !!tone.edit || JSON.stringify(draft) !== JSON.stringify(snapshot);
     return (
       <section className="d-basic-setup">
         <WorkbenchLeave slug={representativeSlug} dirty={draftDirty || !sameStringSet(knowledgeAssetIds, savedKnowledgeAssetIds)}
-          price={pricePending.dirty} busy={pricePending.busy || basicSaving || avatarBusy} />
+          price={pricePending.dirty} busy={pricePending.busy || basicSaving || avatarBusy || tone.saving} />
         <OwnerDialog
           key={draft.id}
           sessions={ownerSessions}
@@ -758,6 +770,7 @@ export function DashboardRepresentativeSetup({
           draft={draft}
           version={activeVersion ?? 0}
           canPublish={canOwnerPublish}
+          tone={tone}
           onClose={() => setEntry(null)}
           onApply={applyOwnerChange}
           onTest={() => {
@@ -789,10 +802,10 @@ export function DashboardRepresentativeSetup({
           saved={snapshot}
           onPublished={onPublished}
           onReviewHistory={onReviewHistory}
-          draft={draft}
+          draft={{ ...draft, tone: tone.current?.value ?? "" }}
           linkedIds={savedKnowledgeAssetIds}
           waitingForLinks={knowledgeSettings === null}
-          saving={basicSaving}
+          saving={basicSaving || tone.saving}
           dirty={draftDirty}
           onNavigate={section => {
             const url = new URL(window.location.href);
@@ -822,7 +835,7 @@ export function DashboardRepresentativeSetup({
           setBasicSaving(true);
           void persistRepresentativeSetup().finally(() => setBasicSaving(false));
         }}>
-          <fieldset disabled={basicSaving} className="d-basic-fieldset">
+          <fieldset disabled={basicSaving || tone.saving} className="d-basic-fieldset">
             {activeSection === "knowledge" ? !knowledgeSettings
               ? <p role="status">{knowledgeAssetsLoading ? "正在核对关联资料…" : "核对关联资料后才能编辑知识设置。"}</p>
               : <RepresentativeKnowledgeRules hasPublishedVersion={Boolean(activeVersion)}
@@ -835,6 +848,7 @@ export function DashboardRepresentativeSetup({
               onBusy={setAvatarBusy} onSkip={() => setActiveSection("pricing")}
             /> : <RepresentativeBasicFields
               draft={draft}
+              toneField={initializing ? undefined : <ToneField control={tone} />}
               onAvatarBusy={setAvatarBusy}
               onChange={({ identitySummary, ...patch }) => updateDraft(value => ({
                 ...value, ...patch,

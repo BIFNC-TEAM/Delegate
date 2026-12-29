@@ -66,11 +66,13 @@ export async function PATCH(
       return NextResponse.json({ error: "Reload the saved draft and review your edits before saving.", code: "setup_invalid" }, { status: 400 });
     }
     if (body.section === "owner-dialog") {
+      const change = ownerChangeSchema.parse(body.change);
+      if (change.kind === "tone") throw new RepresentativeSetupConflictError("WORKSPACE_CONFLICT");
       return NextResponse.json(
         await applyOwnerDialogChange({
           slug,
           ownerId: session.ownerId,
-          change: ownerChangeSchema.parse(body.change),
+          change,
           revision: z
             .number()
             .int()
@@ -242,7 +244,7 @@ export async function PATCH(
           error: error.message,
           code: error.code,
         },
-        { status: error.statusCode },
+        { status: error.statusCode, headers: { "Cache-Control": "private, no-store" } },
       );
     }
 

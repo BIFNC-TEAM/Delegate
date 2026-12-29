@@ -15,6 +15,9 @@ import "./workspace-editor.css";
 
 type EditorProps = {
   releaseEpoch?: number;
+  onEditing?: (active: boolean) => void;
+  onSaved?: () => void;
+  toneSaving?: boolean;
   slug: string;
   locale: Locale;
   // Publication controls must obtain their own server preview. This editor
@@ -127,7 +130,7 @@ function diagnosticMessage(item: AgentsDiagnostic, zh: boolean) {
   }
 }
 
-export function WorkspaceDraftEditor({ initial, slug, locale, releaseEpoch, renderActions }: EditorProps & { initial: WorkspaceSnapshot }) {
+export function WorkspaceDraftEditor({ initial, slug, locale, releaseEpoch, renderActions, onEditing, onSaved, toneSaving }: EditorProps & { initial: WorkspaceSnapshot }) {
   const zh = locale === "zh";
   const [saved, setSaved] = useState(initial);
   const [draft, setDraft] = useState(initial);
@@ -152,7 +155,12 @@ export function WorkspaceDraftEditor({ initial, slug, locale, releaseEpoch, rend
   const conflict = conflicts[scope];
   const backup = backups[scope];
 
-  useWorkspaceLeaveGuard(dirty || scopes.some(item => !!backups[item]), slug, zh);
+  const needsAttention = dirty || scopes.some(item => !!backups[item] || !!conflicts[item]);
+  useWorkspaceLeaveGuard(needsAttention, slug, zh);
+  useEffect(() => {
+    onEditing?.(needsAttention || saving || applying);
+    return () => onEditing?.(false);
+  }, [needsAttention, saving, applying, onEditing]);
 
   useEffect(() => {
     if (!notice || notice.error) return;
@@ -205,6 +213,7 @@ export function WorkspaceDraftEditor({ initial, slug, locale, releaseEpoch, rend
       const next = { ...draft, [scope]: { ...draft[scope], revisionId } };
       setDraft(next);
       setSaved(applySavedScope(saved, next, scope));
+      onSaved?.();
       setBackups({ ...backups, [scope]: undefined });
       delete retry.current[scope];
       setNotice({ error: false, text: name(scope) + (zh ? "草稿已保存，线上未变。" : " draft saved. Live settings are unchanged.") });
@@ -219,6 +228,7 @@ export function WorkspaceDraftEditor({ initial, slug, locale, releaseEpoch, rend
     setBackups({ ...backups, [scope]: draft });
     setSaved(applySavedScope(saved, latest, scope));
     setDraft(applySavedScope(draft, latest, scope));
+    onSaved?.();
     setConflicts({ ...conflicts, [scope]: undefined });
     delete retry.current[scope];
     switchTab(scope);
@@ -237,7 +247,7 @@ export function WorkspaceDraftEditor({ initial, slug, locale, releaseEpoch, rend
       <strong>{zh ? "工作指令 · 基础配置与高级配置" : "Instructions · Basics & advanced"}</strong>
       <span>{dirty ? (zh ? "未保存" : "Unsaved") : "AGENTS.md"}</span>
     </summary>
-    <fieldset disabled={saving || applying} aria-busy={saving || applying}>
+    <fieldset disabled={saving || applying || toneSaving} aria-busy={saving || applying}>
       <p>{zh ? "基础表单和代表文件共用一份草稿。指令不改变公开介绍、授权或审批。平台 SYSTEM.md 始终生效。"
         : "The form and representative file share a draft. Instructions cannot change public profiles, permissions or approvals. Platform SYSTEM.md always applies."}</p>
       <div className="workspace-row" role="group" aria-label={zh ? "编辑范围" : "Editing scope"}>
@@ -355,7 +365,7 @@ export function WorkspaceDraftEditor({ initial, slug, locale, releaseEpoch, rend
         <summary>{zh ? "对照之前未保存的输入" : "Compare previous unsaved input"}</summary>
         <p>{zh ? "请手动合并需要保留的内容。再次保存后将移除此对照。" : "Copy over any edits you want to keep. This comparison closes after saving."}</p>
         {comparison(backup)}
-        <button type="button" className="button-secondary" onClick={() => setBackups({ ...backups, [scope]: undefined })}>
+        <button type="button" className="button-secondary" onClick={() => { setBackups({ ...backups, [scope]: undefined }); onSaved?.(); }}>
           {zh ? "放弃对照内容" : "Discard comparison"}
         </button>
       </details>}
@@ -375,7 +385,7 @@ export function WorkspaceDraftEditor({ initial, slug, locale, releaseEpoch, rend
           zh={zh} url={endpoint(slug)} setBusy={setApplying} />}
       {scope === "representative" && initial.live && !changed(scope) && !conflict && saved.representative.revisionId && <LiveInstructions
         key={JSON.stringify([slug, releaseEpoch, saved.representative.revisionId])} revisionId={saved.representative.revisionId}
-        locale={locale} url={endpoint(slug)} busy={applying} setBusy={setApplying} />}
+        locale={locale} url={endpoint(slug)} busy={applying} setBusy={setApplying} onConfirmed={onSaved} />}
     </fieldset>
     {notice && <div className="representative-config-notification-viewport">
       <div className={"representative-config-notification " + (notice.error ? "is-error" : "is-success")} role={notice.error ? "alert" : "status"}>

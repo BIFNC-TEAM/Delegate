@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
+import { toneModelReply, verifyTone } from "./c018-tone-http.mts";
 import { prisma } from "../../packages/web-data/src/prisma";
 import { DELEGATE_OWNER_AUTH_SESSION_COOKIE, signDelegateAuthSession } from "../../packages/web-data/src/auth-session";
 import { textInstallFixture } from "../../packages/web-data/tests/workspace-skill-fixture";
@@ -41,6 +42,22 @@ const storage = createServer(async (req, res) => {
   res.writeHead(200, { "content-type": "image/jpeg", "content-length": data.length }).end(data);
 }).listen(9000, "127.0.0.1");
 await once(storage, "listening");
+const prompts: string[] = [];
+const provider = createServer(async (req, res) => {
+  if (req.url !== "/v1/chat/completions") return res.writeHead(404).end();
+  let body = "";
+  req.setEncoding("utf8");
+  for await (const chunk of req) body += chunk;
+  prompts.push(body);
+  const frames = [{ delta: { role: "assistant", content: toneModelReply() }, finish_reason: null },
+    { delta: {}, finish_reason: "stop" }].map(choice => "data: " + JSON.stringify({
+      id: "c018", object: "chat.completion.chunk", created: 1, model: "c018-stub", choices: [{ index: 0, ...choice }],
+    }) + "\n\n");
+  res.writeHead(200, { "Content-Type": "text/event-stream" });
+  res.end(frames.join("") + "data: [DONE]\n\n");
+}).listen(0, "127.0.0.1");
+await once(provider, "listening");
+const base = "http://127.0.0.1:" + (provider.address() as { port: number }).port + "/v1";
 const probe = createServer().listen(0, "127.0.0.1");
 await once(probe, "listening");
 const port = (probe.address() as { port: number }).port;
@@ -54,11 +71,14 @@ const next = spawn(process.execPath, ["node_modules/next/dist/bin/next", "dev", 
     NEXT_PUBLIC_DASHBOARD_URL: origin, KNOWLEDGE_OBJECT_STORE_ENDPOINT: "http://127.0.0.1:9000",
     KNOWLEDGE_OBJECT_STORE_BUCKET: "c018", KNOWLEDGE_OBJECT_STORE_ACCESS_KEY: "test",
     KNOWLEDGE_OBJECT_STORE_SECRET_KEY: secret, KNOWLEDGE_OBJECT_STORE_REGION: "us-east-1",
-    DELEGATE_V2_MODEL_BASE_URL: "http://127.0.0.1:1", DELEGATE_AGICTO_BASE_URL: "http://127.0.0.1:1",
+    DELEGATE_MODEL_PROVIDER: "agicto", DELEGATE_MODEL_FALLBACK_PROVIDER: "",
+    DELEGATE_V2_MODEL_BASE_URL: base, DELEGATE_V2_MODEL_ID: "c018-stub", DELEGATE_V2_MODEL_API_KEY: "test",
+    DELEGATE_AGICTO_BASE_URL: base, DELEGATE_AGICTO_MODEL: "c018-stub", DELEGATE_AGICTO_API_KEY: "test",
     OWNER_PROFILE_INTERNAL_ENDPOINT: "", OWNER_PROFILE_INTERNAL_TOKEN: "", OPENVIKING_ENABLED: "false" },
 });
 const stop = () => {
   storage.close();
+  provider.close();
   if (next.pid && next.exitCode === null && !next.signalCode) {
     try { process.kill(-next.pid, "SIGTERM"); } catch { /* already exited */ }
   }
@@ -232,6 +252,7 @@ try {
     });
     assert.equal(foreignPage.status, 404, "An explicit inaccessible slug must not select another representative");
     console.log("Both workbench entries open knowledge, skills and wallet and return to the original representative");
+    await verifyTone(page, setup, owner.id, rep.slug, prompts);
   } finally { await browser.close(); }
 } finally {
   stop();

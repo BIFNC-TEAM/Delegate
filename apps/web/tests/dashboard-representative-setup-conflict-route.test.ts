@@ -1,12 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => {
   class RepresentativeSetupConflictError extends Error {
-    readonly code = "KNOWLEDGE_PACK_CONFLICT";
     readonly statusCode = 409;
 
-    constructor() {
-      super("The representative knowledge draft changed.");
+    constructor(readonly code = "KNOWLEDGE_PACK_CONFLICT") {
+      super(code === "WORKSPACE_CONFLICT" ? "请重新打开语气编辑器。" : "The representative knowledge draft changed.");
     }
   }
 
@@ -41,6 +40,23 @@ vi.mock("../app/api/dashboard/auth", () => ({
 import { PATCH } from "../app/api/dashboard/representatives/[slug]/setup/route";
 
 describe("representative setup optimistic concurrency route", () => {
+  beforeEach(() => { vi.resetAllMocks(); });
+
+  it("C018 rejects old dialog tone confirmations without saving a knowledge draft", async () => {
+    mocks.requireDashboardRepresentativeAccess.mockResolvedValue({ ownerId: "creator" });
+    mocks.applyOwnerDialogChange.mockResolvedValue({ tone: "更正式", knowledgePackRevision: 8 });
+    const response = await PATCH(new Request("http://localhost/api/dashboard/representatives/1234567/setup", {
+      method: "PATCH", body: JSON.stringify({
+        section: "owner-dialog", change: { kind: "tone", value: "更正式" }, knowledgePackRevision: 7, activeVersion: 1,
+      }),
+    }), { params: Promise.resolve({ slug: "1234567" }) });
+    expect(response.status).toBe(409);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(await response.json()).toMatchObject({ code: "WORKSPACE_CONFLICT", error: expect.stringContaining("重新打开") });
+    expect(mocks.applyOwnerDialogChange).not.toHaveBeenCalled();
+    expect(mocks.updateRepresentativeSetup).not.toHaveBeenCalled();
+  });
+
   it("rejects a form belonging to another representative before writing", async () => {
     mocks.requireDashboardRepresentativeAccess.mockResolvedValue({ ownerId: "owner" });
     const response = await PATCH(new Request("http://localhost/api/dashboard/representatives/lin/setup", {

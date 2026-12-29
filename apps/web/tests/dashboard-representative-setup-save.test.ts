@@ -234,7 +234,12 @@ describe("representative setup save requests", () => {
     expect(source).toContain('const settings = activeSection === "knowledge" ? knowledgeSettings : draft.knowledgeSettings;');
     expect(source).toContain("settings={knowledgeSettings}");
     expect(source).toContain("waitingForLinks={knowledgeSettings === null}");
-    expect(source).toContain('knowledgeSettings === null && change.kind !== "intro" && change.kind !== "tone"');
+    // Tone uses the workspace revision. Only public intros can bypass incomplete
+    // knowledge settings on the remaining profile/knowledge mutation path.
+    const toneGuard = source.indexOf('if (change.kind === "tone") throw');
+    expect(toneGuard).toBeGreaterThan(0);
+    expect(source.indexOf('if (knowledgeSettings === null && change.kind !== "intro")')).toBeGreaterThan(toneGuard);
+    expect(source).not.toContain("next.tone = saved.tone");
     expect(source).toContain("setupComparison(unsaved.draft, unsaved.knowledgeAssetIds)");
     expect(source).toContain("operationId: pendingSetup.current.id");
     expect(source).toContain("setDraft(cloneSnapshot(nextSnapshot))");

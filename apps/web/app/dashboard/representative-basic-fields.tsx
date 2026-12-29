@@ -16,7 +16,9 @@ export function RepresentativeBasicFields({
   draft,
   onChange,
   onAvatarBusy,
+  toneField,
 }: {
+  toneField?: React.ReactNode;
   draft: BasicFields;
   onChange: (
     patch: Partial<Omit<BasicFields, "knowledgePack">> & {
@@ -90,7 +92,7 @@ export function RepresentativeBasicFields({
               onChange={(e) => onChange({ tagline: e.target.value })}
             />
           </label>
-          <label className="d-field">
+          {toneField ?? <label className="d-field">
             <span className="d-label">对外代理表达风格</span>
             <textarea
               required
@@ -100,7 +102,7 @@ export function RepresentativeBasicFields({
               value={draft.tone}
               onChange={(e) => onChange({ tone: e.target.value })}
             />
-          </label>
+          </label>}
           <label className="d-field">
             <span className="d-label">支持语言</span>
             <select

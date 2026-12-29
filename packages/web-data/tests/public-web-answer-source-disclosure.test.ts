@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   generationRun: { findFirst: vi.fn() },
   conversation: { findFirst: vi.fn() },
+  outboxEvent: { findFirst: vi.fn() },
   checkPreviewContext: vi.fn(),
 }));
 
@@ -17,6 +18,7 @@ vi.mock("../src/prisma", () => ({
   prisma: {
     generationRun: mocks.generationRun,
     conversation: mocks.conversation,
+    outboxEvent: mocks.outboxEvent,
   },
 }));
 
@@ -27,6 +29,30 @@ import {
   resolvePublicWebAnswerSourceDisclosure,
   shouldFailOpenMemoryUseForSourceIndependentResponse,
 } from "../src/conversation-platform";
+
+describe("visitor intake progress in public history", () => {
+  it.each([
+    ["QUEUED", "pending"], ["PROCESSING", "pending"], ["COMPLETED", undefined],
+    ["WAITING_HUMAN", "held"], ["WAITING_APPROVAL", "approval"], ["CANCELED", "failed"],
+    ["FAILED", "failed"], ["FAILED", "pending"],
+    ["unrelated", undefined], ["human", "held"], ["ordinary", undefined], ["system", "pending"], ["answered", undefined],
+  ] as const)("projects %s as %s without exposing the run", async (status, expected) => {
+    mocks.outboxEvent.findFirst.mockResolvedValue(status === "FAILED" && expected === "pending" ? { id: "retry" } : null);
+    mocks.conversation.findFirst.mockResolvedValue({
+      id: "chat", state: "ACTIVE", assignments: status === "human" ? [{}] : [], episodes: [],
+      generationRuns: [{ id: "private-run", inputMessageId: status === "unrelated" ? "other" : "input",
+        status: ["unrelated", "ordinary", "human", "system", "answered"].includes(status) ? "PROCESSING" : status }],
+      messages: [
+        ...(status === "system" ? [historyMessageFixture({ senderType: MessageSenderType.SYSTEM })] : []),
+        ...(status === "answered" ? [historyMessageFixture()] : []),
+        historyMessageFixture({ id: "input", senderType: MessageSenderType.AUDIENCE, outputForGenerationRuns: [],
+        content: status === "ordinary" ? null : { serviceRequest: { version: 1, type: "intake" } } })],
+    });
+    const history = await getPublicConversationHistory({ representativeSlug: "rep", audienceIdentityId: "visitor", audienceId: "session" });
+    expect(history.messages[0]?.intakeState).toBe(expected);
+    expect(JSON.stringify(history)).not.toContain("private-run");
+  });
+});
 
 describe("public Web answer source disclosure", () => {
   beforeEach(() => {

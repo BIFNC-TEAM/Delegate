@@ -18,11 +18,13 @@ const copy = {
     unavailable: "服务暂时不可用，请刷新后重试。",
     submitting: "已确认，正在提交申请。请等待提交结果。",
     prepared: "草稿已准备，请检查后确认发送。",
-    savedForHuman: "补充信息已保存，当前仍由人工接待。",
-    savedForPreparation: "补充信息已保存，代表正在整理。",
+    sending: "正在发送…",
+    preparing: "代表正在整理你的申请…",
+    adding: "代表正在整理补充信息…",
+    waitingApproval: "正在等待审批。",
+    preparationFailed: "本次整理未完成，请检查对话后重试。",
     saved: "已保存。",
-    intakeHeld: "内容已保存，当前由人工接待；也可直接填写申请。",
-    intakeReceived: "申请诉求已接收，等待代表澄清或准备草稿。",
+    intakeHeld: "消息已保存，当前由人工接待。",
     approvals: "申请审批",
     prepare: "服务申请",
     ownerIntro: "查看诉求、提出补问，并对最新申请作出决定。",
@@ -82,11 +84,13 @@ const copy = {
     unavailable: "The request service is temporarily unavailable. Refresh and try again.",
     submitting: "Confirmed. Your request is being submitted.",
     prepared: "The draft is ready. Review it before sending.",
-    savedForHuman: "Additional information saved. A human is still assisting you.",
-    savedForPreparation: "Additional information saved. The representative is preparing your request.",
+    sending: "Sending…",
+    preparing: "The representative is preparing your request…",
+    adding: "The representative is reviewing your additional details…",
+    waitingApproval: "Waiting for approval.",
+    preparationFailed: "Preparation did not finish. Check the conversation and try again.",
     saved: "Your changes were saved.",
-    intakeHeld: "Your message was saved. A human is assisting you. You can also use the manual form.",
-    intakeReceived: "Your message was received. The representative will ask for details or prepare a draft.",
+    intakeHeld: "Your message was saved. A human is assisting you.",
     approvals: "Request approvals",
     prepare: "Prepare a request with the representative",
     ownerIntro: "Review requests, ask for more information, and make a decision.",
@@ -137,7 +141,7 @@ const copy = {
   },
 };
 
-type Message = { id: string; text: string; senderType?: string; role?: string; serviceRequest?: { type: string; preparationId?: string; requestId?: string } | null };
+type Message = { intakeState?: "pending" | "failed" | "held" | "approval"; id: string; text: string; senderType?: string; role?: string; serviceRequest?: { type: string; preparationId?: string; requestId?: string } | null };
 type RequestView = "conversation" | "applications";
 type Snapshot = { conversationId?: string; preparations: Preparation[]; requests: { items: RequestRow[]; nextCursor?: string | null }; catalog?: { items: { id: string; label: string; action: string; canApply: boolean }[] } };
 const empty: Snapshot = { preparations: [], requests: { items: [] } };
@@ -159,6 +163,9 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
+  const [phase, setPhase] = useState<"sending" | "preparing" | "adding" | "held" | null>(null);
+  const [refreshError, setRefreshError] = useState("");
+  const [chatError, setChatError] = useState("");
   const [chatText, setChatText] = useState("");
   const [tab, setTab] = useState<RequestView>(role === "visitor" ? "conversation" : "applications");
   const viewId = useId();
@@ -171,8 +178,12 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   const operationKeys = useRef(new Map<string, string>());
   const chatSubmission = useRef<{ text: string; id: string } | null>(null);
   const timeline = useRef<HTMLDivElement>(null);
+  const sendRow = useRef<HTMLDivElement>(null);
+  const submittedAtScroll = useRef<number | null>(null);
   const followTimeline = useRef(true);
+  const refreshing = useRef(false);
   const reload = useCallback(async (signal?: AbortSignal) => {
+    refreshing.current = true;
     const generation = ++epoch.current;
     try {
       const result = await read(endpoint, undefined, signal) as Snapshot;
@@ -198,54 +209,99 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
         const history = await read(`/reps/${encodeURIComponent(slug)}/chat`, undefined, signal);
         if (generation === epoch.current) setMessages(history.messages ?? []);
       }
+      if (generation === epoch.current) setRefreshError("");
     } catch (cause) {
       if (signal?.aborted || generation !== epoch.current) return;
       const e = cause as Error & { status?: number };
       if (e.status === 401 || e.status === 403) { setSnapshot(empty); setMessages([]); setLogin(e.status === 401); }
-      setError(requestWorkflowErrorMessage(cause, locale, t.unavailable)); setLoaded(true);
+      setRefreshError(requestWorkflowErrorMessage(cause, locale, t.unavailable)); setLoaded(true);
+    } finally {
+      if (generation === epoch.current) refreshing.current = false;
     }
   }, [endpoint, role, slug, locale, t.unavailable]);
   useEffect(() => {
     const controller = new AbortController(); void reload(controller.signal);
-    const timer = setInterval(() => { if (document.visibilityState === "visible" && !busyRef.current) void reload(controller.signal); }, 2500);
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible" && !busyRef.current && !refreshing.current) void reload(controller.signal);
+    }, 2500);
     return () => { controller.abort(); clearInterval(timer); ++epoch.current; };
   }, [reload]);
   async function perform(body: Record<string, unknown>) {
     if (busyRef.current) return;
     busyRef.current = true; ++epoch.current; followTimeline.current = true; setBusy(true); setError(""); setNotice("");
-    const operationKey = requestOperationKey(operationKeys.current, body);
+    const supplement = body.operation === "clarify" || body.operation === "retry_clarification";
+    setChatError(""); setRefreshError("");
+    if (supplement) setPhase("sending");
     try {
+      const operationKey = requestOperationKey(operationKeys.current, body);
       const result = await read(endpoint, ["form", "preview", "clarify"].includes(String(body.operation)) ? { ...body, key: operationKey } : body);
       acknowledgeOperationKeys(operationKeys.current, body);
       if (body.operation === "confirm" && result.status === "draft") setNotice(t.submitting);
       else if (body.operation === "preview") setNotice(t.prepared);
-      else if (body.operation === "clarify") setNotice(result.heldForOperator ? t.savedForHuman : t.savedForPreparation);
+      else if (supplement) setPhase(result.heldForOperator ? "held" : "adding");
       else setNotice(t.saved);
       await reload();
       return result;
-    } catch (cause) { const e = cause as Error & { status?: number }; setError(requestWorkflowErrorMessage(cause, locale, t.unavailable)); if (e.status === 401) { setLogin(true); setSnapshot(empty); setMessages([]); } await reload(); return null; }
-    finally { busyRef.current = false; setBusy(false); }
+    } catch (cause) {
+      const e = cause as Error & { status?: number };
+      const showError = supplement ? setChatError : setError;
+      showError(requestWorkflowErrorMessage(cause, locale, t.unavailable));
+      if (e.status === 401) { setLogin(true); setSnapshot(empty); setMessages([]); }
+      await reload();
+      return null;
+    }
+    finally { setPhase(null); busyRef.current = false; setBusy(false); }
   }
   async function sendChat(event: FormEvent) {
-    event.preventDefault(); if (!chatText.trim() || busyRef.current) return;
-    busyRef.current = true; followTimeline.current = true; setBusy(true); setError("");
+    event.preventDefault();
     const text = chatText.trim();
-    if (!chatSubmission.current || chatSubmission.current.text !== text) chatSubmission.current = { text, id: key() };
+    if (!text || busyRef.current) return;
+    busyRef.current = true;
+    ++epoch.current;
+    refreshing.current = false;
+    submittedAtScroll.current = window.scrollY;
+    followTimeline.current = true;
+    setBusy(true); setError(""); setRefreshError(""); setNotice(""); setChatError(""); setPhase("sending");
     try {
+      if (!chatSubmission.current || chatSubmission.current.text !== text) chatSubmission.current = { text, id: key() };
       const response = await read(endpoint, { operation: "intake", text, key: chatSubmission.current.id });
       if (response.error) throw new Error(response.error);
-      setChatText(""); chatSubmission.current = null; setNotice(response.heldForOperator ? t.intakeHeld : t.intakeReceived); await reload();
-    } catch (cause) { setError(requestWorkflowErrorMessage(cause, locale, t.unavailable)); }
-    finally { busyRef.current = false; setBusy(false); }
+      setChatText(""); chatSubmission.current = null;
+      setPhase(response.heldForOperator ? "held" : "preparing");
+      await reload();
+    } catch (cause) {
+      setChatError(requestWorkflowErrorMessage(cause, locale, t.unavailable));
+    } finally {
+      setPhase(null); busyRef.current = false; setBusy(false);
+    }
   }
   const canReceive = (r: RequestRow) => r.status === "pending" && r.direction === (role === "owner" ? "visitor_to_owner" : "owner_to_visitor");
   const rows = snapshot.requests.items;
   const current = rows.find(r => r.id === selected) ?? rows.find(canReceive) ?? rows[0];
   const preparations = snapshot.preparations.filter(p => ["draft", "clarifying"].includes(p.status));
+  // POST acknowledges delivery only. Polling also restores progress after navigation.
+  const intakeState = messages.filter(message =>
+    message.serviceRequest || (message.senderType !== "system" && message.senderType !== "tool")).at(-1)?.intakeState;
+  const adding = preparations.some(p => p.status === "clarifying" && p.clarificationState === "pending");
+  const progress = phase ?? (intakeState === "pending" ? "preparing" : adding ? "adding" : intakeState);
+  const inline = role === "visitor" && tab === "conversation" && loaded && !login;
+  const failure = chatError || refreshError || (progress === "failed" ? t.preparationFailed : "");
+  const processing = progress === "sending" || progress === "preparing" || progress === "adding";
+  const feedback = processing ? t[progress] : progress === "held" ? t.intakeHeld : progress === "approval" ? t.waitingApproval : "";
   const timelineVersion = `${messages.at(-1)?.id ?? ""}:${preparations.map(p => `${p.id}:${p.revision}:${p.status}:${p.confirmationPending}`).join(",")}`;
   useEffect(() => {
     if (tab === "conversation" && followTimeline.current && timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight;
   }, [timelineVersion, tab]);
+  useEffect(() => {
+    if (busy || submittedAtScroll.current === null) return;
+    // The first long message can push the composer below the fold. Follow it
+    // once, without snapping back on polls or if the visitor scrolled away.
+    const stayed = Math.abs(window.scrollY - submittedAtScroll.current) < 8;
+    submittedAtScroll.current = null;
+    if (stayed && followTimeline.current && sendRow.current && sendRow.current.getBoundingClientRect().bottom > window.innerHeight - 56) {
+      sendRow.current.scrollIntoView({ block: "nearest" });
+    }
+  }, [busy]);
   function selectRequest(id: string) { selectedId.current = id; setSelected(id); void reload(); }
   function switchView(view: RequestView) {
     setTab(view);
@@ -288,7 +344,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
       </div>}
       <span className="sr-muted">{t.pending(pending)}</span><button onClick={() => void reload()} disabled={busy}>{t.refresh}</button>
     </div>
-    {error && <div role="alert" className="sr-feedback sr-error">{error}{login && <a href={loginHref}>{t.signIn}</a>}</div>}
+    {(error || (!inline && (refreshError || chatError))) && <div role="alert" className="sr-feedback sr-error">{error || refreshError || chatError}{login && <a href={loginHref}>{t.signIn}</a>}</div>}
     {notice && <div role="status" className="sr-feedback">{notice}</div>}
     {!loaded && <p role="status">{t.loading}</p>}
     <div className="sr-grid" data-view={tab} hidden={login || !loaded}>
@@ -298,7 +354,20 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
         <section className="sr-panel sr-conversation"><h2>{t.conversation}</h2><p className="sr-muted">{t.conversationHint}</p><div ref={timeline} className="sr-timeline" aria-label={t.messages} onScroll={e => { const el = e.currentTarget; followTimeline.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
           {!messages.length && <p className="sr-empty">{t.start}</p>}
           <ServiceRequestConversation messages={messages} preparations={snapshot.preparations} rows={rows} busy={busy} perform={perform} select={viewRequest} locale={locale} />
-        </div><form onSubmit={sendChat} className="sr-composer"><label htmlFor="sr-chat">{t.describe}</label><textarea id="sr-chat" value={chatText} onChange={e => setChatText(e.target.value)} maxLength={8000} placeholder={t.example} required /><button className="sr-primary" disabled={busy || !chatText.trim()}>{t.draftRequest}</button></form></section>
+        </div>
+        <form onSubmit={sendChat} className="sr-composer">
+          <label htmlFor="sr-chat">{t.describe}</label>
+          <textarea id="sr-chat" value={chatText} onChange={e => setChatText(e.target.value)} maxLength={8000}
+            readOnly={phase === "sending"} placeholder={t.example} required />
+          {failure && <div role="alert" className="sr-feedback sr-error">{failure}</div>}
+          <div ref={sendRow} className="sr-send-row">
+            <span role="status" aria-atomic="true" className="sr-progress" data-active={processing && !failure}>
+              {!failure && feedback}
+            </span>
+            <button className="sr-primary" disabled={busy || !chatText.trim()}>{t.draftRequest}</button>
+          </div>
+        </form>
+        </section>
       )}</section>}
       <section className="sr-main" role={role === "visitor" ? "tabpanel" : undefined}
         id={role === "visitor" ? `${viewId}-applications-panel` : undefined}

@@ -97,7 +97,17 @@
 .sr-message > .sr-status { margin:6px 8px 0 0 }
 .sr-message.sr-visitor-message { margin-left:auto; background:var(--sr-soft); border-radius:14px 4px 14px 14px }
 .sr-message.sr-interaction-message { width:100%; max-width:none; border:1px solid var(--sr-accent-line); border-radius:12px; background:white }
-.sr-workbench .sr-composer button { justify-self:end }
+.sr-workbench .sr-send-row { scroll-margin-block:16px 60px; display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px }
+.sr-workbench .sr-send-row button { margin-left:auto }
+.sr-workbench .sr-progress { display:flex; align-items:center; gap:8px; color:#2356ba; font-size:13px }
+.sr-workbench .sr-progress:empty { display:none }
+.sr-workbench .sr-progress[data-active=true]::before {
+  content:""; flex:none; width:12px; height:12px; border-radius:50%;
+  border:2px solid var(--sr-accent-line); border-top-color:var(--sr-blue);
+  animation:sr-spin .9s linear infinite;
+}
+@keyframes sr-spin { to { transform:rotate(360deg) } }
+@media (prefers-reduced-motion:reduce) { .sr-workbench .sr-progress[data-active=true]::before { animation:none } }
 .sr-workbench .sr-actions, .sr-workbench .sr-chain:not(:empty) { margin-top:12px }
 .sr-workbench .sr-footer { justify-content:flex-end }
 .sr-clarification .sr-footer .sr-primary { order:1 }

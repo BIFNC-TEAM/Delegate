@@ -186,6 +186,7 @@ export function PreparationEditor({ onBack, preparation: p, busy, perform, embed
   const selectedChoice = p.payload.choices?.find(c => c.id === selectedChoiceId);
   const answer = clarificationAnswer(p, selectedChoiceId, text);
   const dirty = JSON.stringify(items) !== JSON.stringify(p.payload.items.map(item => ({ content: requestConversationDisplay(item.content, role, p), options: item.options.map(({ id, label }) => ({ id, label })) })));
+  const [sendingAnswer, setSendingAnswer] = useState(false);
   const waiting = Boolean(p.payload.awaitingAgent);
   if (p.status === "clarifying" && waiting) return <section className={embedded ? "sr-inline-card sr-waiting" : "sr-panel sr-waiting"}>
     <p role={p.clarificationState === "failed" ? "alert" : "status"}>{p.clarificationState === "failed" ? t.answerFailed : p.clarificationState === "held" ? t.answerHeld : t.answerSaved}</p>
@@ -194,13 +195,18 @@ export function PreparationEditor({ onBack, preparation: p, busy, perform, embed
   if (p.status === "clarifying") return <section className={`${embedded ? "sr-inline-card" : "sr-panel"} sr-clarification`}>
     <span className="sr-eyebrow">{t.moreNeeded}</span><h2>{p.payload.question}</h2>
     <div className="sr-actions sr-choices" role="group" aria-label={t.chooseAnswer}>{p.payload.choices?.map(choice => <button type="button" className="sr-choice" aria-pressed={selectedChoiceId === choice.id} disabled={busy || waiting} key={choice.id} onClick={() => { setSelectedChoiceId(choice.id); if (choice.requiresText) answerInput.current?.focus(); }}>{choice.label}</button>)}</div>
-    <form onSubmit={e => { e.preventDefault(); if (answer) void perform(answer); }}>
+    <form onSubmit={async e => {
+      e.preventDefault();
+      if (!answer || busy || sendingAnswer) return;
+      setSendingAnswer(true);
+      try { await perform(answer); } finally { setSendingAnswer(false); }
+    }}>
       <label htmlFor={`answer-${p.id}`}>{t.moreInformation}{selectedChoice?.requiresText ? t.required : t.optional}</label>
       <textarea ref={answerInput} id={`answer-${p.id}`} value={text} onChange={e => setText(e.target.value)} maxLength={8000} required={Boolean(selectedChoice?.requiresText)} disabled={busy || waiting} placeholder={selectedChoice?.inputPlaceholder || t.answerPlaceholder} />
       <p className="sr-muted">{t.choiceHint}</p>
       <div className="sr-actions sr-footer">
       <button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelPreparation}</button>
-      <button className="sr-primary" disabled={busy || waiting || !answer}>{t.submitDetails}</button></div>
+      <button className="sr-primary" disabled={busy || waiting || !answer} aria-live="polite">{sendingAnswer ? t.working : t.submitDetails}</button></div>
     </form>
   </section>;
   return <section className={`${embedded ? "sr-inline-card" : "sr-panel"} sr-draft`}>{!onBack && <div className="sr-section-heading"><h2>{p.mode === "initial" ? t.reviewDraft : p.mode === "follow_up" ? t.reviewFollowUp : t.reviewUpdated}</h2><span className="sr-status">{role === "owner" ? `${t.version} ${p.revision}` : t.notSent}</span></div>}

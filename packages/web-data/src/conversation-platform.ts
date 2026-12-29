@@ -9300,6 +9300,38 @@ export async function getPublicConversationHistory(input: {
     };
   }
   const interactions = conversation.messages.map(message => readRequestInteraction(message.content));
+  // Intake has no preparation row until the agent asks a question or drafts.
+  // Bind progress to the actual input, never to an unrelated reply in this thread.
+  const latest = conversation.generationRuns?.[0];
+  const lastTurn = conversation.messages.findIndex((message, i) =>
+    Boolean(interactions[i]) || (message.senderType !== MessageSenderType.SYSTEM && message.senderType !== MessageSenderType.TOOL));
+  const intake = interactions[lastTurn]?.type === "intake" && conversation.messages[lastTurn]?.senderType === MessageSenderType.AUDIENCE
+    ? conversation.messages[lastTurn] : undefined;
+  let intakeState: "pending" | "failed" | "held" | "approval" | undefined;
+  if (intake) {
+    const human = conversation.assignments.length > 0 || [conversation.state, conversation.episodes[0]?.status]
+      .some(state => state === "HUMAN_ACTIVE" || state === "NEEDS_HUMAN");
+    if (human) intakeState = "held";
+    else if (latest?.inputMessageId === intake.id) {
+      switch (latest.status) {
+        case "QUEUED":
+        case "PROCESSING": intakeState = "pending"; break;
+        case "WAITING_APPROVAL": intakeState = "approval"; break;
+        case "WAITING_HUMAN": intakeState = "held"; break;
+        case "CANCELED": intakeState = "failed"; break;
+        case "FAILED": {
+          // A worker attempt can fail while its event still has retries left.
+          const retry = await prisma.outboxEvent.findFirst({
+            where: { conversationId: conversation.id, aggregateType: "generation_run", aggregateId: latest.id, eventType: "generation.requested",
+              OR: [{ status: "PROCESSING" }, { status: { in: ["PENDING", "FAILED"] }, attemptCount: { lt: GENERATION_WORK_MAX_ATTEMPTS } }] },
+            select: { id: true },
+          });
+          intakeState = retry ? "pending" : "failed";
+          break;
+        }
+      }
+    }
+  }
   const preparationIds = [...new Set(interactions.flatMap(i => i?.preparationId ? [i.preparationId] : []))];
   const requestIds = [...new Set(interactions.flatMap(i => i?.requestId ? [i.requestId] : []))];
   const [preparations, requests] = await Promise.all([
@@ -9367,6 +9399,7 @@ export async function getPublicConversationHistory(input: {
         ...(!correction && sourceDisclosure ? { sourceDisclosure } : {}),
         ...(!correction && hasIncompletePublicKnowledge(message.content) ? { publicKnowledgeIncomplete: true as const } : {}),
         ...(interaction && !correction ? { serviceRequest: interaction } : {}),
+        ...(intakeState && message.id === intake?.id && !correction ? { intakeState } : {}),
         suggestedActions: correction || message.redactedAt ? [] : readPublicSuggestedActions(message.content),
         sources: correction ? [] : readPublicAnswerSources(message.content),
         execution: correction || message.redactedAt ? [] : readPublicExecution(message.content),

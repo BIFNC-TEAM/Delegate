@@ -1,4 +1,5 @@
 "use client";
+import { AssistantAnswer } from "./assistant-answer";
 import { Fragment, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -328,7 +329,7 @@ export function PublicationPreview({
             {visitor ? "你" : current.name}
           </span>
           <div className="d-public-bubble">
-            {text}
+            {visitor ? text : <AssistantAnswer text={text} />}
             {turn?.simulation && <PreviewRequest
               kind={turn.simulation}
               question={turn.question}

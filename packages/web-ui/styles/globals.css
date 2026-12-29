@@ -5042,6 +5042,64 @@ button.skill-row:hover {
 .representative-chat-table :is(th, td) { padding: 8px 12px; border: 1px solid #e5e7eb; text-align: start; }
 .representative-chat-rich-text input[type="checkbox"] { margin-inline-end: 8px; }
 .representative-chat-rich-text .task-list-item { list-style: none; }
+
+/* The visitor page and creator views share the same answer typography.
+   Keep long code and tables scrollable inside the bubble, including on mobile. */
+:is(.representative-workbench, #visitor-service .d-public-message:not(.is-visitor)) .representative-chat-rich-text {
+  display: block;
+  min-width: 0;
+  max-width: min(100%, 72ch);
+  font-size: 14px;
+  line-height: 1.8;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+  color: var(--d-text, #1b2535);
+}
+.representative-chat-rich-text :is(p, ul, ol, li, blockquote, pre, hr) {
+  font-size: inherit;
+  line-height: inherit;
+  margin: 0;
+}
+.representative-chat-rich-text p { white-space: pre-wrap; }
+:is(.representative-workbench, #visitor-service) .representative-chat-rich-text > * + * { margin-block-start: .8em; }
+.representative-chat-rich-text > :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1.1em;
+  line-height: 1.55;
+  font-weight: 700;
+  letter-spacing: normal;
+}
+.representative-chat-rich-text > :is(h1, h2) { font-size: 1.2em; }
+:is(.representative-workbench, #visitor-service) .representative-chat-rich-text > :not(:first-child):is(h1, h2, h3, h4, h5, h6) { margin-block-start: 1.25em; }
+:is(.representative-workbench, #visitor-service) .representative-chat-rich-text > :is(h1, h2, h3, h4, h5, h6) + * { margin-block-start: .4em; }
+.representative-chat-rich-text strong { font-weight: 700; }
+.representative-chat-rich-text :is(ul, ol) { display: block; padding-inline-start: 1.65em; }
+.representative-chat-rich-text ul { list-style: disc outside; }
+.representative-chat-rich-text ol { list-style: decimal outside; }
+.representative-chat-rich-text li + li, .representative-chat-rich-text li > * + * { margin-block-start: .32em; }
+.representative-chat-rich-text li::marker { color: var(--d-muted, #69778c); font-weight: 600; }
+.representative-chat-rich-text blockquote {
+  border-inline-start: 3px solid #a9c2ff;
+  padding: .2em 1em;
+  color: var(--d-muted, #55657e);
+}
+.representative-chat-rich-text pre {
+  white-space: pre;
+  overflow-x: auto;
+  line-height: 1.6;
+  background: #1d2737;
+  color: #f2f6ff;
+  padding: 14px 16px;
+}
+.representative-chat-rich-text pre code { color: inherit; font-size: .9em; white-space: inherit; }
+.representative-chat-rich-text .representative-chat-table table { width: 100%; }
+.representative-chat-rich-text .representative-chat-table :is(td, th) {
+  min-width: 6em;
+  padding: .65em .85em;
+  color: inherit;
+  background-color: var(--d-surface, #fff);
+}
+.representative-chat-rich-text .representative-chat-table th { background-color: var(--d-soft, #edf3ff); font-weight: 650; }
 .representative-citation-text { display: inline; padding: 0; border: 0; border-radius: 2px; background: transparent; color: inherit; font: inherit; line-height: inherit; text-align: inherit; text-decoration: underline dashed; text-decoration-color: currentColor; text-underline-offset: 4px; cursor: pointer; }
 .representative-citation-text:focus-visible { outline: 2px solid #0d9488; outline-offset: 3px; }
 .representative-citation-card { position: fixed; z-index: 80; width: min(300px, calc(100vw - 32px)); max-height: 200px; overflow: auto; padding: 16px 32px 16px 16px; border: 1px solid #e5e7eb; border-radius: 12px; background: #fff; color: #111827; font-size: 0.875rem; line-height: 1.5; box-shadow: 0 8px 24px rgba(17, 24, 39, 0.12); }

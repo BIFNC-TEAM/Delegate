@@ -1,4 +1,5 @@
 "use client";
+import { AssistantAnswer } from "./assistant-answer";
 
 import { useEffect, useRef, useState } from "react";
 import {
@@ -812,7 +813,7 @@ export function InboxThread({
                     <time>{messageTime(m.createdAt)}</time>
                   </div>
                   <div className="d-inbox-bubble">
-                    {m.redactedAt ? "消息已撤回" : m.text}
+                    {m.redactedAt ? "消息已撤回" : role === "ai" ? <AssistantAnswer text={m.text} /> : m.text}
                     {m.attachments.map((f) => (
                       <div key={f.id} className="d-inbox-file">
                         <FileText />

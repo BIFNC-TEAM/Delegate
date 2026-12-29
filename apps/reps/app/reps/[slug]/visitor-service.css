@@ -180,7 +180,7 @@
   font: inherit;
   white-space: pre-wrap;
 }
-#visitor-service .d-public-bubble .representative-chat-rich-text p + p {
+#visitor-service .d-public-message.is-visitor .d-public-bubble .representative-chat-rich-text p + p {
   margin-top: 8px;
 }
 #visitor-service .d-public-message {

@@ -49,3 +49,58 @@ describe("visitor follow-up draft recovery", () => {
     expect(result).not.toContain("未发送");
   });
 });
+
+describe("request workflow receipts", () => {
+  it.each(["", "<html>Sign in</html>", '{"status":', "null", "true", "[]", '"draft"', "{}", '{"status":"failed"}',
+    '{"status":"published","error":"request_summary_timeout"}',
+  ])("treats an unreadable or conflicting 2xx confirmation as unknown (%s)", async raw => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response(raw));
+    vi.stubGlobal("fetch", fetch);
+    const keys = new Map([["preview", "keep"]]);
+    const result = postRequestOperation("/workflow", { operation: "confirm", id: "draft", revision: 3 }, keys);
+    await expect(result).rejects.toThrow("request_workflow_unavailable");
+    expect(keys.get("preview")).toBe("keep");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["preview", { error: "request_summary_timeout" }, { status: "draft" }],
+    ["form", { results: [] }, { results: [{ itemId: "1", status: "created", request: { id: "new" } }] }],
+    ["clarify", { status: "accepted" }, { status: "accepted", messageId: "answer" }],
+  ] as const)("keeps the same key until a valid %s receipt arrives", async (operation, invalid, valid) => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json(invalid))
+      .mockResolvedValueOnce(Response.json(valid));
+    vi.stubGlobal("fetch", fetch);
+    const keys = new Map<string, string>();
+    const body = { operation, items: [{ content: "周五晚场" }] };
+    await expect(postRequestOperation("/workflow", body, keys)).rejects.toThrow("request_workflow_unavailable");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await expect(postRequestOperation("/workflow", body, keys)).resolves.toEqual(valid);
+    const [first, second] = fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(first.key).toEqual(expect.any(String));
+    expect(second).toEqual(first);
+    expect(keys.size).toBe(operation === "preview" ? 1 : 0);
+  });
+
+  it.each([
+    ["intake", { status: "accepted" }], ["intake", { error: "request_summary_timeout" }],
+    ["form", { results: [null] }], ["form", { status: "draft" }],
+    ["edit", { status: "canceled" }], ["preview", { results: [{}] }],
+    ["retry_clarification", {}], ["select", { status: "pending" }], ["cancel", { status: "draft" }],
+  ] as const)("rejects an unrelated %s receipt", async (operation, receipt) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json(receipt)));
+    await expect(postRequestOperation("/workflow", { operation }, new Map())).rejects.toThrow("request_workflow_unavailable");
+  });
+
+  it.each([
+    ["intake", { status: "accepted", messageId: "message" }],
+    ["confirm", { status: "draft" }], ["confirm", { status: "published" }], ["confirm", { status: "pending" }],
+    ["edit", { status: "draft" }], ["cancel", { status: "canceled" }],
+    ["select", { status: "completed" }], ["select", { status: "rejected" }],
+    ["retry_clarification", { status: "clarifying" }], ["retry_clarification", { status: "draft" }],
+  ] as const)("accepts a valid %s receipt", async (operation, receipt) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json(receipt)));
+    await expect(postRequestOperation("/workflow", { operation }, new Map())).resolves.toEqual(receipt);
+  });
+});

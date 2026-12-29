@@ -171,10 +171,34 @@ export function requestNoticeText(notice: RequestNotice | undefined, currentId: 
 }
 
 function key() { return crypto.randomUUID(); }
-async function read(url: string, body?: unknown, signal?: AbortSignal) {
+
+function hasRequestReceipt(body: Record<string, unknown>, value: Record<string, unknown>) {
+  const { status, messageId, results } = value;
+  switch (body.operation) {
+    case "form":
+      return Array.isArray(body.items) && Array.isArray(results) && results.length > 0 && results.length === body.items.length
+        && results.every(item => item?.status === "created" && typeof item.request?.id === "string" && item.request.id.trim());
+    case "intake":
+    case "clarify":
+      return status === "accepted" && typeof messageId === "string" && messageId.trim().length > 0;
+    case "preview":
+    case "edit": return status === "draft";
+    case "confirm": return status === "draft" || status === "published" || status === "pending";
+    case "cancel": return status === "canceled";
+    case "select": return status === "completed" || status === "rejected";
+    case "retry_clarification": return status === "clarifying" || status === "draft" || status === "published";
+    default: return false;
+  }
+}
+
+async function read(url: string, body?: Record<string, unknown>, signal?: AbortSignal) {
   const response = await fetch(url, { method: body ? "POST" : "GET", credentials: "same-origin", cache: "no-store", ...(signal ? { signal } : {}), headers: body ? { "Content-Type": "application/json" } : {}, ...(body ? { body: JSON.stringify(body) } : {}) });
-  const value = await response.json().catch(() => ({ error: "invalid_response" }));
-  if (!response.ok) throw Object.assign(new Error(value.error ?? "request_failed"), { status: response.status });
+  const value = await response.json().catch(() => null);
+  if (!response.ok) throw Object.assign(new Error(value?.error ?? "request_failed"), { status: response.status });
+  // A malformed 2xx may follow a committed write. Keep the key and ask the user to check its status.
+  if (!value || typeof value !== "object" || Array.isArray(value) || "error" in value || (body && !hasRequestReceipt(body, value))) {
+    throw new Error("request_workflow_unavailable");
+  }
   return value;
 }
 
@@ -278,7 +302,6 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     if (!chatSubmission.current || chatSubmission.current.text !== text) chatSubmission.current = { text, id: key() };
     try {
       const response = await read(endpoint, { operation: "intake", text, key: chatSubmission.current.id });
-      if (response.error) throw new Error(response.error);
       setChatText(""); chatSubmission.current = null;
       setNotice({ requestId: current?.id, intakeMessageId: response.messageId, text: response.heldForOperator ? t.intakeHeld : t.intakeReceived });
       await reload();

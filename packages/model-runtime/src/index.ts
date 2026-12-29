@@ -7,4 +7,4 @@ export * from "./pi";
 export * from "./faq";
 export * from "./service-content";
 export { generateServiceRequestOptions } from "./service-request-options";
-export { summarizeServiceRequest } from "./service-request-summary";
+export { summarizeServiceRequest, ServiceRequestSummaryTimeoutError } from "./service-request-summary";

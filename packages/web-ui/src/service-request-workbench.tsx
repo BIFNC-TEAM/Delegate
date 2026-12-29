@@ -4,7 +4,7 @@ import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type K
 import "./service-request-workbench.css";
 import { buildLocalizedHref, formatHtmlLang, type Locale } from "./locale";
 import { PreparationEditor, RequestDetail, type Preparation, type RequestRow, type Perform, requestStatusLabel, requestOperationKey, acknowledgeOperationKeys } from "./service-request-controls";
-import { requestWorkflowErrorMessage } from "./service-request-errors";
+import { requestErrorsAfterRefresh, requestWorkflowErrorMessage } from "./service-request-errors";
 
 const copy = {
   zh: {
@@ -177,13 +177,22 @@ async function read(url: string, body?: unknown, signal?: AbortSignal) {
   if (!response.ok) throw Object.assign(new Error(value.error ?? "request_failed"), { status: response.status });
   return value;
 }
+
+export async function postRequestOperation(endpoint: string, body: Record<string, unknown>, keys: Map<string, string>) {
+  const keyed = ["form", "preview", "clarify"].includes(String(body.operation));
+  const result = await read(endpoint, keyed ? { ...body, key: requestOperationKey(keys, body) } : body);
+  acknowledgeOperationKeys(keys, body);
+  return result;
+}
+
 type ReplyRenderer = { renderReply?: ((message: Message) => ReactNode) | undefined };
 
 export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memoryDisclosure, locale = "zh", renderReply }: ReplyRenderer & { slug: string; role: "visitor" | "owner"; endpoint: string; backHref: string; memoryDisclosure?: string; locale?: Locale }) {
   const t = copy[locale];
   const [snapshot, setSnapshot] = useState<Snapshot>(empty);
   const [messages, setMessages] = useState<Message[]>([]);
-  const [error, setError] = useState("");
+  const [errors, setErrors] = useState({ operation: "", refresh: "" });
+  function setError(operation: string) { setErrors({ operation, refresh: "" }); }
   const [feedback, setNotice] = useState<RequestNotice>();
   const [login, setLogin] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -202,7 +211,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   const chatSubmission = useRef<{ text: string; id: string } | null>(null);
   const timeline = useRef<HTMLDivElement>(null);
   const followTimeline = useRef(true);
-  const reload = useCallback(async (signal?: AbortSignal) => {
+  const reload = useCallback(async (source: "manual" | "background" = "background", signal?: AbortSignal) => {
     const generation = ++epoch.current;
     try {
       const result = await read(endpoint, undefined, signal) as Snapshot;
@@ -226,27 +235,29 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
       setSnapshot(result); setLogin(false); setLoaded(true);
       if (role === "visitor") {
         const history = await read(`/reps/${encodeURIComponent(slug)}/chat`, undefined, signal);
-        if (generation === epoch.current) setMessages(history.messages ?? []);
+        if (generation !== epoch.current) return;
+        if (!Array.isArray(history?.messages)) throw new Error("invalid_response");
+        setMessages(history.messages);
       }
+      setErrors(previous => requestErrorsAfterRefresh(previous, source));
     } catch (cause) {
       if (signal?.aborted || generation !== epoch.current) return;
       const e = cause as Error & { status?: number };
       if (e.status === 401 || e.status === 403) { setSnapshot(empty); setMessages([]); setLogin(e.status === 401); }
-      setError(requestWorkflowErrorMessage(cause, locale, t.unavailable)); setLoaded(true);
+      const failure = requestWorkflowErrorMessage(cause, locale, t.unavailable);
+      setErrors(previous => requestErrorsAfterRefresh(previous, source, failure)); setLoaded(true);
     }
   }, [endpoint, role, slug, locale, t.unavailable]);
   useEffect(() => {
-    const controller = new AbortController(); void reload(controller.signal);
-    const timer = setInterval(() => { if (document.visibilityState === "visible" && !busyRef.current) void reload(controller.signal); }, 2500);
+    const controller = new AbortController(); void reload("background", controller.signal);
+    const timer = setInterval(() => { if (document.visibilityState === "visible" && !busyRef.current) void reload("background", controller.signal); }, 2500);
     return () => { controller.abort(); clearInterval(timer); ++epoch.current; };
   }, [reload]);
   async function perform(body: Record<string, unknown>) {
     if (busyRef.current) return;
     busyRef.current = true; ++epoch.current; followTimeline.current = true; setBusy(true); setError(""); setNotice(undefined);
-    const operationKey = requestOperationKey(operationKeys.current, body);
     try {
-      const result = await read(endpoint, ["form", "preview", "clarify"].includes(String(body.operation)) ? { ...body, key: operationKey } : body);
-      acknowledgeOperationKeys(operationKeys.current, body);
+      const result = await postRequestOperation(endpoint, body, operationKeys.current);
       const requestId = current?.id;
       if (body.operation === "confirm" && result.status === "draft") {
         setNotice({ requestId, text: t.submitting, confirmationId: String(body.id) });
@@ -301,11 +312,14 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     else switchView(view === "conversation" ? "applications" : "conversation");
   }
   function viewRequest(id: string) { selectRequest(id); switchView("applications"); }
-  async function loadMore() {
+  async function refreshRecords(action: "refresh" | "load-more") {
     if (busyRef.current) return;
-    busyRef.current = true; setBusy(true); loadedPages.current++;
-    try { await reload(); } finally { busyRef.current = false; setBusy(false); }
+    busyRef.current = true; setBusy(true);
+    if (action === "load-more") loadedPages.current++;
+    try { await reload(action === "refresh" ? "manual" : "background"); }
+    finally { busyRef.current = false; setBusy(false); }
   }
+  const error = [...new Set([errors.operation, errors.refresh])].filter(Boolean).join(" ");
   const pending = rows.filter(canReceive).length;
   const loginHref = role === "visitor" ? buildLocalizedHref(`/reps/${encodeURIComponent(slug)}/auth/login?returnTo=${encodeURIComponent(buildLocalizedHref(`/reps/${encodeURIComponent(slug)}/requests`, locale))}`, locale) : `/auth/login?returnTo=${encodeURIComponent(`/dashboard/representatives/${slug}/requests`)}`;
   return <main className="sr-workbench localized-shell" data-locale={locale} lang={formatHtmlLang(locale)}>
@@ -327,7 +341,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
           {t.records} <span>{rows.length}</span>
         </button>
       </div> : <strong className="sr-view-title">{t.records} <span>{rows.length}</span></strong>}
-      <span className="sr-muted">{t.pending(pending)}</span><button onClick={() => void reload()} disabled={busy}>{t.refresh}</button>
+      <span className="sr-muted">{t.pending(pending)}</span><button onClick={() => void refreshRecords("refresh")} disabled={busy}>{t.refresh}</button>
     </div>
     {error && <div role="alert" className="sr-feedback sr-error">{error}{login && <a href={loginHref}>{t.signIn}</a>}</div>}
     {notice && <div role="status" className="sr-feedback">{notice}</div>}
@@ -346,7 +360,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
         aria-labelledby={role === "visitor" ? `${viewId}-applications-tab` : undefined}
         hidden={tab !== "applications"} tabIndex={role === "visitor" ? 0 : undefined}>
       {!login && loaded && tab === "applications" && <section className="sr-panel"><h2>{t.records}</h2>{!rows.length && <p className="sr-empty">{t.noRequests}</p>}<div className="sr-request-list">{rows.map(row => <button key={row.id} onClick={() => selectRequest(row.id)} aria-pressed={current?.id === row.id}><span><strong>{row.displaySummary ?? row.summary}</strong><small>{row.direction === "visitor_to_owner" ? t.visitorToOwner : t.ownerToVisitor}</small></span><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></button>)}</div>
-        {snapshot.requests.nextCursor && <button disabled={busy} onClick={() => void loadMore()}>{t.loadMore}</button>}
+        {snapshot.requests.nextCursor && <button disabled={busy} onClick={() => void refreshRecords("load-more")}>{t.loadMore}</button>}
         {role === "visitor" && preparations.length > 0 && <button onClick={() => switchView("conversation")}>{t.returnToDraft}</button>}
         {current && <RequestDetail key={current.id} row={current} canAct={canReceive(current) && !(role === "visitor" && replyDraft)} role={role} busy={busy} perform={perform} rows={rows} select={selectRequest} locale={locale} preparations={role === "owner" ? preparations.filter(p => p.parentId === current.id) : []} />}
       </section>}

@@ -4,7 +4,7 @@ const mocks = vi.hoisted(() => ({ call: vi.fn() }));
 vi.mock("../src/config", () => ({ resolveModelRuntimeEnv: () => ({ state: "ready" }), resolveProviderAttemptOrder: () => ["openai"] }));
 vi.mock("../src/v2/provider", () => ({ resolveV2ModelEnv: () => ({}) }));
 vi.mock("../src/faq/provider", () => ({ callProvider: mocks.call }));
-import { summarizeServiceRequest, serviceRequestSummaryFromTurns } from "../src/service-request-summary";
+import { summarizeServiceRequest, serviceRequestSummaryFromTurns, ServiceRequestSummaryTimeoutError } from "../src/service-request-summary";
 beforeEach(() => vi.resetAllMocks());
 afterEach(() => vi.restoreAllMocks());
 const input = { chain: [{ content: "申请商品a八折。规则：预约；规则：优惠；规则：范围。", ruleIds: ["discount"], kind: "discount" }], question: "最低9折", reply: { selectedOptionLabel: "同意" } };
@@ -43,4 +43,14 @@ it("rejects model-supplied categories and content consisting only of classificat
   await expect(summarizeServiceRequest(input)).rejects.toThrow("request_summary_unavailable");
   mocks.call.mockResolvedValue({ replyText: JSON.stringify({ turns: [{ speaker: "visitor", text: "申请8折" }, { speaker: "owner", text: "最低9折" }, { speaker: "visitor", text: "访客重新申请商品a9折" }], summary: "九折", ruleIds: ["discount"] }), completion: { status: "complete" } });
   await expect(summarizeServiceRequest(input)).rejects.toThrow("request_summary_unavailable");
+});
+
+it("identifies a summary timeout without repeating the request or exposing the provider response", async () => {
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  mocks.call.mockRejectedValueOnce(new DOMException("private provider payload", "TimeoutError"));
+  const result = summarizeServiceRequest(input);
+  await expect(result).rejects.toBeInstanceOf(ServiceRequestSummaryTimeoutError);
+  await expect(result).rejects.toThrow(/^request_summary_timeout$/);
+  expect(mocks.call).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(warning.mock.calls)).not.toContain("private provider payload");
 });

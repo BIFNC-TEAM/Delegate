@@ -33,6 +33,8 @@ export type V2TraceCall = {
   requestId: string; traceId: string; toolCallId: string; toolName: string; category: string;
   argumentCount: number; startedAt: string; durationMs: number; attempts: number;
   status: "ok" | "error" | "cancelled" | "timeout" | "blocked"; error?: string;
+  /** Host-only lookup key for an expired sandbox attempt, never proof of a result. */
+  logicalActionOrdinal?: number;
   sourceIds: string[]; outputBytes: number;
 };
 export type V2RunInput = {

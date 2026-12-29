@@ -33,7 +33,7 @@ vi.mock("@delegate/web-data", async () => ({
   completeInlineGenerationRun: mocks.complete, getRepresentativeRuntimeAuthoritySnapshot: mocks.authority,
   createGenerationAttachmentReader: () => readAttachmentPage,
   loadGenerationRecentTurns: mocks.history, loadGenerationV2Task: mocks.prior,
-  projectPublicAnswerSources: (sources: unknown) => sources, readPublicExecution: () => [], updateGenerationPiProgress: async () => undefined, updateGenerationPiStream: mocks.stream,
+  projectPublicAnswerSources: (sources: unknown) => sources, readPublicExecution: (await import("../../../packages/web-data/src/public-agent-presentation")).readPublicExecution, updateGenerationPiProgress: async () => undefined, updateGenerationPiStream: mocks.stream,
 }));
 import { processV2ConversationTurn } from "../src/processor-v2";
 import { readInterruptedV2Generation } from "@delegate/web-data";
@@ -929,6 +929,65 @@ describe("V2 worker integration", () => {
     expect(names.includes("execute_in_sandbox")).toBe(mode === "allow");
     expect(names.includes("browse_in_sandbox")).toBe(mode === "allow");
   });
+  it("C018 keeps the expired direct action private and sends only authorized history on a new turn", async () => {
+    const host = makeHost() as any;
+    host.setup.id = "onboarding-test";
+    host.item.representativeSlug = "7654321";
+    host.item.userText = "用隔离计算生成文件";
+    const capabilityModes = { exec: "allow", write: "allow", read: "allow", mcp: "deny", browser: "deny" };
+    host.setup.compute.capabilityModes = capabilityModes;
+    mocks.authority.mockResolvedValue({ representativeVersionId: "version", compute: { enabled: true, capabilityModes } });
+    let respond!: () => void;
+    const pending = new Promise<void>(resolve => { respond = resolve; });
+    const execute = vi.fn().mockImplementation(async () => {
+      await pending;
+      return { status: "failed", confirmedCommandTimeout: true, text: "PRIVATE_RECEIPT", artifacts: [] };
+    });
+    mocks.adapters.mockReturnValue({ sandbox: { execute } });
+    const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+    const args = { language: "python", code: "print(1012)", attachmentIds: [], expectedOutputs: ["result.csv"] };
+    faux.setResponses([fauxAssistantMessage(fauxToolCall("execute_in_sandbox", args), { stopReason: "toolUse" })]);
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const model = { provider: faux.provider.id, modelId: "faux", model: faux.getModel(), streamFn: models.streamSimple.bind(models) };
+    mocks.run.mockImplementationOnce((input: V2RunInput) => new DelegateAgentV2().run({
+      ...input, model, budget: { ...input.budget, toolTimeoutMs: 20 },
+    }));
+    await processV2ConversationTurn(host);
+    respond();
+    await pending;
+    const committed = mocks.complete.mock.calls[0]![0];
+    expect(committed.agentTrace).toMatchObject({ status: "partial", error: "unknown_effect", calls: [{
+      requestId: "run", toolName: "execute_in_sandbox", category: "sandbox", status: "timeout",
+      error: "timeout", attempts: 1, logicalActionOrdinal: 1,
+    }] });
+    expect(committed.replyText).toContain("尚未确认");
+    expect(committed.publicExecution).toEqual([{ category: "sandbox", status: "timeout", durationMs: expect.any(Number) }]);
+    expect(mocks.complete).toHaveBeenCalledOnce();
+    expect(mocks.deliver).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledOnce();
+
+    const safe = { messages: [
+      { id: "message", role: "user", text: host.item.userText, timestamp: 1 },
+      { id: "reply", role: "assistant", text: "原隔离计算已确认超时，未交付结果。", timestamp: 2 },
+    ], proof: { pairs: [{}] } };
+    mocks.safeHistory.mockResolvedValueOnce(safe);
+    let sentHistory = "";
+    faux.setResponses([context => {
+      sentHistory = JSON.stringify(context.messages);
+      return fauxAssistantMessage("原计算已超时，没有文件。");
+    }]);
+    mocks.run.mockImplementationOnce((input: V2RunInput) => new DelegateAgentV2().run({ ...input, model }));
+    await processV2ConversationTurn({ ...host, item: { ...host.item, runId: "new", inputMessageId: "ask", userText: "刚才结果如何？" } });
+    expect(mocks.registerHistory).toHaveBeenLastCalledWith(safe, { trackDispatch: true });
+    const next = mocks.run.mock.calls[1]![0];
+    expect(next.session).toBeUndefined();
+    expect(next.tools.some((tool: { name: string }) => tool.name === "execute_in_sandbox")).toBe(true);
+    expect(sentHistory).toContain("原隔离计算已确认超时");
+    expect(sentHistory).not.toMatch(/PRIVATE_RECEIPT|logicalActionOrdinal/);
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
   it("stops the live V2 loop after one persisted technical approval, without posting a model reply", async () => {
     mocks.approvalAccess.mockResolvedValue("eligible");
     const host = makeHost() as any;

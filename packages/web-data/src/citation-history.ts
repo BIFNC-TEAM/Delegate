@@ -8,6 +8,7 @@ import {
 } from "./citation-persistence";
 import { CITATION_HISTORY_UNAVAILABLE, derivedCitationHistorySchema, type CitationHistoryMessage, type DerivedCitationHistoryProof } from "./citation-history-types";
 import { fenceGenerationWorkLease } from "./conversation-platform";
+import { directPythonTimeoutProof } from "./direct-python-timeout";
 import { prisma } from "./prisma";
 import { isPrismaWriteConflict, POSTGRES_LOCK_NOT_AVAILABLE } from "./prisma-write-conflict-retry";
 
@@ -119,16 +120,24 @@ async function readPair(tx: Tx, scope: CitationHistoryScope, runId: string, befo
   return { run, userText: run.inputMessage.text, output: { ...run.outputMessage, text: run.outputMessage.text }, origin };
 }
 
-async function projectPair(tx: Tx, scope: CitationHistoryScope, pair: Awaited<ReturnType<typeof readPair>>, modelTime: number, lockPublicKnowledge?: true) {
+async function projectPair(tx: Tx, scope: CitationHistoryScope, pair: Awaited<ReturnType<typeof readPair>>, modelTime: number,
+  lockPublicKnowledge?: true, includeTimeout = true) {
   const { run, userText, output, origin } = pair;
   const projected = await projectAnswer(tx, scope, run, output, modelTime, origin, lockPublicKnowledge);
+  // Rebuild only the evidence actually admitted when the proof was formed.
+  // A late receipt must not invalidate an earlier, still in-flight answer.
+  const timeoutReceiptHash = includeTimeout && origin && !origin.merged && !output.editedAt && !projected.text.includes(CITATION_HISTORY_UNAVAILABLE)
+    ? await directPythonTimeoutProof(tx, scope, run) : undefined;
+  const text = timeoutReceiptHash
+    ? projected.text + "\n〔原任务后续回执：隔离 Python 计算已确认超时，未交付文件。〕"
+    : projected.text;
   const messages: CitationHistoryMessage[] = [
     { id: run.inputMessageId, role: "user", text: userText, timestamp: run.inputMessage.createdAt.getTime() },
-    { id: output.id, role: "assistant", text: projected.text, timestamp: output.createdAt.getTime() },
+    { id: output.id, role: "assistant", text, timestamp: output.createdAt.getTime() },
   ];
   return { messages, proof: { runId: run.id, inputMessageId: run.inputMessageId, outputMessageId: output.id,
     inputHash: citationFingerprint([userText, run.inputMessage.createdAt]), outputHash: citationFingerprint([output.text, output.createdAt]),
-    annotationHash: projected.annotationHash, derivedHash: citationFingerprint(projected.text) } };
+    annotationHash: projected.annotationHash, derivedHash: citationFingerprint(text), ...(timeoutReceiptHash ? { timeoutReceiptHash } : {}) } };
 }
 
 async function* recentPairs(tx: Tx, scope: CitationHistoryScope, excludeInputIds?: string[]) {
@@ -226,7 +235,7 @@ export async function revalidateDerivedCitationHistoryInTransaction(tx: Tx, scop
   const current = pairs.length
     ? await tx.message.findUniqueOrThrow({ where: { id: scope.inputMessageId }, select: { createdAt: true } }) : undefined;
   const rebuilt = await Promise.all(pairs.map(async pair => projectPair(tx, scope, await readPair(tx, scope, pair.runId, current!.createdAt),
-    delivery ? parsed.formedAt : modelTime, lockPublicKnowledge)));
+    delivery ? parsed.formedAt : modelTime, lockPublicKnowledge, Boolean(pair.timeoutReceiptHash))));
   const messages = rebuilt.flatMap(pair => pair.messages);
   if (new Set(messages.map(message => message.id)).size !== messages.length
     || messages.some((message, index) => index % 2 === 0 && index > 0 && message.timestamp < messages[index - 2]!.timestamp)) return reject();

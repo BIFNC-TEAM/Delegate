@@ -21,7 +21,8 @@ export function v2ApprovalLoginDigest(context: unknown, linkId: string) {
   return createHash("sha256").update(JSON.stringify([linkId, auth.expiresAt, auth.appSessionId ?? null])).digest("hex");
 }
 
-async function checkRun(tx: Tx, runId: string, scope?: Scope): Promise<Access> {
+async function checkRun(tx: Tx, runId: string, scope?: Scope, history?: "origin" | "recipient"): Promise<Access> {
+  const needsLiveLogin = Boolean(scope) && history !== "origin";
   const run = await tx.generationRun.findUnique({ where: { id: runId }, select: {
     status: true, errorCode: true, contextSnapshot: true, conversationId: true, episodeId: true, representativeVersionId: true,
     episode: { select: { conversationId: true, representativeVersionId: true, status: true, endedAt: true } },
@@ -62,14 +63,17 @@ async function checkRun(tx: Tx, runId: string, scope?: Scope): Promise<Access> {
       !rep.computeEnabled || rep.activeVersionId !== run.representativeVersionId ||
       // A compute disable invalidates pending operations in the same transaction.
       // The workspace-wide revision also changes for unrelated download permissions.
-      !["PROCESSING", "WAITING_APPROVAL"].includes(run.status) ||
+      !(history === "origin" ? run.status === "COMPLETED"
+        : history === "recipient" ? ["PROCESSING", "WAITING_APPROVAL", "COMPLETED"].includes(run.status)
+        : ["PROCESSING", "WAITING_APPROVAL"].includes(run.status)) ||
       ["v2_stop_requested", "v2_episode_closed", "v2_delivery_revoked"].includes(run.errorCode ?? "") ||
       run.episodeId !== c.activeEpisodeId || run.episode.endedAt || ["RESOLVED", "ARCHIVED", "FAILED"].includes(run.episode.status)))
     return "forbidden";
   const auth = record(snapshot.v2ApprovalAuth);
   if (!msg.sourceIdentityLinkId || !c.audienceIdentityId || !msg.senderId?.trim() ||
       c.channelThreadId !== buildWebConversationThreadId(msg.senderId) ||
-      !Number.isSafeInteger(auth.expiresAt) || (scope && Number(auth.expiresAt) <= Date.now() / 1000)) return "login_required";
+      !Number.isSafeInteger(auth.expiresAt) || (needsLiveLogin && Number(auth.expiresAt) <= Date.now() / 1000)) return "login_required";
+  if (history === "origin" && snapshot.v2ComputeApproval) return "forbidden";
   if (!scope || snapshot.v2ComputeApproval) {
     if (bound.protocol !== "v2_web_action" || bound.runId !== runId || bound.conversationId !== run.conversationId ||
         bound.ownerId !== rep.ownerId || bound.representativeId !== c.representativeId || bound.contactId !== c.contactId || bound.messageId !== msg.id ||
@@ -83,7 +87,7 @@ async function checkRun(tx: Tx, runId: string, scope?: Scope): Promise<Access> {
   if (!evidence || evidence.canonicalAudienceIdentityId !== c.audienceIdentityId ||
       evidence.identityLinkId !== msg.sourceIdentityLinkId) return "login_required";
   if (auth.appSessionId === undefined) {
-    if (scope && !usesLegacyAccountSessionAuthority(readAccountSessionMode())) return "login_required";
+    if (needsLiveLogin && !usesLegacyAccountSessionAuthority(readAccountSessionMode())) return "login_required";
     const account = await tx.account.findFirst({ where: { audienceIdentity: { id: c.audienceIdentityId } },
       select: { status: true } });
     return !account || account.status === "ACTIVE" ? "eligible" : "forbidden";
@@ -98,7 +102,7 @@ async function checkRun(tx: Tx, runId: string, scope?: Scope): Promise<Access> {
       JOIN "AudienceIdentity" v ON v."accountId" = a.id
     WHERE s.id = ${auth.appSessionId} AND s.application = 'PUBLIC_REPRESENTATIVES'
       AND s."publicAudienceId" = ${msg.senderId} AND s."revokedAt" IS NULL
-      AND (${!scope} OR (s."idleExpiresAt" > clock_timestamp() AND s."absoluteExpiresAt" > clock_timestamp()))
+      AND (${!needsLiveLogin} OR (s."idleExpiresAt" > clock_timestamp() AND s."absoluteExpiresAt" > clock_timestamp()))
       AND i.provider = 'LOGTO' AND i.status = 'ACTIVE' AND i.issuer = ${evidence.issuer} AND i.subject = ${evidence.providerSubject}
       AND a.status = 'ACTIVE' AND v.id = ${c.audienceIdentityId} AND v.status = 'REGISTERED' AND v."mergedIntoId" IS NULL
     FOR SHARE OF s, i, a, v`;
@@ -108,6 +112,14 @@ async function checkRun(tx: Tx, runId: string, scope?: Scope): Promise<Access> {
 export async function v2ApprovalAccess(scope: Scope, tx?: Tx): Promise<Access> {
   if (!v2ApprovalWaitEnabled()) return "disabled";
   return tx ? checkRun(tx, scope.runId, scope) : prisma.$transaction(client => checkRun(client, scope.runId, scope));
+}
+
+// Neither validation opens an approval wait. The original authenticated
+// session may expire naturally, but an explicit revocation always applies.
+export async function validDirectHistoryIdentity(tx: Tx, recipient: Scope, originRunId: string) {
+  if (!recipient.audienceIdentityId || recipient.runId === originRunId) return false;
+  return await checkRun(tx, originRunId, { ...recipient, runId: originRunId }, "origin") === "eligible"
+    && await checkRun(tx, recipient.runId, recipient, "recipient") === "eligible";
 }
 
 export async function validV2DeliveryIdentity(tx: Tx, runId: string) {

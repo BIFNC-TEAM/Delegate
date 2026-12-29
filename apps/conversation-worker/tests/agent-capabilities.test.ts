@@ -341,6 +341,34 @@ describe("governed V2 host capabilities", () => {
     expect(mocks.executeTool).toHaveBeenCalledOnce(); expect(mocks.publicArtifactDownload).not.toHaveBeenCalled();
   });
 
+  it("C018 sends the original ordinal and discards a direct receipt arriving after abort", async () => {
+    const controller = new AbortController();
+    const expired = new Error("worker wait expired");
+    const logicalAction = { version: 1 as const, ordinal: 2 };
+    const compute = { enabled: true, baseImage: "synthetic", capabilityModes: { exec: "allow", write: "allow" } };
+    mocks.getSetup.mockResolvedValue({ ...await mocks.getSetup(), compute });
+    mocks.createSession.mockResolvedValue({ session: { id: "sandbox-session" } });
+    mocks.executeTool.mockImplementationOnce(async () => {
+      controller.abort(expired);
+      return { outcome: "failed", session: { failureReason: "isolated_python_command_timeout" },
+        execution: { id: "late", capability: "exec", requestedCommand: "isolated_python", status: "failed",
+          exitCode: 124, transportOutcome: "response_received", semanticOutcome: "failed", finishedAt: "2026-10-20T01:00:00Z" },
+        artifacts: [{ kind: "stderr", summary: "PRIVATE_STDERR" }] };
+    });
+    const onPendingApproval = vi.fn();
+    const adapter = (await capabilitiesFixture({ onPendingApproval })).sandbox!;
+    await expect(adapter.execute({
+      language: "python", code: "print(123)", attachmentIds: [], expectedOutputs: [], timeoutMs: 1000,
+      context: { ...toolContext, logicalAction }, signal: controller.signal,
+    })).rejects.toBe(expired);
+    expect(mocks.executeTool).toHaveBeenCalledExactlyOnceWith("sandbox-session", expect.objectContaining({
+      logicalAction, capability: "exec", generationWorkLease: { outboxId: "outbox-pi", leaseAttempt: 1 },
+    }));
+    expect(onPendingApproval).not.toHaveBeenCalled();
+    expect(mocks.registerToolResult).not.toHaveBeenCalled();
+    expect(mocks.publicArtifactDownload).not.toHaveBeenCalled();
+  });
+
   it.each(["confirmed", "missing-finish", "lost", "cancelled", "exit-124", "file"])(
     "C018 only exposes a confirmed command timeout to V2 (%s)", async state => {
       const execute = await sandboxFixture("synthetic");

@@ -1,6 +1,7 @@
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { S3Client } from "@aws-sdk/client-s3";
 import { executeToolResponseSchema } from "@delegate/compute-protocol";
@@ -488,6 +489,123 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
         { status: "SUCCEEDED", approvalRequestId: null },
       ]);
     }, 30000);
+    it("C018 settles a direct Python timeout without publishing streams while the Worker is still processing", async () => {
+      python.mockImplementationOnce(async input => {
+        await input.beforeDispatch("/tmp/direct-timeout");
+        return { profile: "delegate.aio.single-python.v1", termination: "command_timeout", exitCode: null,
+          cleanupConfirmed: true, stdout: "INCOMPLETE_OUTPUT", stderr: "PRIVATE_TIMEOUT_DETAIL" };
+      });
+      const f = await requestApproval("registered", "session", action("python", "allow"));
+      expect(f.result).toMatchObject({ status: "failed", confirmedCommandTimeout: true });
+      const rows = await prisma.toolExecution.findMany({ where: { session: { generationRunId: f.run.id } },
+        include: { artifacts: true } });
+      expect(rows).toMatchObject([{ status: "FAILED", exitCode: 124, artifacts: [], transportOutcome: "response_received" }]);
+      expect(await prisma.ledgerEntry.count({ where: { toolExecutionId: rows[0]!.id, kind: "COMPUTE_MINUTES" } })).toBe(1);
+      assertDispatch("python");
+    }, 30000);
+
+    it("C018 records a late direct Python timeout only in the authorized history of its original task", async () => {
+      const { completeInlineGenerationRun } = await import("../src/conversation-platform");
+      const { loadSafeCitationHistory, revalidateDerivedCitationHistoryInTransaction } = await import("../src/citation-history");
+      const { citationHistoryScopeInTransaction } = await import("../src/agent-context-authorization");
+      const directory = "/tmp/" + randomUUID();
+      function latch() {
+        let resolve!: () => void;
+        const promise = new Promise<void>(done => { resolve = done; });
+        return { promise, resolve };
+      }
+      const sent = latch(), receipt = latch();
+      python.mockImplementationOnce(async input => {
+        await input.beforeDispatch(directory);
+        sent.resolve();
+        await receipt.promise;
+        return { profile: "delegate.aio.single-python.v1", termination: "command_timeout", exitCode: null,
+          cleanupConfirmed: true, stdout: "", stderr: "PRIVATE_TIMEOUT_DETAIL" };
+      });
+      const pendingExecution = requestApproval("registered", "session", action("python", "allow"));
+      await Promise.race([sent.promise, pendingExecution.then(() => { throw new Error("Direct Python was not dispatched"); })]);
+      const dispatched = await prisma.toolExecution.findFirstOrThrow({
+        where: { rawResultRef: { contains: directory } }, include: { session: { include: { generationRun: { include: { inputMessage: true } } } } },
+      });
+      const run = dispatched.session!.generationRun!;
+      const work = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: run.id, status: "PROCESSING" } });
+      const coordinates = { runId: run.id, conversationId: run.conversationId, outboxId: work.id, leaseAttempt: 1 };
+      const agentTrace = { runtime: "pi", traceId: randomUUID(), status: "partial", error: "unknown_effect",
+        totalDurationMs: 25000, modelCalls: 1, toolCalls: 1, events: [], spans: [],
+        calls: [{ toolName: "execute_in_sandbox", category: "sandbox", requestId: run.id,
+          logicalActionOrdinal: 1, attempts: 1, status: "timeout", error: "timeout" }] };
+      const unknown = "操作的最终状态尚未确认。";
+      const output = await completeInlineGenerationRun({ ...coordinates, replyText: unknown, intent: "agent_v2",
+        senderDisplayName: "Synthetic", completeOutbox: false, countUsage: false, agentTrace });
+      const delivery = { ...coordinates, outputMessageId: output.message.id };
+      const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(delivery);
+      await markGenerationDeliveryComplete({ ...delivery, deliveryAdmission });
+      const nextMessage = await prisma.message.create({ data: { conversationId: run.conversationId, episodeId: run.episodeId,
+        senderType: "AUDIENCE", senderId: run.inputMessage.senderId, sourceIdentityLinkId: run.inputMessage.sourceIdentityLinkId,
+        text: "之前的运算情况如何？" } });
+      const next = await prisma.generationRun.create({ data: { conversationId: run.conversationId, episodeId: run.episodeId,
+        inputMessageId: nextMessage.id, representativeVersionId: run.representativeVersionId, idempotencyKey: randomUUID(),
+        status: "PROCESSING", contextSnapshot: run.contextSnapshot! } });
+      const wake = await prisma.outboxEvent.create({ data: { aggregateType: "generation_run", aggregateId: next.id,
+        eventType: "generation.requested", payload: {}, status: "PROCESSING", attemptCount: 1,
+        availableAt: new Date(Date.now() + 300000), idempotencyKey: randomUUID() } });
+      const history = () => loadSafeCitationHistory({ runId: next.id, outboxId: wake.id, leaseAttempt: 1, byteBudget: 20000 });
+      const recheck = (proof: Awaited<ReturnType<typeof history>>["proof"]) => prisma.$transaction(async tx =>
+        revalidateDerivedCitationHistoryInTransaction(tx, await citationHistoryScopeInTransaction(tx, next.id), proof));
+      const before = await history();
+      expect(before.messages.at(-1)?.text).toBe(unknown);
+      receipt.resolve();
+      const f = await pendingExecution;
+      const execution = await prisma.toolExecution.findUniqueOrThrow({ where: { id: dispatched.id } });
+      expect(execution).toMatchObject({ approvalRequestId: null, status: "FAILED", exitCode: 124,
+        transportOutcome: "response_received", semanticOutcome: "failed", responseSnapshot: { outcome: "failed",
+          session: { failureReason: "isolated_python_command_timeout" } } });
+      expect(await recheck(before.proof)).toEqual(before.messages);
+      const after = await history();
+      expect(after.messages.at(-1)?.text).toContain("已确认超时");
+      expect(JSON.stringify(after)).not.toContain("PRIVATE_TIMEOUT_DETAIL");
+      expect(await recheck(after.proof)).toEqual(after.messages);
+      expect(await prisma.message.findUniqueOrThrow({ where: { id: output.message.id } })).toMatchObject({ text: unknown });
+      expect(await prisma.toolExecution.count({ where: { session: { generationRunId: run.id } } })).toBe(1);
+      expect(await prisma.agentUsageCharge.count({ where: { generationRunId: run.id } })).toBe(0);
+      expect(await prisma.ledgerEntry.count({ where: { toolExecutionId: execution.id, kind: "COMPUTE_MINUTES" } })).toBe(1);
+      assertDispatch("python");
+      // Reusing the session error, changing the logical slot or losing
+      // the live grant must never manufacture a timeout for this message.
+      const where = { id: dispatched.id };
+      const saved = await prisma.generationRun.findUniqueOrThrow({ where: { id: run.id } });
+      const snapshot = saved.contextSnapshot;
+      if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) throw new Error("Missing run snapshot");
+      await prisma.generationRun.update({ where: { id: run.id }, data: { contextSnapshot: { ...snapshot,
+        agentTrace: { ...agentTrace, calls: [{ ...agentTrace.calls[0]!, logicalActionOrdinal: 2 }] } } } });
+      expect((await history()).messages.at(-1)?.text).toBe(unknown);
+      await prisma.generationRun.update({ where: { id: run.id }, data: { contextSnapshot: saved.contextSnapshot! } });
+      const response = executeToolResponseSchema.parse(execution.responseSnapshot);
+      await prisma.toolExecution.update({ where, data: {
+        responseSnapshot: { ...response, session: { ...response.session, failureReason: "isolated_python_program_failed" } } } });
+      expect((await history()).messages.at(-1)?.text).toBe(unknown);
+      await prisma.toolExecution.update({ where, data: { responseSnapshot: execution.responseSnapshot! } });
+      const write = { id: f.rep.id + "_write_owner_mode" };
+      await prisma.capabilityPolicyRule.update({ where: write, data: { decision: "DENY" } });
+      expect((await history()).messages.at(-1)?.text).toBe(unknown);
+      await prisma.capabilityPolicyRule.update({ where: write, data: { decision: "ALLOW" } });
+      expect(await recheck(after.proof)).toEqual(after.messages);
+      const profile = await prisma.capabilityPolicyRule.findUniqueOrThrow({ where: write });
+      await prisma.capabilityPolicyRule.create({ data: { id: f.rep.id + "_read_owner_mode", profileId: profile.profileId,
+        capability: "READ", decision: "DENY" } });
+      expect(await recheck(after.proof)).toEqual(after.messages);
+      await prisma.messageAttachment.create({ data: { messageId: run.inputMessageId, fileName: "private.txt" } });
+      expect((await history()).messages.at(-1)?.text).toBe(unknown);
+      await prisma.capabilityPolicyRule.update({ where: { id: f.rep.id + "_read_owner_mode" }, data: { decision: "ALLOW" } });
+      await prisma.representative.update({ where: { id: f.rep.id }, data: { computeEnabled: false } });
+      expect((await history()).messages.at(-1)?.text).toBe(unknown);
+      await prisma.representative.update({ where: { id: f.rep.id }, data: { computeEnabled: true } });
+      expect(await recheck(after.proof)).toEqual(after.messages);
+      await prisma.appSession.update({ where: { id: f.appSession!.id }, data: { revokedAt: new Date(), revokedReason: "test_logout" } });
+      expect((await history()).messages.at(-1)?.text).toBe(unknown);
+      await expect(recheck(after.proof)).rejects.toThrow();
+    }, 30000);
+
     it("cannot override the real browser URL host with a caller-supplied domain", async () => {
       const f = await requestApproval("registered", "session", action("browser", "allow"));
       assertDispatch("browser");
@@ -982,6 +1100,65 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
     await checkNoDelivery(f);
   }, 30000);
 
+  async function recoverInNewProcess(f: ApprovalFixture, eligible: boolean) {
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      "--import", "tsx", "packages/web-data/tests/c018-approval-reconcile.ts", f.id,
+    ], {
+      cwd: root, timeout: 20_000,
+      env: { ...process.env, TSX_TSCONFIG_PATH: root + "tsconfig.base.json" },
+    });
+    const pass = JSON.parse(stdout.trim().split("\n").at(-1)!);
+    expect(pass.eligible).toBe(eligible);
+    expect(pass.pid).not.toBe(process.pid);
+    return pass.pid as number;
+  }
+
+  // Check the same reservation, journal rows and result identities across restarts.
+  async function paidRecoveryState(f: ApprovalFixture, status: "RESERVED" | "FAILED" | "RELEASED") {
+    const where = { generationRunId: f.runId };
+    const held = status === "RESERVED";
+    const charges = await prisma.agentUsageCharge.findMany({ where, include: { entitlementAccount: true, userAgentWallet: true } });
+    expect(charges).toMatchObject([{ status, reservedTokenAmount: 40, settledTokenAmount: 0, releasedTokenAmount: held ? 0 : 40,
+      entitlementAccount: { reservedUnits: held ? 40 : 0 }, userAgentWallet: { reservedTokenAmount: held ? 40 : 0 } }]);
+    const chargeId = charges[0]!.id;
+    const entries = await prisma.serviceEntitlementLedgerEntry.findMany({ where, orderBy: { kind: "asc" } });
+    expect(entries.map(e => e.kind).sort()).toEqual(held ? ["RESERVE"] : ["RELEASE", "RESERVE"]);
+    expect(entries.every(e => e.units === 40)).toBe(true);
+    const ledger = await prisma.walletLedgerEntry.findMany({ where: { usageChargeId: chargeId } });
+    expect(ledger.filter(e => e.accountType === "SERVICE_CREDIT_DEFERRED").map(e => e.entryKind).sort())
+      .toEqual(held ? ["SERVICE_CREDIT_RESERVE"] : ["SERVICE_CREDIT_RELEASE", "SERVICE_CREDIT_RESERVE"]);
+    expect(ledger.reduce((total, e) => total + e.tokenAmount, 0)).toBe(0);
+    const runs = await prisma.generationRun.findMany({ where: { conversationId: f.conversationId } });
+    expect(runs).toMatchObject([{ id: f.runId, episodeId: f.episodeId }]);
+    expect(await prisma.approvalRequest.findMany({ where })).toMatchObject([{ id: f.id, toolExecutionId: f.executionId }]);
+    expect(await prisma.toolExecution.findMany({ where: { session: where } })).toMatchObject([{ id: f.executionId }]);
+    const messages = await prisma.message.findMany({ where: { conversationId: f.conversationId, contentType: "TOOL_RESULT" } });
+    const events = await prisma.outboxEvent.findMany({ where: { aggregateId: f.runId } });
+    return { chargeId, entries: [...entries, ...ledger].map(e => e.id).sort(), output: runs[0]!.outputMessageId,
+      messages: messages.map(m => m.id), events: events.map(e => e.id).sort() };
+  }
+
+  async function recoverTwice(f: ApprovalFixture, status: "FAILED" | "RELEASED") {
+    const original = await paidRecoveryState(f, "RESERVED");
+    const first = await recoverInNewProcess(f, true);
+    const recovered = await paidRecoveryState(f, status);
+    expect(recovered.chargeId).toBe(original.chargeId);
+    expect(recovered.entries).toEqual(expect.arrayContaining(original.entries));
+    expect(recovered.messages).toEqual(status === "FAILED" ? [expect.any(String)] : []);
+    // The parked run already points to its SENT approval notice. A denial
+    // must leave that notice untouched and never substitute a tool result.
+    expect(recovered.output).toBe(recovered.messages[0] ?? original.output);
+    // The initial generation request is already processed. Only a permitted
+    // result gets a delivery-only outbox event.
+    expect(recovered.events).toEqual(expect.arrayContaining(original.events));
+    expect(recovered.events).toHaveLength(original.events.length + recovered.messages.length);
+    expect(await recoverInNewProcess(f, false)).not.toBe(first);
+    expect(await paidRecoveryState(f, status)).toEqual(recovered);
+    expect(await f.run()).toBe(false);
+    expect(python).toHaveBeenCalledOnce();
+  }
+
   it.each(["stop", "revocation"])("retains the original charge on an unknown receipt and reconciles a late terminal receipt once (%s)", async reason => {
     const f = await pending("paid");
     await f.approve();
@@ -998,14 +1175,17 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
       await prisma.identityLink.updateMany({ where: { audienceIdentityId: f.audienceId }, data: { revokedAt: null } });
     }
     expect(await f.run()).toBe(false);
+    const held = await paidRecoveryState(f, "RESERVED");
+    await recoverInNewProcess(f, false);
+    expect(await paidRecoveryState(f, "RESERVED")).toEqual(held);
+    // A simulated provider update supplies the missing terminal receipt only.
+    // Neither the caller nor this process performs conversation finalization.
     await prisma.toolExecution.update({ where: { id: f.executionId }, data: {
       status: "FAILED", transportOutcome: "response_received", semanticOutcome: "failed",
     } });
-    for (let i = 0; i < 2; i++) await finalizeComputeApprovalConversation({ approvalId: f.id, outcome: "failed" });
-    expect(await prisma.serviceEntitlementLedgerEntry.count({ where: { generationRunId: f.runId, kind: "RELEASE" } })).toBe(1);
-    expect(python).toHaveBeenCalledOnce();
+    await recoverTwice(f, "RELEASED");
     await checkNoDelivery(f);
-  }, 30000);
+  }, 90000);
 
   it("allows only the original Owner to stop an approved operation by id", async () => {
     const f = await pending("paid");
@@ -1391,6 +1571,58 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
       where: { generationRunId: f.runId, kind: { in: ["RELEASE", "CONSUME"] } }, select: { kind: true },
     })).toEqual([{ kind: "RELEASE" }]);
   }, 30000);
+
+  it.each(["authorized", "revoked"])("recovers an approved late Python timeout after restart (%s)", async authority => {
+    const f = await pending("paid");
+    await f.approve();
+    // Approval has already parked the Worker. The independent Broker receives
+    // the trusted result and commits it, but loses its call to the finalizer.
+    python.mockImplementationOnce(async input => {
+      await input.beforeDispatch("/tmp/local-test");
+      return { profile: "delegate.aio.single-python.v1", termination: "command_timeout", exitCode: null,
+        cleanupConfirmed: true, stdout: "", stderr: "PRIVATE_TIMEOUT_DETAIL" };
+    });
+    const interrupted = vi.spyOn(await import("../src/compute-conversation-results"), "finalizeComputeApprovalConversation")
+      .mockRejectedValueOnce(new Error("simulated interruption after receipt commit"));
+    try {
+      expect(await f.run()).toBe(true);
+      expect(interrupted).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ approvalId: f.id, outcome: "failed" }));
+    } finally { interrupted.mockRestore(); }
+    const execution = await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.executionId } });
+    expect(execution).toMatchObject({
+      status: "FAILED", transportOutcome: "response_received", semanticOutcome: "failed", exitCode: 124,
+      responseSnapshot: { outcome: "failed", execution: { id: f.executionId },
+        session: { id: execution.sessionId, failureReason: "isolated_python_command_timeout" } },
+    });
+    expect(await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId }, include: { outputMessage: true } }))
+      .toMatchObject({ status: "WAITING_APPROVAL", outputMessage: {
+        clientMessageId: "compute-approval-pending:" + f.id, deliveryStatus: "SENT",
+      } });
+    if (authority === "revoked") {
+      await prisma.identityLink.updateMany({ where: { audienceIdentityId: f.audienceId }, data: { revokedAt: new Date() } });
+      await recoverTwice(f, "RELEASED");
+      await checkNoDelivery(f);
+      return;
+    }
+    await recoverTwice(f, "FAILED");
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId },
+      include: { outputMessage: { include: { attachments: true } } } });
+    expect(run.outputMessage).toMatchObject({ text: expect.stringContaining("计算已超时"), attachments: [],
+      content: { approvalId: f.id, artifactIds: [], outcome: "failed" } });
+    expect(run.outputMessage?.text).not.toContain("PRIVATE_TIMEOUT_DETAIL");
+    const event = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: f.runId, status: "PENDING" } });
+    expect(event.payload).toMatchObject({ deliveryOnly: true, approvalId: f.id, outputMessageId: run.outputMessageId });
+    await prisma.outboxEvent.update({ where: { id: event.id }, data: {
+      status: "PROCESSING", attemptCount: 1, availableAt: new Date(Date.now() + 60000),
+    } });
+    const delivery = { runId: f.runId, conversationId: f.conversationId, outputMessageId: run.outputMessageId!, outboxId: event.id, leaseAttempt: 1 };
+    const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(delivery);
+    await markGenerationDeliveryComplete({ ...delivery, deliveryAdmission });
+    const history = await getPublicConversationHistory({ representativeSlug: f.slug,
+      audienceIdentityId: f.audienceId, audienceId: f.audienceKey });
+    expect(history.messages.filter(m => m.id === run.outputMessageId)).toHaveLength(1);
+    await paidRecoveryState(f, "FAILED");
+  }, 60000);
 
   it("retains the paid reservation if an approved Python timeout receipt cannot be committed", async () => {
     const f = await pending("paid");

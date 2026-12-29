@@ -456,7 +456,16 @@ export class DelegateAgentV2 {
               }
               if (tool.effect === "write") {
                 if (error instanceof V2RecoverableToolError && error.disposition !== "read_failed") writes.delete(key);
-                else stopped = "unknown_effect";
+                else {
+                  stopped = "unknown_effect";
+                  // A local wait expired, not a confirmed command timeout. Retain
+                  // the actual Broker action slot for a later authorized lookup.
+                  if (tool.category === "sandbox" && tool.name === "execute_in_sandbox"
+                    && local.signal.aborted && !signal.aborted && error === local.signal.reason) {
+                    const trace = callRecords.get(callId)?.trace;
+                    if (trace) trace.logicalActionOrdinal = context.logicalAction.ordinal;
+                  }
+                }
               }
               if (tool.effect !== "read" || tool.replay === "never" || !(error instanceof V2Error) || error.code !== "transient" || attempt >= budget.readRetries) throw error;
               // Retry only a host-classified transient failure. All attempts share the deadline/budget.

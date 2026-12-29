@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import type { IsolatedPythonRequest } from "@delegate/compute-protocol";
 import { validateAgentTextOutputContent, validateAgentTextOutputRequest } from "@delegate/runtime";
 import { persistExecutionArtifacts, persistFileArtifact } from "../artifacts";
@@ -122,6 +123,22 @@ export async function runBrokerPythonExecution(input: {
       },
     });
     if (input.beforeV2Dispatch && !submitted) throw new SessionError(409, "isolated_python_dispatch_missing");
+    // A direct call can outlive the Worker's wait. A verified provider timeout
+    // still settles that execution, even if the run is already terminal. Do not
+    // publish output or let this path bypass the execution lease at settlement.
+    if (submitted && !input.beforeV2Dispatch && receipt.termination === "command_timeout") {
+      const direct = await prisma.toolExecution.findFirst({
+        where: { id: input.executionId, status: "RUNNING", executionLeaseToken: input.executionLeaseToken,
+          approvalRequestId: null, policyDecision: "ALLOW", capability: "EXEC", requestedCommand: "isolated_python",
+          transportOutcome: "outcome_unknown", actionIdentity: { not: Prisma.DbNull } },
+        select: { id: true },
+      });
+      if (direct) {
+        return { exitCode: 124, wallMs: Date.now() - started, bytesRead: 0, artifacts: [],
+          failureSummary: "isolated_python_command_timeout", canceled: false,
+          transport: "docker" as const, transportOutcome: "response_received" as const };
+      }
+    }
     await assertLive(true);
     if (!input.beforeV2Dispatch && controller.signal.aborted) throw new SessionError(409, "isolated_python_action_no_longer_active");
     const exitCode = receipt.termination === "exit" ? receipt.exitCode! : receipt.termination === "command_timeout" ? 124 : 137;

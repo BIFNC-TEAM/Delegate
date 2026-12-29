@@ -398,6 +398,48 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     expect(result.artifacts[0]?.fileName).toBe("temp-summary.csv");
     expect(tools.find(t => t.name === "execute_in_sandbox")?.description).toContain("Complete stdout");
   });
+  it("C018 binds a late sandbox response to its attempted action and leaves the expired turn unknown", async () => {
+    const prior = await new DelegateAgentV2().run(input([call("request_clarification", { question: "计算哪个文件？" })]));
+    expect(prior.session).toBeDefined();
+    let respond!: () => void;
+    const delayed = new Promise<void>(resolve => { respond = resolve; });
+    const execute = vi.fn().mockImplementation(async () => {
+      await delayed;
+      return { status: "failed", text: "PRIVATE_STDERR", confirmedCommandTimeout: true, artifacts: [] };
+    });
+    const tools = await createV2Capabilities({ sandbox: { execute } }, input([]).context, new AbortController().signal);
+    const args = { language: "python", code: "slow", attachmentIds: [], expectedOutputs: [] };
+    const result = await new DelegateAgentV2().run(input([
+      fauxAssistantMessage([fauxToolCall("execute_in_sandbox", args),
+        fauxToolCall("execute_in_sandbox", { ...args, code: "replay" })], { stopReason: "toolUse" }),
+      call("execute_in_sandbox", args),
+    ], { tools, session: prior.session!, budget: { toolTimeoutMs: 20 } }));
+    const snapshot = JSON.stringify(result);
+    respond();
+    await delayed;
+    expect(result).toMatchObject({ status: "partial", error: "unknown_effect", modelCalls: 1 });
+    expect(result.text).toContain("尚未确认");
+    expect(result.session).toBeUndefined();
+    expect(execute).toHaveBeenCalledOnce();
+    expect(execute.mock.calls[0]![0].context.logicalAction).toEqual({ version: 1, ordinal: 2 });
+    expect(result.calls[0]).toMatchObject({ requestId: "request", category: "sandbox", toolName: "execute_in_sandbox",
+      status: "timeout", error: "timeout", attempts: 1, logicalActionOrdinal: 2 });
+    expect(result.calls.slice(1).every(call => call.attempts === 0 && !("logicalActionOrdinal" in call))).toBe(true);
+    expect(JSON.stringify(result)).toBe(snapshot);
+    expect(snapshot).not.toContain("PRIVATE_STDERR");
+  });
+
+  it("C018 does not bind an adapter error that merely says timeout to a late receipt", async () => {
+    const execute = vi.fn().mockRejectedValue(new V2Error("timeout"));
+    const tools = await createV2Capabilities({ sandbox: { execute } }, input([]).context, new AbortController().signal);
+    const result = await new DelegateAgentV2().run(input([
+      call("execute_in_sandbox", { language: "python", code: "print(123)", attachmentIds: [], expectedOutputs: [] }),
+    ], { tools }));
+    expect(result.error).toBe("unknown_effect");
+    expect(result.calls[0]).toMatchObject({ status: "timeout", error: "timeout" });
+    expect(result.calls[0]).not.toHaveProperty("logicalActionOrdinal");
+  });
+
   it("C018 gives the model a confirmed sandbox timeout and blocks further tools in this turn", async () => {
     const execute = vi.fn().mockResolvedValue({
       status: "failed", text: "PRIVATE_STDERR", confirmedCommandTimeout: true, artifacts: [],
@@ -418,6 +460,7 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     expect(observed[0]).not.toContain("PRIVATE_STDERR");
     expect(observed[1]).toBe("[]");
     expect(result.calls[0]).toMatchObject({ status: "timeout", error: "isolated_python_command_timeout" });
+    expect(result.calls[0]).not.toHaveProperty("logicalActionOrdinal");
     expect(result.status).toBe("partial");
     expect(result.error).not.toBe("unknown_effect");
     expect(result.text).toContain("超时");

@@ -1,4 +1,4 @@
-import { assertConversationChannelDeliveryAvailable, assertOwnerCanResolveApproval, fenceGenerationWorkLease } from "@delegate/web-data";
+import { assertOwnerCanResolveApproval, lockComputeApprover, fenceGenerationWorkLease, v2ApprovalAccess, v2ApprovalLoginDigest } from "@delegate/web-data";
 import { buildMessageRetentionExpiry } from "@delegate/runtime";
 import type { ApprovalRequest, Prisma, ToolExecution } from "@prisma/client";
 import { prisma } from "./prisma";
@@ -23,6 +23,7 @@ export async function parkV2Approval(tx: Prisma.TransactionClient, approval: App
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${runId}))`;
   await fenceGenerationWorkLease(tx, { ...lease, runId });
   const run = await tx.generationRun.findUnique({ where: { id: runId }, include: {
+    inputMessage: { select: { sourceIdentityLinkId: true } },
     conversation: { select: { sourceChannel: true, audienceIdentityId: true, contactId: true, representativeId: true,
       representative: { select: { displayName: true, activeVersionId: true, ownerId: true, lifecycleState: true } } } },
   } });
@@ -32,7 +33,10 @@ export async function parkV2Approval(tx: Prisma.TransactionClient, approval: App
     || snapshot.agentVariant !== "v2" || snapshot.v2ComputeApproval || snapshot.piApprovalContinuation
     || c.sourceChannel !== "web" || !c.audienceIdentityId || !c.contactId || c.contactId !== approval.contactId
     || c.representativeId !== approval.representativeId || c.representative.lifecycleState !== "PUBLISHED"
-    || !run.representativeVersionId || c.representative.activeVersionId !== run.representativeVersionId) throw changed();
+    || !run.representativeVersionId || c.representative.activeVersionId !== run.representativeVersionId
+    || !run.episodeId || !run.inputMessage.sourceIdentityLinkId) throw changed();
+  if (await v2ApprovalAccess({ runId, conversationId, representativeId: c.representativeId, contactId: c.contactId,
+    versionId: run.representativeVersionId, audienceIdentityId: c.audienceIdentityId }, tx) !== "eligible") throw changed();
   const execution = await tx.toolExecution.findFirst({ where: { id: approval.toolExecutionId,
     sessionId: approval.sessionId, status: "BLOCKED", approvalRequestId: approval.id, requestPayloadHash: digest,
     session: { generationRunId: runId, representativeId: c.representativeId, contactId: c.contactId,
@@ -47,6 +51,8 @@ export async function parkV2Approval(tx: Prisma.TransactionClient, approval: App
     protocol, approvalId: approval.id, executionId: approval.toolExecutionId, sessionId: approval.sessionId, digest,
     runId, conversationId, contactId: c.contactId, audienceIdentityId: c.audienceIdentityId,
     ownerId: c.representative.ownerId, representativeId: c.representativeId,
+    episodeId: run.episodeId,
+    loginDigest: v2ApprovalLoginDigest(snapshot, run.inputMessage.sourceIdentityLinkId),
     versionId: run.representativeVersionId, messageId: run.inputMessageId, expiresAt: expiresAt.toISOString(),
   };
   const current = await tx.approvalRequest.update({ where: { id: approval.id }, data: { expiresAt, maximumApprovedEffect: binding } });
@@ -60,7 +66,7 @@ export async function parkV2Approval(tx: Prisma.TransactionClient, approval: App
   const parked = await tx.generationRun.updateMany({ where: { id: runId, status: "PROCESSING", outputMessageId: null },
     data: { status: "WAITING_APPROVAL", outputMessageId: notice.id,
       contextSnapshot: { ...snapshot, v2ComputeApproval: binding } as Prisma.InputJsonObject } });
-  const waiting = await tx.conversation.updateMany({ where: { id: conversationId, state: { notIn: ["NEEDS_HUMAN", "HUMAN_ACTIVE"] } },
+  const waiting = await tx.conversation.updateMany({ where: { id: conversationId, activeEpisodeId: run.episodeId, state: { notIn: ["NEEDS_HUMAN", "HUMAN_ACTIVE"] } },
     data: { state: "WAITING_APPROVAL", lastMessageAt: now } });
   if (!parked.count || !waiting.count) throw changed();
   if (run.episodeId) await tx.conversationEpisode.update({ where: { id: run.episodeId }, data: { status: "WAITING_APPROVAL" } });
@@ -71,7 +77,7 @@ export async function parkV2Approval(tx: Prisma.TransactionClient, approval: App
 
 /** Recheck identity, expiry and the current creator's permission at both
  * resolution and dispatch. Effective policy is separately evaluated live. */
-export async function assertV2Approval(approval: ApprovalRequest, execution: ToolExecution | null, actor?: string, reject = false) {
+export async function assertV2Approval(approval: ApprovalRequest, execution: ToolExecution | null, actor?: string, reject = false, tx: Prisma.TransactionClient = prisma) {
   const bound = record(approval.maximumApprovedEffect);
   if (!execution || !actor || actor !== bound.ownerId || !approval.generationRunId || !approval.sessionId
     || !approval.conversationId || !approval.requestPayloadHash || !approval.expiresAt
@@ -82,20 +88,32 @@ export async function assertV2Approval(approval: ApprovalRequest, execution: Too
     || bound.runId !== approval.generationRunId || bound.digest !== approval.requestPayloadHash
     || bound.contactId !== approval.contactId || bound.conversationId !== approval.conversationId
     || bound.representativeId !== approval.representativeId) throw changed();
-  const run = await prisma.generationRun.findUnique({ where: { id: approval.generationRunId }, select: {
-    inputMessageId: true, status: true, conversationId: true, representativeVersionId: true, contextSnapshot: true,
-    conversation: { select: { representativeId: true, sourceChannel: true, contactId: true, state: true, audienceIdentityId: true,
-      representative: { select: { ownerId: true, activeVersionId: true, lifecycleState: true, slug: true } } } } } });
+  const run = await tx.generationRun.findUnique({ where: { id: approval.generationRunId }, select: {
+    inputMessageId: true, episodeId: true, status: true, conversationId: true, representativeVersionId: true, contextSnapshot: true,
+    conversation: { select: { representativeId: true, sourceChannel: true, contactId: true, audienceIdentityId: true,
+      representative: { select: { ownerId: true, slug: true } } } } } });
   const c = run?.conversation;
   const frozen = record(record(run?.contextSnapshot).v2ComputeApproval);
   if (!run || !c || run.status !== "WAITING_APPROVAL" || run.inputMessageId !== bound.messageId
+    || !run.episodeId || run.episodeId !== bound.episodeId
     || run.conversationId !== approval.conversationId || c.representative.ownerId !== actor
     || run.representativeVersionId !== bound.versionId || c.representativeId !== approval.representativeId
     || c.contactId !== approval.contactId || c.sourceChannel !== "web" || c.audienceIdentityId !== bound.audienceIdentityId
     || Object.keys(frozen).length !== Object.keys(bound).length || Object.keys(bound).some(k => frozen[k] !== bound[k])
-    || (!reject && (c.representative.activeVersionId !== bound.versionId || c.representative.lifecycleState !== "PUBLISHED"
-      || ["HUMAN_ACTIVE", "NEEDS_HUMAN"].includes(c.state)))) throw changed();
-  if (!reject) await assertConversationChannelDeliveryAvailable({ conversationId: run.conversationId, channel: "web", senderMode: "ai" });
+  ) throw changed();
+  if (!reject) {
+    if (!run.representativeVersionId || !c.contactId || !c.audienceIdentityId ||
+        await v2ApprovalAccess({ runId: approval.generationRunId, conversationId: run.conversationId,
+          representativeId: c.representativeId, contactId: c.contactId, versionId: run.representativeVersionId,
+          audienceIdentityId: c.audienceIdentityId }, tx) !== "eligible") throw changed();
+    const session = await tx.computeSession.findFirst({ where: {
+      id: approval.sessionId, generationRunId: approval.generationRunId, conversationId: run.conversationId,
+      representativeId: c.representativeId, contactId: c.contactId, representativeVersionId: run.representativeVersionId,
+      requestedBy: "AUDIENCE", status: { in: ["REQUESTED", "STARTING", "IDLE", "RUNNING"] }, expiresAt: { gt: new Date() },
+    }, select: { id: true } });
+    if (!session) throw changed();
+  }
+  if (tx !== prisma) await lockComputeApprover(tx, actor);
   if (await assertOwnerCanResolveApproval({ ownerId: actor, representativeSlug: c.representative.slug,
     approvalId: approval.id }) !== "compute") throw changed();
 }

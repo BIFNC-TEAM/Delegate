@@ -160,7 +160,12 @@ async function postChat(
       const audienceRequest = await resolvePublicAudienceRequestPrincipal({ representativeSlug: slug, cookieStore: await cookies() });
       await audienceRequest.revalidate();
       const result = await controlPublicAudienceTask({ representativeSlug: slug, audienceIdentityId: audienceRequest.principal.audienceIdentityId, audienceId: audienceRequest.principal.audienceId, ...control });
-      const response = privateJson({ status: "completed", reply: { role: "assistant", text: result.text }, taskControl: { outcome: result.outcome, tasks: result.tasks } }, 200);
+      const response = privateJson({
+        status: "completed",
+        reply: { role: "assistant", text: result.text,
+          ...("attachments" in result ? { attachments: result.attachments } : {}) },
+        taskControl: { outcome: result.outcome, tasks: result.tasks },
+      }, 200);
       setPublicAudienceSessionCookie(response, request, slug, audienceRequest.sessionState);
       return response;
     }
@@ -180,7 +185,7 @@ async function postChat(
       );
     }
 
-    const { principal, sessionState } =
+    const { principal, sessionState, v2ApprovalAuth } =
       await resolvePublicAudienceRequestPrincipal({
       representativeSlug: slug,
       cookieStore: await cookies(),
@@ -256,7 +261,7 @@ async function postChat(
           text: body.message,
           senderId: principal.audienceId,
           ...(principal.sourceIdentityLinkId
-            ? { sourceIdentityLinkId: principal.sourceIdentityLinkId }
+            ? { sourceIdentityLinkId: principal.sourceIdentityLinkId, ...(v2ApprovalAuth ? { v2ApprovalAuth } : {}) }
             : {}),
           senderDisplayName:
             contact.displayName || contact.username || "Web visitor",

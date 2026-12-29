@@ -514,7 +514,7 @@ describePostgres("service entitlement PostgreSQL 16 concurrency", () => {
     }
   });
 
-  it("cancels a completed but undelivered reply when takeover wins the channel fence", async () => {
+  it.each([true, false])("cancels a completed but undelivered reply when takeover wins the channel fence (countUsage %s)", async countUsage => {
     const fixture = await createFixture();
     try {
       const claimed = await createClaimedGenerationRun(
@@ -529,7 +529,7 @@ describePostgres("service entitlement PostgreSQL 16 concurrency", () => {
         replyText: "This reply must stay behind the takeover fence.",
         senderDisplayName: "Entitlement concurrency probe",
         completeOutbox: false,
-        countUsage: false,
+        countUsage,
       });
 
       await assignConversationOperator({
@@ -556,7 +556,7 @@ describePostgres("service entitlement PostgreSQL 16 concurrency", () => {
         }),
         prisma.generationRun.findUniqueOrThrow({
           where: { id: claimed.runId },
-          select: { status: true },
+          select: { status: true, contextSnapshot: true },
         }),
         prisma.outboxEvent.findUniqueOrThrow({
           where: { id: claimed.outboxId },
@@ -572,6 +572,7 @@ describePostgres("service entitlement PostgreSQL 16 concurrency", () => {
       ]);
       expect(conversation.state).toBe("HUMAN_ACTIVE");
       expect(run.status).toBe(GenerationRunStatus.COMPLETED);
+      if (countUsage) expect(run.contextSnapshot).toMatchObject({ deliveryBilling: { status: "released" } });
       expect(outbox.status).toBe(ReliableEventStatus.PROCESSED);
       expect(outputMessage).toEqual({
         deliveryStatus: MessageDeliveryStatus.CANCELED,

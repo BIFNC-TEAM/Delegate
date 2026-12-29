@@ -35,12 +35,16 @@ export async function deliverGenerationOutput(input: {
     leaseAttempt: input.item.leaseAttempt,
     outputMessageId: input.outputMessageId,
   });
-  await assertConversationChannelDeliveryAvailable({
-    conversationId: input.item.conversationId,
-    channel: input.item.channel,
-    senderMode: "ai",
-    allowNeedsHumanDelivery: preparation.allowNeedsHumanDelivery,
-  });
+  // The scoped Web check in preparation and at SENT permits a prior
+  // operation during takeover or a pause on accepting new work.
+  if (!(input.item.channel === "web" && preparation.technicalResult)) {
+    await assertConversationChannelDeliveryAvailable({
+      conversationId: input.item.conversationId,
+      channel: input.item.channel,
+      senderMode: "ai",
+      allowNeedsHumanDelivery: preparation.allowNeedsHumanDelivery,
+    });
+  }
   let deliveryText = input.text;
   const isMemoryDeleteConfirmation = (input.item.channel === "matrix" || input.item.channel === "telegram")
     && isDeterministicContactMemoryDeleteCommand(input.item.userText);

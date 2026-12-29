@@ -26,6 +26,7 @@ export type PublicChatResponse = {
   reply: {
     role: "assistant";
     text: string;
+    attachments?: Array<{ id: string; fileName: string; url: string }>;
     sourceDisclosure?: PublicWebAnswerSourceDisclosure;
   };
   plan: {

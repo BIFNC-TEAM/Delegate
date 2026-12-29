@@ -732,9 +732,9 @@ export async function revalidateAgentContextDeliveryInTransaction(tx: Tx, input:
 
 /** Conservative inheritance of all registered generation sources. Unrelated
  * legacy/non-Pi artifacts keep their existing contract. */
-export async function isAgentContextArtifactAuthorized(input: { runId: string; representativeId: string; conversationId: string; audienceIdentityId: string; toolExecutionId?: string | null; artifactId?: string }) {
+export async function isAgentContextArtifactAuthorized(input: { runId: string; representativeId: string; conversationId: string; audienceIdentityId: string; toolExecutionId?: string | null; artifactId?: string }, client?: Tx) {
   try {
-    return await prisma.$transaction(async tx => {
+    const check = async (tx: Tx) => {
       if (input.toolExecutionId && input.artifactId) {
         const row = await tx.toolExecution.findFirst({ where: { id: input.toolExecutionId, session: { generationRunId: input.runId } }, select: { sourceReceipt: true } });
         if (row?.sourceReceipt) {
@@ -758,7 +758,8 @@ export async function isAgentContextArtifactAuthorized(input: { runId: string; r
         || current.scope.audienceIdentityId !== input.audienceIdentityId) return false;
       if (current.snapshot.piApprovalContinuation?.checkpoint?.replaySourcesTracked === false) return false;
       await validate(tx, stateSchema.parse(current.snapshot[key]), true); return true;
-    });
+    };
+    return client ? await check(client) : await prisma.$transaction(check);
   } catch { return false; }
 }
 

@@ -21,6 +21,7 @@ export type DashboardAccountSessionPrincipal = {
 export type PublicAudienceAccountSessionPrincipal = {
   version: 2;
   actor: "audience";
+  appSessionId: string;
   provider: "logto";
   accountId: string;
   authIdentityId: string;
@@ -153,6 +154,7 @@ export async function resolveAccountSessionAuthority(
   return {
     ...common,
     actor: "audience",
+    appSessionId: session.id,
     audienceIdentityId: audience.id,
     audienceId,
   };

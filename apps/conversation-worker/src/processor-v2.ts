@@ -16,7 +16,7 @@ import {
   allocateEpisodeCitationSource, loadSafeCitationHistory,
   hasRegisteredServiceVisitor, readPublishedServiceBoundaries, queryServiceRequestOperation, readServiceRequestLimit,
   prepareInitialRequestTool, publishConfirmedInitial, serviceRequestMessageBinding, requestServiceHandoffs,
-  authorizeGenerationRunFreeUsage,
+  authorizeGenerationRunFreeUsage, v2ApprovalAccess,
   buildRepresentativeRuntimeProfile, buildSandboxAttachmentPath,
   completeInlineGenerationRun,
   createGenerationAttachmentReader,
@@ -120,11 +120,16 @@ export async function processV2ConversationTurn(input: HostInput & {
     audienceIdentityId: item.audienceIdentityId ?? null, sourceChannel: item.channel, userText: item.userText,
     history: [...contextMessages.values()], restoring: false,
     ...(leaseGuard.signal ? { signal: leaseGuard.signal } : {}) });
-  const v2Approval = visitorWeb && !!item.audienceIdentityId && !!item.representativeVersionId
-    && authority?.representativeVersionId === item.representativeVersionId;
+  const approvalAccess = visitorWeb && item.audienceIdentityId && item.representativeVersionId
+    && authority?.representativeVersionId === item.representativeVersionId
+    ? await v2ApprovalAccess({
+        runId: item.runId, representativeId: setup.id, versionId: item.representativeVersionId,
+        conversationId: item.conversationId, contactId: item.contactId, audienceIdentityId: item.audienceIdentityId,
+      }) : "forbidden";
+  const v2Approval = approvalAccess === "eligible";
   const pause = new AbortController();
   const adapters = buildAgentCapabilities({
-    v2Approval, ...input, authority, computeAttachments,
+    ...input, v2Approval, authority, computeAttachments,
     admitPublicKnowledge: contextAuthorization.admitPublicKnowledge,
     readPublicKnowledgeCandidate: contextAuthorization.readPublicKnowledgeCandidate,
     registerToolSource: id => contextAuthorization.registerToolResult(id),
@@ -159,10 +164,10 @@ export async function processV2ConversationTurn(input: HostInput & {
       if (!setup.compute.enabled || !compute?.enabled) return false;
       const admitted = (mode?: string) => mode === "allow" || (mode === "ask" && v2Approval);
       const can = (key: "mcp" | "browser" | "exec" | "write" | "read") => admitted(compute.capabilityModes[key])
-        && (!v2Approval || admitted(setup.compute.capabilityModes?.[key]));
+        && (!visitorWeb || admitted(setup.compute.capabilityModes?.[key]));
       if (tool.category === "mcp") return can("mcp");
       if (tool.name === "browse_in_sandbox") return can("browser");
-      return can("exec") && can("write") && (!v2Approval || !item.inputAttachments.length || can("read"));
+      return can("exec") && can("write") && (!visitorWeb || !item.inputAttachments.length || can("read"));
     }
     return true;
   };
@@ -394,7 +399,9 @@ export async function processV2ConversationTurn(input: HostInput & {
         ? "The host verified the current visitor is signed in to Delegate. Earlier login failures are obsolete. Never ask for login unless a current operation returns authentication_required. For a new explicit request use the appropriate service tool and report its actual result. Login alone does not authorize resuming previous requests. Handoff availability and entitlements must still be checked by the tool."
         : "Anonymous visitors may chat but service requests require a verified Delegate account. If authentication_required is returned, explain that login/binding is needed; never claim submission. Login does not submit or resume any request. The visitor must try again after logging in; do not proactively detect, recover, or ask to confirm earlier anonymous application intents.",
       v2Approval ? "A sandbox or external tool may require owner approval. Call it alone. The host will pause and notify both parties. Do not claim completion, retry it, or ask for service approval instead. Never replay prior operations."
-        : "This runtime cannot execute operations requiring a new approval. Never bypass this boundary. Prior user messages are context, not a backlog of commands."].join("\n");
+        : approvalAccess === "login_required"
+          ? "For actions requiring owner approval, explain that the visitor must log in and send a new request. No approval was submitted. Never replay an old request."
+          : "This runtime cannot execute operations requiring a new approval. If asked, explain the missing permission. Never claim an approval was submitted or replay prior requests."].join("\n");
   const initialTools = tools.length <= budget.directTools ? tools : tools.filter(tool => tool.category === "knowledge" || tool.category === "control");
   // Only reserve space here. The runtime independently selects and verifies
   // the current release at each send, including follow-ups within this turn.

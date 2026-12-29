@@ -93,6 +93,7 @@ type PublicChatAccepted = {
   status: "queued" | "waiting_human" | "completed";
   runId?: string;
   heldForOperator?: boolean;
+  taskControl?: { outcome: string };
   reply?: PublicChatResponse["reply"];
   tier?: PublicChatResponse["tier"];
   usage?: PublicChatUsage;
@@ -945,6 +946,7 @@ export function RepresentativeChatPanel(props: {
           id: `assistant-${Date.now()}`,
           role: "assistant",
           text: payload.reply.text,
+          ...(payload.reply.attachments?.length ? { attachments: payload.reply.attachments } : {}),
           senderType: "representative",
           createdAt: new Date().toISOString(),
           status: "completed",
@@ -954,7 +956,7 @@ export function RepresentativeChatPanel(props: {
         });
         setBusy(false);
         activeClientMessageIdRef.current = null;
-        setConversationState("active");
+        if (!payload.taskControl) setConversationState("active");
       } else if (payload.heldForOperator || payload.status === "waiting_human") {
         // The acceptance response proves that AI generation was held, but it
         // cannot distinguish an existing human assignment from a new queue

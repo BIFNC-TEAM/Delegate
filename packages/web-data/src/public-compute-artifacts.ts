@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { prisma } from "./prisma";
 import { readArtifactObject } from "./artifact-store";
 import { isAgentContextArtifactAuthorized } from "./agent-context-authorization";
+import { canDownloadV2TaskArtifact } from "./v2-task-results";
 
 export async function getPublicConversationArtifactDownload(input: {
   representativeSlug: string;
@@ -34,12 +35,26 @@ export async function getPublicConversationArtifactDownload(input: {
       },
       include: {
         toolExecution: { select: { requestedPath: true, sessionId: true } },
-        session: { select: { generationRunId: true } },
+        session: { select: { generationRunId: true, generationRun: { select: { contextSnapshot: true } },
+          // The session can outlive its generation. Keep the approval evidence
+          // even if generationRunId was cleared by task retention.
+          approvalRequests: { where: { maximumApprovedEffect: { path: ["protocol"], equals: "v2_web_action" } },
+            select: { id: true }, take: 1 },
+        } },
       },
     });
     if (!artifact) return null;
     if (options.expectedOrigin && (!artifact.sessionId || artifact.toolExecution?.sessionId !== artifact.sessionId)) return null;
-    if (artifact.session?.generationRunId && (!artifact.conversationId || !await isAgentContextArtifactAuthorized({
+    const origin = artifact.session?.generationRun;
+    const snapshot = origin?.contextSnapshot;
+    const v2 = artifact.session?.approvalRequests?.length || (snapshot && typeof snapshot === "object" && "v2ComputeApproval" in snapshot);
+    // Only the trusted worker adapter can read the origin-bound raw result.
+    if (v2 && !(options.expectedOrigin && options.recordDownload === false)) {
+      const runId = artifact.session?.generationRunId;
+      const conversationId = artifact.conversationId;
+      if (!runId || !conversationId || !await prisma.$transaction(tx =>
+        canDownloadV2TaskArtifact(tx, conversationId, runId, input))) return null;
+    } else if (artifact.session?.generationRunId && (!artifact.conversationId || !await isAgentContextArtifactAuthorized({
       runId: artifact.session.generationRunId, representativeId: artifact.representativeId,
       conversationId: artifact.conversationId, audienceIdentityId: input.audienceIdentityId,
       toolExecutionId: artifact.toolExecutionId, artifactId: artifact.id,

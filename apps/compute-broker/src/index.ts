@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { v2ApprovalWaitEnabled } from "@delegate/web-data";
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { URL } from "node:url";
@@ -69,7 +70,7 @@ const server = createServer(async (request, response) => {
     }
 
     if (method === "GET" && url.pathname === "/internal/compute/features") {
-      return sendJson(response, 200, { rejectApprovalWait: 1, v2Approval: 1,
+      return sendJson(response, 200, { rejectApprovalWait: 1, v2Approval: 1, v2ApprovalWaitEnabled: v2ApprovalWaitEnabled(),
         pythonConfigured: evaluatePythonExecutionPreflight({ networkMode: "no_network", filesystemMode: "ephemeral_full" }).available });
     }
 

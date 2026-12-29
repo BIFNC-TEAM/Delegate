@@ -1547,6 +1547,10 @@ export async function applyReleasedAccess(tx: Prisma.TransactionClient, represen
       computeFilesystemMode: mapComputeFilesystemModeToDb(next.compute.filesystemMode),
     },
   });
+  if (current.compute.enabled && !next.compute.enabled) {
+    const { restrictV2Runs } = await import("./v2-approval-control");
+    await restrictV2Runs(tx, representativeId, ownerId, false);
+  }
   if (computePolicyAuditPayload || !rep.capabilityProfiles.length) {
     await upsertDefaultCapabilityPolicyProfile(tx, representativeId, next.compute);
   }

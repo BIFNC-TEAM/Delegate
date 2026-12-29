@@ -1,5 +1,5 @@
 import { InvalidWorkspacePin, readExecution } from "./workspace/history";
-import { generationRequests } from "./workspace/generation";
+import { countFreeRepliesInFlight } from "./free-replies-in-flight";
 import type { FileTask, FileTaskSource, Prisma } from "@prisma/client";
 import { AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE } from "./service-entitlements";
 import {
@@ -183,25 +183,7 @@ export async function canPrepare(tx: Tx, s: Scope, versionId = s.versionId) {
 export async function hasCredit(tx: Tx, { conv, rep, actor }: Scope) {
   if (rep.accessMode === "FREE") return true;
   if (rep.accessMode === "TRIAL_THEN_CREDITS" && conv.freeRepliesUsed < rep.freeReplyLimit) {
-    const retry = await tx.outboxEvent.findMany({
-      where: {
-        conversationId: conv.id,
-        eventType: generationRequests,
-        status: "FAILED",
-        attemptCount: { lt: 5 },
-      },
-      select: { aggregateId: true },
-    });
-    const pending = await tx.generationRun.count({
-      where: {
-        conversationId: conv.id,
-        OR: [
-          { status: { in: ["QUEUED", "PROCESSING", "WAITING_APPROVAL"] } },
-          { status: "FAILED", id: { in: retry.map((e) => e.aggregateId) } },
-        ],
-        runtimePolicySnapshot: { path: ["billingMode"], equals: "free" },
-      },
-    });
+    const pending = await countFreeRepliesInFlight(tx, conv.id);
     if (conv.freeRepliesUsed + pending < rep.freeReplyLimit) return true;
   }
   return !!(await tx.serviceEntitlementAccount.findFirst({

@@ -1,3 +1,5 @@
+import { currentV2Delivery, leaveV2ApprovalWait, stopV2Run } from "./v2-approval-control";
+import { validV2DeliveryIdentity } from "./v2-approval-access";
 import { generationEvent } from "./workspace/generation";
 import {
   ConversationEpisodeStatus,
@@ -90,6 +92,23 @@ export async function finalizeComputeApprovalConversation(input: {
     if (v2 && (v2.approvalId !== approval.id || v2.executionId !== approval.toolExecutionId
       || v2.digest !== approval.requestPayloadHash || v2.runId !== run.id || v2.conversationId !== run.conversationId
       || v2.representativeId !== approval.representativeId || v2.contactId !== approval.contactId)) return null;
+    const live = v2 ? await tx.conversation.findUniqueOrThrow({
+      where: { id: run.conversationId },
+      select: { activeEpisodeId: true, state: true, audienceIdentityId: true,
+        episodes: { where: { id: run.episodeId ?? "" }, select: { status: true, endedAt: true } } },
+    }) : null;
+    if (live && v2) {
+      const episode = live.episodes[0];
+      const closed = !episode || !!episode.endedAt || ["RESOLVED", "ARCHIVED", "FAILED"].includes(episode.status)
+        || run.episodeId !== live.activeEpisodeId || v2.episodeId !== run.episodeId || run.errorCode === "v2_episode_closed";
+      const stop = run.errorCode === "v2_stop_requested";
+      if (closed || stop || run.errorCode === "v2_delivery_revoked" || live.audienceIdentityId !== v2.audienceIdentityId ||
+          !await validV2DeliveryIdentity(tx, run.id)) {
+        await stopV2Run(tx, run.conversationId, run.id, stop ? "v2_stop_requested" :
+          closed ? "v2_episode_closed" : "v2_delivery_revoked", "system", approval.id);
+        return null;
+      }
+    }
     const activeContinuation = readPiApprovalContinuation(run.contextSnapshot);
     // A late/duplicate result for step A must never terminalize or overwrite
     // the currently pending step B in the same generation.
@@ -100,6 +119,8 @@ export async function finalizeComputeApprovalConversation(input: {
       if (!message) return null;
       if (
         message.deliveryStatus !== MessageDeliveryStatus.SENT
+        && message.deliveryStatus !== MessageDeliveryStatus.CANCELED
+        && (!v2 || await currentV2Delivery(tx, run.id, run.conversationId, message.id))
         && !message.externalMessageId
       ) {
         await enqueueComputeApprovalDeliveryInTransaction(tx, {
@@ -130,10 +151,7 @@ export async function finalizeComputeApprovalConversation(input: {
     const walletReservation = readGenerationWalletReservation(
       run.runtimePolicySnapshot,
     );
-    if (
-      conversation.state === "HUMAN_ACTIVE"
-      || conversation.state === "NEEDS_HUMAN"
-    ) {
+    if (!v2 && (conversation.state === "HUMAN_ACTIVE" || conversation.state === "NEEDS_HUMAN")) {
       const releasedSnapshot =
         walletReservation
           ? markComputeGenerationWalletReleased(
@@ -275,7 +293,6 @@ export async function finalizeComputeApprovalConversation(input: {
     // V2 has no resumed model to select deliverables. Derive them again from
     // the execution receipt, including after a crash between execution and delivery.
     // Never attach logs, arbitrary provider JSON or artifacts from failed work.
-    let unknown = false;
     if (v2) {
       const execution = await tx.toolExecution.findFirst({ where: { id: approval.toolExecutionId!,
         sessionId: approval.sessionId, approvalRequestId: approval.id, requestPayloadHash: approval.requestPayloadHash,
@@ -285,16 +302,36 @@ export async function finalizeComputeApprovalConversation(input: {
           artifacts: { where: { sessionId: approval.sessionId, conversationId: run.conversationId,
             contactId: approval.contactId, representativeId: approval.representativeId },
             select: { id: true, objectKey: true, kind: true, summary: true, mimeType: true, sizeBytes: true } } } });
-      if (!execution || (input.outcome === "completed" && (execution.status !== "SUCCEEDED" || approval.status !== "APPROVED"))) return null;
-      unknown = execution.transportOutcome === "outcome_unknown" || execution.semanticOutcome === "unknown";
+      if (!execution || execution.status === "RUNNING" || (input.outcome === "completed" && (execution.status !== "SUCCEEDED" || approval.status !== "APPROVED"))) return null;
+      const unknown = execution.transportOutcome === "outcome_unknown" || execution.semanticOutcome === "unknown";
+      if (unknown) {
+        // No automatic replay, release or charge on an indeterminate transport
+        // receipt. Keep the original operation available for reconciliation.
+        if (run.errorCode === "v2_receipt_unknown") return null;
+        const notice = await tx.message.upsert({
+          where: { conversationId_clientMessageId: { conversationId: run.conversationId,
+            clientMessageId: "compute-approval-unknown:" + approval.id } },
+          update: {},
+          create: { conversationId: run.conversationId, episodeId: run.episodeId,
+            clientMessageId: "compute-approval-unknown:" + approval.id,
+            senderType: "REPRESENTATIVE", senderDisplayName: approval.representative.displayName,
+            text: "执行结果尚未确认。请联系创建者核对记录，系统不会自动重试。",
+            contentType: "TEXT", content: { kind: "compute_approval_unknown", approvalId: approval.id },
+            deliveryStatus: "SENT", retentionExpiresAt: buildMessageRetentionExpiry(now) },
+        });
+        await tx.generationRun.update({ where: { id: run.id },
+          data: { outputMessageId: notice.id, errorCode: "v2_receipt_unknown" } });
+        return { message: notice };
+      }
+      if (input.outcome === "failed" && !["FAILED", "CANCELED"].includes(execution.status)) return null;
       const kind = execution.capability === "BROWSER" ? "SCREENSHOT" : execution.capability === "EXEC"
         ? execution.requestedPath ? "FILE" : "STDOUT" : null;
-      const artifacts = input.outcome === "completed" && !unknown ? execution.artifacts.filter(a => a.kind === kind).map(a => ({
+      const artifacts = input.outcome === "completed" ? execution.artifacts.filter(a => a.kind === kind).map(a => ({
         ...a, kind: a.kind.toLowerCase(), ...(execution.requestedPath ? { fileName: execution.requestedPath.split("/").pop()! } : {}),
       })) : [];
-      input = { ...input, artifacts, ...(unknown ? { outcome: "failed" as const } : {}) };
+      input = { ...input, artifacts };
     }
-    const text = unknown ? "执行结果尚未确认。请联系创建者核对记录，系统不会自动重试。" : formatComputeOutcome(input);
+    const text = formatComputeOutcome(input);
     const message = await tx.message.upsert({
       where: {
         conversationId_clientMessageId: {
@@ -311,6 +348,7 @@ export async function finalizeComputeApprovalConversation(input: {
         text,
         content: {
           kind: "compute_approval_result",
+          ...(v2 ? { requiresGenerationDelivery: true } : {}),
           approvalId: approval.id,
           outcome: input.outcome,
           artifactIds: input.artifacts?.map((artifact) => artifact.id) ?? [],
@@ -324,6 +362,7 @@ export async function finalizeComputeApprovalConversation(input: {
         text,
         content: {
           kind: "compute_approval_result",
+          ...(v2 ? { requiresGenerationDelivery: true } : {}),
           approvalId: approval.id,
           outcome: input.outcome,
           artifactIds: input.artifacts?.map((artifact) => artifact.id) ?? [],
@@ -373,38 +412,44 @@ export async function finalizeComputeApprovalConversation(input: {
         "Compute generation changed while completing its approval result.",
       );
     }
-    const settledConversation = await tx.conversation.updateMany({
-      where: {
-        id: run.conversationId,
-        state: { notIn: ["HUMAN_ACTIVE", "NEEDS_HUMAN"] },
-      },
-      data: {
-        state: "WAITING_USER",
-        lastMessageAt: now,
-      },
-    });
-    if (settledConversation.count !== 1) {
-      throw new Error(
-        "Compute approval conversation changed while completing its result.",
-      );
-    }
-    if (run.episodeId) {
-      const settledEpisode = await tx.conversationEpisode.updateMany({
+    if (v2) {
+      // The original task may finish after human takeover or a newer turn.
+      // Only advance this episode when it is still awaiting this operation.
+      await leaveV2ApprovalWait(tx, run.conversationId, run.episodeId, now);
+    } else {
+      const settledConversation = await tx.conversation.updateMany({
         where: {
-          id: run.episodeId,
-          status: {
-            notIn: [
-              ConversationEpisodeStatus.HUMAN_ACTIVE,
-              ConversationEpisodeStatus.NEEDS_HUMAN,
-            ],
-          },
+          id: run.conversationId,
+          state: { notIn: ["HUMAN_ACTIVE", "NEEDS_HUMAN"] },
         },
-        data: { status: ConversationEpisodeStatus.WAITING_USER },
+        data: {
+          state: "WAITING_USER",
+          lastMessageAt: now,
+        },
       });
-      if (settledEpisode.count !== 1) {
+      if (settledConversation.count !== 1) {
         throw new Error(
-          "Compute approval episode changed while completing its result.",
+          "Compute approval conversation changed while completing its result.",
         );
+      }
+      if (run.episodeId) {
+        const settledEpisode = await tx.conversationEpisode.updateMany({
+          where: {
+            id: run.episodeId,
+            status: {
+              notIn: [
+                ConversationEpisodeStatus.HUMAN_ACTIVE,
+                ConversationEpisodeStatus.NEEDS_HUMAN,
+              ],
+            },
+          },
+          data: { status: ConversationEpisodeStatus.WAITING_USER },
+        });
+        if (settledEpisode.count !== 1) {
+          throw new Error(
+            "Compute approval episode changed while completing its result.",
+          );
+        }
       }
     }
     if (input.outcome !== "completed") {

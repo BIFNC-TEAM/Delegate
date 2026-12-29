@@ -1,11 +1,12 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-const mocks = vi.hoisted(() => ({ read: vi.fn(), authorize: vi.fn(), authResponse: vi.fn() }));
-vi.mock("@delegate/web-data", () => ({ getRepresentativeComputePolicyView: mocks.read }));
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+const mocks = vi.hoisted(() => ({ read: vi.fn(), disable: vi.fn(), authorize: vi.fn(), authResponse: vi.fn() }));
+vi.mock("@delegate/web-data", () => ({ getRepresentativeComputePolicyView: mocks.read, disableRepresentativeCompute: mocks.disable }));
 vi.mock("../app/api/dashboard/auth", () => ({ requireDashboardRepresentativeAccess: mocks.authorize, dashboardAuthErrorResponse: mocks.authResponse }));
-import { GET } from "../app/api/dashboard/representatives/[slug]/compute/policy-view/route";
+import { GET, POST } from "../app/api/dashboard/representatives/[slug]/compute/policy-view/route";
 const request = () => GET(new Request("https://example.invalid/api/policy"), { params: Promise.resolve({ slug: "owned" }) });
 
 describe("Owner-only compute policy route", () => {
+  afterEach(() => vi.unstubAllEnvs());
   beforeEach(() => { vi.clearAllMocks(); mocks.authorize.mockResolvedValue({ ownerId: "owner" }); mocks.authResponse.mockReturnValue(null); });
   it("checks representative access before reading and returns private no-store", async () => {
     mocks.read.mockResolvedValue({ state: "unpublished", runtimeCeiling: null });
@@ -25,5 +26,24 @@ describe("Owner-only compute policy route", () => {
   });
   it("returns 404 when the representative disappeared", async () => {
     mocks.read.mockResolvedValue(null); expect((await request()).status).toBe(404);
+  });
+  it("keeps old disable requests valid and only permits an explicit same-origin stop", async () => {
+    vi.stubEnv("NEXT_PUBLIC_DASHBOARD_URL", "https://owner.test");
+    const old = { action: "disable", versionId: "version", authoritySequence: 5, operationId: crypto.randomUUID() };
+    const post = (body: unknown, origin?: string) => POST(new Request("https://example.invalid/api/policy", {
+      method: "POST", headers: { "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) },
+      body: JSON.stringify(body),
+    }), { params: Promise.resolve({ slug: "owned" }) });
+    mocks.disable.mockResolvedValue({ enabled: false });
+    expect((await post(old)).status).toBe(200);
+    expect(mocks.disable).toHaveBeenCalledWith("owner", "owned", old);
+    const explicit = { ...old, stopRunning: true };
+    expect((await post(explicit)).status).toBe(403);
+    expect((await post(explicit, "https://foreign.test")).status).toBe(403);
+    expect((await post(explicit, "https://owner.test")).status).toBe(200);
+    expect(mocks.disable).toHaveBeenLastCalledWith("owner", "owned", explicit);
+    mocks.authorize.mockResolvedValueOnce(null);
+    expect((await post(explicit, "https://owner.test")).status).toBe(401);
+    expect(mocks.disable).toHaveBeenCalledTimes(2);
   });
 });

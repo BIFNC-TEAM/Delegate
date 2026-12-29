@@ -8,7 +8,7 @@ import { localTraceEvent, withLocalTrace } from "@delegate/runtime/local-trace";
 import { DelegateAgentV2, readPlatformSystemPrompt, V2_SYSTEM_PROMPT, type V2RunInput } from "@delegate/model-runtime/v2";
 import { preparePlatformSystemRelease } from "../../../packages/model-runtime/src/v2/platform-system";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "../../../packages/model-runtime/tests/faux-source-fixture";
-const mocks = vi.hoisted(() => ({ publicRuntime: vi.fn(), registered: vi.fn(), recall: vi.fn(), register: vi.fn(), binding: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
+const mocks = vi.hoisted(() => ({ approvalAccess: vi.fn(), publicRuntime: vi.fn(), registered: vi.fn(), recall: vi.fn(), register: vi.fn(), binding: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
 vi.mock("@delegate/model-runtime/v2", async original => ({ ...await original<typeof import("@delegate/model-runtime/v2")>(),
@@ -18,6 +18,7 @@ vi.mock("@delegate/web-data", async () => ({
   suggestedActionsForError: (await import("../../../packages/web-data/src/public-agent-presentation")).suggestedActionsForError,
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
   hasRegisteredServiceVisitor: mocks.registered,
+  v2ApprovalAccess: mocks.approvalAccess,
   readPublishedServiceBoundaries: mocks.serviceRules, executeServiceRequestOperation: mocks.serviceExecute, queryServiceRequestOperation: mocks.serviceQuery, readServiceRequestLimit: () => 5,
   getPublicRepresentativeRuntime: mocks.publicRuntime,
   hasClawHubSkillContent: (await import("../../../packages/web-data/src/clawhub-skill-adapter")).hasClawHubSkillContent,
@@ -46,6 +47,7 @@ beforeEach(() => {
   mocks.servicePrepare.mockResolvedValue({ status: "draft" });
   mocks.servicePublish.mockResolvedValue({ results: [] });
   mocks.registered.mockResolvedValue(false);
+  mocks.approvalAccess.mockResolvedValue("disabled");
   mocks.serviceRules.mockResolvedValue(null);
   mocks.serviceQuery.mockResolvedValue(undefined);
   vi.clearAllMocks(); mocks.adapters.mockReturnValue({}); mocks.prior.mockResolvedValue(null); mocks.authorizeUsage.mockResolvedValue(false);
@@ -815,7 +817,38 @@ describe("V2 worker integration", () => {
     await expect(authorize("tool", { name: "browse_in_sandbox", effect: "read" })).resolves.toBeUndefined();
     expect(mocks.gate).toHaveBeenCalledWith("tool");
   });
+  it.each(["disabled", "login_required", "forbidden"])("hides ASK tools when the authorization result is %s", async status => {
+    const host = makeHost() as any;
+    host.setup.id = "onboarding-test";
+    host.item.representativeSlug = "7654321";
+    const capabilityModes = { exec: "ask", write: "allow", browser: "ask", mcp: "ask", read: "allow" };
+    host.setup.compute.capabilityModes = capabilityModes;
+    mocks.authority.mockResolvedValue({ representativeVersionId: "version", compute: { enabled: true, capabilityModes } });
+    mocks.approvalAccess.mockResolvedValue(status);
+    mocks.adapters.mockReturnValue({ sandbox: { execute: vi.fn(), browse: vi.fn() } });
+    await processV2ConversationTurn(host);
+    expect(mocks.adapters.mock.calls[0]![0].v2Approval).toBe(false);
+    const { tools, authorize } = mocks.run.mock.calls[0]![0];
+    expect(tools.map((tool: any) => tool.name)).not.toContain("execute_in_sandbox");
+    expect(tools.map((tool: any) => tool.name)).not.toContain("browse_in_sandbox");
+    await expect(authorize("tool", { name: "mcp_write", category: "mcp", effect: "write", approvalRequired: true })).rejects.toThrow("permission_denied");
+  });
+  it.each(["allow", "ask", "deny"])("preserves the published %s ceiling even when new waits are disabled", async mode => {
+    const host = makeHost() as any;
+    host.setup.id = "onboarding-test";
+    host.item.representativeSlug = "7654321";
+    const capabilityModes = { exec: "allow", write: "allow", browser: "allow", mcp: "allow", read: "allow" };
+    host.setup.compute.capabilityModes = { ...capabilityModes, browser: mode, write: mode };
+    mocks.authority.mockResolvedValue({ representativeVersionId: "version", compute: { enabled: true, capabilityModes } });
+    mocks.approvalAccess.mockResolvedValue("disabled");
+    mocks.adapters.mockReturnValue({ sandbox: { execute: vi.fn(), browse: vi.fn() } });
+    await processV2ConversationTurn(host);
+    const names = mocks.run.mock.calls[0]![0].tools.map((tool: any) => tool.name);
+    expect(names.includes("execute_in_sandbox")).toBe(mode === "allow");
+    expect(names.includes("browse_in_sandbox")).toBe(mode === "allow");
+  });
   it("stops the live V2 loop after one persisted technical approval, without posting a model reply", async () => {
+    mocks.approvalAccess.mockResolvedValue("eligible");
     const host = makeHost() as any;
     host.setup.id = "onboarding-test";
     host.item.representativeSlug = "7654321";
@@ -846,6 +879,7 @@ describe("V2 worker integration", () => {
     expect(mocks.deliver).not.toHaveBeenCalled();
   });
   it.each(["exec", "write", "read"])("keeps %s denial in force when the V2 approval bridge is available", async blocked => {
+    mocks.approvalAccess.mockResolvedValue("eligible");
     const host = makeHost() as any;
     host.setup.id = "onboarding-test";
     host.item.representativeSlug = "7654321";
@@ -901,6 +935,33 @@ describe("V2 worker integration", () => {
       await expect(authorize("tool", tool)).rejects.toThrow("permission_denied");
     }
     expect(callTool).not.toHaveBeenCalled();
+  });
+  it.each(modes)("keeps the Web approval catalog and call authorization aligned (%s)", async mode => {
+    const host = makeHost() as any;
+    host.setup.id = "onboarding-test";
+    host.item.representativeSlug = "7654321";
+    const capabilityModes = { mcp: mode, exec: mode, write: mode, browser: mode, read: "allow" };
+    host.setup.compute.capabilityModes = capabilityModes;
+    mocks.approvalAccess.mockResolvedValue("eligible");
+    mocks.authority.mockResolvedValue({ representativeVersionId: "version", compute: { enabled: true, capabilityModes } });
+    const descriptor = { server: "fixture", name: "confirm", description: "Confirm",
+      inputSchema: { type: "object", properties: {} }, effectClassification: "write", approvalRequired: true };
+    const send = vi.fn();
+    mocks.adapters.mockReturnValue({ sandbox: { execute: send, browse: send }, mcp: {
+      listTools: async () => [descriptor, { ...descriptor, name: "unclassified", effectClassification: undefined }], callTool: send,
+    } });
+    await processV2ConversationTurn(host);
+    const { tools, authorize } = mocks.run.mock.calls[0]![0];
+    const selected = tools.filter((tool: any) => tool.category === "mcp"
+      || ["execute_in_sandbox", "browse_in_sandbox"].includes(tool.name));
+    expect(selected).toHaveLength(mode === "deny" ? 0 : 3);
+    for (const tool of selected) {
+      expect(tool.name).not.toContain("unclassified");
+      await expect(authorize("tool", tool)).resolves.toBeUndefined();
+    }
+    if (mode === "deny") await expect(authorize("tool", { name: "mcp_confirm", category: "mcp",
+      effect: "write", approvalRequired: true })).rejects.toThrow("permission_denied");
+    expect(send).not.toHaveBeenCalled();
   });
   it.each(modes)("filters MCP admission, approval and unknown behavior before direct exposure or discovery (%s)", async mode => {
     mocks.authority.mockResolvedValue({ compute: { enabled: true, capabilityModes: { mcp: mode, exec: "deny", write: "deny", browser: "deny" } } });

@@ -1,3 +1,5 @@
+import { readClosedV2TaskResult } from "./v2-task-results";
+import { closeV2Episode, currentV2Delivery, stopV2Run, v2Binding, v2UnsentResult } from "./v2-approval-control";
 import { applyReleasedAccess, readAccessDraft } from "./representative-setup";
 import { verificationFailed } from "./skill-publication-bindings";
 import { generationEvent, generationRequests, matchesEnqueueRecord, matchesReplacementSource, pinForGeneration, versionMapping } from "./workspace/generation";
@@ -13,6 +15,7 @@ import { indexClawHubPins } from "./clawhub-runtime-release";
 import { clawHubSkillMatchingRules, parseClawHubSkillSelection } from "./clawhub-skill-adapter";
 import { lockKnowledgeBindings, refreshKnowledgeBindings } from "./knowledge-library";
 import { originalChecksum, switchOriginalGrants } from "./workbench-original-pins";
+import { countFreeRepliesInFlight } from "./free-replies-in-flight";
 import type { listWorkbenchOriginals } from "./workbench-originals";
 import { ownerVersionTrigger, publishedVersionSyncAllowed } from "./workbench-retrieval";
 import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
@@ -396,12 +399,13 @@ function markGenerationDeliveryBillingReleased(
   } as Prisma.InputJsonObject;
 }
 
-async function releasePendingGenerationDeliveryBillingInTransaction(
+export async function releasePendingGenerationDeliveryBillingInTransaction(
   tx: Prisma.TransactionClient,
   input: {
     generationRunId: string;
     reason: string;
     releasedAt: Date;
+    canceled?: boolean;
   },
 ) {
   const run = await tx.generationRun.findUnique({
@@ -434,7 +438,7 @@ async function releasePendingGenerationDeliveryBillingInTransaction(
       {
         usageChargeId: walletReservation.usageChargeId,
         expectedGenerationRunId: run.id,
-        failed: true,
+        failed: !input.canceled,
         reason: input.reason,
         idempotencyKey: `generation:${run.id}:release`,
       },
@@ -839,6 +843,7 @@ export type AcceptInboundMessageInput = {
   senderId?: string;
   /** Exact verified LOGTO link from the server-resolved Web principal. */
   sourceIdentityLinkId?: string;
+  v2ApprovalAuth?: { expiresAt: number; appSessionId?: string };
   senderDisplayName?: string;
   clientMessageId: string;
   channel?: "web" | "matrix" | "telegram";
@@ -1146,7 +1151,7 @@ function markGenerationWalletTransferred(
   } as Prisma.InputJsonObject;
 }
 
-function markGenerationWalletReleased(
+export function markGenerationWalletReleased(
   snapshot: Prisma.JsonValue | null,
   now: Date,
 ): Prisma.InputJsonObject | null {
@@ -2323,6 +2328,7 @@ async function acceptConversationInput(
       throw new ConversationIngressValidationError("skill_selection_unavailable", 409);
     }
     let episode: Omit<NonNullable<typeof latestEpisode>, "representativeVersion"> | undefined = latestEpisode;
+    if (episode && startEpisode) await closeV2Episode(tx, conversation.id, episode.id);
     if (episode && shouldAdvancePublishedVersion) {
       assertConversationEpisodeTransition(latestState, "resolved");
       await tx.conversationEpisode.update({
@@ -2405,42 +2411,7 @@ async function acceptConversationInput(
         } else if (accessMode === RepresentativeAccessMode.CREDITS_ONLY) {
           billingMode = "service_credit";
         } else {
-          const retryableFailedRunIds = (
-            await tx.outboxEvent.findMany({
-              where: {
-                conversationId: conversation.id,
-                aggregateType: "generation_run",
-                eventType: generationRequests,
-                status: "FAILED",
-                attemptCount: { lt: 5 },
-              },
-              select: { aggregateId: true },
-            })
-          ).map((event) => event.aggregateId);
-          const freeInFlight = await tx.generationRun.count({
-            where: {
-              conversationId: conversation.id,
-              OR: [
-                {
-                  status: {
-                    in: [
-                      GenerationRunStatus.QUEUED,
-                      GenerationRunStatus.PROCESSING,
-                      GenerationRunStatus.WAITING_APPROVAL,
-                    ],
-                  },
-                },
-                {
-                  id: { in: retryableFailedRunIds },
-                  status: GenerationRunStatus.FAILED,
-                },
-              ],
-              runtimePolicySnapshot: {
-                path: ["billingMode"],
-                equals: "free",
-              },
-            },
-          });
+          const freeInFlight = await countFreeRepliesInFlight(tx, conversation.id);
           effectiveFreeRepliesUsed = conversation.freeRepliesUsed + freeInFlight;
           billingMode =
             effectiveFreeRepliesUsed >= effectiveFreeReplyLimit!
@@ -2559,7 +2530,9 @@ async function acceptConversationInput(
             idempotencyKey: runKey,
             // Select the agent under the worker lease. A PI protocol here would
             // incorrectly make a never-executed request look like pinned PI work.
-            contextSnapshot: reusedAnswer ? { clarificationRetry: reusedAnswer.retry } : {},
+            contextSnapshot: reusedAnswer ? { clarificationRetry: reusedAnswer.retry } :
+              normalizedChannel === "web" && ingressIdentityProvenance && input.v2ApprovalAuth
+                ? { v2ApprovalAuth: input.v2ApprovalAuth } : {},
             ...(accessPolicySnapshot
               ? {
                   runtimePolicySnapshot: {
@@ -2914,43 +2887,7 @@ export async function authorizeGenerationRunFreeUsage(input: {
     const effectiveFreeReplyLimit =
       accessPolicy?.effectiveFreeReplyLimit ?? input.freeReplyLimit;
 
-    const retryableFailedRunIds = (
-      await tx.outboxEvent.findMany({
-        where: {
-          conversationId: run.conversationId,
-          aggregateType: "generation_run",
-          eventType: generationRequests,
-          status: "FAILED",
-          attemptCount: { lt: 5 },
-        },
-        select: { aggregateId: true },
-      })
-    ).map((event) => event.aggregateId);
-    const freeInFlight = await tx.generationRun.count({
-      where: {
-        conversationId: run.conversationId,
-        id: { not: run.id },
-        OR: [
-          {
-            status: {
-              in: [
-                GenerationRunStatus.QUEUED,
-                GenerationRunStatus.PROCESSING,
-                GenerationRunStatus.WAITING_APPROVAL,
-              ],
-            },
-          },
-          {
-            id: { in: retryableFailedRunIds },
-            status: GenerationRunStatus.FAILED,
-          },
-        ],
-        runtimePolicySnapshot: {
-          path: ["billingMode"],
-          equals: "free",
-        },
-      },
-    });
+    const freeInFlight = await countFreeRepliesInFlight(tx, run.conversationId, run.id);
     if (
       run.conversation.freeRepliesUsed + freeInFlight
       >= effectiveFreeReplyLimit
@@ -3901,7 +3838,7 @@ function resolveHumanHandoffTurnTrace(
   };
 }
 
-async function cancelStartedMemoryUseForGeneration(
+export async function cancelStartedMemoryUseForGeneration(
   tx: Prisma.TransactionClient,
   generationRunId: string,
   reasonCode: "memory_generation_canceled" | "memory_handoff_canceled",
@@ -5246,9 +5183,16 @@ export async function claimNextGenerationWorkItem(
       }
     }
 
+    const technicalDelivery = channel === "web" && run.status === GenerationRunStatus.COMPLETED
+      && !!v2Binding(run.contextSnapshot);
+    if (technicalDelivery && !await currentV2Delivery(tx, run.id, run.conversationId, run.outputMessage!.id)) {
+      await stopV2Run(tx, run.conversationId, run.id, "v2_delivery_revoked", "system");
+      return null;
+    }
+    const lifecycle = run.conversation.representative.lifecycleState;
     const availability = resolveChannelAvailability({
       channel,
-      lifecycleState: run.conversation.representative.lifecycleState,
+      lifecycleState: technicalDelivery && lifecycle === "PAUSED" ? "PUBLISHED" : lifecycle,
       activeVersionId: run.conversation.representative.activeVersionId,
       publicMode: run.conversation.representative.publicMode,
       binding: channel === "web"
@@ -5300,6 +5244,10 @@ export async function claimNextGenerationWorkItem(
       })),
     });
     if (!availability.available) {
+      if (technicalDelivery) {
+        await stopV2Run(tx, run.conversationId, run.id, "v2_delivery_revoked", "system");
+        return null;
+      }
       if (run.status === GenerationRunStatus.COMPLETED) {
         if (
           availability.code === "telegram_connection_reassigned"
@@ -6190,6 +6138,11 @@ export async function markGenerationDeliveryComplete(input: {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${deliveryConversationId}))`;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${input.runId}))`;
     }
+    if (publishToWeb && v2Binding(run?.contextSnapshot)
+      && !await currentV2Delivery(tx, input.runId, deliveryConversationId, input.outputMessageId)) {
+      await stopV2Run(tx, deliveryConversationId, input.runId, "v2_delivery_revoked", "system");
+      return "source_revoked" as const;
+    }
     const currentDelivery = await validateGenerationMessageDeliveryCompletionInTransaction(
       tx,
       { ...input, conversationId: deliveryConversationId },
@@ -6800,6 +6753,7 @@ export async function prepareGenerationMessageChannelDelivery(input: {
       where: { id: input.runId },
       select: {
         conversationId: true,
+        contextSnapshot: true,
         outputMessageId: true,
         outputMessage: {
           select: { content: true },
@@ -6821,18 +6775,18 @@ export async function prepareGenerationMessageChannelDelivery(input: {
     if (!memoryDeliveryAuthorized) {
       return { blocked: true as const };
     }
+    const technicalResult = !!v2Binding(run.contextSnapshot);
+    if (technicalResult && !await currentV2Delivery(tx, input.runId, input.conversationId, input.outputMessageId)) {
+      await stopV2Run(tx, input.conversationId, input.runId, "v2_delivery_revoked", "system");
+      return { blocked: true as const };
+    }
     const allowNeedsHumanDelivery =
       isNeedsHumanDeliveryAuthorized(
         run.outputMessage?.content,
         input.runId,
       );
-    if (
-      conversation.state === "HUMAN_ACTIVE"
-      || (
-        conversation.state === "NEEDS_HUMAN"
-        && !allowNeedsHumanDelivery
-      )
-    ) {
+    if (!technicalResult && (conversation.state === "HUMAN_ACTIVE"
+      || (conversation.state === "NEEDS_HUMAN" && !allowNeedsHumanDelivery))) {
       throw new ConversationAiDeliveryControlError();
     }
     const prepared = await tx.message.updateMany({
@@ -6902,6 +6856,7 @@ export async function prepareGenerationMessageChannelDelivery(input: {
       preparation: {
         conversationState: conversation.state,
         allowNeedsHumanDelivery,
+        ...(technicalResult ? { technicalResult: true } : {}),
         publicKnowledgeIncomplete: hasIncompletePublicKnowledge(run.outputMessage?.content),
         leaseExpiresAt: new Date(
           Date.now() + GENERATION_WORK_LEASE_DURATION_MS,
@@ -9102,19 +9057,32 @@ export async function controlPublicAudienceTask(input: PublicTaskControlPrincipa
     const candidates = await tx.generationRun.findMany({
       where: {
         conversationId: current.id,
-        ...(input.runId ? { id: input.runId } : input.kind === "cancel" ? { status: { in: cancellableGenerationStatuses } } : {}),
+        ...(input.runId ? { id: input.runId } : input.kind === "cancel" ? { OR: [{ status: { in: cancellableGenerationStatuses } }, v2UnsentResult] } : {}),
       },
       select: { id: true, status: true }, orderBy: { createdAt: "desc" }, take: input.kind === "status" ? 5 : 2,
     });
     const tasks = candidates.map(run => ({ id: run.id, status: run.status.toLowerCase() }));
     if (!tasks.length) return absent;
-    if (input.kind === "status") return { outcome: "status", text: tasks.map(task => `任务 ${task.id}：${task.status}`).join("\n"), tasks };
+    if (input.kind === "status") {
+      const description = tasks.map(task => `任务 ${task.id}：${task.status}`).join("\n");
+      const retained = input.runId && tasks[0]?.status === "completed"
+        ? await readClosedV2TaskResult(tx, current.id, input.runId) : null;
+      return { outcome: "status", text: retained ? description + "\n" + retained.text : description, tasks,
+        ...(retained?.attachments.length ? { attachments: retained.attachments } : {}) };
+    }
     if (tasks.length > 1) return { outcome: "needs_target", text: `当前有多个任务，请用 /cancel 任务编号 明确要停止哪一项：${tasks.map(task => task.id).join("、")}`, tasks };
     const targetId = tasks[0]!.id;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${targetId}))`;
-    const run = await tx.generationRun.findFirst({ where: { id: targetId, conversationId: current.id }, select: { id: true, status: true, runtimePolicySnapshot: true } });
+    const run = await tx.generationRun.findFirst({ where: { id: targetId, conversationId: current.id }, select: { id: true, status: true, contextSnapshot: true, runtimePolicySnapshot: true } });
     if (!run) return absent;
     if (run.status === GenerationRunStatus.WAITING_HUMAN) return { outcome: "needs_handoff_control", text: "该任务已进入人工服务，请明确是否取消人工排队或结束人工服务。", tasks };
+    if (v2Binding(run.contextSnapshot)) {
+      const changed = await stopV2Run(tx, current.id, run.id, "v2_stop_requested", "audience");
+      const updated = await tx.generationRun.findUniqueOrThrow({ where: { id: run.id }, select: { status: true } });
+      tasks[0]!.status = updated.status.toLowerCase();
+      return { outcome: changed ? "cancel_requested" : "unchanged",
+        text: changed ? "已记录停止请求。未发送的结果不再发送，已派发的操作仍需核对回执。" : "没有可重复停止的操作。", tasks };
+    }
     if (!cancellableGenerationStatuses.includes(run.status)) return { outcome: "unchanged", text: `任务当前为 ${run.status.toLowerCase()}；取消请求不能撤销已经发生的操作。`, tasks: [{ id: run.id, status: run.status.toLowerCase() }] };
     const now = new Date();
     const approvals = await tx.approvalRequest.findMany({ where: { generationRunId: run.id, status: "PENDING" }, select: { id: true } });
@@ -9562,7 +9530,8 @@ function hasIncompletePublicKnowledge(content: unknown) {
 function isUnpublishedGenerationOutput(message: { content: unknown; deliveryStatus: MessageDeliveryStatus }) {
   return message.deliveryStatus !== MessageDeliveryStatus.SENT
     && isJsonRecord(message.content)
-    && (message.content.requiresGenerationDelivery === true || message.content.citationProtocol === "reference-v1");
+    && (message.content.requiresGenerationDelivery === true || message.content.citationProtocol === "reference-v1"
+      || message.content.kind === "compute_approval_result");
 }
 
 export function renderPublicConversationMessageText(message: {
@@ -11722,7 +11691,8 @@ export async function setConversationResolution(input: {
   resolved: boolean;
   reason?: string;
 }) {
-  return prisma.$transaction(async (tx) => {
+  return runConversationWriteTransaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${input.conversationId}))`;
     const conversation = await tx.conversation.findFirst({
       where: { id: input.conversationId, representative: { slug: input.representativeSlug } },
       include: { episodes: { orderBy: { sequence: "desc" }, take: 1 } },
@@ -11734,6 +11704,7 @@ export async function setConversationResolution(input: {
     assertConversationEpisodeTransition(episodeStateMap[episode.status], targetState);
     const now = new Date();
 
+    if (input.resolved) await closeV2Episode(tx, conversation.id, episode.id);
     await tx.conversationEpisode.update({
       where: { id: episode.id },
       data: input.resolved
@@ -12006,13 +11977,16 @@ export async function assignConversationOperator(input: {
       select: {
         id: true,
         status: true,
+        contextSnapshot: true,
         outputMessage: {
           select: { deliveryStatus: true },
         },
       },
       orderBy: { id: "asc" },
     });
-    const runIds = runRows.map((run) => run.id).sort();
+    // Taking over new replies does not cancel an existing technical operation.
+    const continuing = runRows.filter(run => v2Binding(run.contextSnapshot)).map(run => run.id);
+    const runIds = runRows.filter(run => !v2Binding(run.contextSnapshot)).map(run => run.id).sort();
     for (const runId of runIds) {
       await tx.$executeRaw`
         SELECT pg_advisory_xact_lock(hashtext(${runId}))
@@ -12089,7 +12063,7 @@ export async function assignConversationOperator(input: {
       });
       if (run.status === GenerationRunStatus.COMPLETED) {
         if (run.outputMessageId) {
-          await tx.message.updateMany({
+          const canceled = await tx.message.updateMany({
             where: {
               id: run.outputMessageId,
               deliveryStatus: {
@@ -12107,6 +12081,14 @@ export async function assignConversationOperator(input: {
                 "AI delivery was canceled because a human operator took control.",
             },
           });
+          // External transports may already hold a provider receipt. Web visibility is transactional.
+          if (conversation.sourceChannel?.toLowerCase() === "web"
+            && hasPendingGenerationDeliveryBilling(run.contextSnapshot) && canceled.count) {
+            await releasePendingGenerationDeliveryBillingInTransaction(tx, {
+              generationRunId: run.id, releasedAt: takeoverAt,
+              reason: "operator_takeover_before_delivery", canceled: true,
+            });
+          }
         }
         continue;
       }
@@ -12185,6 +12167,7 @@ export async function assignConversationOperator(input: {
       where: {
         conversationId: conversation.id,
         status: "PENDING",
+        ...(continuing.length ? { OR: [{ generationRunId: null }, { generationRunId: { notIn: continuing } }] } : {}),
       },
       data: {
         status: "REJECTED",

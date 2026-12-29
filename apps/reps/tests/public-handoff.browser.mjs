@@ -115,3 +115,35 @@ for (const scenario of ["FAQ only", "direct handoff", "handoff after a rejected 
     await page.getByText("等待真人接入", { exact: true }).waitFor();
   });
 }
+
+test("queries an original task without changing the active handoff", async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5000);
+  const url = path + "/chat/artifacts/original/download";
+  await page.route("**/*", async route => {
+    const request = route.request();
+    const target = new URL(request.url());
+    if (target.origin !== "https://delegate.test") return route.abort();
+    if (target.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
+    if (target.pathname === path + "/chat/events") return route.fulfill({ status: 204 });
+    if (target.pathname === path + "/chat/file-tasks") return route.fulfill({ json: { session: "mock", tasks: [] } });
+    if (target.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
+    if (target.pathname !== path + "/chat") return route.abort();
+    if (request.method() === "GET") return route.fulfill({ json: { state: "waiting_human", humanActive: false, messages: [], usage } });
+    if (request.postDataJSON()?.message !== "/status original") return route.abort();
+    return route.fulfill({ json: {
+      status: "completed", taskControl: { outcome: "status", tasks: [{ id: "original", status: "completed" }] },
+      reply: { role: "assistant", text: "原任务已完成，可下载结果。", attachments: [{ id: "original", fileName: "任务文件", url }] },
+    } });
+  });
+  await page.goto("https://delegate.test" + path);
+  await page.addScriptTag({ content: bundle });
+  const waiting = page.getByText("等待真人接入", { exact: true });
+  await waiting.waitFor();
+  const input = page.locator("#representative-chat-input");
+  await input.fill("/status original");
+  await input.press("Enter");
+  await page.locator(`a[href="${url}"]`).waitFor();
+  assert.equal(await waiting.isVisible(), true);
+});

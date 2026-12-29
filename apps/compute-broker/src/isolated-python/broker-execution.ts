@@ -2,11 +2,13 @@ import type { IsolatedPythonRequest } from "@delegate/compute-protocol";
 import { validateAgentTextOutputContent, validateAgentTextOutputRequest } from "@delegate/runtime";
 import { persistExecutionArtifacts, persistFileArtifact } from "../artifacts";
 import { computeBrokerConfig } from "../config";
+import { recoverInterruptedExecution } from "../interrupted-execution";
 import { selectProviderForNewComputeIdentity } from "../leases";
 import type { loadSessionPolicyContext } from "../policy";
 import { prisma } from "../prisma";
 import { createConfiguredProviderRegistry, ensureUserSandboxLease } from "../sandbox-leases";
 import { SessionError } from "../session-error";
+import type { V2DispatchFence } from "../v2-dispatch";
 import { loadVerifiedPythonInputs, verifyPythonInputManifest } from "./request";
 import { IsolatedPythonExecutionError } from "./transport";
 
@@ -42,6 +44,7 @@ export async function retirePythonLease(leaseId: string) {
 export async function runBrokerPythonExecution(input: {
   context: Context; request: IsolatedPythonRequest; executionId: string; executionLeaseToken: string;
   assertCurrentPermission: () => Promise<void>;
+  beforeV2Dispatch?: V2DispatchFence | undefined;
 }) {
   const { request } = input;
   const started = Date.now();
@@ -50,11 +53,19 @@ export async function runBrokerPythonExecution(input: {
   let submitted = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pendingCheck: Promise<void> | undefined;
-  const assertLive = async () => {
-    const execution = await prisma.toolExecution.findUnique({ where: { id: input.executionId }, include: { session: { select: { generationRun: { select: { status: true } } } } } });
+  const assertLive = async (recordingReceipt = false) => {
+    const execution = await prisma.toolExecution.findUnique({ where: { id: input.executionId }, include: { session: { select: { generationRun: { select: { status: true, errorCode: true } } } } } });
     if (execution?.status !== "RUNNING" || execution.executionLeaseToken !== input.executionLeaseToken
       || !["PROCESSING", "WAITING_APPROVAL"].includes(execution.session?.generationRun?.status ?? "")) {
       throw new SessionError(409, "isolated_python_action_no_longer_active");
+    }
+    // After submission only an explicit stop should interrupt this job.
+    // A confirmed receipt remains evidence even when cancellation lost the race.
+    if (submitted && input.beforeV2Dispatch) {
+      if (!recordingReceipt && execution.session?.generationRun?.errorCode === "v2_stop_requested") {
+        throw new SessionError(409, "isolated_python_action_no_longer_active");
+      }
+      return;
     }
     if (execution.approvalRequestId) {
       const approval = await prisma.approvalRequest.findUnique({ where: { id: execution.approvalRequestId } });
@@ -91,21 +102,28 @@ export async function runBrokerPythonExecution(input: {
     const provider = await registry.create("tencent");
     if (!provider.executeIsolatedPython) throw new Error("isolated_python_adapter_unavailable");
     await assertLive();
-    watch();
+    if (!input.beforeV2Dispatch) watch();
     const receipt = await provider.executeIsolatedPython({ lease: leased.providerLease, request, inputs: loaded, signal: controller.signal,
       beforeDispatch: async directory => {
         await verifyPythonInputManifest(input.context.session.generationRunId!, request);
         await assertLive();
-        const fenced = await prisma.toolExecution.updateMany({
-          where: { id: input.executionId, status: "RUNNING", executionLeaseToken: input.executionLeaseToken },
-          data: { rawResultRef: JSON.stringify({ profileId: PROFILE, leaseId, controlDirectory: directory }), transportOutcome: "outcome_unknown" },
-        });
-        if (fenced.count !== 1) throw new SessionError(409, "compute_execution_claim_lost");
+        const rawResultRef = JSON.stringify({ profileId: PROFILE, leaseId, controlDirectory: directory });
+        if (input.beforeV2Dispatch) {
+          await input.beforeV2Dispatch(rawResultRef);
+        } else {
+          const fenced = await prisma.toolExecution.updateMany({
+            where: { id: input.executionId, status: "RUNNING", executionLeaseToken: input.executionLeaseToken },
+            data: { rawResultRef, transportOutcome: "outcome_unknown" },
+          });
+          if (fenced.count !== 1) throw new SessionError(409, "compute_execution_claim_lost");
+        }
         submitted = true;
+        if (input.beforeV2Dispatch) watch();
       },
     });
-    await assertLive();
-    if (controller.signal.aborted) throw new SessionError(409, "isolated_python_action_no_longer_active");
+    if (input.beforeV2Dispatch && !submitted) throw new SessionError(409, "isolated_python_dispatch_missing");
+    await assertLive(true);
+    if (!input.beforeV2Dispatch && controller.signal.aborted) throw new SessionError(409, "isolated_python_action_no_longer_active");
     const exitCode = receipt.termination === "exit" ? receipt.exitCode! : receipt.termination === "command_timeout" ? 124 : 137;
     const common = { representativeId: input.context.session.representativeId,
       representativeSlug: input.context.session.representative.slug,
@@ -122,8 +140,8 @@ export async function runBrokerPythonExecution(input: {
       if (content.ok) artifacts.unshift(await persistFileArtifact({ ...common, path: `outputs/${output.file.fileName}`, content: receipt.stdout }));
       else { finalExitCode = 1; failureSummary = content.reason; }
     }
-    await assertLive();
-    if (controller.signal.aborted) throw new SessionError(409, "isolated_python_action_no_longer_active");
+    await assertLive(true);
+    if (!input.beforeV2Dispatch && controller.signal.aborted) throw new SessionError(409, "isolated_python_action_no_longer_active");
     return { exitCode: finalExitCode, wallMs: Date.now() - started, bytesRead: Buffer.byteLength(receipt.stdout), artifacts,
       failureSummary, canceled: receipt.termination === "cancelled", transport: "docker" as const, transportOutcome: "response_received" as const };
   } catch (error) {
@@ -146,8 +164,7 @@ export async function reconcilePythonExecutions(now = new Date()) {
     OR: [{ id: { startsWith: "py_" } }, { id: { startsWith: "pa_" }, requestedCommand: "isolated_python" }], status: "RUNNING", startedAt: { lt: new Date(now.getTime() - 120000) },
   }, take: 20 });
   for (const action of stale) {
-    await prisma.toolExecution.updateMany({ where: { id: action.id, status: "RUNNING", executionLeaseToken: action.executionLeaseToken },
-      data: { status: "FAILED", finishedAt: now, executionLeaseToken: null, transportOutcome: "outcome_unknown", semanticOutcome: "unknown" } });
+    await recoverInterruptedExecution(action, now, action.approvalRequestId ? action.sessionId : null);
   }
   const leases = await prisma.sandboxLease.findMany({ where: {
     baseImage: { startsWith: PROFILE + ":" }, provider: "TENCENT", status: { in: ["ERROR", "STOPPING", "RUNNING", "STOPPED"] },

@@ -666,6 +666,11 @@ describe.skipIf(!enabled)("released access and live restrictions", () => {
     await expect(publish(old)).rejects.toThrow("WORKSPACE_CONFLICT");
     const fourth = await release();
     expect(await disableRepresentativeCompute(ownerId, rep.slug, stop)).toEqual(receipt);
+    expect(await disableRepresentativeCompute(ownerId, rep.slug, { ...stop, stopRunning: false })).toEqual(receipt);
+    await expect(disableRepresentativeCompute(ownerId, rep.slug, { ...stop, stopRunning: true }))
+      .rejects.toThrow("WORKSPACE_CONFLICT");
+    await expect(disableRepresentativeCompute(ownerId, rep.slug, { ...stop, stopRunning: "true" }))
+      .rejects.toThrow("WORKSPACE_INVALID");
     await expect(disableRepresentativeCompute(ownerId, rep.slug, { ...stop, operationId: randomUUID() })).rejects.toThrow();
     await check(fourth.id, true);
     expect(await db.eventAudit.count({ where: { ...where, type: "COMPUTE_POLICY_CHANGED",

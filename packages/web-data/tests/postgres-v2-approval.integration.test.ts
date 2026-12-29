@@ -1,4 +1,4 @@
-import { randomInt, randomUUID } from "node:crypto";
+import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
@@ -6,14 +6,20 @@ import { S3Client } from "@aws-sdk/client-s3";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { prisma } from "../src/prisma";
 import {
-  acceptInboundConversationMessage, assignConversationOperator, controlPublicAudienceTask,
-  GenerationWorkLeaseLostError, markGenerationDeliveryComplete, prepareGenerationMessageChannelDelivery,
+  acceptInboundConversationMessage, assignConversationOperator, controlPublicAudienceTask, setConversationResolution,
+  claimNextGenerationWorkItem, getPublicGenerationRunSnapshot, getPublicConversationHistory,
+  GenerationWorkLeaseLostError, markGenerationDeliveryComplete, pinGenerationAgentVariant, prepareGenerationMessageChannelDelivery,
 } from "../src/conversation-platform";
 import { createMockRechargeOrder, completeMockRechargeAndPurchaseAgentTokens } from "../src/agent-wallet-recharge";
 import { reserveConversationWalletUsage } from "../src/agent-wallet-usage-charge";
 import { AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE } from "../src/service-entitlements";
 import { finalizeComputeApprovalConversation } from "../src/compute-conversation-results";
-import { buildWebConversationThreadId } from "../src/web-audience";
+import { buildWebAudienceKey, buildWebConversationThreadId, resolveWebAudienceContact, resolveWebAudienceConversation } from "../src/web-audience";
+import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
+import { resolvePublicAudiencePrincipal } from "../src/public-audience-principal";
+import { createRepresentative, getRepresentativeRuntimeAuthoritySnapshot, getRepresentativeRuntimeSetupSnapshot, updateRepresentativeSetup } from "../src/representative-setup";
+import { v2ApprovalAccess } from "../src/v2-approval-access";
+import { publishWorkbenchRelease } from "./workbench-release-fixture";
 import { createAgentContextAuthorization } from "../src/agent-context-authorization";
 import { getTechnicalApprovals } from "../src/technical-approvals";
 import { getPublicConversationArtifactDownload } from "../src/public-compute-artifacts";
@@ -80,6 +86,8 @@ const bridge = createServer(async (incoming, outgoing) => {
 
 function useBrokerBridge(executeIsolatedPython: NonNullable<SandboxProvider["executeIsolatedPython"]>) {
   beforeAll(async () => {
+    vi.stubEnv("DELEGATE_V2_APPROVAL_WAIT", "true");
+    vi.stubEnv("DELEGATE_ACCOUNT_SESSION_MODE", "legacy");
     Object.assign(computeBrokerConfig.tencent, { apiKey: "synthetic", domain: "synthetic.invalid", allInOneTool: "test-adapter" });
     const provider: SandboxProvider = {
       kind: "tencent", start: async input => ({ id: input.sandboxLeaseId, provider: "tencent", providerSandboxId: "test-" + input.sandboxLeaseId,
@@ -135,6 +143,35 @@ function useBrokerBridge(executeIsolatedPython: NonNullable<SandboxProvider["exe
     const audit = await prisma.eventAudit.findMany({ where: { representativeId: f.repId } });
     expect(audit.map(row => row.type)).toEqual(expect.arrayContaining(["APPROVAL_REQUESTED", "APPROVAL_RESOLVED"]));
   }, 60000);
+  it.each(["episode", "stop"])("gates unsent real output by original task and authority after %s", async cause => {
+    const f = await fixture("paid");
+    await f.approve();
+    await f.run();
+    const artifact = await prisma.artifact.findFirstOrThrow({ where: { toolExecutionId: f.executionId, kind: "FILE" } });
+    const scope = { representativeSlug: f.slug, audienceIdentityId: f.audienceId, audienceId: f.audienceKey };
+    const download = () => getPublicConversationArtifactDownload({ ...scope, artifactId: artifact.id });
+    const status = (runId?: string) => controlPublicAudienceTask({ ...scope, kind: "status", ...(runId ? { runId } : {}) });
+    expect(await download()).toBeNull();
+    if (cause === "episode") {
+      await setConversationResolution({ representativeSlug: f.slug, conversationId: f.conversationId, operatorId: f.actor, resolved: true });
+    } else {
+      await controlPublicAudienceTask({ ...scope, kind: "cancel", runId: f.runId });
+    }
+    expect(await status()).not.toHaveProperty("attachments");
+    const detail = await status(f.runId);
+    if (cause === "episode") {
+      expect(detail).toMatchObject({ attachments: [{ id: artifact.id,
+        url: "/reps/" + f.slug + "/chat/artifacts/" + artifact.id + "/download" }] });
+      expect((await download())?.buffer.toString()).toBe("1012\n");
+      await prisma.identityLink.updateMany({ where: { audienceIdentityId: f.audienceId }, data: { revokedAt: new Date() } });
+    }
+    expect(await status(f.runId)).not.toHaveProperty("attachments");
+    expect(await download()).toBeNull();
+    expect(await prisma.agentUsageCharge.findFirstOrThrow({ where: { generationRunId: f.runId } }))
+      .toMatchObject({ status: "RELEASED", releasedTokenAmount: 40 });
+    expect(await prisma.serviceEntitlementLedgerEntry.count({ where: { generationRunId: f.runId, kind: "RELEASE" } })).toBe(1);
+    expect(await prisma.message.count({ where: { conversationId: f.conversationId, contentType: "TOOL_RESULT", deliveryStatus: "SENT" } })).toBe(0);
+  }, 60000);
   it.each(["reject", "cancel", "expired", "tamper", "revoked", "unknown"])("stops safely on %s", async scenario => {
     const f = await fixture();
     if (scenario === "reject") await resolveApproval(f.id, { resolution: "rejected", resolvedBy: f.actor });
@@ -169,7 +206,7 @@ function useBrokerBridge(executeIsolatedPython: NonNullable<SandboxProvider["exe
 type Scenario = "anonymous" | "legacy" | "registered" | "paid" | "trial";
 type EligibleScenario = Exclude<Scenario, "anonymous" | "legacy">;
 
-async function requestApproval(scenario: Scenario) {
+async function requestApproval(scenario: Scenario, auth: "signed" | "missing" | "expired" | "session" = "signed") {
   vi.clearAllMocks();
   const execMode = "ASK", writeMode = "ASK";
   const owner = await prisma.owner.create({ data: { displayName: "Synthetic Python owner" } });
@@ -179,12 +216,23 @@ async function requestApproval(scenario: Scenario) {
   await prisma.capabilityPolicyProfile.create({ data: { representativeId: rep.id, name: "Synthetic", isDefault: true, defaultDecision: "ALLOW", networkMode: "FULL", filesystemMode: "EPHEMERAL_FULL", rules: { create: [{ id: `${rep.id}_exec_owner_mode`, capability: "EXEC", decision: execMode }, { id: `${rep.id}_write_owner_mode`, capability: "WRITE", decision: writeMode }] } } });
   const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1, snapshot: { compute: { enabled: true, defaultPolicyMode: "allow", baseImage: rep.computeBaseImage, maxSessionMinutes: 15, autoApproveTokenLimit: 10000, artifactRetentionDays: 14, networkMode: "full", networkAllowlist: [], filesystemMode: "ephemeral_full", capabilityModes: { exec: execMode.toLowerCase(), read: "allow", write: writeMode.toLowerCase(), process: "allow", browser: "allow", mcp: "allow" } } } } });
   await prisma.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id, lifecycleState: "PUBLISHED" } });
+  const subject = randomUUID(), issuer = "https://synthetic.invalid";
   const audience = await prisma.audienceIdentity.create({ data: { audienceKey: randomUUID(),
     status: scenario === "anonymous" ? "ANONYMOUS" : "REGISTERED",
     ...(scenario !== "anonymous" ? { account: { create: { authIdentities: { create: {
-      provider: "LOGTO", issuer: "https://synthetic.invalid", subject: randomUUID(),
+      provider: "LOGTO", issuer, subject,
       verifiedAt: new Date(), lastAuthenticatedAt: new Date(),
     } } } } } : {}), } });
+  const link = scenario === "anonymous" || auth === "missing" ? undefined : await prisma.identityLink.create({ data: {
+    audienceIdentityId: audience.id, provider: "LOGTO", issuer, providerSubject: subject,
+    verifiedAt: new Date(), assuranceLevel: "PLATFORM_VERIFIED",
+  } });
+  const expiresAt = Math.floor(Date.now() / 1000) + (auth === "expired" ? -1 : 1800);
+  const appSession = auth === "session" ? await prisma.appSession.create({ data: {
+    accountId: audience.accountId!, authIdentityId: (await prisma.authIdentity.findFirstOrThrow({ where: { subject } })).id,
+    application: "PUBLIC_REPRESENTATIVES", publicAudienceId: audience.audienceKey,
+    tokenHash: randomBytes(32), idleExpiresAt: new Date(expiresAt * 1000), absoluteExpiresAt: new Date(expiresAt * 1000),
+  } }) : null;
   const contact = await prisma.contact.create({ data: { representativeId: rep.id, audienceIdentityId: audience.id, sourceChannel: "web",
     ...(scenario === "paid" || scenario === "trial" ? { externalUserId: audience.audienceKey } : {}) } });
   const conversation = await prisma.conversation.create({ data: { representativeId: rep.id, contactId: contact.id,
@@ -195,8 +243,10 @@ async function requestApproval(scenario: Scenario) {
   const episode = await prisma.conversationEpisode.create({ data: { conversationId: conversation.id, sequence: 1, representativeVersionId: version.id } });
   await prisma.conversation.update({ where: { id: conversation.id }, data: { activeEpisodeId: episode.id } });
   const episodeBinding = { episodeId: episode.id };
-  const message = await prisma.message.create({ data: { conversationId: conversation.id, ...episodeBinding, senderType: "AUDIENCE", text: prompt } });
-  const run = await prisma.generationRun.create({ data: { conversationId: conversation.id, ...episodeBinding, inputMessageId: message.id, representativeVersionId: version.id, idempotencyKey: randomUUID(), status: "PROCESSING", contextSnapshot: { agentVariant: "v2", piActionIdentityVersion: 1 }, runtimePolicySnapshot: { billingMode: "free" } } });
+  const message = await prisma.message.create({ data: { conversationId: conversation.id, ...episodeBinding, senderType: "AUDIENCE", senderId: audience.audienceKey, sourceIdentityLinkId: link?.id ?? null, text: prompt } });
+  const run = await prisma.generationRun.create({ data: { conversationId: conversation.id, ...episodeBinding, inputMessageId: message.id, representativeVersionId: version.id, idempotencyKey: randomUUID(), status: "PROCESSING", contextSnapshot: { agentVariant: "v2", piActionIdentityVersion: 1,
+    ...(scenario !== "anonymous" ? { v2ApprovalAuth: { expiresAt, ...(appSession ? { appSessionId: appSession.id } : {}) } } : {}),
+  }, runtimePolicySnapshot: { billingMode: "free" } } });
   if (scenario === "paid") {
     const externalUserId = audience.audienceKey;
     const representativeId = rep.id;
@@ -218,16 +268,25 @@ async function requestApproval(scenario: Scenario) {
     } } });
   }
   const outbox = await prisma.outboxEvent.create({ data: { aggregateType: "generation_run", aggregateId: run.id, eventType: "generation.requested", payload: {}, status: "PROCESSING", attemptCount: 1, availableAt: new Date(Date.now() + 300000), idempotencyKey: randomUUID() } });
+  const compute = { enabled: true, baseImage: rep.computeBaseImage, capabilityModes: { exec: "ask", write: "ask" } };
+  const { id, result } = await requestPython({ rep, version, conversation, contact, audience, run, outbox,
+    setup: { id: rep.id, compute, skillPacks: [] } as never, authority: { representativeVersionId: version.id, mcpBindings: [], compute } as never });
+  return { id, result, run, outbox, rep, owner, audience, conversation, episode, appSession };
+}
+
+async function requestPython({ rep, version, conversation, contact, audience, run, outbox, setup, authority }: {
+  rep: { id: string; slug: string }; version: { id: string }; conversation: { id: string }; contact: { id: string };
+  audience: { id: string }; run: { id: string }; outbox: { id: string };
+} & Pick<Parameters<typeof buildAgentCapabilities>[0], "setup" | "authority">) {
   await createAgentContextAuthorization({ runId: run.id, outboxId: outbox.id, leaseAttempt: 1, representativeId: rep.id,
     representativeVersionId: version.id, conversationId: conversation.id, contactId: contact.id, audienceIdentityId: audience.id,
     sourceChannel: "web", userText: prompt, history: [], restoring: false });
   let id = "";
-  const compute = { enabled: true, baseImage: rep.computeBaseImage, capabilityModes: { exec: "ask", write: "ask" } };
   const adapters = buildAgentCapabilities({
     config: {} as never, v2Approval: true,
     item: { representativeSlug: rep.slug, representativeVersionId: version.id, runId: run.id, conversationId: conversation.id, contactId: contact.id,
       audienceIdentityId: audience.id, channel: "web", userText: prompt, inputAttachments: [] } as never,
-    setup: { id: rep.id, compute, skillPacks: [] } as never, authority: { representativeVersionId: version.id, mcpBindings: [], compute } as never,
+    setup, authority,
     leaseGuard: { confirmOwned: async () => undefined } as never, workLease: { outboxId: outbox.id, leaseAttempt: 1 },
     computeAttachments: [], onMemoryUse: () => undefined, onPendingApproval: approvalId => { id = approvalId; },
   });
@@ -235,7 +294,7 @@ async function requestApproval(scenario: Scenario) {
     expectedOutputs: ["result.txt"], timeoutMs: 5000, signal: new AbortController().signal,
     context: { traceId: "test", runId: run.id, sessionId: conversation.id, timezone: "Asia/Shanghai", attachments: [],
       logicalAction: { version: 1, ordinal: 1 }, idempotencyKey: randomUUID() } });
-  return { id, result, run, outbox, rep, owner, audience, conversation, episode };
+  return { id, result };
 }
 
 async function fixture(scenario: EligibleScenario = "registered", provider = dispatch) {
@@ -279,6 +338,100 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
     expect(observed).toBeDefined();
     return await observed!;
   }
+
+  it("parks a verified Web turn from a newly created and published workbench representative", async () => {
+    const owner = await prisma.owner.create({ data: { displayName: "测试委托人" } });
+    const rep = await createRepresentative({ ownerName: owner.displayName, representativeName: "测试顾问",
+      onboarding: { version: 1, requestId: randomUUID(), step: 3, name: "测试顾问", services: "数据分析",
+        tone: 2, fields: ["产品"], customField: "", avatarUrl: "" } }, { ownerId: owner.id });
+    const knowledgeSettings = defaultKnowledgeSettings([]);
+    knowledgeSettings.channels = { publicMode: true, groupActivation: "always" };
+    await updateRepresentativeSetup({ changedBy: owner.id, operationId: randomUUID(), representativeSlug: rep.slug,
+      input: { ...rep, knowledgeSettings, compute: { ...rep.compute, enabled: true, filesystemMode: "ephemeral_full",
+        capabilityModes: { ...rep.compute.capabilityModes, exec: "ask", write: "ask" } } }, syncOpenViking: false });
+    const previous = process.env.DELEGATE_WORKBENCH_PUBLICATION;
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    const version = await publishWorkbenchRelease({ representativeSlug: rep.slug, ownerId: owner.id, publishedBy: owner.id })
+      .finally(() => vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", previous));
+    const setup = await getRepresentativeRuntimeSetupSnapshot(rep.slug, version.id);
+    const authority = await getRepresentativeRuntimeAuthoritySnapshot(rep.slug, version.id);
+    expect(authority?.compute).toMatchObject({ enabled: true, capabilityModes: { exec: "ask", write: "ask" } });
+
+    const audienceId = randomUUID(), issuer = "https://synthetic.invalid", subject = randomUUID();
+    const audience = await prisma.audienceIdentity.create({ data: { audienceKey: buildWebAudienceKey(audienceId), status: "REGISTERED" } });
+    const link = await prisma.identityLink.create({ data: { audienceIdentityId: audience.id, provider: "LOGTO", issuer,
+      providerSubject: subject, verifiedAt: new Date(), assuranceLevel: "PLATFORM_VERIFIED" } });
+    const now = Math.floor(Date.now() / 1000), expiresAt = now + 1800;
+    const principal = await resolvePublicAudiencePrincipal({ audienceId, verifiedAuthSession: {
+      version: 1, actor: "audience", provider: "logto", issuer, subject, audienceId, audienceIdentityId: audience.id,
+      issuedAt: now - 1, expiresAt,
+    } });
+    const contact = await resolveWebAudienceContact({ representativeId: rep.id, representativeSlug: rep.slug, audienceId });
+    const conversation = await resolveWebAudienceConversation({ representativeId: rep.id, contactId: contact.id, audienceId });
+    const received = await acceptInboundConversationMessage({
+      representativeSlug: rep.slug, conversationId: conversation.id, text: prompt, channel: "web", clientMessageId: randomUUID(),
+      senderId: principal.audienceId, sourceIdentityLinkId: principal.sourceIdentityLinkId!, v2ApprovalAuth: { expiresAt },
+      walletBilling: { representativeId: rep.id, externalUserId: audienceId, freeReplyLimit: rep.contract.freeReplyLimit,
+        tokenAmount: 1, idempotencyKey: randomUUID() },
+    });
+    expect(received.message.sourceIdentityLinkId).toBe(link.id);
+    expect(received.run).toMatchObject({ inputMessageId: received.message.id, representativeVersionId: version.id,
+      contextSnapshot: { v2ApprovalAuth: { expiresAt } } });
+    // Claim just this message. Other scenarios may have queued their own delivery work.
+    const run = await prisma.generationRun.update({ where: { id: received.run!.id, status: "QUEUED" }, data: { status: "PROCESSING" } });
+    const outbox = await prisma.outboxEvent.update({ where: { idempotencyKey: `generation.requested:${run.id}`, status: "PENDING" },
+      data: { status: "PROCESSING", attemptCount: 1, availableAt: new Date(Date.now() + 300000) } });
+    await expect(pinGenerationAgentVariant({ runId: run.id, outboxId: outbox.id, leaseAttempt: 1 })).resolves.toBe("v2");
+    const scope = { runId: run.id, representativeId: rep.id, conversationId: conversation.id, contactId: contact.id,
+      versionId: version.id, audienceIdentityId: audience.id };
+    await expect(v2ApprovalAccess(scope)).resolves.toBe("eligible");
+    const { id, result } = await requestPython({ rep, version, conversation, contact, audience, run, outbox, setup: setup!, authority });
+    expect(result.status).toBe("pending_approval");
+    expect(await prisma.approvalRequest.findUniqueOrThrow({ where: { id } })).toMatchObject({
+      maximumApprovedEffect: { ...scope, messageId: received.message.id, episodeId: received.message.episodeId },
+    });
+    expect(await prisma.generationRun.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ status: "WAITING_APPROVAL" });
+    expect((await getTechnicalApprovals(rep.slug, owner.id)).items).toMatchObject([{ id, status: "PENDING" }]);
+    expect(python).not.toHaveBeenCalled();
+  });
+
+  it.each(["missing", "expired"] as const)("does not infer login from a registered account with %s evidence", async evidence => {
+    const { id, run } = await requestApproval("registered", evidence);
+    expect(id).toBe("");
+    expect(await prisma.approvalRequest.count({ where: { generationRunId: run.id } })).toBe(0);
+    expect(python).not.toHaveBeenCalled();
+  });
+
+  it.each([["false", "false"], ["false", "true"], ["true", "false"], ["true", "true"]])(
+    "gates new waits independently of publication (wait %s, publish %s)", async (wait, publication) => {
+      const previous = process.env.DELEGATE_WORKBENCH_PUBLICATION;
+      vi.stubEnv("DELEGATE_V2_APPROVAL_WAIT", wait);
+      vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", publication);
+      try {
+        const { id, run } = await requestApproval("registered");
+        expect(Boolean(id)).toBe(wait === "true");
+        expect(await prisma.approvalRequest.count({ where: { generationRunId: run.id } })).toBe(wait === "true" ? 1 : 0);
+        expect(python).not.toHaveBeenCalled();
+      } finally {
+        vi.stubEnv("DELEGATE_V2_APPROVAL_WAIT", "true");
+        vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", previous);
+      }
+    },
+  );
+
+  it.each(["approve", "dispatch"] as const)("rechecks the original account session at %s", async stage => {
+    vi.stubEnv("DELEGATE_ACCOUNT_SESSION_MODE", "enforce");
+    try {
+      const { id, appSession, owner } = await requestApproval("registered", "session");
+      expect(id).toBeTruthy();
+      const approve = () => resolveApproval(id, { resolution: "approved", resolvedBy: owner.id });
+      if (stage === "dispatch") await approve();
+      await prisma.appSession.update({ where: { id: appSession!.id }, data: { revokedAt: new Date(), revokedReason: "test_logout" } });
+      if (stage === "approve") await expect(approve()).rejects.toThrow("scope_changed");
+      await processNextApprovedExecution(id);
+      expect(python).not.toHaveBeenCalled();
+    } finally { vi.stubEnv("DELEGATE_ACCOUNT_SESSION_MODE", "legacy"); }
+  });
 
   it.each(["anonymous", "legacy"] as const)("rejects new V2 approval waits for %s even with an identity ID", async scenario => {
     const { run, conversation, result, id } = await requestApproval(scenario);
@@ -358,6 +511,293 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
     expect(await prisma.outboxEvent.count({ where: { aggregateId: f.runId, status: "PENDING" } })).toBe(0);
   }, 30000);
 
+  const cancelWeb = (f: ApprovalFixture) => controlPublicAudienceTask({
+    representativeSlug: f.slug, audienceId: f.audienceKey, audienceIdentityId: f.audienceId, runId: f.runId, kind: "cancel",
+  });
+  const endEpisode = (f: ApprovalFixture) => setConversationResolution({
+    representativeSlug: f.slug, conversationId: f.conversationId, operatorId: f.actor, resolved: true,
+  });
+  const takeover = (f: ApprovalFixture) => assignConversationOperator({
+    representativeSlug: f.slug, conversationId: f.conversationId, operatorId: f.actor, operatorName: "Owner",
+  });
+  const checkNoDelivery = async (f: ApprovalFixture) => {
+    expect(await prisma.message.count({ where: { conversationId: f.conversationId,
+      contentType: "TOOL_RESULT", deliveryStatus: { in: ["SENT", "QUEUED", "PROCESSING"] } } })).toBe(0);
+    expect(await prisma.outboxEvent.count({ where: { aggregateId: f.runId, status: { in: ["PENDING", "PROCESSING"] } } })).toBe(0);
+  };
+
+  it("keeps approval and paid reservation through takeover before approval", async () => {
+    const f = await pending("paid");
+    await takeover(f);
+    expect(await prisma.approvalRequest.findUniqueOrThrow({ where: { id: f.id } })).toMatchObject({ status: "PENDING" });
+    expect(await prisma.agentUsageCharge.findFirstOrThrow({ where: { generationRunId: f.runId } })).toMatchObject({ status: "RESERVED" });
+    await f.approve();
+    await beforeReceipt(f, async () => {});
+    expect(await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } })).toMatchObject({ status: "COMPLETED" });
+    expect(await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).toMatchObject({ state: "HUMAN_ACTIVE" });
+  }, 30000);
+
+  it.each(["pending", "queued", "dispatched"])("closes only the old episode work (%s)", async stage => {
+    const f = await pending("paid");
+    if (stage !== "pending") await f.approve();
+    if (stage === "dispatched") {
+      await beforeReceipt(f, async () => {
+        await endEpisode(f);
+        expect(await prisma.agentUsageCharge.findFirstOrThrow({ where: { generationRunId: f.runId } })).toMatchObject({ status: "RESERVED" });
+      });
+    } else {
+      await endEpisode(f);
+      const next = await acceptInboundConversationMessage({
+        representativeSlug: f.slug, conversationId: f.conversationId, text: "另开新问题。",
+        channel: "web", clientMessageId: randomUUID(),
+      });
+      expect(next.message.episodeId).not.toBe(f.episodeId);
+      await expect(f.approve()).rejects.toThrow();
+      expect(await f.run()).toBe(false);
+      expect(await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } }))
+        .toMatchObject({ activeEpisodeId: next.message.episodeId, state: "AI_QUEUED" });
+    }
+    expect(python).toHaveBeenCalledTimes(stage === "dispatched" ? 1 : 0);
+    expect((await prisma.approvalRequest.findUniqueOrThrow({ where: { id: f.id } })).status).not.toBe("PENDING");
+    expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.executionId } })).toMatchObject({
+      status: stage === "dispatched" ? "SUCCEEDED" : "CANCELED",
+    });
+    expect(await prisma.agentUsageCharge.findFirstOrThrow({ where: { generationRunId: f.runId } })).toMatchObject({ status: "RELEASED" });
+    expect(await prisma.conversationEpisode.findUniqueOrThrow({ where: { id: f.episodeId } })).toMatchObject({ status: "RESOLVED" });
+    await checkNoDelivery(f);
+  }, 30000);
+
+  it.each(["queued", "prepared", "owner prepared"])("stops unsent Web output once (%s)", async stage => {
+    const f = await pending("paid");
+    await f.approve();
+    await beforeReceipt(f, async () => {});
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } });
+    const event = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: f.runId, status: "PENDING" } });
+    const delivery = { conversationId: f.conversationId, runId: f.runId, outboxId: event.id, leaseAttempt: 1, outputMessageId: run.outputMessageId! };
+    const scope = { representativeSlug: f.slug, audienceId: f.audienceKey, audienceIdentityId: f.audienceId, runId: f.runId };
+    const hidden = async () => {
+      const snapshot = await getPublicGenerationRunSnapshot(scope);
+      expect(snapshot).toBeTruthy();
+      expect(snapshot?.message).toBeUndefined();
+      expect(JSON.stringify(await getPublicConversationHistory(scope))).not.toContain(run.outputMessageId!);
+    };
+    await hidden();
+    if (stage !== "queued") {
+      await prisma.outboxEvent.update({ where: { id: event.id }, data: { status: "PROCESSING", attemptCount: 1, availableAt: new Date(Date.now() + 60000) } });
+      const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(delivery);
+      await hidden();
+      if (stage === "owner prepared") {
+        const { stopTechnicalApproval } = await import("../src/technical-approvals");
+        await expect(stopTechnicalApproval({ ownerId: f.actor, representativeSlug: f.slug, approvalId: f.id }))
+          .resolves.toMatchObject({ outcome: "stop_requested" });
+      } else expect((await cancelWeb(f)).outcome).toBe("cancel_requested");
+      expect(await prisma.messageDeliveryAttempt.findFirstOrThrow({ where: { messageId: run.outputMessageId! } }))
+        .toMatchObject({ status: "CANCELED", attemptPhase: "CANCELED_BEFORE_START", leaseToken: null, leaseExpiresAt: null });
+      await expect(markGenerationDeliveryComplete({ ...delivery, deliveryAdmission })).rejects.toThrow();
+    } else {
+      expect((await cancelWeb(f)).outcome).toBe("cancel_requested");
+    }
+    await hidden();
+    await cancelWeb(f);
+    await finalizeComputeApprovalConversation({ approvalId: f.id, outcome: "completed" });
+    expect(await prisma.serviceEntitlementLedgerEntry.count({ where: { generationRunId: f.runId, kind: "RELEASE" } })).toBe(1);
+    await checkNoDelivery(f);
+  }, 30000);
+
+  it.each(["stop", "revocation"])("retains the original charge on an unknown receipt and reconciles a late terminal receipt once (%s)", async reason => {
+    const f = await pending("paid");
+    await f.approve();
+    python.mockImplementationOnce(async input => {
+      await input.beforeDispatch("/tmp/local-test");
+      if (reason === "stop") await cancelWeb(f);
+      else await prisma.identityLink.updateMany({ where: { audienceIdentityId: f.audienceId }, data: { revokedAt: new Date() } });
+      throw new Error("transport lost");
+    });
+    await f.run();
+    expect(await prisma.agentUsageCharge.findFirstOrThrow({ where: { generationRunId: f.runId } })).toMatchObject({ status: "RESERVED" });
+    if (reason === "revocation") {
+      expect((await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } })).errorCode).toBe("v2_delivery_revoked");
+      await prisma.identityLink.updateMany({ where: { audienceIdentityId: f.audienceId }, data: { revokedAt: null } });
+    }
+    expect(await f.run()).toBe(false);
+    await prisma.toolExecution.update({ where: { id: f.executionId }, data: {
+      status: "FAILED", transportOutcome: "response_received", semanticOutcome: "failed",
+    } });
+    for (let i = 0; i < 2; i++) await finalizeComputeApprovalConversation({ approvalId: f.id, outcome: "failed" });
+    expect(await prisma.serviceEntitlementLedgerEntry.count({ where: { generationRunId: f.runId, kind: "RELEASE" } })).toBe(1);
+    expect(python).toHaveBeenCalledOnce();
+    await checkNoDelivery(f);
+  }, 30000);
+
+  it("allows only the original Owner to stop an approved operation by id", async () => {
+    const f = await pending("paid");
+    await f.approve();
+    const input = { ownerId: f.actor, representativeSlug: f.slug, approvalId: f.id };
+    const { stopTechnicalApproval } = await import("../src/technical-approvals");
+    await expect(stopTechnicalApproval({ ...input, ownerId: randomUUID() })).rejects.toThrow();
+    expect((await getTechnicalApprovals(f.slug, f.actor)).items[0]).toMatchObject({ canStop: true });
+    await expect(stopTechnicalApproval(input)).resolves.toMatchObject({ outcome: "stop_requested" });
+    await stopTechnicalApproval(input);
+    expect((await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).state).toBe("WAITING_USER");
+    expect((await prisma.conversationEpisode.findUniqueOrThrow({ where: { id: f.episodeId } })).status).toBe("WAITING_USER");
+    await f.run();
+    expect(python).not.toHaveBeenCalled();
+    expect(await prisma.serviceEntitlementLedgerEntry.count({ where: { generationRunId: f.runId, kind: "RELEASE" } })).toBe(1);
+    await checkNoDelivery(f);
+  }, 30000);
+
+  it.each([false, true])("invalidates old approvals across disable and re-enable (restore %s)", async restoring => {
+    const f = await pending("paid");
+    await f.approve();
+    const { applyReleasedAccess } = await import("../src/representative-setup");
+    const version = await prisma.representativeVersion.findFirstOrThrow({ where: { representativeId: f.repId } });
+    const { compute } = version.snapshot as { compute: Record<string, unknown> };
+    const publish = (enabled: boolean) => prisma.$transaction(tx => applyReleasedAccess(tx, f.repId, f.actor,
+      { publicMode: true, compute: { ...compute, enabled } }, !enabled && restoring));
+    await publish(false);
+    await publish(true);
+    expect((await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } })).status).toBe("CANCELED");
+    expect(await f.run()).toBe(false);
+    expect(python).not.toHaveBeenCalled();
+  });
+
+  it("does not invalidate an unrelated wait on an original-file permission revision", async () => {
+    const f = await pending("registered");
+    await prisma.representative.update({ where: { id: f.repId }, data: { workspaceAuthoritySequence: { increment: 1 } } });
+    await f.approve();
+    await beforeReceipt(f, async () => {});
+  });
+
+  it("preserves an execution receipt after only compute was disabled in flight", async () => {
+    const f = await pending("registered");
+    await f.approve();
+    await beforeReceipt(f, () => prisma.representative.update({ where: { id: f.repId }, data: { computeEnabled: false } }));
+    expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.executionId } })).toMatchObject({ status: "SUCCEEDED" });
+    expect(await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId }, include: { outputMessage: true } }))
+      .toMatchObject({ status: "COMPLETED", outputMessage: { content: { outcome: "completed" } } });
+  }, 30000);
+
+  it.each(["queued", "dispatched", "explicit stop"] as const)("withdraws compute at %s without conflating revoke and stop", async stage => {
+    const f = await pending("paid");
+    await f.approve();
+    const { disableRepresentativeCompute } = await import("../src/compute-policy-view");
+    const rep = await prisma.representative.findUniqueOrThrow({ where: { id: f.repId } });
+    const request = { action: "disable", versionId: rep.activeVersionId, operationId: randomUUID(),
+      authoritySequence: rep.workspaceAuthoritySequence, ...(stage === "explicit stop" ? { stopRunning: true } : {}) };
+    const disable = () => disableRepresentativeCompute(f.actor, f.slug, request);
+    if (stage === "queued") {
+      await disable();
+      await prisma.representative.update({ where: { id: f.repId }, data: { computeEnabled: true } });
+      await f.run();
+      expect(python).not.toHaveBeenCalled();
+    } else {
+      await beforeReceipt(f, async () => {
+        await disable();
+        expect(await prisma.agentUsageCharge.findFirstOrThrow({ where: { generationRunId: f.runId } })).toMatchObject({ status: "RESERVED" });
+      });
+    }
+    await disable();
+    if (stage === "dispatched") {
+      expect(await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId }, include: { outputMessage: true } }))
+        .toMatchObject({ status: "COMPLETED", outputMessage: { content: { outcome: "completed" } } });
+    } else {
+      await checkNoDelivery(f);
+      expect(await prisma.serviceEntitlementLedgerEntry.count({ where: { generationRunId: f.runId, kind: "RELEASE" } })).toBe(1);
+    }
+  }, 30000);
+
+  it("stops a claimed execution before its dispatch marker", async () => {
+    const f = await pending("paid");
+    await f.approve();
+    let submitted = false;
+    python.mockImplementationOnce(async input => {
+      await cancelWeb(f);
+      await input.beforeDispatch("/tmp/local-test");
+      submitted = true;
+      throw new Error("unexpected submission");
+    });
+    await f.run();
+    expect(python).toHaveBeenCalledOnce();
+    expect(submitted).toBe(false);
+    expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.executionId } })).toMatchObject({ status: "CANCELED" });
+    expect(await prisma.serviceEntitlementLedgerEntry.count({ where: { generationRunId: f.runId, kind: "RELEASE" } })).toBe(1);
+    await checkNoDelivery(f);
+  }, 30000);
+
+  it.each(["pause", "takeover", "identity revoked", "episode closed"])("rechecks the last Web delivery step (%s)", async stage => {
+    const f = await pending("paid");
+    if (stage === "pause") await prisma.representative.update({ where: { id: f.repId }, data: { lifecycleState: "PAUSED" } });
+    await f.approve();
+    await beforeReceipt(f, async () => {});
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } });
+    const event = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: f.runId, status: "PENDING" } });
+    // Pin both eligibility and order, independent of host/DB clock skew
+    // and events left by other scenarios in the shared fixture database.
+    await prisma.outboxEvent.update({ where: { id: event.id }, data: { availableAt: new Date(0), createdAt: new Date(1), attemptCount: 0 } });
+    await expect(claimNextGenerationWorkItem()).resolves.toMatchObject({ outboxId: event.id, deliveryOnly: true });
+    const delivery = { conversationId: f.conversationId, runId: f.runId, outboxId: event.id, leaseAttempt: 1, outputMessageId: run.outputMessageId! };
+    const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(delivery);
+    if (stage === "takeover") await takeover(f);
+    if (stage === "identity revoked") await prisma.identityLink.updateMany({ where: { audienceIdentityId: f.audienceId }, data: { revokedAt: new Date() } });
+    if (stage === "episode closed") await endEpisode(f);
+    const sent = markGenerationDeliveryComplete({ ...delivery, deliveryAdmission });
+    if (stage === "pause" || stage === "takeover") {
+      await sent;
+      expect(await prisma.message.findUniqueOrThrow({ where: { id: run.outputMessageId! } })).toMatchObject({ deliveryStatus: "SENT" });
+      const snapshot = await getPublicGenerationRunSnapshot({ representativeSlug: f.slug, audienceId: f.audienceKey,
+        audienceIdentityId: f.audienceId, runId: f.runId });
+      expect(snapshot?.message?.id).toBe(run.outputMessageId);
+      expect((await cancelWeb(f)).outcome).toBe("unchanged");
+      expect(await prisma.agentUsageCharge.findFirstOrThrow({ where: { generationRunId: f.runId } })).toMatchObject({ status: "SETTLED" });
+    } else {
+      await expect(sent).rejects.toThrow();
+      await checkNoDelivery(f);
+      expect(await prisma.serviceEntitlementLedgerEntry.count({ where: { generationRunId: f.runId, kind: "RELEASE" } })).toBe(1);
+    }
+  }, 30000);
+
+  it("requires a target for multiple tasks and preserves the remaining wait", async () => {
+    const f = await pending("paid");
+    const scope = { representativeSlug: f.slug, audienceId: f.audienceKey, audienceIdentityId: f.audienceId, kind: "cancel" as const };
+    const other = await prisma.message.create({ data: { conversationId: f.conversationId, episodeId: f.episodeId,
+      senderType: "AUDIENCE", senderId: f.audienceKey, text: "another task" } });
+    await prisma.generationRun.create({ data: { conversationId: f.conversationId, episodeId: f.episodeId,
+      inputMessageId: other.id, idempotencyKey: randomUUID(), status: "WAITING_APPROVAL" } });
+    await expect(controlPublicAudienceTask({ ...scope, audienceIdentityId: randomUUID(), runId: f.runId }))
+      .resolves.toMatchObject({ outcome: "not_found", tasks: [] });
+    await expect(controlPublicAudienceTask(scope)).resolves.toMatchObject({ outcome: "needs_target" });
+    await expect(cancelWeb(f)).resolves.toMatchObject({ outcome: "cancel_requested", tasks: [{ id: f.runId, status: "canceled" }] });
+    expect((await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).state).toBe("WAITING_APPROVAL");
+  }, 30000);
+
+  it("rechecks organization authority if revoked while a stop waits on the conversation", async () => {
+    const f = await pending("paid");
+    const org = await prisma.organization.create({ data: { slug: randomUUID(), displayName: "Approval team" } });
+    await prisma.owner.update({ where: { id: f.actor }, data: { organizationId: org.id } });
+    await prisma.organizationMember.create({ data: { ownerId: f.actor, organizationId: org.id, displayName: "Approver",
+      canApproveCompute: true, canManagePolicies: false } });
+    const { stopTechnicalApproval } = await import("../src/technical-approvals");
+    const stop = () => stopTechnicalApproval({ ownerId: f.actor, representativeSlug: f.slug, approvalId: f.id });
+    let result!: ReturnType<typeof stop>;
+    await prisma.$transaction(async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${f.conversationId}))`;
+      result = stop();
+      for (let i = 0; ; i++) {
+        const [lock] = await tx.$queryRaw<{ waiting: boolean }[]>`SELECT EXISTS(
+          SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
+          AND objid=hashtext(${f.conversationId})::oid) AS waiting`;
+        if (lock?.waiting) break;
+        if (i === 100) throw new Error("stop did not reach the conversation lock");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await tx.organizationMember.update({ where: { ownerId: f.actor }, data: { canApproveCompute: false } });
+    });
+    await expect(result).rejects.toThrow(/permission/);
+    expect((await prisma.approvalRequest.findUniqueOrThrow({ where: { id: f.id } })).status).toBe("PENDING");
+    await prisma.organizationMember.update({ where: { ownerId: f.actor }, data: { canApproveCompute: true } });
+    await expect(stop()).resolves.toMatchObject({ outcome: "stop_requested" });
+  });
+
   const used = async (f: ApprovalFixture) =>
     (await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).freeRepliesUsed;
 
@@ -371,16 +811,20 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
     return run.outputMessage!.id;
   }
 
-  it.each(["waiting for approval", "waiting for delivery"])("holds the last trial slot while %s", async stage => {
-    const f = await pending("trial");
-    if (stage === "waiting for delivery") await finishFourthReply(f);
-    expect(await used(f)).toBe(3);
-    const fifth = {
+  function anotherInquiry(f: ApprovalFixture) {
+    return {
       representativeSlug: f.slug, conversationId: f.conversationId, channel: "web" as const,
       text: "请解释另一道题。", clientMessageId: randomUUID(),
       walletBilling: { externalUserId: f.audienceKey, representativeId: f.repId,
         freeReplyLimit: 4, tokenAmount: 1, idempotencyKey: randomUUID() },
     };
+  }
+
+  it.each(["waiting for approval", "waiting for delivery"])("holds the last trial slot while %s", async stage => {
+    const f = await pending("trial");
+    if (stage === "waiting for delivery") await finishFourthReply(f);
+    expect(await used(f)).toBe(3);
+    const fifth = anotherInquiry(f);
     await expect(acceptInboundConversationMessage(fifth)).rejects.toMatchObject({
       code: "SERVICE_CREDIT_REQUIRED", effectiveFreeRepliesUsed: 4,
     });
@@ -391,6 +835,77 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
       expect(await used(f)).toBe(3);
       expect((await acceptInboundConversationMessage(fifth)).run?.runtimePolicySnapshot).toMatchObject({ billingMode: "free" });
     }
+  }, 30000);
+
+  it.each(["approval", "delivery"])("keeps the fifth inquiry paid across a restart and cancellation or rejection during %s", async stage => {
+    const f = await pending("trial");
+    const billing = { externalUserId: f.audienceKey, representativeId: f.repId, currency: "CNY", amountCents: 1000 };
+    await prisma.agentWallet.create({ data: { representativeId: f.repId, currency: "CNY",
+      tokenUnitPriceCents: 10, creatorRevenueShareBps: 2000 } });
+    const order = await createMockRechargeOrder({ ...billing, audienceIdentityId: f.audienceId,
+      productCode: AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE, idempotencyKey: randomUUID() });
+    await completeMockRechargeAndPurchaseAgentTokens({ ...billing, rechargeOrderId: order.id,
+      providerEventId: randomUUID(), purchaseIdempotencyKey: randomUUID() });
+    if (stage === "delivery") await finishFourthReply(f);
+    await Promise.all([prisma.$disconnect(), brokerDb.$disconnect()]);
+    const fifth = anotherInquiry(f);
+    const paid = await acceptInboundConversationMessage(fifth);
+    expect(paid.run?.runtimePolicySnapshot).toMatchObject({ billingMode: "service_credit", walletReservation: { tokenAmount: 1 } });
+    if (stage === "delivery") await cancelWeb(f);
+    else await resolveApproval(f.id, { resolution: "rejected", resolvedBy: f.actor });
+    const replay = await acceptInboundConversationMessage(fifth);
+    expect(replay).toMatchObject({ replayed: true, run: { id: paid.run!.id, runtimePolicySnapshot: paid.run!.runtimePolicySnapshot } });
+    expect(await prisma.agentUsageCharge.findMany({ where: { generationRunId: paid.run!.id } }))
+      .toMatchObject([{ status: "RESERVED", reservedTokenAmount: 1 }]);
+    expect(await used(f)).toBe(3);
+    expect((await acceptInboundConversationMessage(anotherInquiry(f))).run?.runtimePolicySnapshot)
+      .toMatchObject({ billingMode: "free" });
+  }, 30000);
+
+  it.each(["cancel", "expire"])("makes the last trial slot available to only one concurrent inquiry after %s", async action => {
+    const f = await pending("trial");
+    if (action === "cancel") {
+      const cancel = () => controlPublicAudienceTask({ representativeSlug: f.slug, audienceIdentityId: f.audienceId,
+        audienceId: f.audienceKey, runId: f.runId, kind: "cancel" });
+      expect((await cancel()).outcome).toBe("cancel_requested");
+      await cancel();
+    } else {
+      await prisma.approvalRequest.update({ where: { id: f.id }, data: { expiresAt: new Date(0) } });
+      await expect(resolveApproval(f.id, { resolution: "approved", resolvedBy: f.actor })).rejects.toThrow("approval_request_expired");
+    }
+    const outcomes = await Promise.allSettled([1, 2].map(() => acceptInboundConversationMessage(anotherInquiry(f))));
+    expect(outcomes.filter(r => r.status === "fulfilled")).toMatchObject([
+      { value: { run: { runtimePolicySnapshot: { billingMode: "free" } } } },
+    ]);
+    expect(outcomes.filter(r => r.status === "rejected")).toMatchObject([
+      { reason: { code: "SERVICE_CREDIT_REQUIRED", effectiveFreeRepliesUsed: 4 } },
+    ]);
+    expect(await used(f)).toBe(3);
+    expect(python).not.toHaveBeenCalled();
+  }, 30000);
+
+  it("holds the fourth slot through a delivery retry and releases it on confirmed terminal failure", async () => {
+    const { retryGenerationDelivery } = await import("../src/conversation-platform");
+    const f = await pending("trial");
+    const outputMessageId = await finishFourthReply(f);
+    const event = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: f.runId, status: "PENDING" } });
+    const fifth = anotherInquiry(f);
+    for (const leaseAttempt of [1, 5]) {
+      await prisma.outboxEvent.update({ where: { id: event.id }, data: {
+        status: "PROCESSING", attemptCount: leaseAttempt, availableAt: new Date(Date.now() + 60000),
+      } });
+      const coordinates = { runId: f.runId, conversationId: f.conversationId, outputMessageId, outboxId: event.id, leaseAttempt };
+      await prepareGenerationMessageChannelDelivery(coordinates);
+      await retryGenerationDelivery({ ...coordinates, errorMessage: "synthetic failure before delivery", providerRejected: true });
+      if (leaseAttempt === 1) {
+        await expect(acceptInboundConversationMessage(fifth)).rejects.toMatchObject({
+          code: "SERVICE_CREDIT_REQUIRED", effectiveFreeRepliesUsed: 4,
+        });
+      }
+    }
+    expect((await acceptInboundConversationMessage(fifth)).run?.runtimePolicySnapshot).toMatchObject({ billingMode: "free" });
+    expect(await used(f)).toBe(3);
+    expect(python).toHaveBeenCalledOnce();
   }, 30000);
 
   it("counts the fourth free reply once on successful delivery even when the receipt is replayed", async () => {
@@ -431,6 +946,11 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
     expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.executionId } }))
       .toMatchObject({ status: "SUCCEEDED", approvalRequestId: f.id });
     expect(await prisma.artifact.count({ where: { toolExecutionId: f.executionId, kind: "FILE" } })).toBe(1);
+    const artifact = await prisma.artifact.findFirstOrThrow({ where: { toolExecutionId: f.executionId, kind: "FILE" } });
+    const control = { representativeSlug: f.slug, audienceIdentityId: f.audienceId, audienceId: f.audienceKey, kind: "status" as const };
+    expect(await controlPublicAudienceTask(control)).not.toHaveProperty("attachments");
+    expect(await controlPublicAudienceTask({ ...control, runId: f.runId })).toMatchObject({
+      attachments: [{ id: artifact.id, url: "/reps/" + f.slug + "/chat/artifacts/" + artifact.id + "/download" }] });
     expect((await prisma.conversationEpisode.findUniqueOrThrow({ where: { id: f.episodeId } })).status).toBe("RESOLVED");
     expect((await prisma.conversationEpisode.findUniqueOrThrow({ where: { id: next.episodeId! } })).status).toBe("ACTIVE");
     expect(await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } }))

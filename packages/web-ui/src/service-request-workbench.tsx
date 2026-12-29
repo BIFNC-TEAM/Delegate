@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import "./service-request-workbench.css";
 import { buildLocalizedHref, formatHtmlLang, type Locale } from "./locale";
-import { PreparationEditor, RequestDetail, type Preparation, type RequestRow, type Perform, requestStatusLabel, requestOperationKey, acknowledgeOperationKeys } from "./service-request-controls";
+import { PreparationEditor, RequestDetail, type Preparation, type RequestRow, type Perform, preparationStatusLabel, requestStatusLabel, requestOperationKey, acknowledgeOperationKeys } from "./service-request-controls";
 import { requestErrorsAfterRefresh, requestWorkflowErrorMessage } from "./service-request-errors";
 
 const copy = {
@@ -281,6 +281,13 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     if (busyRef.current) return;
     busyRef.current = true; ++epoch.current; followTimeline.current = true; setBusy(true); setError(""); setNotice(undefined);
     try {
+      // Only an authoritative workflow read may re-enable the old draft.
+      // This also covers a lost receipt followed by an unsuccessful refresh.
+      if (body.operation === "confirm") setSnapshot(previous => ({
+        ...previous,
+        preparations: previous.preparations.map(p => p.id === body.id && p.revision === body.revision
+          ? { ...p, checkingConfirmation: true } : p),
+      }));
       const result = await postRequestOperation(endpoint, body, operationKeys.current);
       const requestId = current?.id;
       if (body.operation === "confirm" && result.status === "draft") {
@@ -415,7 +422,7 @@ export function ServiceRequestConversation({ messages, preparations, rows, busy,
                 : request && interaction?.type === "request" ? <RequestDetail row={request} canAct={request.status === "pending" && request.direction === "owner_to_visitor" && !active.some(p => p.parentId === request.id)} role="visitor" busy={busy} perform={perform} rows={rows} select={select} locale={locale} embedded />
                 : <>{renderReply && !visitor && !interaction && message.senderType === "representative"
                   ? renderReply(message)
-                  : <p>{message.text}</p>}{preparation && ["draft", "clarification"].includes(interaction?.type ?? "") && <span className="sr-status">{requestStatusLabel(preparation.status, locale)}{["draft", "clarifying"].includes(preparation.status) ? t.laterMessage : ""}</span>}{request && <><span className={`sr-status sr-${request.status}`}>{requestStatusLabel(request.status, locale)}</span><button onClick={() => select(request.id)}>{t.viewChain}</button></>}</>}
+                  : <p>{message.text}</p>}{preparation && ["draft", "clarification"].includes(interaction?.type ?? "") && <span className="sr-status">{preparationStatusLabel(preparation, locale)}{["draft", "clarifying"].includes(preparation.status) ? t.laterMessage : ""}</span>}{request && <><span className={`sr-status sr-${request.status}`}>{requestStatusLabel(request.status, locale)}</span><button onClick={() => select(request.id)}>{t.viewChain}</button></>}</>}
             </article>;
           })}
           {active.filter(p => !preparationAnchors.has(p.id)).map(p => <article className="sr-message sr-interaction-message" key={p.id}><strong className="sr-message-author">{t.openDraft}</strong><PreparationEditor key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={perform} locale={locale} embedded /></article>)}

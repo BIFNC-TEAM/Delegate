@@ -20,6 +20,15 @@ function render(extra: Partial<Props> = {}) {
   return renderToStaticMarkup(<ServiceRequestConversation messages={draftMessages} preparations={[preparation]} rows={[]} busy={false} perform={async () => undefined} select={() => undefined} {...extra} />);
 }
 describe("request conversation cards", () => {
+  it.each(["zh", "en"] as const)("does not present an unverified confirmation as an unsent draft (%s)", locale => {
+    const checking = { ...preparation, checkingConfirmation: true };
+    const html = render({ locale, preparations: [checking] });
+    expect(html).toContain(locale === "zh" ? "正在核对提交状态" : "Checking submission status");
+    expect(html).toContain(preparation.payload.items[0]!.content);
+    expect(html).not.toMatch(/尚未发送|not sent|<button|<textarea/i);
+    expect(render({ locale, preparations: [{ ...preparation, confirmationPending: true }] })).not.toMatch(/尚未发送|not sent/i);
+    expect(render({ locale, preparations: [preparation] })).toMatch(/尚未发送|not sent/i);
+  });
   it("renders tables and authorized citation buttons only in ordinary representative replies", () => {
     const text = "**夜场**\n\n|片名|时长|\n|---|---|\n|短片|34 分钟|\n\n[详情](https://example.com/)\n\n<script>unsafe()</script>";
     const start = text.indexOf("34 分钟");

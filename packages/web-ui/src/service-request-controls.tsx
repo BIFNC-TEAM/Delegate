@@ -30,6 +30,7 @@ const copy = {
     reviewDraft: "检查申请草稿",
     reviewFollowUp: "检查补问草稿",
     reviewUpdated: "检查补充后的申请",
+    checking: "正在核对提交状态…",
     notSent: "尚未发送",
     replyOptions: "提供给对方的回复选项",
     reserved: "系统保留",
@@ -81,6 +82,7 @@ const copy = {
     reviewDraft: "Review request draft",
     reviewFollowUp: "Review follow-up draft",
     reviewUpdated: "Review updated request",
+    checking: "Checking submission status…",
     notSent: "Not sent",
     replyOptions: "Reply options for the recipient",
     reserved: "Reserved",
@@ -113,7 +115,7 @@ const copy = {
 
 export type Option = { id: string; label: string; action: "accept" | "reject" | "complete" | "continue" | "other" };
 export type Item = { itemId: string; content: string; summary: string; ruleIds: string[]; options: Option[] };
-export type Preparation = { visitorName?: string; ownerName?: string; id: string; revision: number; mode: string; status: string; parentId: string | null; expiresAt?: string | null; createdAt?: string; confirmationPending?: boolean; publicationState?: "pending" | "failed"; clarificationState?: "pending" | "failed" | "held"; payload: { items: Item[]; awaitingAgent?: boolean; question?: string; choices?: { id: string; label: string; requiresText?: boolean; inputPlaceholder?: string }[] } };
+export type Preparation = { visitorName?: string; ownerName?: string; id: string; revision: number; mode: string; status: string; parentId: string | null; expiresAt?: string | null; createdAt?: string; confirmationPending?: boolean; checkingConfirmation?: boolean; publicationState?: "pending" | "failed"; clarificationState?: "pending" | "failed" | "held"; payload: { items: Item[]; awaitingAgent?: boolean; question?: string; choices?: { id: string; label: string; requiresText?: boolean; inputPlaceholder?: string }[] } };
 export type RequestRow = { visitorName?: string; ownerName?: string; id: string; parentId: string | null; direction: string; status: string; content: string; summary: string; displayContent?: string; displaySummary?: string; options: Option[]; createdAt: string; reply: { action?: string; text?: string; selectedOptionLabel?: string } | null };
 export type Perform = (body: Record<string, unknown>) => Promise<unknown>;
 const zhStatusLabels: Record<string, string> = { pending: "待回复", accepted: "已同意", rejected: "已拒绝", completed: "已处理", disabled: "历史申请 · 已失效", clarifying: "待补充信息", draft: "草稿 · 尚未发送", published: "已发布", canceled: "已取消" };
@@ -125,6 +127,12 @@ const enStatusLabels: Record<string, string> = {
 
 export function requestStatusLabel(status: string, locale: Locale) {
   return (locale === "zh" ? zhStatusLabels : enStatusLabels)[status] ?? status;
+}
+
+export function preparationStatusLabel(p: Preparation, locale: Locale) {
+  if (p.checkingConfirmation) return copy[locale].checking;
+  if (p.confirmationPending) return copy[locale].submitting;
+  return requestStatusLabel(p.status, locale);
 }
 
 function replyLabel(reply: NonNullable<RequestRow["reply"]>, locale: Locale): string {
@@ -164,6 +172,10 @@ export function PreparationEditor({ preparation: p, busy, perform, embedded = fa
   const selectedChoice = p.payload.choices?.find(c => c.id === selectedChoiceId);
   const answer = clarificationAnswer(p, selectedChoiceId, text);
   const dirty = JSON.stringify(items) !== JSON.stringify(p.payload.items.map(item => ({ content: requestConversationDisplay(item.content, role, p), options: item.options.map(({ id, label }) => ({ id, label })) })));
+  if (p.checkingConfirmation) return <section className={embedded ? "sr-inline-card" : "sr-panel"}>
+    <p role="status">{t.checking}</p>
+    {items.map((item, index) => <p key={index}>{item.content}</p>)}
+  </section>;
   const waiting = Boolean(p.payload.awaitingAgent);
   if (p.status === "clarifying" && waiting) return <section className={embedded ? "sr-inline-card" : "sr-panel"}>
     <p role={p.clarificationState === "failed" ? "alert" : "status"}>{p.clarificationState === "failed" ? t.answerFailed : p.clarificationState === "held" ? t.answerHeld : t.answerSaved}</p>
@@ -181,7 +193,7 @@ export function PreparationEditor({ preparation: p, busy, perform, embedded = fa
       <button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelPreparation}</button>
     </form>
   </section>;
-  return <section className={`${embedded ? "sr-inline-card" : "sr-panel"} sr-draft`}><div className="sr-section-heading"><div><span className="sr-eyebrow">{t.preview}</span><h2>{p.mode === "initial" ? t.reviewDraft : p.mode === "follow_up" ? t.reviewFollowUp : t.reviewUpdated}</h2></div><span className="sr-status">{role === "owner" ? `${t.version} ${p.revision}` : t.notSent}</span></div>
+  return <section className={`${embedded ? "sr-inline-card" : "sr-panel"} sr-draft`}><div className="sr-section-heading"><div><span className="sr-eyebrow">{t.preview}</span><h2>{p.mode === "initial" ? t.reviewDraft : p.mode === "follow_up" ? t.reviewFollowUp : t.reviewUpdated}</h2></div><span className="sr-status">{p.confirmationPending ? t.submitting : role === "owner" ? `${t.version} ${p.revision}` : t.notSent}</span></div>
     {items.map((item, index) => <div className="sr-draft-item" key={index}><label htmlFor={`content-${p.id}-${index}`}>{t.requestText}{items.length > 1 ? ` ${index + 1}` : ""}</label><textarea disabled={busy || p.confirmationPending} id={`content-${p.id}-${index}`} value={item.content} onChange={e => setItems(items.map((v, i) => i === index ? { ...v, content: e.target.value } : v))} maxLength={8000} /><fieldset><legend>{t.replyOptions}</legend>{item.options.map((option, oi) => <div className="sr-option-edit" key={option.id}><input disabled={busy || p.confirmationPending} aria-label={`${t.option} ${oi + 1}`} value={requestOptionLabel(option, locale)} readOnly={["reject", "other"].includes(option.id)} onChange={e => setItems(items.map((v, i) => i === index ? { ...v, options: v.options.map((o, j) => j === oi ? { ...o, label: e.target.value } : o) } : v))} maxLength={500} />{["reject", "other"].includes(option.id) ? <small>{t.reserved}</small> : <button aria-label={`${t.removeOption} ${option.label}`} disabled={busy || p.confirmationPending} onClick={() => setItems(items.map((v, i) => i === index ? { ...v, options: v.options.filter((_, j) => j !== oi) } : v))}>{t.remove}</button>}</div>)}<button disabled={busy || p.confirmationPending || item.options.filter(o => !["reject", "other"].includes(o.id)).length >= 10} onClick={() => setItems(items.map((v, i) => i === index ? { ...v, options: [...v.options.filter(o => !["reject", "other"].includes(o.id)), { id: `custom-${key().slice(0, 8)}`, label: "" }, ...v.options.filter(o => ["reject", "other"].includes(o.id))] } : v))}>{t.addOption}</button></fieldset></div>)}
     <div className="sr-actions"><button disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelDraft}</button>{dirty ? <button className="sr-primary" disabled={busy || p.confirmationPending || items.some(i => !i.content.trim() || i.options.some(o => !o.label.trim()))} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: items.map(item => ({ ...item, content: requestConversationCanonical(item.content, role, p) })) })}>{t.saveDraft}</button> : <button className="sr-primary" disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "confirm", id: p.id, revision: p.revision })}>{p.confirmationPending ? t.submitting : busy ? t.working : t.confirm}</button>}</div>
     {dirty && <p className="sr-muted">{t.unsavedDraft}</p>}

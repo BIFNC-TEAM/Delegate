@@ -13,10 +13,41 @@ export function isV2Approval(approval: Pick<ApprovalRequest, "maximumApprovedEff
   return record(approval.maximumApprovedEffect).protocol === protocol;
 }
 
+export type McpApprovalBinding = {
+  mcpBindingId: string; mcpRevision: number; mcpToolName: string;
+  mcpSchemaHash: string; mcpDefinitionHash: string;
+};
+
+// This lock is held through parking, approval or the final dispatch marker.
+// Health counters and observation timestamps do not identify a tool.
+async function assertMcpBinding(
+  tx: Prisma.TransactionClient, representativeId: string,
+  execution: Pick<ToolExecution, "capability" | "mcpBindingId" | "requestedCommand">,
+  bound: Record<string, unknown>,
+) {
+  if (execution.capability !== "MCP") {
+    if (bound.mcpBindingId !== undefined) throw changed();
+    return;
+  }
+  const { mcpBindingId, mcpRevision, mcpToolName, mcpSchemaHash, mcpDefinitionHash } = bound;
+  if (!mcpBindingId || mcpBindingId !== execution.mcpBindingId || !mcpToolName || mcpToolName !== execution.requestedCommand
+    || typeof mcpRevision !== "number" || !Number.isSafeInteger(mcpRevision)
+    || typeof mcpSchemaHash !== "string" || typeof mcpDefinitionHash !== "string") throw changed();
+  const row = await tx.$queryRaw<{ id: string }[]>`
+    SELECT b.id FROM "RepresentativeMcpBinding" b
+    JOIN "McpToolDefinition" d ON d."bindingId" = b.id AND d."bindingRevision" = b."configRevision"
+    WHERE b.id = ${mcpBindingId} AND b."representativeId" = ${representativeId} AND b.enabled
+      AND b."configRevision" = ${mcpRevision} AND d."exactToolName" = ${mcpToolName}
+      AND d."toolSchemaHash" = ${mcpSchemaHash} AND d."bindingDefinitionHash" = ${mcpDefinitionHash}
+      AND d.availability = 'ready' AND d."supersededAt" IS NULL
+    FOR SHARE OF b, d`;
+  if (row.length !== 1) throw changed();
+}
+
 /** Same transaction as the approval and its expiry workflow. No gap in which
  * a creator can approve a live model turn. The original web outbox ends here.
  * The broker's existing delivery-only outbox will carry the terminal result. */
-export async function parkV2Approval(tx: Prisma.TransactionClient, approval: ApprovalRequest, lease: Lease) {
+export async function parkV2Approval(tx: Prisma.TransactionClient, approval: ApprovalRequest, lease: Lease, mcpApproval?: McpApprovalBinding) {
   const { generationRunId: runId, conversationId, requestPayloadHash: digest } = approval;
   if (!runId || !conversationId || !digest || !approval.toolExecutionId || !approval.sessionId) throw changed();
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${conversationId}))`;
@@ -41,13 +72,14 @@ export async function parkV2Approval(tx: Prisma.TransactionClient, approval: App
     sessionId: approval.sessionId, status: "BLOCKED", approvalRequestId: approval.id, requestPayloadHash: digest,
     session: { generationRunId: runId, representativeId: c.representativeId, contactId: c.contactId,
       requestedBy: "AUDIENCE", conversationId, representativeVersionId: run.representativeVersionId } },
-    select: { actionIdentity: true, session: { select: { expiresAt: true } } } });
+    select: { actionIdentity: true, capability: true, mcpBindingId: true, requestedCommand: true, session: { select: { expiresAt: true } } } });
   const identity = record(execution?.actionIdentity);
   if (!execution?.session?.expiresAt || identity.originMessageId !== run.inputMessageId || identity.generationRunId !== runId) throw changed();
   const now = new Date();
   const expiresAt = new Date(Math.min(approval.expiresAt?.getTime() ?? 0, execution.session.expiresAt.getTime()));
   if (expiresAt <= now) throw changed();
   const binding = {
+    ...mcpApproval,
     protocol, approvalId: approval.id, executionId: approval.toolExecutionId, sessionId: approval.sessionId, digest,
     runId, conversationId, contactId: c.contactId, audienceIdentityId: c.audienceIdentityId,
     ownerId: c.representative.ownerId, representativeId: c.representativeId,
@@ -55,6 +87,7 @@ export async function parkV2Approval(tx: Prisma.TransactionClient, approval: App
     loginDigest: v2ApprovalLoginDigest(snapshot, run.inputMessage.sourceIdentityLinkId),
     versionId: run.representativeVersionId, messageId: run.inputMessageId, expiresAt: expiresAt.toISOString(),
   };
+  await assertMcpBinding(tx, c.representativeId, execution, binding);
   const current = await tx.approvalRequest.update({ where: { id: approval.id }, data: { expiresAt, maximumApprovedEffect: binding } });
   const notice = await tx.message.create({ data: {
     conversationId, episodeId: run.episodeId, senderType: "REPRESENTATIVE", senderDisplayName: c.representative.displayName,
@@ -112,6 +145,7 @@ export async function assertV2Approval(approval: ApprovalRequest, execution: Too
       requestedBy: "AUDIENCE", status: { in: ["REQUESTED", "STARTING", "IDLE", "RUNNING"] }, expiresAt: { gt: new Date() },
     }, select: { id: true } });
     if (!session) throw changed();
+    await assertMcpBinding(tx, c.representativeId, execution, bound);
   }
   if (tx !== prisma) await lockComputeApprover(tx, actor);
   if (await assertOwnerCanResolveApproval({ ownerId: actor, representativeSlug: c.representative.slug,

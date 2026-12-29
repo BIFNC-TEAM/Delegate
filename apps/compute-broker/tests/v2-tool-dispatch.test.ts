@@ -24,6 +24,7 @@ const f = vi.hoisted(() => {
     configRevision: 1, transportKind: "STREAMABLE_HTTP", approvalRequired: false, estimatedTokensPerCall: 0,
     allowedToolNames: ["ask_question"], toolDefinitions: [{
       exactToolName: "ask_question", bindingRevision: 1, inputSchema: { type: "object" },
+      bindingDefinitionHash: "sha256:" + "e".repeat(64),
       toolSchemaHash: "5f937ca02cb792c59d6f31b22d1e09db2a6412ee27b8e180a04c0bb38a24cd24",
     }],
   };
@@ -122,6 +123,10 @@ describe.each(["browser", "mcp"] as const)("V2 approved %s dispatch", capability
       ...(capability === "browser" ? { url: "https://fixture.invalid/" } : { bindingId: f.binding.id, toolName: "ask_question", toolArguments: {} }),
     });
     expect(response.outcome).toBe("pending_approval");
+    if (capability === "mcp") expect(f.approval.mcpApproval).toEqual({
+      mcpBindingId: f.binding.id, mcpRevision: 1, mcpToolName: "ask_question",
+      mcpSchemaHash: f.binding.toolDefinitions[0]!.toolSchemaHash, mcpDefinitionHash: "e".repeat(64),
+    });
     expect(f.send).not.toHaveBeenCalled();
     Object.assign(f.approval, { status: "APPROVED", resolvedBy: "owner" });
     f.action.status = "QUEUED";

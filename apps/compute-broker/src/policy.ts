@@ -223,6 +223,20 @@ export async function getCodeExecutionPreflight(sessionId: string) {
 
 export async function evaluateExecutionRequest(sessionId: string, rawInput: unknown, trusted?: { approvedExecutionId: string }) {
   const input = toolExecutionRequestSchema.parse(rawInput);
+  if (input.capability === "browser") {
+    // The command form is still accepted by older deterministic clients.
+    // Authorize the host that the browser will actually open.
+    const target = input.url ?? input.command;
+    if (target) {
+      let url: URL;
+      try { url = new URL(target); } catch { throw new SessionError(400, "invalid_browser_url"); }
+      if (!["https:", "http:"].includes(url.protocol) || !url.hostname || url.hostname.endsWith(".")
+        || url.username || url.password) {
+        throw new SessionError(400, "invalid_browser_url");
+      }
+      input.domain = url.hostname;
+    }
+  }
   const normalizedPath =
     (input.capability === "read" || input.capability === "write") && input.path
       ? normalizeContainerPath(input.path)

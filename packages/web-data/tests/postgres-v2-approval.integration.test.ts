@@ -29,10 +29,14 @@ import { deliverGenerationOutput } from "../../../apps/conversation-worker/src/g
 import { computeBrokerConfig } from "../../../apps/compute-broker/src/config";
 import { prisma as brokerDb } from "../../../apps/compute-broker/src/prisma";
 import { createComputeSession } from "../../../apps/compute-broker/src/sessions";
+import { SessionError } from "../../../apps/compute-broker/src/session-error";
 import { getCodeExecutionPreflight } from "../../../apps/compute-broker/src/policy";
+import * as approvals from "../../../apps/compute-broker/src/approvals";
 import { executeTool, processNextApprovedExecution, resolveApproval } from "../../../apps/compute-broker/src/executions";
 import * as leases from "../../../apps/compute-broker/src/sandbox-leases";
 import type { SandboxProvider } from "../../../apps/compute-broker/src/sandbox-provider";
+import { startRecoveryFixture, schemaHash, submitSchema } from "../../../apps/compute-broker/tests/mcp-recovery-fixture";
+import * as mcpPolicy from "../src/mcp-server-policy";
 
 const enabled = process.env.DELEGATE_LOCAL_DOCKER_APPROVAL_E2E === "1";
 const postgresEnabled = process.env.DELEGATE_V2_APPROVAL_POSTGRES_E2E === "1";
@@ -66,25 +70,32 @@ const dispatch = vi.fn<NonNullable<SandboxProvider["executeIsolatedPython"]>>(as
 
 // Only the remote provider transport is substituted. Run a fixed calculation in an
 // isolated Docker container, then use the application's real artifact writer/reader.
+const deniedSessions = vi.fn<(runId: string, reason: string) => void>();
 const bridge = createServer(async (incoming, outgoing) => {
   try {
     if (incoming.headers.authorization !== `Bearer ${process.env.COMPUTE_BROKER_INTERNAL_TOKEN}`) { outgoing.writeHead(403).end(); return; }
     const segments = (incoming.url ?? "").split("/").filter(Boolean);
     const chunks = []; for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
-    const response = segments.at(-1) === "sessions" ? await createComputeSession(body)
+    const response = segments.at(-1) === "sessions" ? await createComputeSession(body).catch(error => {
+      if (!(error instanceof SessionError) || error.statusCode !== 403) throw error;
+      deniedSessions(body.generationRunId, error.message);
+      return null;
+    })
       : segments.at(-1) === "features" ? { rejectApprovalWait: 1, v2Approval: 1, pythonConfigured: true }
       : segments.at(-1) === "code-preflight" ? await getCodeExecutionPreflight(segments.at(-2)!)
       : segments.at(-1) === "executions" ? await executeTool(segments.at(-2)!, body)
       : segments.at(-1) === "resolve" ? await resolveApproval(segments.at(-2)!, body) : null;
-    outgoing.writeHead(response ? 200 : 404, { "Content-Type": "application/json" }).end(JSON.stringify(response));
+    outgoing.writeHead(response ? 200 : segments.at(-1) === "sessions" ? 403 : 404,
+      { "Content-Type": "application/json" }).end(JSON.stringify(response ?? {}));
   } catch (e) {
     if (!(e instanceof Error && e.message === "approval_request_already_resolved")) console.error("approval integration failed");
     outgoing.writeHead(500).end();
   }
 });
 
-function useBrokerBridge(executeIsolatedPython: NonNullable<SandboxProvider["executeIsolatedPython"]>) {
+function useBrokerBridge(executeIsolatedPython: NonNullable<SandboxProvider["executeIsolatedPython"]>,
+  execute: SandboxProvider["execute"] = async () => { throw new Error("unavailable"); }) {
   beforeAll(async () => {
     vi.stubEnv("DELEGATE_V2_APPROVAL_WAIT", "true");
     vi.stubEnv("DELEGATE_ACCOUNT_SESSION_MODE", "legacy");
@@ -92,7 +103,7 @@ function useBrokerBridge(executeIsolatedPython: NonNullable<SandboxProvider["exe
     const provider: SandboxProvider = {
       kind: "tencent", start: async input => ({ id: input.sandboxLeaseId, provider: "tencent", providerSandboxId: "test-" + input.sandboxLeaseId,
         runnerType: "docker", leaseId: input.sandboxLeaseId, containerId: null, containerName: null, sessionRoot: "/home/user/workspace" }),
-      execute: async () => { throw new Error("unavailable"); }, executeIsolatedPython, delete: vi.fn(), stop: vi.fn(),
+      execute, executeIsolatedPython, delete: vi.fn(), stop: vi.fn(),
     };
     vi.spyOn(leases, "createConfiguredProviderRegistry").mockReturnValue({ create: async () => provider, configured: () => true, resolveLegacyProvider: () => "tencent" } as never);
     await new Promise<void>(resolve => bridge.listen(0, "127.0.0.1", resolve));
@@ -205,16 +216,48 @@ function useBrokerBridge(executeIsolatedPython: NonNullable<SandboxProvider["exe
 
 type Scenario = "anonymous" | "legacy" | "registered" | "paid" | "trial";
 type EligibleScenario = Exclude<Scenario, "anonymous" | "legacy">;
+type Tool = "python" | "browser" | "mcp";
+type LocalTool = { tool: Tool; mode: "allow" | "ask" | "deny"; url: string;
+  channel?: "telegram"; suspended?: boolean };
 
-async function requestApproval(scenario: Scenario, auth: "signed" | "missing" | "expired" | "session" = "signed") {
+async function localMcpGrant(representativeId: string, url: string) {
+  if (new URL(url).hostname !== "127.0.0.1") throw new Error("Loopback MCP fixture required");
+  const grant = { slug: "local-catalog", serverUrl: url, allowedToolNames: ["read"], defaultToolName: "read",
+    approvalRequired: false, enabled: true, estimatedTokensPerCall: 1, maxRetries: 1, retryBackoffMs: 0 };
+  const binding = await prisma.representativeMcpBinding.create({ data: {
+    ...grant, representativeId, displayName: "Local synthetic catalogue",
+    toolDefinitions: { create: { bindingRevision: 1, exactToolName: "read", inputSchema: submitSchema,
+      toolSchemaHash: schemaHash(submitSchema), bindingDefinitionHash: schemaHash(grant), observedAt: new Date() } },
+  } });
+  return { ...grant, id: binding.id, transportKind: "streamable_http", skillReleasePin: null };
+}
+
+async function requestApproval(scenario: Scenario, auth: "signed" | "missing" | "expired" | "session" = "signed", action?: LocalTool) {
   vi.clearAllMocks();
-  const execMode = "ASK", writeMode = "ASK";
+  const mode = action?.mode ?? "ask";
+  const decision = mode === "ask" ? "ASK" : mode === "deny" ? "DENY" : "ALLOW";
+  const browserMode = action?.tool === "browser" ? mode : "allow";
+  const mcpMode = action?.tool === "mcp" ? mode : "allow";
+  const pythonMode = !action || action.tool === "python" ? mode : "ask";
+  const userText = action?.tool === "browser" ? "请打开这个网页" : action?.tool === "mcp" ? "请用工具读取本条记录" : prompt;
+  const sourceChannel = action?.channel ?? "web";
+  const kind = sourceChannel === "web" ? "WEB" : "TELEGRAM";
   const owner = await prisma.owner.create({ data: { displayName: "Synthetic Python owner" } });
   const rep = await prisma.representative.create({ data: { ownerId: owner.id, ...(scenario !== "legacy"
     ? { id: `onboarding-${randomUUID()}`, slug: String(randomInt(1000000, 10000000)), claimStatus: "CLAIMED" as const }
     : { slug: `isolated-python-${randomUUID()}` }), displayName: "Synthetic", roleSummary: "Test", tone: "neutral", languages: ["zh"], freeScope: [], paywalledIntents: [], handoffPrompt: "Test", allowedSkills: [], actionGate: {}, computeEnabled: true, computeDefaultPolicyMode: "ALLOW", computeNetworkMode: "FULL", computeFilesystemMode: "EPHEMERAL_FULL", computeAutoApproveTokenLimit: 10000 } });
-  await prisma.capabilityPolicyProfile.create({ data: { representativeId: rep.id, name: "Synthetic", isDefault: true, defaultDecision: "ALLOW", networkMode: "FULL", filesystemMode: "EPHEMERAL_FULL", rules: { create: [{ id: `${rep.id}_exec_owner_mode`, capability: "EXEC", decision: execMode }, { id: `${rep.id}_write_owner_mode`, capability: "WRITE", decision: writeMode }] } } });
-  const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1, snapshot: { compute: { enabled: true, defaultPolicyMode: "allow", baseImage: rep.computeBaseImage, maxSessionMinutes: 15, autoApproveTokenLimit: 10000, artifactRetentionDays: 14, networkMode: "full", networkAllowlist: [], filesystemMode: "ephemeral_full", capabilityModes: { exec: execMode.toLowerCase(), read: "allow", write: writeMode.toLowerCase(), process: "allow", browser: "allow", mcp: "allow" } } } } });
+  const capabilities = action?.tool === "browser" ? ["BROWSER" as const]
+    : action?.tool === "mcp" ? ["MCP" as const] : ["EXEC" as const, "WRITE" as const];
+  await prisma.capabilityPolicyProfile.create({ data: { representativeId: rep.id, name: "Synthetic", isDefault: true,
+    defaultDecision: "ALLOW", networkMode: "FULL", filesystemMode: "EPHEMERAL_FULL", rules: {
+      create: capabilities.map(capability => ({ id: `${rep.id}_${capability.toLowerCase()}_owner_mode`, capability, decision })),
+    } } });
+  const mcpBindings = action?.tool === "mcp" ? [await localMcpGrant(rep.id, action.url)] : [];
+  const capabilityModes = { exec: pythonMode, read: "allow", write: pythonMode, process: "allow", browser: browserMode, mcp: mcpMode };
+  const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1, snapshot: {
+    ...(mcpBindings.length ? { mcpBindings } : {}), compute: { enabled: true, defaultPolicyMode: "allow",
+      baseImage: rep.computeBaseImage, maxSessionMinutes: 15, autoApproveTokenLimit: 10000, artifactRetentionDays: 14,
+      networkMode: "full", networkAllowlist: [], filesystemMode: "ephemeral_full", capabilityModes } } } });
   await prisma.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id, lifecycleState: "PUBLISHED" } });
   const subject = randomUUID(), issuer = "https://synthetic.invalid";
   const audience = await prisma.audienceIdentity.create({ data: { audienceKey: randomUUID(),
@@ -233,17 +276,19 @@ async function requestApproval(scenario: Scenario, auth: "signed" | "missing" | 
     application: "PUBLIC_REPRESENTATIVES", publicAudienceId: audience.audienceKey,
     tokenHash: randomBytes(32), idleExpiresAt: new Date(expiresAt * 1000), absoluteExpiresAt: new Date(expiresAt * 1000),
   } }) : null;
-  const contact = await prisma.contact.create({ data: { representativeId: rep.id, audienceIdentityId: audience.id, sourceChannel: "web",
+  if (action?.suspended) await prisma.account.update({ where: { id: audience.accountId! }, data: { status: "SUSPENDED" } });
+  const contact = await prisma.contact.create({ data: { representativeId: rep.id, audienceIdentityId: audience.id, sourceChannel,
     ...(scenario === "paid" || scenario === "trial" ? { externalUserId: audience.audienceKey } : {}) } });
   const conversation = await prisma.conversation.create({ data: { representativeId: rep.id, contactId: contact.id,
-    audienceIdentityId: audience.id, channelThreadId: buildWebConversationThreadId(audience.audienceKey),
-    channel: "PRIVATE_CHAT", sourceChannel: "web", freeRepliesUsed: scenario === "trial" ? 3 : 0 } });
-  const web = await prisma.representativeChannelBinding.create({ data: { representativeId: rep.id, kind: "WEB", healthStatus: "HEALTHY" } });
-  await prisma.conversationChannelBinding.create({ data: { conversationId: conversation.id, representativeBindingId: web.id, kind: "WEB", externalConversationId: "web:" + conversation.id } });
+    audienceIdentityId: audience.id, channelThreadId: sourceChannel === "web" ? buildWebConversationThreadId(audience.audienceKey) : "telegram:" + randomUUID(),
+    channel: "PRIVATE_CHAT", sourceChannel, freeRepliesUsed: scenario === "trial" ? 3 : 0 } });
+  const binding = await prisma.representativeChannelBinding.create({ data: { representativeId: rep.id, kind, healthStatus: "HEALTHY" } });
+  await prisma.conversationChannelBinding.create({ data: { conversationId: conversation.id, representativeBindingId: binding.id,
+    kind, externalConversationId: sourceChannel + ":" + conversation.id } });
   const episode = await prisma.conversationEpisode.create({ data: { conversationId: conversation.id, sequence: 1, representativeVersionId: version.id } });
   await prisma.conversation.update({ where: { id: conversation.id }, data: { activeEpisodeId: episode.id } });
   const episodeBinding = { episodeId: episode.id };
-  const message = await prisma.message.create({ data: { conversationId: conversation.id, ...episodeBinding, senderType: "AUDIENCE", senderId: audience.audienceKey, sourceIdentityLinkId: link?.id ?? null, text: prompt } });
+  const message = await prisma.message.create({ data: { conversationId: conversation.id, ...episodeBinding, senderType: "AUDIENCE", senderId: audience.audienceKey, sourceIdentityLinkId: link?.id ?? null, text: userText } });
   const run = await prisma.generationRun.create({ data: { conversationId: conversation.id, ...episodeBinding, inputMessageId: message.id, representativeVersionId: version.id, idempotencyKey: randomUUID(), status: "PROCESSING", contextSnapshot: { agentVariant: "v2", piActionIdentityVersion: 1,
     ...(scenario !== "anonymous" ? { v2ApprovalAuth: { expiresAt, ...(appSession ? { appSessionId: appSession.id } : {}) } } : {}),
   }, runtimePolicySnapshot: { billingMode: "free" } } });
@@ -268,32 +313,49 @@ async function requestApproval(scenario: Scenario, auth: "signed" | "missing" | 
     } } });
   }
   const outbox = await prisma.outboxEvent.create({ data: { aggregateType: "generation_run", aggregateId: run.id, eventType: "generation.requested", payload: {}, status: "PROCESSING", attemptCount: 1, availableAt: new Date(Date.now() + 300000), idempotencyKey: randomUUID() } });
-  const compute = { enabled: true, baseImage: rep.computeBaseImage, capabilityModes: { exec: "ask", write: "ask" } };
-  const { id, result } = await requestPython({ rep, version, conversation, contact, audience, run, outbox,
-    setup: { id: rep.id, compute, skillPacks: [] } as never, authority: { representativeVersionId: version.id, mcpBindings: [], compute } as never });
+  // A stale worker can still submit a now forbidden tool. Exercise the broker's own policy check.
+  const compute = { enabled: true, baseImage: rep.computeBaseImage,
+    capabilityModes: mode === "deny" ? { exec: "allow", write: "allow", browser: "allow", mcp: "allow" } : capabilityModes };
+  const grants = mcpBindings.length ? (await getRepresentativeRuntimeAuthoritySnapshot(rep.slug, version.id))!.mcpBindings : [];
+  const { id, result } = await requestTool({ rep, version, conversation, contact, audience, run, outbox, userText,
+    ...(action ? { action } : {}), setup: { id: rep.id, compute, skillPacks: [] } as never,
+    authority: { representativeVersionId: version.id, mcpBindings: grants, compute } as never });
   return { id, result, run, outbox, rep, owner, audience, conversation, episode, appSession };
 }
 
-async function requestPython({ rep, version, conversation, contact, audience, run, outbox, setup, authority }: {
+async function requestTool({ rep, version, conversation, contact, audience, run, outbox, setup, authority, userText = prompt, action }: {
+  userText?: string; action?: LocalTool;
   rep: { id: string; slug: string }; version: { id: string }; conversation: { id: string }; contact: { id: string };
   audience: { id: string }; run: { id: string }; outbox: { id: string };
 } & Pick<Parameters<typeof buildAgentCapabilities>[0], "setup" | "authority">) {
   await createAgentContextAuthorization({ runId: run.id, outboxId: outbox.id, leaseAttempt: 1, representativeId: rep.id,
     representativeVersionId: version.id, conversationId: conversation.id, contactId: contact.id, audienceIdentityId: audience.id,
-    sourceChannel: "web", userText: prompt, history: [], restoring: false });
+    sourceChannel: action?.channel ?? "web", userText, history: [], restoring: false });
   let id = "";
   const adapters = buildAgentCapabilities({
     config: {} as never, v2Approval: true,
     item: { representativeSlug: rep.slug, representativeVersionId: version.id, runId: run.id, conversationId: conversation.id, contactId: contact.id,
-      audienceIdentityId: audience.id, channel: "web", userText: prompt, inputAttachments: [] } as never,
+      audienceIdentityId: audience.id, channel: action?.channel ?? "web", userText, inputAttachments: [] } as never,
     setup, authority,
-    leaseGuard: { confirmOwned: async () => undefined } as never, workLease: { outboxId: outbox.id, leaseAttempt: 1 },
+    leaseGuard: { confirmOwned: async () => undefined, assertOwned: () => undefined } as never, workLease: { outboxId: outbox.id, leaseAttempt: 1 },
     computeAttachments: [], onMemoryUse: () => undefined, onPendingApproval: approvalId => { id = approvalId; },
   });
-  const result = await adapters.sandbox!.execute({ language: "python", code: source, attachmentIds: [],
-    expectedOutputs: ["result.txt"], timeoutMs: 5000, signal: new AbortController().signal,
-    context: { traceId: "test", runId: run.id, sessionId: conversation.id, timezone: "Asia/Shanghai", attachments: [],
-      logicalAction: { version: 1, ordinal: 1 }, idempotencyKey: randomUUID() } });
+  const signal = new AbortController().signal;
+  const context = { traceId: "test", runId: run.id, sessionId: conversation.id, timezone: "Asia/Shanghai", attachments: [],
+    logicalAction: { version: 1 as const, ordinal: 1 }, idempotencyKey: randomUUID() };
+  if (action?.tool === "mcp") {
+    const tools = await adapters.mcp!.listTools({ context, signal });
+    expect(tools).toMatchObject([{ name: "read", effectClassification: "read" }]);
+    expect(await prisma.approvalRequest.count({ where: { generationRunId: run.id } })).toBe(0);
+    expect(await prisma.toolExecution.count({ where: { session: { generationRunId: run.id } } })).toBe(0);
+  }
+  const result = action?.tool === "browser"
+    ? await adapters.sandbox!.browse!({ url: action.url, context, signal })
+    : action?.tool === "mcp"
+    ? await adapters.mcp!.callTool({ server: "local-catalog", tool: "read", arguments: { amount: 7 },
+        idempotencyKey: context.idempotencyKey, context, signal })
+    : await adapters.sandbox!.execute({ language: "python", code: source, attachmentIds: [],
+        expectedOutputs: ["result.txt"], timeoutMs: 5000, signal, context });
   return { id, result };
 }
 
@@ -314,13 +376,328 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
 
 (postgresEnabled ? describe : describe.skip)("C018 Web V2 approval / PostgreSQL, simulated Python receipt and object storage", () => {
   const python = vi.fn<NonNullable<SandboxProvider["executeIsolatedPython"]>>();
-  useBrokerBridge(python);
+  const browser = vi.fn<SandboxProvider["execute"]>();
+  useBrokerBridge(python, browser);
   beforeAll(() => {
     // Keep the real broker's artifact rows and access scope. No external bucket or sandbox is used.
     vi.spyOn(S3Client.prototype, "send").mockResolvedValue(undefined);
   });
   beforeEach(() => { python.mockReset(); });
   const pending = (scenario: EligibleScenario) => fixture(scenario, python);
+
+  describe("C018 V2 tool-specific approval through the local Broker", () => {
+    let mcp: Awaited<ReturnType<typeof startRecoveryFixture>>;
+    const previousPrivate = process.env.DELEGATE_ALLOW_PRIVATE_MCP_TEST_ENDPOINTS;
+    const tools = ["python", "browser", "mcp"] as const;
+    const action = (tool: Tool, mode: LocalTool["mode"] = "ask"): LocalTool =>
+      ({ tool, mode, url: tool === "browser" ? new URL("/item/7", mcp.url).href : mcp.url });
+    const remoteCalls = () => mcp.calls.filter(call => call.method === "tools/call");
+    const assertDispatch = (tool?: Tool) => {
+      expect(python).toHaveBeenCalledTimes(tool === "python" ? 1 : 0);
+      expect(browser).toHaveBeenCalledTimes(tool === "browser" ? 1 : 0);
+      if (tool === "browser") expect(browser.mock.calls[0]![0].command).toContain(action("browser").url);
+      expect(remoteCalls()).toHaveLength(tool === "mcp" ? 1 : 0);
+      if (tool === "mcp") expect(remoteCalls()[0]).toMatchObject({ name: "read", arguments: { amount: 7 } });
+    };
+    beforeAll(async () => {
+      mcp = await startRecoveryFixture();
+      vi.stubEnv("DELEGATE_ALLOW_PRIVATE_MCP_TEST_ENDPOINTS", "true");
+      // Trust one exact loopback tool in this fixture only. Discovery, live
+      // schema pin, grant lookup and the HTTP transport are production code.
+      const original = mcpPolicy.resolveServerOwnedMcpCapabilityPolicy;
+      vi.spyOn(mcpPolicy, "resolveServerOwnedMcpCapabilityPolicy").mockImplementation(input =>
+        input.serverUrl === mcp.url && input.transportKind.toLowerCase() === "streamable_http"
+          && input.toolName === "read" && input.toolSchemaHash.replace(/^sha256:/, "") === schemaHash(submitSchema)
+          ? { policyId: "local.read", classificationVersion: "1", resultAccess: "public_snapshot",
+            effect: { boundary: "external", mutation: "none", reversibility: "not_applicable" },
+            idempotency: "naturally_idempotent", recoveryContract: { version: 1, id: "local.read", mode: "natural_read" } }
+          : original(input));
+    });
+    afterAll(async () => {
+      vi.stubEnv("DELEGATE_ALLOW_PRIVATE_MCP_TEST_ENDPOINTS", previousPrivate);
+      vi.mocked(mcpPolicy.resolveServerOwnedMcpCapabilityPolicy).mockRestore();
+      await mcp.close();
+    });
+    beforeEach(() => {
+      mcp.calls.length = 0;
+      python.mockImplementation(async input => {
+        await input.beforeDispatch("/tmp/local-test");
+        return { profile: "delegate.aio.single-python.v1", termination: "exit", exitCode: 0,
+          cleanupConfirmed: true, stdout: "1012\n", stderr: "" };
+      });
+      // Do not execute the Playwright command. Only record what the Broker handed off.
+      browser.mockImplementation(async () => ({ termination: "exit", exitCode: 0, wallMs: 2, containerName: "test",
+        stderr: "", stdout: JSON.stringify({ transportKind: "playwright", profilePath: "test", title: "Item 7",
+          finalUrl: action("browser").url, textSnippet: "Item 7", contentSnippet: "Item 7", httpStatus: 200,
+          observedAt: new Date().toISOString(), links: [], screenshotMimeType: "image/png", screenshotBase64: "iVBORw0KGgo=" }) }));
+    });
+    async function parked(tool: Tool) {
+      const f = await requestApproval("registered", "session", action(tool));
+      expect(f.result.status).toBe("pending_approval");
+      assertDispatch();
+      const approvals = await prisma.approvalRequest.findMany({ where: { generationRunId: f.run.id } });
+      expect(approvals).toMatchObject([{ id: f.id, status: "PENDING" }]);
+      expect((await getTechnicalApprovals(f.rep.slug, f.owner.id)).items).toMatchObject([{
+        id: f.id, status: "PENDING", title: tool === "python" ? "运行一次 Python 计算" : tool === "browser" ? "浏览公开网页" : "调用外部工具",
+      }]);
+      const execution = await prisma.toolExecution.findUniqueOrThrow({ where: { id: approvals[0]!.toolExecutionId! } });
+      expect(execution).toMatchObject({ approvalRequestId: f.id, status: "BLOCKED",
+        capability: tool === "python" ? "EXEC" : tool.toUpperCase() });
+      return { ...f, execution,
+        approve: () => resolveRepresentativeComputeApproval({ representativeSlug: f.rep.slug, approvalId: f.id, resolvedBy: f.owner.id, resolution: "approved" }),
+        dispatch: () => processNextApprovedExecution(f.id) };
+    }
+    it.each(tools)("only submits the approved %s action once across duplicate clicks, claims and queue replays", async tool => {
+      const f = await parked(tool);
+      const approvals = await Promise.allSettled([f.approve(), f.approve()]);
+      expect(approvals.filter(a => a.status === "fulfilled")).toHaveLength(1);
+      assertDispatch();
+      expect((await Promise.all([f.dispatch(), f.dispatch()])).filter(Boolean)).toHaveLength(1);
+      expect(await f.dispatch()).toBe(false);
+      assertDispatch(tool);
+      expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.execution.id } })).toMatchObject({
+        approvalRequestId: f.id, status: "SUCCEEDED", requestPayloadHash: f.execution.requestPayloadHash,
+      });
+      expect(await prisma.outboxEvent.count({ where: { aggregateId: f.run.id, status: "PENDING" } })).toBe(1);
+      // A second queue entry cannot borrow consent even for the exact same
+      // session, tool, arguments, logical action and request digest.
+      const { sessionId, mcpBindingId, capability, subagentId, requestedCommand, requestedPath,
+        requestPayload, requestPayloadHash, actionIdentity } = f.execution;
+      const duplicate = await prisma.toolExecution.create({ data: {
+        sessionId, mcpBindingId, capability, subagentId, requestedCommand, requestedPath,
+        approvalRequestId: f.id, requestPayload: requestPayload!, requestPayloadHash,
+        actionIdentity: actionIdentity!, status: "QUEUED",
+      } });
+      try {
+        expect(await f.dispatch()).toBe(false);
+        assertDispatch(tool);
+        expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: duplicate.id } })).toMatchObject({
+          startedAt: null, transportOutcome: null, executionLeaseToken: null,
+        });
+      } finally {
+        await prisma.toolExecution.updateMany({ where: { id: duplicate.id, status: "QUEUED" }, data: { status: "CANCELED" } });
+      }
+    }, 30000);
+    it.each(tools)("allows %s without opening a wait", async tool => {
+      const f = await requestApproval("registered", "session", action(tool, "allow"));
+      expect(f.id).toBe("");
+      expect(await prisma.approvalRequest.count({ where: { generationRunId: f.run.id } })).toBe(0);
+      assertDispatch(tool);
+      expect(await prisma.toolExecution.findMany({ where: { session: { generationRunId: f.run.id } } })).toMatchObject([
+        { status: "SUCCEEDED", approvalRequestId: null },
+      ]);
+    }, 30000);
+    it("cannot override the real browser URL host with a caller-supplied domain", async () => {
+      const f = await requestApproval("registered", "session", action("browser", "allow"));
+      assertDispatch("browser");
+      const first = await prisma.toolExecution.findFirstOrThrow({ where: { session: { generationRunId: f.run.id } },
+        include: { session: true } });
+      await prisma.capabilityPolicyRule.create({ data: {
+        profileId: first.session!.policyProfileId!, capability: "BROWSER", decision: "DENY", priority: 500,
+        domainPattern: "^127[.]0[.]0[.]1$",
+      } });
+      const submit = (ordinal: number, domain: string) => executeTool(first.sessionId!, {
+        ...JSON.parse(String(first.requestPayload)), logicalAction: { version: 1, ordinal }, domain,
+      });
+      // The actual URL never changes. The same denial must hold for both requests.
+      expect((await submit(2, "127.0.0.1")).outcome).toBe("blocked");
+      const outcome = await submit(3, "public.invalid").then(reply => reply.outcome, error => {
+        if (!(error instanceof SessionError) || ![400, 403].includes(error.statusCode)) throw error;
+        return "blocked";
+      });
+      expect(outcome).toBe("blocked");
+      const raw = JSON.parse(String(first.requestPayload));
+      for (const commandOnly of [false, true]) {
+        const result = await executeTool(first.sessionId!, { ...raw,
+          domain: undefined, ...(commandOnly ? { command: raw.url, url: undefined } : {}),
+          logicalAction: { version: 1, ordinal: commandOnly ? 5 : 4 },
+        });
+        expect(result.outcome).toBe("blocked");
+      }
+      await expect(executeTool(first.sessionId!, {
+        ...raw, logicalAction: { version: 1, ordinal: 6 }, url: "https://fixture.invalid./",
+      })).rejects.toMatchObject({ statusCode: 400 });
+      assertDispatch("browser");
+      expect(await prisma.approvalRequest.count({ where: { generationRunId: f.run.id } })).toBe(0);
+    }, 30000);
+    it.each(["approval", "dispatch"])("does not carry MCP consent to a new binding revision at %s", async stage => {
+      const f = await parked("mcp");
+      if (stage === "dispatch") await f.approve();
+      // Same endpoint, tool and valid schema, but the binding was reconfigured.
+      // Discovery of the replacement must not reinterpret the pending action.
+      const bindingId = f.execution.mcpBindingId!;
+      await prisma.representativeMcpBinding.update({ where: { id: bindingId }, data: {
+        configRevision: 2, approvalRequired: true,
+        toolDefinitions: { create: { bindingRevision: 2, exactToolName: "read", inputSchema: submitSchema,
+          toolSchemaHash: schemaHash(submitSchema), bindingDefinitionHash: schemaHash({ bindingId, revision: 2 }), observedAt: new Date() } },
+      } });
+      const replacement = (await getRepresentativeRuntimeAuthoritySnapshot(f.rep.slug))!.mcpBindings;
+      expect(replacement).toMatchObject([{ id: bindingId, toolDefinitions: [{ exactToolName: "read", bindingRevision: 2 }] }]);
+      if (stage === "approval") {
+        await expect(resolveApproval(f.id, { resolution: "approved", resolvedBy: f.owner.id }))
+          .rejects.toMatchObject({ statusCode: 409 });
+      } else {
+        await f.dispatch();
+      }
+      expect(await f.dispatch()).toBe(false);
+      assertDispatch();
+      expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.execution.id } })).toMatchObject({
+        status: stage === "approval" ? "BLOCKED" : "FAILED",
+        transportOutcome: stage === "approval" ? null : "confirmed_not_sent",
+      });
+    }, 30000);
+    it("closes the unsent execution if MCP changes while approval is being created", async () => {
+      const create = approvals.createApprovalRequestForExecution;
+      let executionId = "";
+      const hook = vi.spyOn(approvals, "createApprovalRequestForExecution").mockImplementationOnce(async params => {
+        executionId = params.executionId;
+        const execution = await prisma.toolExecution.findUniqueOrThrow({ where: { id: executionId } });
+        await prisma.representativeMcpBinding.update({
+          where: { id: execution.mcpBindingId! }, data: { configRevision: { increment: 1 } },
+        });
+        return create(params);
+      });
+      try {
+        await requestApproval("registered", "session", action("mcp")).catch(() => undefined);
+        expect(executionId).not.toBe("");
+        expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: executionId } })).toMatchObject({
+          approvalRequestId: null, status: "FAILED", transportOutcome: "confirmed_not_sent",
+          semanticOutcome: "failed", finishedAt: expect.any(Date),
+        });
+        expect(await prisma.approvalRequest.count({ where: { toolExecutionId: executionId } })).toBe(0);
+        assertDispatch();
+      } finally {
+        hook.mockRestore();
+      }
+    }, 30000);
+
+    it("rejects a changed definition within one MCP revision and still permits declining the action", async () => {
+      const f = await parked("mcp");
+      const updated = await prisma.mcpToolDefinition.updateMany({
+        where: { bindingId: f.execution.mcpBindingId!, exactToolName: "read", bindingRevision: 1 },
+        data: { bindingDefinitionHash: schemaHash({ result: "new output" }) },
+      });
+      expect(updated.count).toBe(1);
+      await expect(resolveApproval(f.id, { resolution: "approved", resolvedBy: f.owner.id }))
+        .rejects.toMatchObject({ statusCode: 409 });
+      await resolveApproval(f.id, { resolution: "rejected", resolvedBy: f.owner.id });
+      expect(await f.dispatch()).toBe(false);
+      assertDispatch();
+    }, 30000);
+
+    it.each(tools)("rejects a stale %s worker request against live deny before session creation", async tool => {
+      await expect(requestApproval("registered", "session", action(tool, "deny"))).rejects.toThrow();
+      expect(deniedSessions).toHaveBeenCalledExactlyOnceWith(expect.any(String),
+        "capability_not_granted_by_published_version:" + (tool === "python" ? "exec" : tool));
+      const runId = deniedSessions.mock.calls[0]![0];
+      expect(await prisma.approvalRequest.count({ where: { generationRunId: runId } })).toBe(0);
+      expect(await prisma.computeSession.count({ where: { generationRunId: runId } })).toBe(0);
+      assertDispatch();
+    }, 30000);
+    it.each(tools.flatMap(from => tools.filter(to => to !== from).map(to => ({ from, to }))))(
+      "cannot use a $from approval to dispatch a real $to request", async ({ from, to }) => {
+        const approved = await parked(from);
+        const other = await parked(to);
+        await approved.approve();
+        const { capability, subagentId, mcpBindingId, requestedCommand, requestedPath, requestPayload, requestPayloadHash } = other.execution;
+        // Keep the first approval and its queue slot, but substitute a second
+        // valid request, including its matching hash and capability columns.
+        await prisma.toolExecution.update({ where: { id: approved.execution.id }, data: {
+          capability, subagentId, mcpBindingId, requestedCommand, requestedPath, requestPayload: requestPayload!, requestPayloadHash,
+        } });
+        expect(await approved.dispatch()).toBe(true);
+        expect(await approved.dispatch()).toBe(false);
+        expect(await other.dispatch()).toBe(false);
+        assertDispatch();
+        expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: approved.execution.id } })).toMatchObject({
+          status: "FAILED", transportOutcome: "confirmed_not_sent",
+        });
+        expect(await prisma.approvalRequest.findUniqueOrThrow({ where: { id: other.id } })).toMatchObject({
+          status: "PENDING", toolExecutionId: other.execution.id,
+        });
+        expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: other.execution.id } })).toMatchObject({
+          status: "BLOCKED", approvalRequestId: other.id, transportOutcome: null,
+        });
+      }, 30000);
+    it.each(tools.flatMap(tool => ["approval", "dispatch"].map(stage => ({ tool, stage }))))(
+      "rejects a changed $tool parameter at $stage without submitting", async ({ tool, stage }) => {
+        const f = await parked(tool);
+        if (stage === "dispatch") await f.approve();
+        const payload = JSON.parse(String(f.execution.requestPayload));
+        if (tool === "python") payload.isolatedPython.outputFileName = "other.txt";
+        if (tool === "browser") payload.url = new URL("/item/8", mcp.url).href;
+        if (tool === "mcp") payload.toolArguments.amount = 8;
+        await prisma.toolExecution.update({ where: { id: f.execution.id }, data: { requestPayload: JSON.stringify(payload) } });
+        if (stage === "approval") {
+          await expect(resolveApproval(f.id, { resolution: "approved", resolvedBy: f.owner.id }))
+            .rejects.toThrow("approval_request_payload_changed");
+        } else {
+          expect(await f.dispatch()).toBe(true);
+        }
+        expect(await f.dispatch()).toBe(false);
+        assertDispatch();
+        expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.execution.id } })).toMatchObject(
+          stage === "approval" ? { status: "BLOCKED", transportOutcome: null } : { status: "FAILED", transportOutcome: "confirmed_not_sent" },
+        );
+      }, 30000);
+    const remoteTools = ["browser", "mcp"] as const;
+    const disallowed = ["anonymous", "expired", "legacy", "suspended", "telegram"] as const;
+    it.each([...remoteTools.flatMap(tool => disallowed.map(reason => ({ tool, reason }))),
+      { tool: "python" as const, reason: "suspended" as const }, { tool: "python" as const, reason: "telegram" as const }])(
+      "does not park a $tool action for $reason even if the worker advertises support", async ({ tool, reason }) => {
+        const f = await requestApproval(reason === "anonymous" || reason === "legacy" ? reason : "registered",
+          reason === "expired" ? "expired" : "signed", {
+            ...action(tool), ...(reason === "telegram" ? { channel: "telegram" as const } : {}), suspended: reason === "suspended",
+          });
+        expect(f.id).toBe("");
+        expect(f.result.status).not.toBe("pending_approval");
+        expect(await prisma.approvalRequest.count({ where: { generationRunId: f.run.id } })).toBe(0);
+        expect(await prisma.message.count({ where: { conversationId: f.conversation.id,
+          content: { path: ["kind"], equals: "compute_approval_pending" } } })).toBe(0);
+        expect(await prisma.toolExecution.findMany({ where: { session: { generationRunId: f.run.id } } })).toMatchObject([
+          { status: "BLOCKED", policyDecision: "DENY", approvalRequestId: null },
+        ]);
+        assertDispatch();
+      }, 30000);
+    it.each(remoteTools.flatMap(tool => ["true", "false"].flatMap(publication =>
+      ["true", "false"].map(wait => ({ tool, publication, wait })))))(
+      "gates $tool waits independently of publication ($wait / $publication)", async ({ tool, publication, wait }) => {
+        const previous = process.env.DELEGATE_WORKBENCH_PUBLICATION;
+        vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", publication);
+        vi.stubEnv("DELEGATE_V2_APPROVAL_WAIT", wait);
+        try {
+          const f = await requestApproval("registered", "session", action(tool));
+          expect(Boolean(f.id)).toBe(wait === "true");
+          expect(f.result.status === "pending_approval").toBe(wait === "true");
+          expect(await prisma.approvalRequest.count({ where: { generationRunId: f.run.id } })).toBe(wait === "true" ? 1 : 0);
+          assertDispatch();
+        } finally {
+          vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", previous);
+          vi.stubEnv("DELEGATE_V2_APPROVAL_WAIT", "true");
+        }
+      }, 30000);
+    it.each(remoteTools)("expires a pending %s approval before the Owner can resolve it", async tool => {
+      const f = await parked(tool);
+      await prisma.approvalRequest.update({ where: { id: f.id }, data: { expiresAt: new Date(0) } });
+      await expect(resolveApproval(f.id, { resolution: "approved", resolvedBy: f.owner.id }))
+        .rejects.toThrow("approval_request_expired");
+      expect(await f.dispatch()).toBe(false);
+      expect(await prisma.approvalRequest.findUniqueOrThrow({ where: { id: f.id } })).toMatchObject({ status: "EXPIRED" });
+      expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.execution.id } })).toMatchObject({ status: "CANCELED" });
+      assertDispatch();
+    }, 30000);
+    it.each(remoteTools)("blocks a revoked session after approval and before %s dispatch", async tool => {
+      const f = await parked(tool);
+      await f.approve();
+      await prisma.appSession.update({ where: { id: f.appSession!.id }, data: { revokedAt: new Date(), revokedReason: "test_logout" } });
+      expect(await f.dispatch()).toBe(true);
+      expect(await f.dispatch()).toBe(false);
+      assertDispatch();
+      expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.execution.id } })).toMatchObject({
+        status: "FAILED", transportOutcome: "confirmed_not_sent",
+      });
+    }, 30000);
+  });
 
   // Only enter the race after the broker has persisted the dispatch fence.
   // Re-await the operation outside the broker, which catches provider errors.
@@ -385,7 +762,7 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
     const scope = { runId: run.id, representativeId: rep.id, conversationId: conversation.id, contactId: contact.id,
       versionId: version.id, audienceIdentityId: audience.id };
     await expect(v2ApprovalAccess(scope)).resolves.toBe("eligible");
-    const { id, result } = await requestPython({ rep, version, conversation, contact, audience, run, outbox, setup: setup!, authority });
+    const { id, result } = await requestTool({ rep, version, conversation, contact, audience, run, outbox, setup: setup!, authority });
     expect(result.status).toBe("pending_approval");
     expect(await prisma.approvalRequest.findUniqueOrThrow({ where: { id } })).toMatchObject({
       maximumApprovedEffect: { ...scope, messageId: received.message.id, episodeId: received.message.episodeId },

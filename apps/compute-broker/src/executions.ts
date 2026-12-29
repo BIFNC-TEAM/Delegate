@@ -334,6 +334,23 @@ export async function executeTool(sessionId: string, rawInput: unknown) {
   }
 
   const requestPayload = buildExecutionRequestPayload(normalized);
+  // Capture the definition from the same server-side grant as the policy
+  // decision. A subsequent discovery must never change what the owner approves.
+  const mcpApproval = (() => {
+    if (!normalized.v2Approval || effectiveDecision.decision !== "ask" || normalized.capability !== "mcp") return;
+    const definition = context.runtimeAuthority.mcpBindings
+      .find(grant => grant.id === mcpBinding?.id)?.toolDefinitions?.find(tool =>
+        tool.exactToolName === normalized.toolName && tool.bindingRevision === mcpBinding?.configRevision);
+    if (!mcpBinding || !definition?.toolSchemaHash || !definition.bindingDefinitionHash) {
+      throw new SessionError(409, "v2_approval_scope_changed");
+    }
+    return {
+      mcpBindingId: mcpBinding.id, mcpRevision: mcpBinding.configRevision,
+      mcpToolName: definition.exactToolName,
+      mcpSchemaHash: definition.toolSchemaHash.replace(/^sha256:/u, ""),
+      mcpDefinitionHash: definition.bindingDefinitionHash.replace(/^sha256:/u, ""),
+    };
+  })();
   const reservation = await prepareLogicalAction({ session: context.session, effect: actionEffect(normalized),
     ...(normalized.logicalAction ? { action: normalized.logicalAction } : {}),
     ...(normalized.generationWorkLease ? { workLease: normalized.generationWorkLease } : {}),
@@ -370,6 +387,7 @@ export async function executeTool(sessionId: string, rawInput: unknown) {
 
     const approval = await createApprovalRequestForExecution({
       ...(normalized.v2Approval ? { webLease: normalized.generationWorkLease! } : {}),
+      ...(mcpApproval ? { mcpApproval } : {}),
       representativeId: context.session.representativeId,
       contactId: context.session.contactId ?? null,
       conversationId: context.session.conversationId ?? null,
@@ -384,6 +402,24 @@ export async function executeTool(sessionId: string, rawInput: unknown) {
       ...(effectiveDecision.matchedRuleId
         ? { matchedPolicyRuleId: effectiveDecision.matchedRuleId }
         : {}),
+    }).catch(async error => {
+      // The logical action was reserved in a separate transaction. If parking
+      // failed, do not leave its ordinal waiting for an approval that cannot
+      // arrive. A committed approval or an active lease wins this race.
+      if (normalized.v2Approval && reservation?.kind === "reserved") {
+        await prisma.toolExecution.updateMany({
+          where: {
+            id: execution.id, sessionId, requestPayloadHash: execution.requestPayloadHash,
+            status: "BLOCKED", approvalRequestId: null, executionLeaseToken: null,
+            transportOutcome: null, startedAt: null, finishedAt: null,
+          },
+          data: {
+            status: "FAILED", transportOutcome: "confirmed_not_sent",
+            semanticOutcome: "failed", finishedAt: new Date(),
+          },
+        });
+      }
+      throw error;
     });
 
     const session = await touchSessionIdle(sessionId);
@@ -2510,7 +2546,7 @@ function normalizeExecutionInputBase(
         content: undefined,
         path: undefined,
         url: parsed?.toString(),
-        domain: input.domain ?? parsed?.hostname,
+        domain: parsed?.hostname ?? input.domain,
         task: browserMode === "native" ? input.task : undefined,
         nativeProvider: browserMode === "native" ? input.nativeProvider : undefined,
         maxSteps: browserMode === "native" ? input.maxSteps : 1,

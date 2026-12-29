@@ -16,7 +16,7 @@ import {
 type ProfileResource = {
   id: string;
   title: string;
-  kind: "material" | "deliverable";
+  kind: "material" | "deliverable" | "original";
   href: string | null;
 };
 
@@ -192,9 +192,13 @@ export function RepresentativeProfileInspector(props: {
             <strong>{t.publicResourcesLabel}</strong>
             <div className="representative-profile-resources">
               {(props.visitor ? props.resources : props.resources.slice(0, 3)).map((resource) => resource.href ? (
-                <a href={resource.href} key={resource.id}>
+                <a href={resource.kind === "original" && !props.audienceAuthenticated ? props.loginHref : resource.href} key={resource.id}>
                   <span>{resource.title}</span>
-                  <small>{resource.kind === "material" ? t.materialLabel : t.deliverableLabel}</small>
+                  <small>{resource.kind === "original"
+                    ? props.audienceAuthenticated
+                      ? (props.locale === "zh" ? "下载原件" : "Download original")
+                      : (props.locale === "zh" ? "登录后下载" : "Sign in to download")
+                    : resource.kind === "material" ? t.materialLabel : t.deliverableLabel}</small>
                 </a>
               ) : (
                 <span className="is-unavailable" key={resource.id}>

@@ -184,6 +184,7 @@ enum InvoiceStatus {
 }
 
 enum EventType {
+  REPRESENTATIVE_ORIGINAL_ACCESS_CHANGED
   REPRESENTATIVE_VERSION_PUBLISHED
   REPRESENTATIVE_VERSION_ACTIVATED
   MESSAGE_RECEIVED
@@ -2452,7 +2453,24 @@ model Representative {
   @@index([activeVersionId])
 }
 
+model WorkbenchDownloadGrant {
+  representativeId     String
+  assetId              String
+  versionId            String
+  ownerId              String
+  processingVersion    Int
+  checksum             String
+  sourceObjectChecksum String
+  grantedAt            DateTime @default(now())
+  version              RepresentativeVersion @relation(fields: [versionId, representativeId], references: [id, representativeId], onDelete: Cascade, onUpdate: NoAction)
+  binding              KnowledgeAssetRepresentative @relation(fields: [assetId, representativeId], references: [assetId, representativeId], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([representativeId, assetId])
+  @@index([versionId])
+}
+
 model RepresentativeVersion {
+  downloadGrants WorkbenchDownloadGrant[]
   workspaceSnapshots WorkspaceSnapshot[]
   workspaceVersion   WorkspaceVersion?
   id                             String                          @id @default(cuid())
@@ -3728,6 +3746,7 @@ model KnowledgeAsset {
 }
 
 model KnowledgeAssetRepresentative {
+  downloadGrants WorkbenchDownloadGrant[]
   id               String                     @id @default(cuid())
   assetId          String
   representativeId String

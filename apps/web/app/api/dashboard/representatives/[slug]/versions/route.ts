@@ -6,7 +6,7 @@ import { deliveryBudgetResponse } from "./delivery-budget";
 import {
   assertOwnerCanManageSkills,
   getRepresentativeOperationsSnapshot,
-  listWorkbenchDownloads,
+  listWorkbenchOriginals,
   publishRepresentativeVersion,
   previewRepresentativeVersion,
   WorkbenchPublicationConflict,
@@ -24,22 +24,30 @@ export async function GET(
   const { slug } = await params;
   try {
     const session = await requireDashboardRepresentativeAccess(slug);
+    const preview = new URL(request.url).searchParams.get("preview") === "1";
     const snapshot = await getRepresentativeOperationsSnapshot({
       representativeSlug: slug,
-      includePublicationPreview: new URL(request.url).searchParams.get("preview") === "1",
+      includePublicationPreview: preview,
       ...(session?.ownerId ? { ownerId: session.ownerId } : {}),
     });
     if (!snapshot) return NextResponse.json({ error: "Representative not found." }, { status: 404 });
-    if (snapshot.publishedPreview?.knowledgeSettings?.files.some(file => file.allowDownload)) {
-      snapshot.publishedPreview.downloadableIds = (await listWorkbenchDownloads(slug)).map(file => file.id);
+    if (preview && session?.ownerId && snapshot.representative.id.startsWith("onboarding-") &&
+        snapshot.publishedPreview?.knowledgeSettings && snapshot.representative.activeVersion) {
+      const originals = await listWorkbenchOriginals({ ownerId: session.ownerId, representativeSlug: slug,
+        expectedVersionNumber: snapshot.representative.activeVersion });
+      snapshot.publishedPreview.originals = originals;
+      snapshot.publishedPreview.downloadableIds = snapshot.publicWebAvailable
+        ? originals.filter(file => file.allowed && file.available).map(file => file.id) : [];
     }
-    return NextResponse.json(snapshot);
+    return NextResponse.json(snapshot, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
+    if (error instanceof WorkspaceEditorError) return NextResponse.json(
+      { error: "线上版本已变化，请重新检查。" }, { status: 409, headers: { "Cache-Control": "private, no-store" } });
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Failed to load representative versions." },
-      { status: 500 },
+      { error: "Failed to load representative versions." },
+      { status: 500, headers: { "Cache-Control": "private, no-store" } },
     );
   }
 }
@@ -77,7 +85,9 @@ export async function POST(
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
     if (error instanceof WorkspaceEditorError) {
-      return NextResponse.json({ code: error.code, error: "Review the saved setup, selected changes and current release again." }, { status: 409 });
+      return NextResponse.json({ code: error.code, error: error.code === "WORKSPACE_NO_RELEASE_CHANGE"
+        ? "没有需要发布的新版本。仅修改指令或技能补充时，请在高级配置中选择保存并生效。"
+        : "Review the saved setup, selected changes and current release again." }, { status: 409 });
     }
     const budget = deliveryBudgetResponse(error);
     if (budget) return budget;

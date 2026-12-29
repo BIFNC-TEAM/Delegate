@@ -6,7 +6,10 @@ import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown"
 import { delegateMarkdown } from "@delegate/model-runtime/markdown";
 import { citationRangePlugin, type CitationTextRange } from "./citation-markdown";
 
-type Source = { title: string; number?: number; domain?: string; url?: string };
+import { parseOriginalRequest } from "./original-request";
+import { buildPublicAudienceLoginHref } from "./public-auth";
+
+type Source = { downloadUrl?: string; title: string; number?: number; domain?: string; url?: string };
 type Card = { rangeId: string; request: number; left: number; top: number; anchorLeft: number; anchorBottom: number; state: "loading" | "available" | "unavailable"; sources: Source[] };
 type CitationInteraction = { messageId?: string | undefined; locale: "zh" | "en"; activeRange?: string | undefined; open: (id: string, target: HTMLButtonElement) => Promise<void> };
 const CitationContext = createContext<CitationInteraction | null>(null);
@@ -18,8 +21,22 @@ function CitationSpan({ node, children, ...props }: ComponentProps<"span"> & Ext
     aria-controls={`citation-${interaction.messageId}-${id}`} aria-expanded={interaction.activeRange === id}
     onClick={event => { event.stopPropagation(); void interaction.open(id, event.currentTarget); }}>{children}</button> : <span {...props}>{children}</span>;
 }
-export function PublicChatText({ text, ranges, messageId, representativeSlug, locale = "zh" }: {
-  text: string; ranges?: CitationTextRange[] | undefined; messageId?: string; representativeSlug?: string; locale?: "zh" | "en";
+export function CitationOriginalLink({ url, representativeSlug, messageId, rangeId, authenticated, locale }: {
+  url: string; representativeSlug: string; messageId: string; rangeId: string; authenticated: boolean; locale: "zh" | "en";
+}) {
+  const base = "/reps/" + encodeURIComponent(representativeSlug) + "/knowledge/";
+  if (typeof url !== "string" || !url.startsWith(base)) return null;
+  const parsed = new URL(url, "https://delegate.invalid");
+  if (!parsed.pathname.startsWith(base) || !/^[^/]+\/download$/.test(parsed.pathname.slice(base.length)) || parsed.hash) return null;
+  const requested = parseOriginalRequest(parsed.searchParams);
+  if (requested?.citation?.messageId !== messageId || requested.citation.rangeId !== rangeId) return null;
+  return authenticated
+    ? <a href={url}>{locale === "zh" ? "下载原件" : "Download original"}</a>
+    : <a href={buildPublicAudienceLoginHref(representativeSlug, locale)}>{locale === "zh" ? "登录后下载" : "Sign in to download"}</a>;
+}
+
+export function PublicChatText({ text, ranges, messageId, representativeSlug, locale = "zh", authenticated = false }: {
+  authenticated?: boolean; text: string; ranges?: CitationTextRange[] | undefined; messageId?: string; representativeSlug?: string; locale?: "zh" | "en";
 }) {
   const [card, setCard] = useState<Card | null>(null);
   const request = useRef(0);
@@ -96,7 +113,11 @@ export function PublicChatText({ text, ranges, messageId, representativeSlug, lo
       <div aria-live="polite">{card.state === "loading" ? (locale === "zh" ? "正在核验来源…" : "Checking sources…")
         : card.state === "unavailable" ? (locale === "zh" ? "来源已不可用" : "Source unavailable")
           : <ul>{card.sources.map((source, index) => <li key={index}>{source.number !== undefined
-            ? `[${locale === "zh" ? "来源" : "Source"} ${source.number}] ${source.title}` : source.title}</li>)}</ul>}</div>
+            ? `[${locale === "zh" ? "来源" : "Source"} ${source.number}] ${source.title}` : source.title}
+            {source.downloadUrl && messageId && representativeSlug && <> <CitationOriginalLink
+              url={source.downloadUrl} messageId={messageId} rangeId={card.rangeId}
+              representativeSlug={representativeSlug} authenticated={authenticated} locale={locale} /></>}
+          </li>)}</ul>}</div>
     </div>, document.body) : null}
   </div></CitationContext.Provider>;
 }

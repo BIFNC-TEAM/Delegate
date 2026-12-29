@@ -92,6 +92,7 @@ export * from "./workbench-retrieval";
 export * from "./public-memory-display";
 export * from "./public-material-delivery";
 export * from "./workbench-download";
+export * from "./workbench-originals";
 export * from "./private-channel-answer-source";
 export * from "./owner-access";
 export * from "./owner-billing-products";

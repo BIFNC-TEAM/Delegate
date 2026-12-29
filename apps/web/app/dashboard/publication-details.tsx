@@ -44,8 +44,9 @@ export function PublicationDetails({ review, zh, isPending, onOwnerChange }: {
           {skill.additions.map(layer => <p key={layer.scope} style={{ whiteSpace: "pre-wrap" }}>
             {layer.scope === "owner" ? "Owner" : zh ? "本代表" : "Representative"} · {layer.text}</p>)}</div>)}
         {review.skipped.map((item, i) => <p key={i}>{zh ? "未加入" : "Skipped"} · {item.displayName} · {item.reason}</p>)}
-        <details open={review.mode === "knowledge"}>
+        <details open={review.mode === "knowledge" || !!review.after.files?.length || !!review.before?.files?.length}>
           <summary>{zh ? "公开问答、资料和资产变更" : "Public FAQs, materials and assets"}</summary>
+          <KnowledgeChanges review={review} zh={zh} />
           {review.before && <KnowledgeReview data={review.before} label={zh ? "目前线上" : "Current"} zh={zh} />}
           <KnowledgeReview data={review.after} label={zh ? "发布后" : "After publication"} zh={zh} />
         </details>
@@ -53,9 +54,42 @@ export function PublicationDetails({ review, zh, isPending, onOwnerChange }: {
   );
 }
 
+type Knowledge = PublicationReview["after"];
+type ReviewedFile = { id: string; allowDownload: boolean; title?: string; originalAvailable?: boolean };
+
+function questionTitle(data: Knowledge, id: string) {
+  const question = data.faq.find(item => item?.id === id);
+  return typeof question?.title === "string" ? question.title : id;
+}
+
+function KnowledgeChanges({ review, zh }: { review: PublicationReview; zh: boolean }) {
+  const {before, after} = review;
+  if (!before) return null;
+  const removed = before.featuredFaqIds?.filter(id => !after.featuredFaqIds?.includes(id)) ?? [];
+  const oldSources = Object.keys(before.faqSources ?? {}).filter(id => !Object.hasOwn(after.faqSources ?? {}, id));
+  const withdrawn = before.files?.filter(file =>
+    file.allowDownload && !after.files?.some(next => next.id === file.id && next.allowDownload)) ?? [];
+  return <>
+    {removed.length > 0 && <p>{zh ? "移除置顶" : "No longer featured"} · {removed.map(id => questionTitle(before,id)).join(" / ")}</p>}
+    {oldSources.length > 0 && <p>{zh ? "移除出处" : "Sources removed"} · {oldSources.map(id => before.faqSources?.[id]).join(" / ")}</p>}
+    {withdrawn.length > 0 && <p>{zh ? "停止提供原件下载" : "Download access removed"} · {withdrawn.map((file: ReviewedFile) => file.title || file.id).join(" / ")}</p>}
+  </>;
+}
+
 function KnowledgeReview({ data, label, zh }: { data: PublicationReview["after"]; label: string; zh: boolean }) {
   const names = zh ? ["常见问答", "公开资料", "知识资产"] : ["FAQs", "Materials", "Assets"];
   return <div><strong>{label}</strong>
+    {!!data.featuredFaqIds?.length && <p>{zh ? "置顶" : "Featured"} · {data.featuredFaqIds.map(id => questionTitle(data,id)).join(" / ")}</p>}
+    {Object.entries(data.faqSources ?? {}).map(([id, source]) => (
+      <p key={id}>{questionTitle(data, id)} · {zh ? "出处" : "Source"} · {source}</p>
+    ))}
+    {data.files?.map((file: ReviewedFile) => <p key={file.id}>
+      {file.title || file.id} · {file.originalAvailable === false
+        ? zh ? "原件不可用，不能下载" : "Original unavailable"
+        : file.allowDownload
+          ? zh ? "仅登录访客可下载" : "Signed-in visitors only"
+          : zh ? "下载已关闭，开放需单独授权" : "Downloads off. Grant access separately."}
+    </p>)}
     {[data.faq, data.materials, data.knowledgeAssets].map((list, index) => <details key={index}>
       <summary>{names[index]} · {list.length}</summary>
       {list.map((item, n) => <div key={n} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>

@@ -10,6 +10,19 @@ describe("public artifact delivery headers", () => {
     vi.clearAllMocks();
     mocks.principal.mockResolvedValue({ principal: { audienceIdentityId: "identity" }, sessionState: {} });
   });
+  it.each([
+    ["authenticated", "another-visitor"],
+    ["anonymous", "unrelated-anonymous"],
+    ["anonymous", "after-logout"],
+  ])("scopes a copied private task URL to the current %s identity %s", async (mode, audienceIdentityId) => {
+    mocks.principal.mockResolvedValue({ principal: { audienceIdentityId, mode }, sessionState: {} });
+    mocks.artifact.mockResolvedValue(null);
+    const response = await GET(new Request("http://localhost/reps/rep/chat/artifacts/artifact/download?audienceIdentityId=identity"),
+      { params: Promise.resolve({ slug: "rep", artifactId: "artifact" }) });
+    expect(mocks.artifact).toHaveBeenCalledWith({ representativeSlug: "rep", artifactId: "artifact", audienceIdentityId });
+    expect(response.status).toBe(404);
+    expect(response.headers.has("Content-Disposition")).toBe(false);
+  });
   it.each(["text/html", "image/svg+xml", "application/octet-stream"])("does not render %s as active same-origin content", async mimeType => {
     mocks.artifact.mockResolvedValue({ mimeType, fileName: "fixture.html", buffer: Buffer.from("<script>window.fixture=true</script>") });
     const response = await GET(new Request("http://localhost/reps/rep/chat/artifacts/artifact/download?inline=1"), { params: Promise.resolve({ slug: "rep", artifactId: "artifact" }) });

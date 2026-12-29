@@ -599,7 +599,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                   <h3>
                     已关联文件 <span>{linked.length}</span>
                   </h3>
-                  <small>下载权限仅适用于当前对外代理</small>
+                  <small>原件仅供已登录且获授权的访客下载</small>
                 </div>
                 <div className="d-kb-file-list">
                   {linked.map((a) => (
@@ -639,7 +639,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                             })
                           }
                         />
-                        <span>允许下载</span>
+                        <span>{p.hasPublishedVersion ? "保留下载" : "允许下载"}</span>
                       </label>
                       <div className="d-kb-row-actions">
                         {a.status === "failed" &&
@@ -675,7 +675,9 @@ export function RepresentativeKnowledgeRules(p: Props) {
                   <p>
                     <strong>默认不允许访客下载原文件</strong>
                     <span>
-                      关闭下载后，资料仍可用于回答。移除关联不会删除知识库文件。
+                      {p.hasPublishedVersion
+                        ? "完整发布时仅保留已勾选且仍有效的授权。新增或更换原件后，请在“发布与渠道”单独开放下载。"
+                        : "首次完整发布时可按勾选开放下载。仅登录访客可下载已授权的原件，关闭下载不影响用资料回答。"}
                     </span>
                   </p>
                 </div>

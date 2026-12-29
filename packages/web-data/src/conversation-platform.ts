@@ -11,7 +11,9 @@ import { createPublishedInstructions } from "./workspace/activation";
 import { lockEditor, WorkspaceEditorError } from "./workspace/editor";
 import { indexClawHubPins } from "./clawhub-runtime-release";
 import { clawHubSkillMatchingRules, parseClawHubSkillSelection } from "./clawhub-skill-adapter";
-import { refreshKnowledgeBindings } from "./knowledge-library";
+import { lockKnowledgeBindings, refreshKnowledgeBindings } from "./knowledge-library";
+import { originalChecksum, switchOriginalGrants } from "./workbench-original-pins";
+import type { listWorkbenchOriginals } from "./workbench-originals";
 import { ownerVersionTrigger, publishedVersionSyncAllowed } from "./workbench-retrieval";
 import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
 import { boundaryPresets } from "@delegate/domain/representative-knowledge-settings";
@@ -767,6 +769,7 @@ export type RepresentativeOperationsSnapshot = {
   publishedPreview?: {
     ownerName?: string;
     downloadableIds?: string[];
+    originals?: Awaited<ReturnType<typeof listWorkbenchOriginals>>;
     name: string;
     tagline: string;
     tone: string;
@@ -12689,7 +12692,10 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
   // New work requires a publishable lifecycle. Replays only read a verified receipt.
   checkPublicationTarget(target);
   const isWorkbench = target.id.startsWith("onboarding-");
-  if (isWorkbench) await acquireRepresentativeKnowledgePackLock(tx, target.id, { required: true });
+  if (isWorkbench) {
+    await acquireRepresentativeKnowledgePackLock(tx, target.id, { required: true });
+    if (input.mode === "knowledge") await lockKnowledgeBindings(tx, input.ownerId, target.id, []);
+  }
   const representative = await tx.representative.findUnique({
     where: { slug: input.representativeSlug },
     include: {
@@ -12704,7 +12710,7 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
           asset: {
             select: {
               checksum: true, status: true, visibility: true, ownerId: true, archivedAt: true,
-              processingVersion: true,
+              processingVersion: true, title: true, sourceObjectKey: true, sourceObjectBucket: true, sourceObjectChecksum: true,
             },
           },
         },
@@ -12814,8 +12820,10 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
   const { owner, ...release } = representative;
   const draft = input.mode === "knowledge" ? {
     knowledge: { faq: representative.knowledgePack?.faq ?? [], materials: representative.knowledgePack?.materials ?? [] },
+    ...(hasWorkbenchSettings ? { knowledgeSettings: pack?.workbenchSettings ?? defaultKnowledgeSettings() } : {}),
     knowledgeAssets: representative.knowledgeAssetLinks.map(({ assetId, asset }) => ({
       assetId, checksum: asset.checksum, processingVersion: asset.processingVersion,
+      ...(originalChecksum(asset) ? { sourceObjectChecksum: originalChecksum(asset)! } : {}),
     })),
   } : {
     ...buildRepresentativeSnapshot({
@@ -12832,7 +12840,8 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
     throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
   }
   const assetGrants = representative.knowledgeAssetLinks.map(({ id, usageMode, asset }) => [id, usageMode, asset.visibility]);
-  const plan = await publicationPlan(tx, input, representative, draft, assetGrants, catalog);
+  const plan = await publicationPlan(tx, input, representative, draft, assetGrants, catalog,
+    new Map(links.map(link => [link.assetId, link.asset.title])));
   return { representative, plan, workbench, isWorkbench, authorizedSync, groupActivation };
 }
 
@@ -12903,6 +12912,9 @@ export async function publishRepresentativeVersion(request: unknown) {
         changeSummary: input.changeSummary?.trim() || null,
         publishedBy: input.publishedBy,
       },
+    });
+    if (snapshot.knowledgeSettings) await switchOriginalGrants(tx, {
+      representativeId: representative.id, ownerId: representative.ownerId, versionId: version.id, snapshot,
     });
     // A refresh can put a READY asset back into PROCESSING. Pin the released bytes first.
     if (workbench) await refreshKnowledgeBindings(tx, representative.ownerId, changedBindings);
@@ -12995,6 +13007,9 @@ function buildRepresentativeSnapshot(representative: {
     asset: {
       checksum: string | null;
       processingVersion: number;
+      sourceObjectChecksum: string | null;
+      sourceObjectKey: string | null;
+      sourceObjectBucket: string | null;
     };
   }>;
   capabilityProfiles: Array<{
@@ -13177,6 +13192,7 @@ function buildRepresentativeSnapshot(representative: {
       assetId: link.assetId,
       checksum: link.asset.checksum,
       processingVersion: link.asset.processingVersion,
+      ...(originalChecksum(link.asset) ? { sourceObjectChecksum: originalChecksum(link.asset)! } : {}),
     })),
     skills: publishedSkillLinks.map((link) => link.snapshot),
     ...(publishedSkillLinks.some(link => "contentDigest" in link.snapshot)

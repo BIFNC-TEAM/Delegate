@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  principal: vi.fn(), revalidate: vi.fn(), governed: vi.fn(),
+  principal: vi.fn(), revalidate: vi.fn(), governed: vi.fn(), citation: vi.fn(),
   runtime: vi.fn(), representative: vi.fn(), asset: vi.fn(), storage: vi.fn(),
   expired: new Error("session expired"),
 }));
@@ -30,6 +30,7 @@ vi.mock("@delegate/web-data", async () => ({
   ...await import("../../../packages/web-data/src/workbench-download"),
   PublicMaterialAccessError: (await import("../../../packages/web-data/src/public-material-delivery")).PublicMaterialAccessError,
   resolveGovernedPublicMaterialDownload: mocks.governed,
+  readCitationDownload: mocks.citation,
   getPublicRepresentativeRuntime: mocks.runtime,
 }));
 
@@ -45,8 +46,8 @@ const source = {
 };
 const files = [{ id: "a", allowDownload: true }, { id: "b", allowDownload: false }];
 
-function download(kind: "knowledge" | "materials", assetId = "a") {
-  const token = kind === "materials" ? "?token=signed" : "";
+function download(kind: "knowledge" | "materials", assetId = "a", query = "?versionId=v1") {
+  const token = kind === "materials" ? "?token=signed" : query;
   const request = new Request(`https://delegate.test/reps/demo/${kind}/${assetId}/download${token}`);
   const route = kind === "knowledge" ? knowledge : materials;
   return route(request, { params: Promise.resolve({ slug: "demo", assetId }) });
@@ -66,16 +67,24 @@ beforeEach(() => {
     principal: { mode: "authenticated", audienceId: "device", audienceIdentityId: "visitor" },
     revalidate: mocks.revalidate, sessionState: {},
   });
-  mocks.runtime.mockResolvedValue({ status: "available", setup: { knowledgeSettings: { files } } });
+  mocks.runtime.mockResolvedValue({ status: "available", setup: { id: "rep", knowledgeSettings: { files } } });
   mocks.representative.mockResolvedValue({
     id: "rep", ownerId: "owner",
-    activeVersion: { snapshot: {
-      knowledgeSettings: { files },
-      knowledgeAssets: files.map(({ id }) => ({ assetId: id, checksum: "text-hash", processingVersion: 2 })),
-    } },
+    activeVersion: {
+      id: "v1",
+      downloadGrants: [{ assetId: "a", ownerId: "owner", processingVersion: 2,
+        checksum: "text-hash", sourceObjectChecksum: source.sourceObjectChecksum }],
+      snapshot: {
+        knowledgeSettings: { files },
+        knowledgeAssets: files.map(({ id }) => ({
+          assetId: id, checksum: "text-hash", processingVersion: 2, sourceObjectChecksum: source.sourceObjectChecksum,
+        })),
+      },
+    },
   });
   mocks.asset.mockResolvedValue(source);
   mocks.storage.mockResolvedValue(file);
+  mocks.citation.mockResolvedValue(file);
   mocks.governed.mockResolvedValue({ kind: "bytes", ...file, processingVersion: 2 });
 });
 
@@ -116,7 +125,7 @@ describe("C018 published workbench file authorization", () => {
 
   it("rechecks the published download permission after reading storage", async () => {
     mocks.storage.mockImplementationOnce(async () => {
-      mocks.runtime.mockResolvedValue({ status: "available", setup: { knowledgeSettings: { files: [] } } });
+      mocks.runtime.mockResolvedValue({ status: "available", setup: { id: "rep", knowledgeSettings: { files: [] } } });
       return file;
     });
     await expectDenied(await download("knowledge"), [403, 404, 410]);
@@ -131,5 +140,45 @@ describe("C018 published workbench file authorization", () => {
   it("fails closed if neither an original checksum nor an immutable object version is available", async () => {
     mocks.asset.mockResolvedValue({ ...source, sourceObjectChecksum: null });
     await expectDenied(await download("knowledge"), [403, 404, 410]);
+  });
+});
+
+describe("versioned public and historical original downloads", () => {
+  it.each(["", "?versionId=v1&versionId=v2", "?versionId=v1&messageId=m",
+    "?versionId=v1&rangeId=r&ordinal=2", "?versionId=v1&rangeId=r&messageId=m&ordinal=-1",
+    "?versionId=v1&rangeId=r&messageId=m&ordinal=1&ordinal=2",
+  ])("rejects ambiguous or incomplete download parameters %s", async query => {
+    await expectDenied(await download("knowledge", "a", query), [400, 403, 410]);
+    expect(mocks.citation).not.toHaveBeenCalled();
+    expect(mocks.storage).not.toHaveBeenCalled();
+  });
+  it("does not serve a newer published asset for an old public URL", async () => {
+    await expectDenied(await download("knowledge", "a", "?versionId=old"), [403, 404, 410]);
+    expect(mocks.storage).not.toHaveBeenCalled();
+  });
+  it("checks the selected historical citation against the server-authenticated visitor", async () => {
+    const response = await download("knowledge", "a", "?versionId=v0&messageId=m&rangeId=r&ordinal=2");
+    expect(mocks.citation).toHaveBeenCalledWith({
+      representativeSlug: "demo", audienceId: "device", audienceIdentityId: "visitor",
+      assetId: "a", versionId: "v0", messageId: "m", rangeId: "r", ordinal: 2,
+    });
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    expect(mocks.revalidate).toHaveBeenCalled();
+    expect(mocks.storage).not.toHaveBeenCalled();
+  });
+  it("withholds the historical original when the original visitor logs out during the read", async () => {
+    mocks.citation.mockImplementationOnce(async () => {
+      mocks.revalidate.mockRejectedValue(mocks.expired);
+      return file;
+    });
+    await expectDenied(await download("knowledge", "a", "?versionId=v0&messageId=m&rangeId=r&ordinal=2"), [401]);
+    expect(mocks.storage).not.toHaveBeenCalled();
+  });
+  it.each(["knowledge", "materials"] as const)("refuses anonymous identity even if the resolver returned a principal on %s", async kind => {
+    mocks.principal.mockResolvedValue({ principal: { mode: "anonymous", audienceId: "device", audienceIdentityId: "anon" } });
+    await expectDenied(await download(kind), [401]);
+    expect(mocks.storage).not.toHaveBeenCalled();
+    expect(mocks.governed).not.toHaveBeenCalled();
   });
 });

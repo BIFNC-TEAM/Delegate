@@ -22,7 +22,7 @@ export async function prepareWorkbenchPublication(
   const faq = Array.isArray(input.faq)
     ? (input.faq as Array<{ id?: string }>)
     : [];
-  if (settings.featuredFaqIds.some((id) => !faq.some((item) => item.id === id)))
+  if ([...settings.featuredFaqIds, ...Object.keys(settings.faqSources ?? {})].some((id) => !faq.some((item) => item.id === id)))
     throw new WorkbenchPublicationConflict("常见问题展示项已不存在，请重新选择。");
   const affected = await lockKnowledgeBindings(tx, input.ownerId, input.representativeId, settings.files.map(f => f.id));
   const rows = await tx.knowledgeAsset.findMany({
@@ -30,10 +30,12 @@ export async function prepareWorkbenchPublication(
       id: { in: settings.files.map((f) => f.id) },
       ownerId: input.ownerId,
       archivedAt: null,
+      visibility: { in: ["OWNER_ONLY", "SELECTED_REPRESENTATIVES", "PUBLIC_MATERIAL"] },
       status: "READY",
       checksum: { not: null },
     },
-    select: { id: true, checksum: true, processingVersion: true },
+    select: { id: true, checksum: true, processingVersion: true, title: true,
+      sourceObjectKey: true, sourceObjectBucket: true, sourceObjectChecksum: true },
   });
   if (rows.length !== settings.files.length)
     throw new WorkbenchPublicationConflict("部分知识文件未就绪或已不可用，请等待处理完成，或检查文件后重试。");

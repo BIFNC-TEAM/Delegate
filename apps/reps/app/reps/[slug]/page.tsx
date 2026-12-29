@@ -210,7 +210,7 @@ export default async function RepresentativePage({
       : {}),
   };
   const profileResources = [
-    ...workbenchDownloads.map(item=>({id:item.id,title:item.title,kind:"material" as const,href:item.url})),
+    ...workbenchDownloads.map(item => ({ id: item.id, title: item.title, kind: "original" as const, href: item.url })),
     ...representative.knowledgePack.materials.map((item) => ({
       id: item.id,
       title: item.title,

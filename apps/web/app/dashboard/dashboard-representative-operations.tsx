@@ -12,6 +12,7 @@ import type {
 } from "@delegate/web-data";
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
 
+import { publicationReadiness } from "./publication-readiness";
 import { PublicationDetails } from "./publication-details";
 import { InstructionTrial } from "./workspace-trial";
 import { DashboardRepresentativeDirectory } from "./dashboard-representative-directory";
@@ -78,8 +79,8 @@ export function DashboardRepresentativeOperations({
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
-  const completed = snapshot?.readiness.filter((item) => item.complete).length ?? 0;
-  const readyToPublish = Boolean(snapshot && completed === snapshot.readiness.length);
+  const { completed, required, optional, ready: readyToPublish } =
+    publicationReadiness(snapshot?.representative.id ?? "", snapshot?.readiness ?? []);
   const requestedSection = resolveRepresentativeSection(
     searchParams.get("repSection"),
     initialSnapshot?.representative.id.startsWith("onboarding-") ?? false,
@@ -396,12 +397,12 @@ export function DashboardRepresentativeOperations({
 
             <div className="representative-ops-grid">
               <section className="dashboard-v2-panel representative-readiness-panel">
-                <header><div><p>{zh ? "发布检查" : "Publish readiness"}</p><h2>{completed} / {snapshot.readiness.length} {zh ? "项已完成" : "complete"}</h2></div><span className={readyToPublish ? "is-ready" : undefined}>{readyToPublish ? (zh ? "可以发布" : "Ready") : (zh ? "需要补全" : "Needs work")}</span></header>
+                <header><div><p>{zh ? "发布检查" : "Publish readiness"}</p><h2>{completed} / {required} {zh ? "项必填检查已完成" : "required checks complete"}</h2></div><span className={readyToPublish ? "is-ready" : undefined}>{readyToPublish ? (zh ? "可以发布" : "Ready") : (zh ? "需要补全" : "Needs work")}</span></header>
                 <div className="representative-readiness-list">
                   {snapshot.readiness.map((item, index) => (
                     <article className={item.complete ? "is-complete" : undefined} key={item.id}>
                       <span>{item.complete ? "✓" : String(index + 1).padStart(2, "0")}</span>
-                      <div><strong>{localizeReadiness(item.label, locale)}</strong><small>{localizeReadinessDetail(item.id, item.detail, item.complete, locale)}</small></div>
+                      <div><strong>{localizeReadiness(item.label, locale)}{optional(item.id) && (zh ? "（可选）" : " (optional)")}</strong><small>{localizeReadinessDetail(item.id, item.detail, item.complete, locale)}</small></div>
                       {item.id === "channel" ? (
                         <a href={buildChannelsHref(activeSlug, locale)}>
                           {zh ? "管理" : "Manage"} →

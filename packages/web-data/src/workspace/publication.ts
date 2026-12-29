@@ -1,3 +1,5 @@
+import { knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
+import { grantSelect, matchesGrant, originalPin } from "../workbench-original-pins";
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
@@ -20,12 +22,19 @@ const fields = {
   expectedActiveVersion: z.number().int().nonnegative().optional(),
   expectedOwnerName: z.string().max(200).optional(),
   owner: z.literal("latest").optional(), mode: z.enum(["full", "knowledge"]), changeSummary: z.string().trim().max(1000).default("") };
-export const reviewBody = z.strictObject({ ...fields, action: z.literal("preview") });
-export const commitBody = z.strictObject({ ...fields, action: z.literal("confirm"),
+const reviewFields = z.strictObject({ ...fields, action: z.literal("preview") });
+const commitFields = z.strictObject({ ...fields, action: z.literal("confirm"),
   previewId: z.string().uuid(), operationId: z.string().uuid().toLowerCase() });
 const target = { representativeSlug: id, ownerId: id };
-export const reviewRequest = reviewBody.omit({ action: true }).extend(target);
-export const commitRequest = commitBody.omit({ action: true }).extend({ ...target, publishedBy: id });
+function validMode(input: z.output<typeof reviewFields> | Omit<z.output<typeof reviewFields>, "action">) {
+  return input.mode === "full" || (input.owner === undefined && input.authorizeKnowledgeSync === undefined &&
+    input.expectedOwnerName === undefined && input.expectedRevision === undefined &&
+    input.expectedActiveVersion === undefined && input.expectedLatestVersion === undefined);
+}
+export const reviewBody = reviewFields.refine(validMode);
+export const commitBody = commitFields.refine(validMode);
+export const reviewRequest = reviewFields.omit({ action: true }).extend(target).refine(validMode);
+export const commitRequest = commitFields.omit({ action: true }).extend({ ...target, publishedBy: id }).refine(validMode);
 type Input = z.output<typeof reviewRequest>;
 type Commit = z.output<typeof commitRequest>;
 type Tx = Prisma.TransactionClient;
@@ -50,17 +59,56 @@ function items(value: unknown) {
 }
 function publicKnowledge(snapshot: Snapshot) {
   const knowledge = object(snapshot.knowledge ?? {});
+  const settings = snapshot.knowledgeSettings && knowledgeSettingsSchema.parse(snapshot.knowledgeSettings);
   return { faq: items(knowledge.faq ?? []), materials: items(knowledge.materials ?? []),
-    knowledgeAssets: items(snapshot.knowledgeAssets ?? []) };
+    knowledgeAssets: items(snapshot.knowledgeAssets ?? []),
+    ...(settings ? { featuredFaqIds: settings.featuredFaqIds, faqSources: settings.faqSources ?? {}, files: settings.files } : {}) };
 }
 
-// Knowledge publication is a server-side projection over the exact live
-// release. No draft policy, channel, identity, tool or install enters it.
+function describeKnowledge(snapshot: Snapshot, titles: Map<string, string>) {
+  const data = publicKnowledge(snapshot);
+  const originalIds = new Set(data.knowledgeAssets.flatMap(asset => {
+    const pin = object(asset);
+    return pin.sourceObjectChecksum ? [pin.assetId] : [];
+  }));
+  return { ...data, ...(data.files ? { files: data.files.map(file => ({
+    ...file, title: titles.get(file.id) ?? file.id, originalAvailable: originalIds.has(file.id),
+  })) } : {}) };
+}
+
+// Only selected knowledge metadata comes from the draft. File identity comes
+// from approved bindings. A saved toggle cannot reauthorize a replaced source.
+function selectedKnowledge(rep: Rep, draft: Snapshot, pinned: boolean,
+  grants: Array<Prisma.WorkbenchDownloadGrantGetPayload<{select: typeof grantSelect}>>) {
+  if (!draft.knowledgeSettings) return draft;
+  const parsed = knowledgeSettingsSchema.safeParse(draft.knowledgeSettings);
+  if (!parsed.success) conflict();
+  const settings = parsed.data;
+  const faq = items(object(draft.knowledge).faq);
+  const ids = new Set(faq.flatMap(item => {
+    const row = object(item);
+    return row.kind === "faq" && typeof row.id === "string" && typeof row.title === "string" &&
+      typeof row.summary === "string" && row.summary.trim() ? [row.id] : [];
+  }));
+  if ([...settings.featuredFaqIds, ...Object.keys(settings.faqSources ?? {})].some(id => !ids.has(id))) conflict();
+  const files = z.array(originalPin).parse(draft.knowledgeAssets).map(pin => {
+    const requested = settings.files.some(f => f.id === pin.assetId && f.allowDownload);
+    const continuing = grants.some(g => matchesGrant(pin, g, rep.ownerId));
+    return { id: pin.assetId, allowDownload: pinned ? continuing
+      : requested && !!pin.sourceObjectChecksum && (!rep.activeVersionId || continuing) };
+  });
+  return { ...draft, knowledgeSettings: { ...settings, files } };
+}
+
 export function replacePublicKnowledge(active: Snapshot, draft: Snapshot) {
   const old = publicKnowledge(active);
   const next = publicKnowledge(draft);
   if (json(old) === json(next)) conflict();
-  return { ...active, knowledge: { ...object(active.knowledge ?? {}), faq: next.faq, materials: next.materials },
+  if (!!active.knowledgeSettings !== !!draft.knowledgeSettings) conflict();
+  const settings = active.knowledgeSettings ? { knowledgeSettings: {
+    ...object(active.knowledgeSettings), featuredFaqIds: next.featuredFaqIds!, faqSources: next.faqSources!, files: next.files!,
+  } } : {};
+  return { ...active, ...settings, knowledge: { ...object(active.knowledge ?? {}), faq: next.faq, materials: next.materials },
     knowledgeAssets: next.knowledgeAssets };
 }
 
@@ -103,15 +151,28 @@ function versionedFields({ channels: _channels, knowledgeBaseVersionId: _base, .
   return fields;
 }
 
-export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Snapshot, assetGrants: string[][], catalog?: OwnerBillingCatalog) {
+export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Snapshot, assetGrants: string[][], catalog?: OwnerBillingCatalog, titles = new Map<string, string>()) {
   const scope = { ownerId: rep.ownerId, representativeId: rep.id };
   const active = rep.activeVersionId ? await tx.representativeVersion.findUniqueOrThrow({
     where: { id: rep.activeVersionId, representativeId: rep.id, status: "PUBLISHED" }, select: { snapshot: true },
   }) : null;
-  const prior = active ? object(active.snapshot) : null;
+  let prior = active ? object(active.snapshot) : null;
+  // An Owner can withdraw or authorize one original after publication.
+  // Compare the draft to the effective grants, never the historical toggle.
+  const grants = prior?.knowledgeSettings && rep.activeVersionId ? await tx.workbenchDownloadGrant.findMany({
+    where: { representativeId: rep.id, versionId: rep.activeVersionId, ownerId: rep.ownerId }, select: grantSelect,
+  }) : [];
+  if (prior?.knowledgeSettings) {
+    const files = publicKnowledge(prior).files ?? [];
+    const pins = z.array(originalPin).parse(prior.knowledgeAssets);
+    prior = { ...prior, knowledgeSettings: { ...object(prior.knowledgeSettings), files: files.map(({ id }) => ({
+      id, allowDownload: pins.some(pin => pin.assetId === id && grants.some(g => matchesGrant(pin, g, rep.ownerId))),
+    })) } };
+  }
   const current = rep.activeVersionId ? await publicationBaseline(tx, { ...scope, versionId: rep.activeVersionId }, input.mode) : null;
   const pinned = input.mode === "knowledge";
   if (pinned && input.owner) conflict();
+  draft = selectedKnowledge(rep, draft, pinned, grants);
   let newerOwner = false;
   const cache = new AgentsParseCache();
   let composition: Composition;
@@ -153,7 +214,7 @@ export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Sna
     declarations(basis.local, cache), segments, patches.map(p => [p.digest, p.useOwner, p.useLocal]), skipped, ...guards]);
   const agentsPrompt = renderAgentsPrompt(segments);
   const skillPatches = new Map(patches.map(p => [p.source === "builtin" ? p.skillPackId : p.releaseId, patchSuffix(p.layers)]));
-  return { snapshot, composition, newerOwner, digest, agentsPrompt, skillPatches, pinned, scope, skipped, prior };
+  return { snapshot, composition, newerOwner, titles, digest, agentsPrompt, skillPatches, pinned, scope, skipped, prior };
 }
 type Plan = Awaited<ReturnType<typeof publicationPlan>>;
 
@@ -187,7 +248,7 @@ export async function writeReview(tx: Tx, plan: Plan, input: Input) {
         selection: patch ? { owner: patch.useOwner, representative: !!patch.useLocal } : null };
     }), skipped: plan.skipped.map(({ displayName, reason }) => ({ displayName, reason })),
     access: input.mode === "full" ? { publicMode: snapshot.publicMode === true, compute: object(snapshot.compute).enabled === true } : null,
-    before: prior ? publicKnowledge(prior) : null, after: publicKnowledge(snapshot) };
+    before: prior ? describeKnowledge(prior, plan.titles) : null, after: describeKnowledge(snapshot, plan.titles) };
 }
 
 export async function verifyReview(tx: Tx, plan: Plan, input: Pick<Commit, "ownerId" | "previewId">) {

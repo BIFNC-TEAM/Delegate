@@ -1,3 +1,4 @@
+import { originalChecksum } from "./workbench-original-pins";
 import { knowledgeIngestionContext, KnowledgeProcessingPending, KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS, lockKnowledgeAssetRows, type IngestionCheckpoint } from "./knowledge-ingestion-context";
 import { KnowledgeResponseLimitError, readKnowledgeResponse } from "./knowledge-response";
 import { KNOWLEDGE_FILE_BYTES, KNOWLEDGE_TEXT_CHARACTERS, knowledgeTextLimitMessage, requiresKnowledgeSourceChange } from "@delegate/domain/knowledge-limits";
@@ -261,17 +262,19 @@ export async function resolveKnowledgeLibraryOwnerId(
 export async function listWorkbenchKnowledgeFiles(ownerId?: string | null) {
   if (shouldUseDemoKnowledge(ownerId)) {
     return (await listKnowledgeAssets(ownerId)).map(({id, title, originalFileName, kind, status, processingError, processingLogs}) =>
-      ({id, title, originalFileName, kind, status, processingError, stage: processingLogs.at(-1)?.stage}));
+      ({id, title, originalFileName, kind, status, processingError, originalAvailable: false, stage: processingLogs.at(-1)?.stage}));
   }
   const rows = await prisma.knowledgeAsset.findMany({
     where: { ownerId: requireOwnerId(ownerId), archivedAt: null, status: { not: KnowledgeAssetStatus.ARCHIVED } },
     orderBy: [{createdAt: "desc"}, {id: "asc"}],
     select: {
       id: true, title: true, originalFileName: true, kind: true, status: true, processingError: true,
+      sourceObjectKey: true, sourceObjectBucket: true, sourceObjectChecksum: true,
       processingLogs: { orderBy: {createdAt: "desc"}, take: 1, select: {stage: true, createdAt: true} },
     },
   });
-  return rows.map(({processingLogs, kind, status, ...file}) => ({
+  return rows.map(({processingLogs, kind, status, sourceObjectKey, sourceObjectBucket, sourceObjectChecksum, ...file}) => ({
+    originalAvailable: !!originalChecksum({ sourceObjectKey, sourceObjectBucket, sourceObjectChecksum }),
     ...file, kind: fromAssetKind(kind), status: fromAssetStatus(status), stage: processingLogs[0]?.stage,
     ...(status === KnowledgeAssetStatus.PROCESSING && processingLogs[0] ? {
       stageMinutes: Math.max(0, Math.floor((Date.now() - processingLogs[0].createdAt.getTime()) / 60_000)),

@@ -1453,7 +1453,7 @@ export function RepresentativeChatPanel(props: {
                       {message.publicKnowledgeIncomplete ? (
                         <small className="representative-answer-source-disclosure">{t.publicKnowledgeIncomplete}</small>
                       ) : null}
-                      {(!service || (message.text && !(message.text === "[附件]" && message.attachments?.length))) && <PublicChatText text={message.text} ranges={message.citationRanges} messageId={message.id} representativeSlug={props.representativeSlug} locale={props.locale} />}
+                      {(!service || (message.text && !(message.text === "[附件]" && message.attachments?.length))) && <PublicChatText text={message.text} authenticated={Boolean(props.audienceAuthenticated)} ranges={message.citationRanges} messageId={message.id} representativeSlug={props.representativeSlug} locale={props.locale} />}
                   {message.role === "assistant" && !isOperator ? <>{message.citationRanges === undefined ? <PublicAnswerSources sources={message.sources} citations={message.citations} locale={props.locale} /> : null}<PublicExecution calls={message.execution} locale={props.locale} /></> : null}
                   {message.role === "assistant"
                     && !message.sources?.length && !message.citations?.length

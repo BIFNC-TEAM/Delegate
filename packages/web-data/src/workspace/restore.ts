@@ -1,3 +1,4 @@
+import { switchOriginalGrants } from "../workbench-original-pins";
 import { isDeepStrictEqual } from "node:util";
 import { knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
 import { getOwnerRepresentativeBillingCatalog } from "../owner-billing-products";
@@ -89,7 +90,7 @@ async function assetGrants(tx: Tx, scope: VersionScope, snapshot: Prisma.InputJs
       assetId: { in: assets.map(a => a.assetId) }, asset: { ownerId: scope.ownerId,
         status: "READY", archivedAt: null, visibility: { in: ["SELECTED_REPRESENTATIVES", "PUBLIC_MATERIAL"] } } },
     select: { id: true, assetId: true, usageMode: true, asset: { select: {
-      checksum: true, processingVersion: true, visibility: true,
+      checksum: true, processingVersion: true, visibility: true, sourceObjectChecksum: true,
     } } },
   });
   const grants = new Map(links.map(link => [link.assetId, link]));
@@ -99,7 +100,7 @@ async function assetGrants(tx: Tx, scope: VersionScope, snapshot: Prisma.InputJs
   return assets.map(a => {
     const link = grants.get(a.assetId);
     if (!link || link.asset.checksum !== a.checksum || link.asset.processingVersion !== a.processingVersion) throw new RestoreUnavailable("asset");
-    return [link.id, link.usageMode, link.asset.visibility];
+    return [link.id, link.usageMode, link.asset.visibility, link.asset.sourceObjectChecksum];
   });
 }
 
@@ -187,7 +188,8 @@ async function plan(tx: Tx, scope: VersionScope, input: Request) {
       // to those grants do not necessarily advance the workspace sequence.
       const reviewed = await tx.knowledgeAssetRepresentative.findMany({
         where: { representativeId }, orderBy: { assetId: "asc" },
-        select: { id: true, assetId: true, enabled: true, reviewStatus: true, usageMode: true },
+        select: { id: true, assetId: true, enabled: true, reviewStatus: true, usageMode: true,
+          downloadGrants: { select: { versionId: true, sourceObjectChecksum: true, processingVersion: true, checksum: true } } },
       });
       bindings = { selected, affected, reviewed };
     }
@@ -288,6 +290,8 @@ export async function activateRepresentativeVersion(request: unknown) {
           // remove surplus links, without converting the usage of retained ones.
           const changed = await syncKnowledgeBindings(tx, ownerId, { id: rep.id, slug: representativeSlug },
             p.bindings.selected, p.bindings.affected);
+          await switchOriginalGrants(tx, { representativeId: rep.id, ownerId, versionId,
+            snapshot: p.validation.snapshot, restoringFrom: rep.activeVersionId! });
           await refreshKnowledgeBindings(tx, ownerId, changed);
         }
         await applyReleasedAccess(tx, rep.id, ownerId, p.validation.snapshot, true);

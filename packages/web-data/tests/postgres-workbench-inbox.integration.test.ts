@@ -1,8 +1,9 @@
 import { publishWorkbenchRelease, restoreWorkbenchRelease } from "./workbench-release-fixture";
-import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
+import { knowledgeSettingsSchema, defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import { splitKnowledgeVolumes } from "@delegate/domain/knowledge-limits";
 import { extractKnowledgeFile, setRepresentativeKnowledgeAssetBindings } from "../src/knowledge-library";
 import * as knowledgeStorage from "../src/knowledge-storage";
+import { confirmWorkbenchOriginal, reviewWorkbenchOriginal } from "../src/workbench-originals";
 import { listWorkbenchDownloads, readWorkbenchDownload } from "../src/workbench-download";
 import { randomUUID, createHash } from "node:crypto";
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -371,14 +372,14 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
   it("C018 does not transfer download consent to a replacement with the same ID and extracted text", async () => {
     const a = Buffer.from("PDF A");
     const b = Buffer.from("PDF B");
-    const { rep, asset } = await publish(true, false, undefined, a);
+    const { rep, asset, version } = await publish(true, false, undefined, a);
     // Publication schedules a binding refresh. Model its completion without an index service.
     await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: { status: "READY" } });
     const storage = vi.spyOn(knowledgeStorage, "readKnowledgeSource").mockImplementation(async ({ objectKey }) => ({
       bytes: objectKey === "original-a" ? a : b, contentType: "application/pdf",
     }));
     try {
-      const download = () => readWorkbenchDownload(rep.slug, asset!.id);
+      const download = () => readWorkbenchDownload(rep.slug, asset!.id, version.id);
       expect(await listWorkbenchDownloads(rep.slug)).toMatchObject([{ id: asset!.id }]);
       expect((await download()).bytes).toEqual(a);
       // Both the object and its database checksum change before a new request.
@@ -391,6 +392,223 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     } finally {
       storage.mockRestore();
     }
+  });
+
+  it("C018 projects featured questions and sources without publishing channel, boundary or permission drafts", async () => {
+    const { rep, owner, version, asset } = await publish(true, false, undefined, Buffer.from("A"));
+    const scope = { representativeSlug: rep.slug, ownerId: owner.id };
+    const where = { representativeId: rep.id };
+    const publishFAQ = async () => {
+      const request = { ...scope, mode: "knowledge" };
+      const review = await previewRepresentativeVersion(request);
+      return { review, commit: () => publishRepresentativeVersion({ ...request, previewId: review.previewId,
+        operationId: randomUUID(), publishedBy: owner.id }) };
+    };
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    try {
+      await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: { status: "READY" } });
+      const question = { id: "q", kind: "faq", title: "营业时间？", summary: "九点" };
+      const settings = defaultKnowledgeSettings([asset!.id]);
+      settings.featuredFaqIds = ["q"];
+      settings.faqSources = { q: "营业手册" };
+      settings.channels = { publicMode: false, groupActivation: "mention_only" };
+      settings.boundaries[0]!.action = "decline";
+      await prisma.knowledgePack.update({ where, data: { faq: [question], workbenchSettings: settings, revision: { increment: 1 } } });
+      const first = await publishFAQ();
+      expect(first.review.after).toMatchObject({ featuredFaqIds: ["q"], faqSources: { q: "营业手册" },
+        files: [expect.objectContaining({ id: asset!.id, allowDownload: true })] });
+      const firstVersion = await first.commit();
+      const live = knowledgeSettingsSchema.parse((version.snapshot as Record<string, unknown>).knowledgeSettings);
+      expect(firstVersion.snapshot).toMatchObject({ publicMode: true, groupActivation: "always", knowledgeSettings: {
+        featuredFaqIds: ["q"], faqSources: { q: "营业手册" }, boundaries: live.boundaries, channels: live.channels,
+      } });
+      settings.featuredFaqIds = [];
+      settings.faqSources = {};
+      await prisma.knowledgePack.update({ where, data: { workbenchSettings: settings } });
+      const second = await publishFAQ();
+      expect(second.review.before).toMatchObject({ featuredFaqIds: ["q"] });
+      expect(second.review.after).toMatchObject({ featuredFaqIds: [], faqSources: {} });
+      await second.commit();
+      expect((await prisma.knowledgePack.findUniqueOrThrow({ where })).workbenchSettings).toEqual(settings);
+      await prisma.knowledgePack.update({ where, data: { faq: [], workbenchSettings: { ...settings, faqSources: { q: "过期来源" } } } });
+      await expect(publishFAQ()).rejects.toThrow();
+      await prisma.knowledgePack.update({ where, data: { workbenchSettings: { ...settings, featuredFaqIds: ["q"] } } });
+      await expect(publishFAQ()).rejects.toThrow();
+      await expect(previewRepresentativeVersion({ ...scope, mode: "knowledge", expectedOwnerName: "draft" })).rejects.toThrow();
+      expect(await prisma.representativeVersion.count({ where })).toBe(3);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("C018 replaces the original, confirms it separately and never revives a revoked grant on restore", async () => {
+    const a = Buffer.from("PDF A"), b = Buffer.from("PDF B");
+    const { rep, owner, version, asset } = await publish(true, false, undefined, a);
+    const scope = { representativeSlug: rep.slug, ownerId: owner.id };
+    const request = { ...scope, mode: "knowledge" };
+    const where = { representativeId: rep.id };
+    const target = { ...scope, assetId: asset!.id, allow: true };
+    const storage = vi.spyOn(knowledgeStorage, "readKnowledgeSource").mockResolvedValue({ bytes: b, contentType: "application/pdf" });
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    try {
+      const hash = knowledgeStorage.checksumKnowledgeSource(b);
+      const initial = defaultKnowledgeSettings([asset!.id]);
+      initial.featuredFaqIds = ["q"];
+      initial.faqSources = { q: "Manual" };
+      initial.files[0]!.allowDownload = true;
+      await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: { status: "READY" } });
+      await prisma.knowledgePack.update({ where, data: {
+        faq: [{ id: "q", kind: "faq", title: "Q", summary: "A" }], workbenchSettings: initial,
+      } });
+      const featured = await previewRepresentativeVersion(request);
+      const previous = await publishRepresentativeVersion({ ...request, previewId: featured.previewId,
+        operationId: randomUUID(), publishedBy: owner.id });
+      const draft = defaultKnowledgeSettings([asset!.id]);
+      draft.files[0]!.allowDownload = true;
+      draft.channels = { publicMode: false, groupActivation: "mention_only" };
+      draft.boundaries[0]!.action = "decline";
+      const pack = await prisma.knowledgePack.update({ where, data: { faq: [], workbenchSettings: draft, revision: { increment: 1 } } });
+      await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: {
+        status: "READY", sourceObjectKey: "replacement-b", sourceObjectChecksum: hash,
+      } });
+      const review = await previewRepresentativeVersion(request);
+      expect(review.before).toMatchObject({ featuredFaqIds: ["q"], faqSources: { q: "Manual" } });
+      expect(review.after).toMatchObject({ faq: [], featuredFaqIds: [], faqSources: {}, files: [expect.objectContaining({ id: asset!.id, allowDownload: false })] });
+      const corrected = await publishRepresentativeVersion({ ...request, previewId: review.previewId,
+        operationId: randomUUID(), publishedBy: owner.id });
+      expect(corrected.snapshot).toMatchObject({ publicMode: true, knowledgeAssets: [{ sourceObjectChecksum: hash }],
+        knowledge: { faq: [] }, knowledgeSettings: {
+          featuredFaqIds: [], faqSources: {}, files: [{ id: asset!.id, allowDownload: false }],
+          boundaries: knowledgeSettingsSchema.parse((previous.snapshot as Record<string, unknown>).knowledgeSettings).boundaries,
+        } });
+      const read = () => readWorkbenchDownload(rep.slug, asset!.id, corrected.id);
+      await expect(read()).rejects.toThrow();
+      const approval = await reviewWorkbenchOriginal(target);
+      expect(approval).toMatchObject({ versionNumber: 3, allow: true });
+      const command = { ...target, previewId: approval.previewId, operationId: randomUUID() };
+      await expect(confirmWorkbenchOriginal({ ...command, ownerId: "foreign" })).rejects.toThrow();
+      await expect(confirmWorkbenchOriginal(command)).resolves.toMatchObject({ allowed: true });
+      await expect(confirmWorkbenchOriginal(command)).resolves.toMatchObject({ allowed: true });
+      expect((await read()).bytes).toEqual(b);
+      await expect(readWorkbenchDownload(rep.slug, asset!.id, previous.id)).rejects.toThrow();
+      await expect(readWorkbenchDownload(rep.slug, asset!.id, version.id)).rejects.toThrow();
+      expect(await prisma.knowledgePack.findUniqueOrThrow({ where })).toEqual(pack);
+      expect(await prisma.representativeVersion.count({ where })).toBe(3);
+      expect(await prisma.representativeContextSync.count({ where })).toBe(0);
+      const revoke = { ...target, allow: false };
+      const old = await reviewWorkbenchOriginal(revoke);
+      await confirmWorkbenchOriginal({ ...revoke, previewId: old.previewId, operationId: randomUUID() });
+      await expect(read()).rejects.toThrow();
+      const again = await reviewWorkbenchOriginal(target);
+      await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: {
+        sourceObjectKey: "replacement-c", sourceObjectChecksum: knowledgeStorage.checksumKnowledgeSource(Buffer.from("C")),
+      } });
+      await expect(confirmWorkbenchOriginal({ ...target, previewId: again.previewId, operationId: randomUUID() })).rejects.toThrow();
+      await restoreWorkbenchRelease({ ...scope, activatedBy: owner.id, versionId: version.id });
+      expect(await listWorkbenchDownloads(rep.slug)).toEqual([]);
+    } finally { storage.mockRestore(); vi.unstubAllEnvs(); }
+  });
+
+  it("C018 rejects a stale source or grant at confirmation and rejects a forged knowledge-only release in PostgreSQL", async () => {
+    const { rep, owner, asset, version } = await publish(true, false, undefined, Buffer.from("A"));
+    const where = { representativeId: rep.id };
+    const scope = { representativeSlug: rep.slug, ownerId: owner.id };
+    const request = { ...scope, mode: "knowledge" };
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    try {
+      await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: { status: "READY" } });
+      await prisma.knowledgePack.update({ where, data: { faq: [{ id: "q", kind: "faq", title: "Q", summary: "A" }] } });
+      const commit = (previewId: string) => publishRepresentativeVersion({ ...request, previewId, operationId: randomUUID(), publishedBy: owner.id });
+      const first = await previewRepresentativeVersion(request);
+      const revoke = { ...scope, assetId: asset!.id, allow: false };
+      const approval = await reviewWorkbenchOriginal(revoke);
+      await confirmWorkbenchOriginal({ ...revoke, previewId: approval.previewId, operationId: randomUUID() });
+      await expect(commit(first.previewId)).rejects.toThrow();
+      const second = await previewRepresentativeVersion(request);
+      expect(second.before).toMatchObject({ files: [expect.objectContaining({ allowDownload: false })] });
+      await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: {
+        sourceObjectKey: "replacement-b", sourceObjectChecksum: knowledgeStorage.checksumKnowledgeSource(Buffer.from("B")),
+      } });
+      await expect(commit(second.previewId)).rejects.toThrow();
+      const snapshot = version.snapshot as Record<string, never>;
+      const forge = (patch: Record<string, unknown>) => prisma.representativeVersion.create({ data: {
+        representativeId: rep.id, versionNumber: 2, publishedBy: owner.id,
+        snapshot: JSON.parse(JSON.stringify({ ...snapshot, knowledgeBaseVersionId: version.id, ...patch })),
+      } });
+      await expect(forge({})).rejects.toThrow(/knowledge|original/i);
+      await expect(forge({ publicMode: false })).rejects.toThrow();
+      expect(await prisma.representativeVersion.count({ where })).toBe(1);
+      expect(await prisma.representativeContextSync.count({ where })).toBe(0);
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it("C018 cannot resurrect a withdrawn visibility grant or read after a final-query revocation", async () => {
+    const bytes = Buffer.from("A");
+    const { rep, owner, version, asset } = await publish(true, false, undefined, bytes);
+    const scope = { representativeSlug: rep.slug, ownerId: owner.id };
+    const where = { id: asset!.id };
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    const storage = vi.spyOn(knowledgeStorage, "readKnowledgeSource").mockResolvedValue({ bytes, contentType: "text/plain" });
+    try {
+      await prisma.knowledgeAsset.update({ where, data: { status: "READY", visibility: "ORGANIZATION_SHARED" } });
+      expect(await listWorkbenchDownloads(rep.slug)).toEqual([]);
+      await expect(previewRepresentativeVersion({ ...scope, mode: "full" })).rejects.toThrow("不可用");
+      await prisma.knowledgeAsset.update({ where, data: { visibility: "SELECTED_REPRESENTATIVES" } });
+      expect(await listWorkbenchDownloads(rep.slug)).toEqual([]);
+      const input = { ...scope, assetId: asset!.id, allow: true };
+      const grant = await reviewWorkbenchOriginal(input);
+      await confirmWorkbenchOriginal({ ...input, previewId: grant.previewId, operationId: randomUUID() });
+      const revoke = { ...input, allow: false };
+      const old = await reviewWorkbenchOriginal(revoke);
+      const find = prisma.knowledgeAsset.findFirst.bind(prisma.knowledgeAsset);
+      storage.mockImplementationOnce(async () => {
+        vi.spyOn(prisma.knowledgeAsset, "findFirst").mockImplementationOnce((async args => {
+          await confirmWorkbenchOriginal({ ...revoke, previewId: old.previewId, operationId: randomUUID() });
+          return find(args);
+        }) as typeof prisma.knowledgeAsset.findFirst);
+        return { bytes, contentType: "text/plain" };
+      });
+      await expect(readWorkbenchDownload(rep.slug, asset!.id, version.id)).rejects.toThrow();
+      expect(storage).toHaveBeenCalledOnce();
+    } finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
+  });
+
+  it("C018 discards a restore preview when only the original was replaced", async () => {
+    const { rep, owner, version, asset } = await publish(true, false, undefined, Buffer.from("A"));
+    const scope = { representativeSlug: rep.slug, ownerId: owner.id };
+    vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+    try {
+      await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: { status: "READY" } });
+      const pack = await prisma.knowledgePack.findUniqueOrThrow({ where: { representativeId: rep.id } });
+      await saveRepresentativeChannelDraft(rep.slug, pack.revision, { publicMode: true, groupActivation: "mention_only" }, owner.id);
+      const active = await publishWorkbenchRelease({ ...scope, publishedBy: owner.id });
+      const target = { ...scope, versionId: version.id };
+      const { previewId } = await previewRepresentativeRestore(target);
+      await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: {
+        sourceObjectKey: "replacement", sourceObjectChecksum: knowledgeStorage.checksumKnowledgeSource(Buffer.from("B")),
+      } });
+      await expect(activateRepresentativeVersion({ ...target, activatedBy: owner.id, previewId, operationId: randomUUID() }))
+        .rejects.toMatchObject({ code: "WORKSPACE_CONFLICT" });
+      expect(await prisma.representative.findUniqueOrThrow({ where: { id: rep.id } })).toMatchObject({ activeVersionId: active.id });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("C018 checks each forbidden SQL change against a valid knowledge-only snapshot", async () => {
+    const { rep, version, asset } = await publish(true, false, undefined, Buffer.from("A"));
+    await prisma.knowledgeAsset.update({ where: { id: asset!.id }, data: { status: "READY" } });
+    const raw = JSON.parse(JSON.stringify(version.snapshot));
+    raw.knowledgeBaseVersionId = version.id;
+    raw.knowledge.faq = [{ id: "1", kind: "faq", title: "Question", summary: "Answer" }];
+    const valid = { ...raw.knowledgeSettings, featuredFaqIds: ["1"], faqSources: { "1": "Guide" } };
+    const submit = (knowledgeSettings: object, faq = raw.knowledge.faq) => prisma.representativeVersion.create({ data: {
+      representativeId: rep.id, versionNumber: 2, snapshot: { ...raw, knowledge: { ...raw.knowledge, faq }, knowledgeSettings },
+    } });
+    await expect(submit({ ...valid, featuredFaqIds: [1] })).rejects.toThrow("invalid knowledge references");
+    for (const override of [{ id: 1 }, { kind: "material" }, { summary: " " }, { title: 23 }]) {
+      await expect(submit(valid, [{ ...raw.knowledge.faq[0], ...override }])).rejects.toThrow("invalid knowledge references");
+    }
+    await expect(submit({ ...valid, channels: { ...valid.channels, publicMode: false } })).rejects.toThrow("unrelated fields");
+    await prisma.workbenchDownloadGrant.deleteMany({ where: { representativeId: rep.id } });
+    await expect(submit(valid)).rejects.toThrow("cannot grant original access");
+    const ok = { ...valid, files: [{ id: asset!.id, allowDownload: false }] };
+    await expect(submit(ok)).resolves.toMatchObject({ versionNumber: 2 });
   });
 
   it("pins approved document bytes before starting a binding-only index refresh", async () => {

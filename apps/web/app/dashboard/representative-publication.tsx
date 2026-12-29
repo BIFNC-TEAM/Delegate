@@ -31,6 +31,7 @@ import {
 import { RepresentativeId } from "./representative-id";
 import { DraftStatus, WorkbenchNotice } from "./representative-workbench";
 import { PublicationDetails, type PublicationReview } from "./publication-details";
+import { OriginalPermissions } from "./representative-originals";
 import { PublicationPreview } from "./representative-publication-preview";
 import "./representative-publication.css";
 import { slowFile, useWorkbenchFiles } from "./workbench-files";
@@ -42,6 +43,7 @@ type Props = {
   draft: RepresentativeSetupSnapshot;
   saved: RepresentativeSetupSnapshot;
   linkedIds: string[];
+  waitingForLinks: boolean;
 
   onAdoptFaq:(question:string,answer:string,fingerprint:string)=>void;
   ownerPreview:boolean;
@@ -80,9 +82,11 @@ export function RepresentativePublication(p: Props) {
   const [copied, setCopied] = useState(false);
   const [confirmedVersion, setConfirmedVersion] = useState(0);
   const [priceError, setPriceError] = useState("");
+  const [originalNotice, setOriginalNotice] = useState("");
   const [opsError, setOpsError] = useState("");
   const [detailId, setDetailId] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  useEffect(() => { setOriginalNotice(""); }, [p.slug]);
   useEffect(() => {
     const controller = new AbortController();
     const base = "/api/dashboard/representatives/" + encodeURIComponent(p.slug);
@@ -166,7 +170,7 @@ export function RepresentativePublication(p: Props) {
           : processing
             ? `已就绪 ${ids.length - processing}/${ids.length}，还有 ${processing} 份处理中。${delayed ? "处理时间较长，可先做其他设置。若持续未完成，请联系管理员检查解析服务。" : "完成后自动更新。"}`
             : ids.length || faqCount
-              ? ids.length + " 份文件，" + faqCount + " 条常见问题；下载与边界随版本生效"
+              ? ids.length + " 份文件，" + faqCount + " 条常见问题，原件下载权限可单独管理"
               : "暂未添加资料，将依据基本信息提供服务。"),
     },
     {
@@ -211,8 +215,8 @@ export function RepresentativePublication(p: Props) {
   const latestVersion = ops?.versions[0]?.versionNumber ?? 0;
   const checksPass =
     !!ops && rows.every((row) => row.ok) && !p.dirty && !p.saving;
-  const unchanged =
-    ops?.publishedDraftRevision === p.saved.knowledgePackRevision && !ops?.creatorChanged;
+  // Skill bindings can change independently of the saved knowledge revision.
+  // The publication service checks for an unchanged version during preview.
   function publicationControls(authorizeSync: boolean, latestOwner: boolean) {
     return {
       mode: "full" as const,
@@ -227,7 +231,7 @@ export function RepresentativePublication(p: Props) {
   const authorizeSync = review?.controls.authorizeKnowledgeSync === true;
   const latestOwner = review?.controls.owner === "latest";
   async function submitPublication(action: "preview" | "confirm", sync = false, latest = false) {
-    if (submitting.current || !checksPass || unchanged || ops?.publicationRestriction !== null) return;
+    if (submitting.current || !checksPass || ops?.publicationRestriction !== null) return;
     const controls = publicationControls(sync, latest);
     if (action === "confirm" && (!review || JSON.stringify(controls) !== JSON.stringify(review.controls))) {
       closeModal();
@@ -344,6 +348,17 @@ export function RepresentativePublication(p: Props) {
   return (
     <div className="d-publication">
       {publishedPanel}
+      {originalNotice && <p role="status" className="d-help">
+        {opsError ? "无法核实最新的原件下载权限，请重新检查。" : !ops ? "正在核对最新的下载权限…" : originalNotice}
+      </p>}
+      {!!version && !!published?.originals?.length && (
+        <OriginalPermissions key={p.slug + ":" + version}
+          slug={p.slug} version={version} originals={published.originals} restriction={ops?.publicationRestriction}
+          onRefresh={(message) => {
+            setOriginalNotice(message);
+            setAttempt(n => n + 1);
+          }} />
+      )}
       <section className="d-panel">
         <header className="d-panel-head">
           <div>
@@ -358,8 +373,9 @@ export function RepresentativePublication(p: Props) {
           <span className="d-badge">发布后生效</span>
         </header>
         <div className="d-panel-body">
+          {p.waitingForLinks && <p role="status">核对关联资料后才能编辑渠道设置。</p>}
           <fieldset
-            disabled={p.saving || loading}
+            disabled={p.saving || loading || p.waitingForLinks}
             className="d-basic-fieldset d-grid2"
           >
             <div>
@@ -468,7 +484,7 @@ export function RepresentativePublication(p: Props) {
             </button>
             <button
               className="d-button d-primary"
-              disabled={!checksPass || unchanged || publishing || ops?.publicationRestriction !== null}
+              disabled={!checksPass || publishing || ops?.publicationRestriction !== null}
               onClick={() => void submitPublication("preview")}
             >
               {publishing ? "正在预览…" : "发布新版本"}
@@ -522,7 +538,6 @@ export function RepresentativePublication(p: Props) {
                 disabled={
                   !checksPass ||
                   publishing ||
-                  unchanged ||
                   ops?.publicationRestriction !== null
                 }
                 onClick={() => void submitPublication("confirm", authorizeSync, latestOwner)}

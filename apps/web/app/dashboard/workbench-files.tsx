@@ -6,6 +6,7 @@ export type WorkbenchFile = {
   id: string;
   title: string;
   originalFileName: string | null;
+  originalAvailable?: boolean;
   status: string;
   kind: string;
   processingError?: string | null;

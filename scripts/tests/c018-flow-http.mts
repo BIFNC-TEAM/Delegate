@@ -62,7 +62,7 @@ async function main() {
     }
   };
   process.once("exit", stop);
-  async function start(app: string) {
+  async function start(app: string, fixtureEnv: NodeJS.ProcessEnv = {}) {
     const probe = createServer().listen(0, "127.0.0.1");
     await once(probe, "listening");
     const bound = probe.address();
@@ -77,7 +77,8 @@ async function main() {
         DELEGATE_AGICTO_BASE_URL: provider, DELEGATE_AGICTO_MODEL: "c018-stub", DELEGATE_AGICTO_API_KEY: "test",
         DELEGATE_ACCOUNT_SESSION_MODE: "legacy", DELEGATE_AUTH_SESSION_SECRET: secret,
         DELEGATE_DASHBOARD_AUTH_MODE: "required", DELEGATE_AUTH_DEV_LOGIN: "false", NEXT_TELEMETRY_DISABLED: "1",
-        NEXT_PUBLIC_DASHBOARD_URL: origin, NEXT_PUBLIC_REPRESENTATIVE_URL: origin, DELEGATE_LOCAL_TRACE_ENABLED: "0" },
+        NEXT_PUBLIC_DASHBOARD_URL: origin, NEXT_PUBLIC_REPRESENTATIVE_URL: origin, DELEGATE_LOCAL_TRACE_ENABLED: "0",
+        ...fixtureEnv },
     });
     children.push(child);
     let ready = false;
@@ -91,6 +92,11 @@ async function main() {
     const rep = await createRepresentative({ ownerName: owner.displayName, representativeName: "测试顾问",
       onboarding: { version: 1, requestId: randomUUID(), step: 3, name: "测试顾问", services: "测试产品",
         tone: 2, fields: ["产品"], customField: "", avatarUrl: "" } }, { ownerId: owner.id });
+    if (process.argv.includes("--citations")) {
+      const { verifyCitations } = await import("./c018-citations-http.mts");
+      await verifyCitations({ start: env => start("reps", env), secret, ownerId: owner.id, rep });
+      return;
+    }
     const draft = await saveRepresentativeChannelDraft(rep.slug, rep.knowledgePackRevision,
       { publicMode: true, groupActivation: "always" }, owner.id);
     await setServiceBoundaryDraft({ role: "owner", ownerId: owner.id, representativeId: rep.id },

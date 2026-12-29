@@ -1337,3 +1337,9 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
       deliveryStatus: { in: ["SENT", "QUEUED"] } } })).toBe(0);
   }, 30000);
 });
+
+// Opt-in because the live HTTP suite owns both applications' Next dev servers.
+import { registerApprovalHttpTests } from "./c018-approval-races";
+if (postgresEnabled && process.env.DELEGATE_C018_APPROVAL_HTTP === "1") {
+  registerApprovalHttpTests({ useBridge: useBrokerBridge, pending: python => fixture("paid", python) });
+}

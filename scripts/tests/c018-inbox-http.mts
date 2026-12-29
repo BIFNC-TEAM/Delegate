@@ -45,7 +45,7 @@ export async function verifyInbox({ web, reps, rep, ownerLogin, secret, model }:
   await prisma.audienceIdentity.create({ data: { audienceKey: "web:" + webId,
     status: "MERGED", mergedIntoId: one.audience.id } });
   const now = Math.floor(Date.now() / 1000);
-  const session = (v: Visitor, audienceId = v.audienceId) => signDelegateAuthSession({
+  const session = (v: Visitor, audienceId: string = v.audienceId) => signDelegateAuthSession({
     actor: "audience", provider: "logto", version: 1, issuedAt: now - 1, expiresAt: now + 1200,
     issuer: "https://synthetic.invalid", subject: v.audienceId, audienceId, audienceIdentityId: v.audience.id,
   }, secret);
@@ -64,7 +64,7 @@ export async function verifyInbox({ web, reps, rep, ownerLogin, secret, model }:
   try {
     async function visit(id: string) {
       const context = await browser.newContext({ locale: "zh-CN" });
-      await context.route("**/*", route => new URL(route.request().url()).origin === reps ? route.continue() : route.abort());
+      await context.route("**/*", (route: { request(): { url(): string }; continue(): Promise<void>; abort(): Promise<void> }) => new URL(route.request().url()).origin === reps ? route.continue() : route.abort());
       await context.addCookies([{ name: DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE, value: session(one, id), url: reps, httpOnly: true }]);
       const page = await context.newPage();
       page.setDefaultTimeout(15_000);
@@ -78,7 +78,7 @@ export async function verifyInbox({ web, reps, rep, ownerLogin, secret, model }:
       { content: initial, ruleIds: ["discount"], options: [] },
       { content: unrelated, ruleIds: ["appointment"], options: [] },
     ] };
-    const submit = await a.evaluate(async ({ workflow, form }) => {
+    const submit = await a.evaluate(async ({ workflow, form }: { workflow: string; form: object }) => {
       const response = await fetch(workflow, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(form) });
       return { status: response.status, data: await response.json() };
     }, { workflow, form });
@@ -116,7 +116,9 @@ export async function verifyInbox({ web, reps, rep, ownerLogin, secret, model }:
     await b.locator(".sr-request-list button").filter({ hasText: question }).click();
     await b.locator(".sr-detail button[data-action=other]").click();
     await b.getByLabel("请填写你的补充信息").fill(answer);
-    const capture = (operation: string) => b.waitForResponse(r => r.url() === workflow && r.request().method() === "POST"
+    const capture = (operation: string) => b.waitForResponse((r: {
+      url(): string; request(): { method(): string; postDataJSON(): { operation?: string } };
+    }) => r.url() === workflow && r.request().method() === "POST"
       && r.request().postDataJSON().operation === operation, { timeout: 30_000 });
     const draftResponse = capture("preview");
     await b.getByRole("button", { name: "生成草稿，检查后发送" }).click();

@@ -90,6 +90,7 @@ async function main() {
       status: "ACTIVE", handoffAllowance: "LIMITED",
     }, include: { billingProduct: true } });
     const product = price.billingProduct;
+    assert(price.entitlementValidityDays === null, "This fixture uses non-expiring AI credits");
     const order = await createMockRechargeOrder({
       externalUserId, audienceIdentityId, representativeId, productCode: AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE,
       billingProductId: product.id, billingPriceVersionId: price.id, productNameSnapshot: product.name,

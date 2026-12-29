@@ -26,6 +26,8 @@ async function main() {
   const prompts: Prompt[] = [];
   const attachmentTest = process.argv.includes("--attachments")
     ? await (await import("./c018-attachment-http.mts")).attachmentFixture() : null;
+  const plazaTest = process.argv.includes("--plaza")
+    ? (await import("./c018-plaza-http.mts")).plazaFixture() : null;
   const inboxModel = process.argv.includes("--inbox") ? requestModelFixture() : null;
   let outcome: "success" | "empty" | "invalid" | "failure" = "success";
   const model = createServer(async (req, res) => {
@@ -35,8 +37,8 @@ async function main() {
     for await (const chunk of req) body += chunk;
     if (attachmentTest) return attachmentTest.reply(JSON.parse(body).messages, res);
     const input = JSON.parse(JSON.parse(body).messages[1].content);
-    if (inboxModel) {
-      const content = JSON.stringify(inboxModel.reply(input));
+    if (inboxModel || plazaTest) {
+      const content = JSON.stringify(plazaTest ? await plazaTest.reply(input) : inboxModel!.reply(input));
       return res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content } }] }));
     }
     prompts.push(input);
@@ -98,6 +100,10 @@ async function main() {
     const privateRep = await createRepresentative({ ownerName: other.displayName, representativeName: "内部顾问",
       onboarding: { version: 1, requestId: randomUUID(), step: 3, name: "内部顾问", services: "内部产品",
         tone: 2, fields: ["产品"], customField: "", avatarUrl: "" } }, { ownerId: other.id });
+    if (plazaTest) {
+      await plazaTest.verify({ origin: await start("reps"), rep, ownerId: owner.id, hiddenSlug: privateRep.slug });
+      return;
+    }
     const asset = (ownerId: string, text: string, status: "READY" | "FAILED" = "READY") =>
       prisma.knowledgeAsset.create({ data: { ownerId, kind: "TEXT", status, extractedText: text,
         title: "合成资料", processingVersion: 1, checksum: randomUUID() } });

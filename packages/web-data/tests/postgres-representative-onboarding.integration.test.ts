@@ -630,6 +630,55 @@ if (enabled) {
       return { scope, draft, author, first };
     }
 
+    it("plaza requires both a wizard id and a seven-digit slug, even for a public Web release", async () => {
+      const { draft } = await publishFirst();
+      const visible = async (slug: string) =>
+        (await listPublicWorkbenchRepresentatives()).some(card => card.slug === slug);
+      expect(await visible(draft.slug)).toBe(true);
+      // Simulate an imported row whose wizard id alone is insufficient.
+      const imported = "imported-" + draft.slug;
+      await prisma.representative.update({ where: { id: draft.id }, data: { slug: imported } });
+      expect(await visible(imported)).toBe(false);
+
+      const { id: ownerId, displayName } = await prisma.owner.create({ data: { displayName: "历史创建者" } });
+      const legacy = await createRepresentative({
+        ownerName: displayName, representativeName: "历史顾问", slug: draft.slug,
+      }, { ownerId });
+      expect(legacy.slug).toBe(draft.slug);
+      await updateRepresentativeSetup({
+        representativeSlug: legacy.slug, changedBy: ownerId, operationId: randomUUID(),
+        input: { ...legacy, publicMode: true, humanInLoop: false,
+          knowledgePack: { ...legacy.knowledgePack, faq: [{ kind: "faq", id: "returns", title: "退货期限", summary: "七天" }] },
+        }, syncOpenViking: false,
+      });
+      await publishWorkbenchRelease({ representativeSlug: legacy.slug, ownerId, publishedBy: ownerId });
+      expect((await getPublicRepresentativeRuntime(legacy.slug)).status).toBe("available");
+      expect(await visible(legacy.slug)).toBe(false);
+    });
+
+    it("plaza rejects a foreign, unpublished or nameless release even when the Web channel is open", async () => {
+      const { draft, first } = await publishFirst();
+      const { first: other } = await publishFirst();
+      const { snapshot } = await prisma.representativeVersion.findUniqueOrThrow({
+        where: { id: first.id }, select: { snapshot: true },
+      });
+      if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) throw new Error("missing snapshot");
+      const { identity } = snapshot;
+      if (!identity || typeof identity !== "object" || Array.isArray(identity)) throw new Error("missing identity");
+      const unpublished = await prisma.representativeVersion.create({ data: {
+        representativeId: draft.id, versionNumber: 2, status: "DRAFT", snapshot,
+      } });
+      const nameless = await prisma.representativeVersion.create({ data: {
+        representativeId: draft.id, versionNumber: 3, status: "PUBLISHED",
+        snapshot: { ...snapshot, identity: { ...identity, displayName: " " } },
+      } });
+      for (const activeVersionId of [other.id, unpublished.id, nameless.id]) {
+        await prisma.representative.update({ where: { id: draft.id }, data: { activeVersionId } });
+        expect((await getPublicRepresentativeRuntime(draft.slug)).status).toBe("unpublished");
+        expect((await listPublicWorkbenchRepresentatives()).some(card => card.slug === draft.slug)).toBe(false);
+      }
+    });
+
     it("exposes the three introductory plans and their exact price versions on first publication", async () => {
       const { scope, draft, first } = await publishFirst();
       expect(first.versionNumber).toBe(1);

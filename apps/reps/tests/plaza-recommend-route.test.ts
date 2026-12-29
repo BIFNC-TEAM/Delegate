@@ -101,3 +101,106 @@ describe("C018 plaza recommendation request size", () => {
     expect(mocks.judge).not.toHaveBeenCalled();
   });
 });
+
+describe("C018 public service recommendations", () => {
+  const paid = { ...card, mode: "TRIAL_THEN_CREDITS", freeReplies: 4,
+    offers: [{ name: "基础套餐", amountCents: 1999, priceVersionId: "v1" }] };
+  const acceptance = { id: 0, score: 2, need: "学知识", evidence: card.intro };
+  let visitor = 0;
+  function recommend(input: string) {
+    const { req } = request([new TextEncoder().encode(JSON.stringify({ task: input }))]);
+    req.headers.set("x-forwarded-for", "192.0.2." + ++visitor);
+    return POST(req);
+  }
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.directory.mockResolvedValue([paid]);
+    mocks.judge.mockResolvedValue({ results: [acceptance] });
+  });
+
+  it.each([
+    "预算 100 元，但最多 12 元", "19.98 元以内，预算 50 元", "预算人民币 19.98 元",
+    "预算上限为 19.98 元", "不超过 ￥１９．９８", "只要 免费", "必须是免费的", "不花钱",
+  ])("filters trial and unpriced offers before judging for %s", async limit => {
+    mocks.directory.mockResolvedValue([paid, { ...paid, slug: "2233445", offers: [] }]);
+    const response = await recommend(task + "，" + limit);
+    expect(mocks.judge).not.toHaveBeenCalled();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ results: [] });
+  });
+
+  it.each([
+    "预算人民币 19.99 元", "预算￥１，０００，最多19.99元", "预算 19.99 元，不要求免费服务",
+    "预算 19.99 元，有免费试用吗", "预算 19.99 元，最多 2 个问题",
+  ])("shows the verified whole-package price and public evidence for %s", async limit => {
+    const input = task + "，" + limit;
+    const response = await recommend(input);
+    expect(mocks.judge).toHaveBeenCalledWith(input, [[paid.name, paid.intro, "基础套餐"]]);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(await response.json()).toEqual({ results: [{ card: paid, reasons: [
+      "匹配需求「学知识」", "公开资料提到「" + card.intro + "」", "套餐 ¥19.99 起，起价在预算内",
+    ], missing: [] }] });
+  });
+
+  it.each(["预算 5，100 字以内", "预算 5,5000 字以内", "预算 5，100个问题"])(
+    "does not merge a second quantity into the budget for %s", async limit => {
+      const affordable = { ...paid, slug: "2233445", offers: [{ ...paid.offers[0], amountCents: 500 }] };
+      mocks.directory.mockResolvedValue([paid, affordable]);
+      const input = task + "，" + limit;
+      const response = await recommend(input);
+      expect(mocks.judge).toHaveBeenCalledWith(input, [[paid.name, paid.intro, "基础套餐"]]);
+      expect(await response.json()).toMatchObject({ results: [{ card: affordable }] });
+    },
+  );
+
+  it.each(["只要能免费试用的", "只要免费试用", "必须有免费试用"])(
+    "honors a trial requirement without promising a particular visitor's balance for %s", async condition => {
+      mocks.directory.mockResolvedValue([
+        { ...paid, slug: "2233445", mode: "CREDITS_ONLY" }, paid, { ...paid, slug: "3344556", freeReplies: 0 },
+      ]);
+      const input = task + "，" + condition;
+      const response = await recommend(input);
+      expect(mocks.judge).toHaveBeenCalledWith(input, [[paid.name, paid.intro, "基础套餐"]]);
+      expect(await response.json()).toMatchObject({ results: [{ card: paid }] });
+    },
+  );
+
+  it.each(["预算￥1,000以内", "￥１，０００以下", "预算 ￥１，０００ 元内"])(
+    "accepts a grouped currency amount, without allowing an over-budget offer for %s", async limit => {
+      const fit = { ...paid, offers: [{ ...paid.offers[0], amountCents: 100000 }] };
+      mocks.directory.mockResolvedValue([fit, { ...paid, slug: "3344556", offers: [{ ...paid.offers[0], amountCents: 100001 }] }]);
+      const input = task + "，" + limit;
+      const response = await recommend(input);
+      expect(mocks.judge).toHaveBeenCalledWith(input, [[paid.name, paid.intro, "基础套餐"]]);
+      expect(await response.json()).toMatchObject({ results: [{ card: fit }] });
+    },
+  );
+
+  it("does not require a trial when explicitly waived", async () => {
+    const noTrial = { ...paid, mode: "CREDITS_ONLY", freeReplies: 0 };
+    mocks.directory.mockResolvedValue([noTrial]);
+    const response = await recommend(task + "，不是必须免费试用");
+    expect(await response.json()).toMatchObject({ results: [{ card: noTrial }] });
+  });
+
+  it("also enforces a unitless explicit budget before the question", async () => {
+    const response = await recommend("预算 12 帮我学知识，最多 2 个问题");
+    expect(mocks.judge).not.toHaveBeenCalled();
+    expect(await response.json()).toEqual({ results: [] });
+  });
+
+  it("omits a withdrawn or repriced service after the model responds", async () => {
+    for (const live of [[], [{ ...paid, offers: [{ ...paid.offers[0], priceVersionId: "v2" }] }]]) {
+      mocks.directory.mockResolvedValueOnce([paid]).mockResolvedValueOnce(live);
+      expect(await (await recommend(task)).json()).toEqual({ results: [] });
+    }
+  });
+
+  it("keeps exact same-origin lookups model-free and fails closed on forged evidence", async () => {
+    const exact = await recommend(origin + "/reps/" + paid.slug);
+    expect(await exact.json()).toMatchObject({ results: [{ card: paid, reasons: ["ID 精确匹配"] }] });
+    expect(mocks.judge).not.toHaveBeenCalled();
+    mocks.judge.mockResolvedValueOnce({ results: [{ ...acceptance, evidence: "永久免费" }] });
+    expect((await recommend(task)).status).toBe(503);
+  });
+});

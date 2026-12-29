@@ -2,16 +2,22 @@
 # Run from a checkout with dependencies and the Prisma client already installed.
 # --browser adds component tests. --inbox runs the extended PostgreSQL and live Next/Chromium checks.
 # --attachments drops a real chat receipt after the file commits, then retries in Chromium.
+# --plaza checks the public directory, recommendation budget and live prices in Chromium.
+# --approval-http races signed visitor and owner requests with the Broker and Web delivery.
 # Browser modes use Playwright and Chromium (see public-handoff.browser.mjs).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --browser && $1 != --inbox && $1 != --attachments ) ]]; then
-  echo "Usage: bash scripts/tests/c018-core.sh [--browser|--inbox|--attachments]" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --browser && $1 != --inbox && $1 != --attachments && $1 != --plaza && $1 != --approval-http ) ]]; then
+  echo "Usage: bash scripts/tests/c018-core.sh [--browser|--inbox|--attachments|--plaza|--approval-http]" >&2
   exit 2
 fi
 
+endpoint=${DOCKER_HOST:-$(docker context inspect --format '{{(index .Endpoints "docker").Host}}')}
+[[ $endpoint == unix:///* && -S ${endpoint#unix://} ]] || { echo "Local Docker socket required" >&2; exit 2; }
+unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+export DOCKER_HOST="$endpoint"
 db=delegate_commerce_migration_audit_c018_test
-if [[ ${1:-} == --attachments ]]; then db=c018_flow_http_test; fi
+if [[ ${1:-} == --attachments || ${1:-} == --plaza ]]; then db=c018_flow_http_test; fi
 password="$(node -p 'require("node:crypto").randomBytes(24).toString("hex")')"
 container="$(docker run --rm --detach --pull=never --tmpfs /var/lib/postgresql/data:rw \
   --label delegate.test=c018 --env POSTGRES_DB="$db" --env POSTGRES_PASSWORD="$password" \
@@ -39,9 +45,16 @@ export DELEGATE_V2_APPROVAL_POSTGRES_E2E=1 DELEGATE_LOCAL_DOCKER_APPROVAL_E2E=0
 export DELEGATE_WORKBENCH_PUBLICATION=false SANDBOX_PROVIDER=tencent SANDBOX_ROUTING_MODE=legacy
 export COMPUTE_BROKER_INTERNAL_TOKEN="c018-broker-$password" PUBLIC_CHAT_RATE_LIMIT_SECRET="c018-chat-$password"
 
-if [[ ${1:-} == --attachments ]]; then
+if [[ ${1:-} == --attachments || ${1:-} == --plaza ]]; then
   DELEGATE_WORKBENCH_PUBLICATION=true DELEGATE_LOCAL_TRACE_ENABLED=0 NODE_ENV=development \
-    pnpm exec tsx --tsconfig tsconfig.base.json scripts/tests/c018-flow-http.mts --attachments
+    pnpm exec tsx --tsconfig tsconfig.base.json scripts/tests/c018-flow-http.mts "$1"
+  exit 0
+fi
+
+if [[ ${1:-} == --approval-http ]]; then
+  DELEGATE_C018_APPROVAL_HTTP=1 pnpm --filter @delegate/web-data exec vitest run \
+    --no-file-parallelism --hookTimeout=120000 --testTimeout=120000 \
+    tests/postgres-v2-approval.integration.test.ts -t 'C018 approval HTTP'
   exit 0
 fi
 
@@ -66,6 +79,13 @@ if [[ ${1:-} == --inbox ]]; then
     NODE_ENV=development pnpm exec tsx --tsconfig tsconfig.base.json scripts/tests/c018-flow-http.mts --inbox
   exit 0
 fi
+
+# Dedicated file handoff runs the real scheduler and requires an empty outbox.
+# The HTTP race suite above must never run automatically in the shared database.
+unset DELEGATE_C018_APPROVAL_HTTP
+docker exec "$container" createdb -U postgres -T "$db" c018_file_approval_test
+DATABASE_URL="${DATABASE_URL%/*}/c018_file_approval_test" DELEGATE_C018_FILE_APPROVAL=1 pnpm --filter @delegate/web-data exec vitest run \
+  --no-file-parallelism --testTimeout=30000 tests/postgres-c018-file-approval.integration.test.ts
 
 status=0
 pnpm exec vitest run --no-file-parallelism -t C018 \

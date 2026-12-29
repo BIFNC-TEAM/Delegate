@@ -31,6 +31,7 @@ async function main() {
   await once(store, "listening");
   const address = store.address();
   assert(address && typeof address !== "string");
+  const storePort = address.port;
   const stop = () => {
     for (const child of children) {
       if (child.pid && child.exitCode === null && !child.signalCode) {
@@ -52,7 +53,7 @@ async function main() {
       cwd: "apps/" + app, detached: true, stdio: ["ignore", "pipe", "ignore"],
       env: { ...process.env, DELEGATE_ACCOUNT_SESSION_MODE: "legacy", DELEGATE_AUTH_SESSION_SECRET: secret,
         DELEGATE_DASHBOARD_AUTH_MODE: "required", DELEGATE_AUTH_DEV_LOGIN: "false", NEXT_TELEMETRY_DISABLED: "1",
-        NEXT_PUBLIC_DASHBOARD_URL: origin, KNOWLEDGE_OBJECT_STORE_ENDPOINT: "http://127.0.0.1:" + address.port,
+        NEXT_PUBLIC_DASHBOARD_URL: origin, KNOWLEDGE_OBJECT_STORE_ENDPOINT: "http://127.0.0.1:" + storePort,
         KNOWLEDGE_OBJECT_STORE_REGION: "us-east-1", KNOWLEDGE_OBJECT_STORE_ACCESS_KEY: "synthetic",
         KNOWLEDGE_OBJECT_STORE_SECRET_KEY: randomUUID(), KNOWLEDGE_OBJECT_STORE_FORCE_PATH_STYLE: "true" },
     });

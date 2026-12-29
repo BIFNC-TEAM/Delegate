@@ -122,9 +122,17 @@ async function attachmentStamp(tx: Tx, messageId: string) {
     select: { id: true, fileName: true, mimeType: true, sizeBytes: true, checksum: true, objectKey: true } });
   return hash(rows);
 }
-async function validate(tx: Tx, state: State, delivery = false, graph: Graph = { visiting: new Set(), checked: new Set() }, historical = false,
-  modelTime = Date.now(), directKnowledge?: { authorizedWebKnowledge?: WebPublicKnowledgeGrant | undefined; lockPublicKnowledge?: true }) {
-  const current = await frame(tx, state.scope.runId, delivery || historical);
+async function validate(tx: Tx, state: State, options: {
+  delivery?: boolean;
+  graph?: Graph;
+  historical?: boolean;
+  modelTime?: number;
+  directKnowledge?: { authorizedWebKnowledge?: WebPublicKnowledgeGrant | undefined; lockPublicKnowledge?: true } | undefined;
+  currentFrame?: Awaited<ReturnType<typeof frame>>;
+} = {}) {
+  const { delivery = false, historical = false, modelTime = Date.now(), directKnowledge, currentFrame } = options;
+  const graph: Graph = options.graph ?? { visiting: new Set(), checked: new Set() };
+  const current = currentFrame ?? await frame(tx, state.scope.runId, delivery || historical);
   // Compare recipient/scope before reading any message body for its fingerprint.
   if (hash(current.scope) !== hash(state.scope)) return fail();
   const sentPairs = state.historyDispatch?.potentiallySentPairs ?? state.derivedHistory?.pairs.length ?? 0;
@@ -182,7 +190,7 @@ async function validateRemote(tx: Tx, scope: State["scope"], reference: z.infer<
   if (receipt.executionId !== reference.executionId || fingerprint(receipt) !== reference.revision || hash(receipt.input.scope) !== hash(scope)
     || receiptToolName(receipt.access) !== reference.toolName) return fail();
   graph.visiting.add(key);
-  await validate(tx, receipt.input, delivery, graph, historical, modelTime);
+  await validate(tx, receipt.input, { delivery, graph, historical, modelTime });
   if (receipt.access.kind === "public_mcp") {
     const currentAccess = await mcpAccess(tx, scope, receipt.access.bindingId, receipt.access.toolName);
     if (!currentAccess || fingerprint(currentAccess) !== fingerprint(receipt.access)) return fail();
@@ -395,7 +403,7 @@ export async function createAgentContextAuthorization(input: {
         const candidates = itemIds.length ? memoryGrantSchema.parse(current.snapshot[candidateKey]) : undefined;
         if (itemIds.some(itemId => !candidates?.itemIds.includes(itemId))) return fail();
         const lock = expose ? { lockPublicKnowledge: true as const } : undefined;
-        await validate(tx, latest, false, undefined, false, undefined, lock);
+        await validate(tx, latest, { directKnowledge: lock });
         let available = candidates ? await revalidateMemoryUseContextSourcesInTransaction(tx, {
           generationRunId: input.runId,
           conversationId: latest.scope.conversationId,
@@ -627,7 +635,9 @@ export async function assertAgentContextForExecution(generationRunId: string) {
 export async function citationAuthorityInTransaction(tx: Tx, generationRunId: string, includeKnowledgeCandidates = false) {
   const current = await frame(tx, generationRunId);
   const state = stateSchema.parse(current.snapshot[key]);
-  await validate(tx, state);
+  // Use the very frame the proof came from. Delivery still loads a fresh frame
+  // after GenerationRun is updated and uses its own authorization mode.
+  await validate(tx, state, { currentFrame: current });
   const candidates = includeKnowledgeCandidates && current.snapshot[candidateKey] !== undefined
     ? [memoryGrantSchema.parse(current.snapshot[candidateKey])]
     : [];
@@ -667,7 +677,18 @@ export async function readInterruptedV2Generation(input: { runId: string; outbox
       },
       select: { id: true, revision: true, status: true, result: true },
     }) : null;
+    // Only use host records tied to this input. A missing draft does not rule
+    // out a handoff or a dispatched tool whose outcome is still unknown.
+    const checkOperation = !preparation && canUseRunEvidence && Boolean(interaction || state.remote?.length || await tx.generationRun.findFirst({
+      where: { id: scope.runId, OR: [
+        { computeSessions: { some: {} } },
+        { approvalRequests: { some: {} } },
+        { conversation: { messages: { some: { senderType: "SYSTEM", clientMessageId: `service-handoff:${scope.inputMessageId}` } } } },
+      ] },
+      select: { id: true },
+    }));
     return { preparation: preparation ? { id: preparation.id, revision: preparation.revision, status: preparation.status } : null,
+      ...(checkOperation ? { checkOperation: true as const } : {}),
       canUseRunEvidence, ...(preparation?.status === "published" && preparation.result !== null ? { publicationReceipt: preparation.result } : {}) };
   }), { retryConflicts: true, retryConnection: true, signal: input.signal });
 }
@@ -721,7 +742,9 @@ export async function revalidateAgentContextDeliveryInTransaction(tx: Tx, input:
   if (!snapshot[key]) return !snapshot.piExecutionProtocol && !snapshot.piApprovalContinuation;
   if (run?.conversationId !== input.conversationId || run.outputMessageId !== input.outputMessageId) return false;
   try {
-    await validate(tx, stateSchema.parse(snapshot[key]), true, undefined, false, undefined, { authorizedWebKnowledge: input.authorizedWebKnowledge });
+    await validate(tx, stateSchema.parse(snapshot[key]), {
+      delivery: true, directKnowledge: { authorizedWebKnowledge: input.authorizedWebKnowledge },
+    });
     return true;
   } catch (error) {
     if (error instanceof AgentContextAuthorizationError
@@ -757,7 +780,7 @@ export async function isAgentContextArtifactAuthorized(input: { runId: string; r
       if (current.scope.representativeId !== input.representativeId || current.scope.conversationId !== input.conversationId
         || current.scope.audienceIdentityId !== input.audienceIdentityId) return false;
       if (current.snapshot.piApprovalContinuation?.checkpoint?.replaySourcesTracked === false) return false;
-      await validate(tx, stateSchema.parse(current.snapshot[key]), true); return true;
+      await validate(tx, stateSchema.parse(current.snapshot[key]), { delivery: true }); return true;
     });
   } catch { return false; }
 }

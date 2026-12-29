@@ -436,6 +436,7 @@ describe("V2 worker integration", () => {
   it.each([
     [null, true, "other_notice", false],
     [{ id: "draft", revision: 2, status: "draft" }, true, "business_receipt", true],
+    [{ id: "draft", revision: 2, status: "clarifying" }, true, "business_receipt", true],
     [{ id: "application", revision: 1, status: "published" }, true, "business_receipt", true],
     [{ id: "draft", revision: 2, status: "draft" }, false, "business_receipt", false],
   ] as const)("recovers saved operation %j without rerunning the model", async (preparation, canUseRunEvidence, deliveryKind, countUsage) => {
@@ -453,10 +454,35 @@ describe("V2 worker integration", () => {
       runtimeOutcome: expect.objectContaining({ mode: "fallback" }),
     }));
     if (preparation?.status === "published") expect(mocks.complete.mock.calls[0]![0].replyText).toContain("original-request");
-    if (preparation?.status === "draft") expect(mocks.complete.mock.calls[0]![0].replyText).toContain("第 2 版");
+    if (preparation?.status === "draft" || preparation?.status === "clarifying") expect(mocks.complete.mock.calls[0]![0].replyText).toContain("第 2 版");
     if (!countUsage) expect(mocks.complete).toHaveBeenCalledWith(expect.objectContaining({
       sourceIndependentPublicRecovery: { reasonCode: "worker_interrupted" },
     }));
+    expect(mocks.deliver).toHaveBeenCalledOnce();
+  });
+  it.each([
+    { canUseRunEvidence: true, checkOperation: false, caution: false },
+    { canUseRunEvidence: true, checkOperation: true, caution: true },
+    { canUseRunEvidence: false, checkOperation: false, caution: true },
+  ])("recovers an interrupted Web answer without inventing a draft or replaying work (%j)", async ({ canUseRunEvidence, checkOperation, caution }) => {
+    vi.mocked(readInterruptedV2Generation).mockResolvedValue({
+      preparation: null, canUseRunEvidence, ...(checkOperation ? { checkOperation: true as const } : {}),
+    });
+    const host = makeHost();
+    host.item.userText = "银幕漫游两部影片的放映顺序是什么？";
+    host.workLease.leaseAttempt = 2;
+    await processV2ConversationTurn(host as any);
+    expect(mocks.complete).toHaveBeenCalledOnce();
+    expect(mocks.complete.mock.calls[0]![0]).toMatchObject({
+      deliveryKind: "other_notice", countUsage: false, sourceIndependentPublicRecovery: { reasonCode: "worker_interrupted" },
+    });
+    const text = mocks.complete.mock.calls[0]![0].replyText;
+    expect(text).not.toMatch(/草稿|申请|重试|重新提交/);
+    if (caution) expect(text).toContain("避免重复");
+    else expect(text).toBe("本次回复中断，未能完成回答。这条提示不计入回复次数。");
+    expect(mocks.run).not.toHaveBeenCalled();
+    expect(mocks.adapters).not.toHaveBeenCalled();
+    expect(mocks.servicePublish).not.toHaveBeenCalled();
     expect(mocks.deliver).toHaveBeenCalledOnce();
   });
   it.each([

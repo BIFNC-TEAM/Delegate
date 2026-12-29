@@ -100,7 +100,10 @@ export async function processV2ConversationTurn(input: HostInput & {
         return complete(`本次处理中断，原草稿（第 ${preparation.revision} 版）已保留，请在申请记录查看。\n草稿编号：${preparation.id}`, interrupted.canUseRunEvidence,
           undefined, "business_receipt", !interrupted.canUseRunEvidence);
       }
-      return complete("本次处理中断，请先查看已有草稿或申请状态，再决定是否重试。", false, undefined, "other_notice", true);
+      const notice = interrupted.checkOperation || !interrupted.canUseRunEvidence
+        ? "本次回复中断。请先核对相关操作的处理结果，避免重复提交。"
+        : "本次回复中断，未能完成回答。这条提示不计入回复次数。";
+      return complete(notice, false, undefined, "other_notice", true);
     }
   }
   const contextAuthorization = await createAgentContextAuthorization({ runId: item.runId, ...workLease, representativeId: setup.id,

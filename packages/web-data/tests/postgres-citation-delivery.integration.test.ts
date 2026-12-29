@@ -1,4 +1,8 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { Prisma } from "@prisma/client";
+import { AgentContextAuthorizationError } from "@delegate/runtime";
+import * as ledger from "../src/memory-use-execution";
+import { commitKnowledgeAnswer } from "../src/knowledge-completion";
 import { createAssistantMessageEventStream, fauxAssistantMessage, fauxProvider, fauxToolCall, Type } from "../../model-runtime/node_modules/@earendil-works/pi-ai";
 import { DelegateAgentV2 } from "../../model-runtime/src/v2/runtime";
 import { prisma } from "../src/prisma";
@@ -8,6 +12,7 @@ import {
   admitGenerationMessageProviderDelivery,
   claimNextGenerationWorkItem,
   completeInlineGenerationRun,
+  fenceGenerationWorkLease,
   GENERATION_WORK_MAX_ATTEMPTS,
   GenerationWorkLeaseLostError,
   markGenerationDeliveryComplete,
@@ -29,6 +34,59 @@ if (enabled) {
 const suite = enabled ? describe : describe.skip;
 suite("r003 correction, persistence and delivery on isolated PostgreSQL", () => {
   afterAll(async () => { await prisma.$disconnect(); });
+  it("cannot reuse the previous attempt's generation lease after rollback", async () => {
+    const f = await prepared(true);
+    let attempts = 0;
+    await expect(commitKnowledgeAnswer(async (tx, markWeb) => {
+      if (++attempts === 2) {
+        await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { attemptCount: 2 } });
+      }
+      await fenceGenerationWorkLease(tx, f.input);
+      markWeb();
+      throw new Prisma.PrismaClientKnownRequestError("expired", {
+        code: "P2028", clientVersion: Prisma.prismaVersion.client, meta: { error: "Transaction not found. Transaction ID is invalid" },
+      });
+    })).rejects.toBeInstanceOf(GenerationWorkLeaseLostError);
+    expect(attempts).toBe(2);
+  });
+
+  it.each(["recover", "revoke"] as const)("rechecks Web knowledge after a failed commit callback: %s", async mode => {
+    const f = await prepared(true);
+    const number = await allocateEpisodeCitationSource({ ...f.input, source: f.source });
+    const finalize = ledger.finalizeMemoryUseGenerationInTransaction;
+    // Real serializable writes and rollback. Only the query failure is injected.
+    const spy = vi.spyOn(ledger, "finalizeMemoryUseGenerationInTransaction").mockImplementationOnce(async (...args) => {
+      if (mode === "recover") await finalize(...args);
+      if (mode === "revoke") await prisma.knowledgeAssetRepresentative.updateMany({
+        where: { assetId: f.assetId, representativeId: f.repId }, data: { enabled: false },
+      });
+      throw new Prisma.PrismaClientKnownRequestError("transaction expired", {
+        code: "P2028", clientVersion: Prisma.prismaVersion.client, meta: { error: "Transaction not found. Transaction ID is invalid" },
+      });
+    });
+    const complete = () => completeInlineGenerationRun({
+      ...f.input, intent: "agent_v2", countUsage: true, completeOutbox: false,
+      replyText: "answer", senderDisplayName: "Synthetic",
+      citationRanges: [{ start: 0, end: 6, sourceIds: [number] }],
+      memoryUse: { runId: f.knowledge.runId, outcome: "completed", injectedItemIds: [f.source.id], citedItemIds: [f.source.id] },
+    });
+    try {
+      if (mode === "recover") {
+        const first = await complete();
+        expect((await complete()).message.id).toBe(first.message.id);
+        expect(spy).toHaveBeenCalledTimes(2);
+        const coordinates = { ...f.input, outputMessageId: first.message.id };
+        const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(coordinates);
+        await markGenerationDeliveryComplete({ ...coordinates, deliveryAdmission });
+      } else {
+        await expect(complete()).rejects.toBeInstanceOf(AgentContextAuthorizationError);
+      }
+      const count = mode === "recover" ? 1 : 0;
+      expect(await prisma.message.count({ where: { conversationId: f.conversationId, senderType: "REPRESENTATIVE" } })).toBe(count);
+      expect(await prisma.messageCitationRange.count({ where: { episodeId: f.episodeId } })).toBe(count);
+      expect((await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).freeRepliesUsed).toBe(count);
+    } finally { spy.mockRestore(); }
+  });
   it("replaces protocol output at commit and drops citations, handoff and successful billing", async () => {
     const f = await fixture();
     await createAgentContextAuthorization(f.input);

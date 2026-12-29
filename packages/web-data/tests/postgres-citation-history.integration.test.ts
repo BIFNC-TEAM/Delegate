@@ -213,6 +213,25 @@ suite("safe citation conversation history on real PostgreSQL", () => {
     await expect(readInterruptedV2Generation({ ...input, leaseAttempt: 2 })).resolves.toEqual({ preparation: null, canUseRunEvidence: true });
     expect(transaction).toHaveBeenCalledTimes(2);
   });
+  it.each(["intake", "handoff", "compute", "other_input"])("limits interruption cautions to effects associated with this input (%s)", async effect => {
+    const f = await fixture();
+    const guard = await createAgentContextAuthorization(f.input);
+    const history = await loadSafeCitationHistory({ ...f.input, byteBudget: 0 });
+    await guard.registerDerivedHistory(history, { trackDispatch: true });
+    await guard.preparePublicKnowledgeDispatch([], () => ({ accepted: true, historyPairCount: 0 }));
+    if (effect === "intake") {
+      await prisma.message.update({ where: { id: f.messageId }, data: { content: { serviceRequest: { version: 1, type: "intake" } } } });
+    } else if (effect === "compute") {
+      await prisma.computeSession.create({ data: { representativeId: f.repId, conversationId: f.conversationId, generationRunId: f.runId,
+        requestedBy: "AUDIENCE", baseImage: "synthetic", leaseTokenHash: digest(randomUUID()) } });
+    } else {
+      await prisma.message.create({ data: { conversationId: f.conversationId, senderType: "SYSTEM",
+        clientMessageId: `service-handoff:${effect === "handoff" ? f.messageId : randomUUID()}` } });
+    }
+    await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { attemptCount: 2 } });
+    const recovery = await readInterruptedV2Generation({ ...f.input, leaseAttempt: 2 });
+    expect(recovery).toEqual({ preparation: null, canUseRunEvidence: true, ...(effect === "other_input" ? {} : { checkOperation: true }) });
+  });
   it.each(["draft", "published"])("recovers an existing %s by its original business ID after the lease expires", async status => {
     const f = await fixture();
     const scope = await prisma.representative.findUniqueOrThrow({ where: { id: f.repId }, select: { ownerId: true } });

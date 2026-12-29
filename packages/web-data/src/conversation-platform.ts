@@ -1,5 +1,6 @@
 import { containsToolProtocol, containsToolProtocolPrefix, TOOL_PROTOCOL_FAILURE_TEXT } from "@delegate/model-runtime/tool-protocol";
 import { applyReleasedAccess, readAccessDraft } from "./representative-setup";
+import { commitKnowledgeAnswer } from "./knowledge-completion";
 import { verificationFailed } from "./skill-publication-bindings";
 import { generationEvent, generationRequests, matchesEnqueueRecord, matchesReplacementSource, pinForGeneration, versionMapping } from "./workspace/generation";
 import type { FrozenPatch } from "./workspace/patch-content";
@@ -2904,7 +2905,7 @@ export async function completeInlineGenerationRun(input: {
 
   const queuedV2 = input.intent === "agent_v2" && input.completeOutbox === false && input.memoryUse?.outcome === "completed";
   const retryableKnowledgeLocks = queuedV2 ? [POSTGRES_LOCK_NOT_AVAILABLE] : [];
-  const completedResult = await runConversationWriteTransaction(async (tx) => {
+  const complete = async (tx: Prisma.TransactionClient, markWebAnswer?: () => void) => {
     await tx.$executeRaw`
       SELECT pg_advisory_xact_lock(hashtext(${input.conversationId}))
     `;
@@ -3356,6 +3357,7 @@ export async function completeInlineGenerationRun(input: {
     });
     const checkWebEnqueue = queuedV2 && run.conversation.sourceChannel === "web"
       && input.memoryUse?.outcome === "completed" && input.memoryUse.injectedItemIds.length > 0;
+    if (checkWebEnqueue && !input.humanHandoff) markWebAnswer?.();
     const rethrowSourceError = (error: unknown): never => {
       if (checkWebEnqueue && error instanceof MemoryUseExecutionError && error.code === "memory_use_source_rejected") {
         throw new AgentContextAuthorizationError();
@@ -3552,7 +3554,11 @@ export async function completeInlineGenerationRun(input: {
       }
     }
     return { run: completed, message };
-  }, retryableKnowledgeLocks).catch(error => {
+  };
+  const completedResult = await (queuedV2
+    ? commitKnowledgeAnswer(complete)
+    : runConversationWriteTransaction(complete)
+  ).catch(error => {
     if (queuedV2 && isPrismaWriteConflict(error, retryableKnowledgeLocks)) throw new AgentContextTemporaryError();
     throw error;
   });

@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Run from a checkout with dependencies and the Prisma client already installed.
 # --browser adds component tests. --inbox runs the extended PostgreSQL and live Next/Chromium checks.
-# Both modes use Playwright and Chromium (see public-handoff.browser.mjs).
+# --attachments drops a real chat receipt after the file commits, then retries in Chromium.
+# Browser modes use Playwright and Chromium (see public-handoff.browser.mjs).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --browser && $1 != --inbox ) ]]; then
-  echo "Usage: bash scripts/tests/c018-core.sh [--browser|--inbox]" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --browser && $1 != --inbox && $1 != --attachments ) ]]; then
+  echo "Usage: bash scripts/tests/c018-core.sh [--browser|--inbox|--attachments]" >&2
   exit 2
 fi
 
 db=delegate_commerce_migration_audit_c018_test
+if [[ ${1:-} == --attachments ]]; then db=c018_flow_http_test; fi
 password="$(node -p 'require("node:crypto").randomBytes(24).toString("hex")')"
 container="$(docker run --rm --detach --pull=never --tmpfs /var/lib/postgresql/data:rw \
   --label delegate.test=c018 --env POSTGRES_DB="$db" --env POSTGRES_PASSWORD="$password" \
@@ -36,6 +38,12 @@ export DELEGATE_POSTGRES_E2E=1 DELEGATE_INBOX_E2E=1 DELEGATE_ONBOARDING_E2E=1
 export DELEGATE_V2_APPROVAL_POSTGRES_E2E=1 DELEGATE_LOCAL_DOCKER_APPROVAL_E2E=0
 export DELEGATE_WORKBENCH_PUBLICATION=false SANDBOX_PROVIDER=tencent SANDBOX_ROUTING_MODE=legacy
 export COMPUTE_BROKER_INTERNAL_TOKEN="c018-broker-$password" PUBLIC_CHAT_RATE_LIMIT_SECRET="c018-chat-$password"
+
+if [[ ${1:-} == --attachments ]]; then
+  DELEGATE_WORKBENCH_PUBLICATION=true DELEGATE_LOCAL_TRACE_ENABLED=0 NODE_ENV=development \
+    pnpm exec tsx --tsconfig tsconfig.base.json scripts/tests/c018-flow-http.mts --attachments
+  exit 0
+fi
 
 if [[ ${1:-} == --inbox ]]; then
   # Workers claim the oldest job globally. Clone the freshly migrated empty

@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { createPrivateChannelFixture } from "./private-channel-fixture";
+import { buildWebConversationThreadId } from "../src/web-audience";
 import { prisma } from "../src/prisma";
 import {
-  acceptInboundConversationMessage, assignConversationOperator, returnConversationToAi,
+  findWebAttachmentReplay, acceptInboundConversationMessage, assignConversationOperator, returnConversationToAi,
 } from "../src/conversation-platform";
 
 const enabled = process.env.DELEGATE_POSTGRES_E2E === "1";
@@ -32,6 +33,7 @@ if (enabled) {
       representativeId: rep.id, sourceChannel: "WEB", audienceIdentityId: audience.id,
     } });
     const c = await prisma.conversation.create({ data: {
+      channelThreadId: buildWebConversationThreadId(id),
       representativeId: rep.id, contactId: contact.id, channel: "PRIVATE_CHAT", sourceChannel: "web", audienceIdentityId: audience.id,
     } });
     const episode = await prisma.conversationEpisode.create({ data: {
@@ -49,14 +51,23 @@ if (enabled) {
     const file = { fileName: "booking.txt", sizeBytes: 3, mimeType: "text/plain", checksum: "a".repeat(64), objectKey: "qa-original-" + id };
     const message = { representativeSlug: rep.slug, conversationId: c.id, clientMessageId: id,
       senderId: id, channel: "web" as const, text: "请确认预约", attachments: [file] };
+    // A stale Web selector may only recover an existing receipt, even during takeover.
+    await expect(acceptInboundConversationMessage({ ...message, replayOnly: true })).rejects.toMatchObject({
+      statusCode: 409, message: "skill_selection_unavailable",
+    });
     const first = await acceptInboundConversationMessage(message);
     expect(first.heldForOperator).toBe(true);
+    const lookup = { representativeId: rep.id, audienceId: id, audienceIdentityId: audience.id, clientMessageId: id };
+    expect(await findWebAttachmentReplay(lookup)).toMatchObject({ id: c.id, contact: { id: contact.id } });
+    for (const key of Object.keys(lookup)) {
+      expect(await findWebAttachmentReplay({ ...lookup, [key]: randomUUID() })).toBeNull();
+    }
     await returnConversationToAi(operator);
-    const replay = await acceptInboundConversationMessage({ ...message, attachments: [{ ...file, objectKey: "qa-retry-" + id }] });
+    const replay = await acceptInboundConversationMessage({ ...message, replayOnly: true, attachments: [{ ...file, objectKey: "qa-retry-" + id }] });
     expect(replay).toMatchObject({ run: null, replayed: true, message: { id: first.message.id } });
     for (const change of [{ text: "更改预约" }, { senderId: randomUUID() }, { attachments: [] },
       { attachments: [{ ...file, checksum: "b".repeat(64) }] }]) {
-      await expect(acceptInboundConversationMessage({ ...message, ...change })).rejects.toMatchObject({ statusCode: 409 });
+      await expect(acceptInboundConversationMessage({ ...message, replayOnly: true, ...change })).rejects.toMatchObject({ statusCode: 409 });
     }
     expect(await prisma.message.count({ where: { conversationId: c.id, senderType: "AUDIENCE" } })).toBe(1);
     expect(await prisma.generationRun.count({ where: { conversationId: c.id } })).toBe(0);

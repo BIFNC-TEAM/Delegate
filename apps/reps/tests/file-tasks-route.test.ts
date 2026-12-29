@@ -116,6 +116,16 @@ describe("private file task requests", () => {
     expect(mocks.admission).toHaveBeenCalledTimes(2);
   });
 
+  it("C018 routes a MIME-only CSV through the authorized file task endpoint", async () => {
+    const form = await upload();
+    form.set("file", new File([csv], "measurements.txt", { type: "Text/CSV; charset=UTF-8" }));
+    expect((await post(form)).status).toBe(200);
+    expect(mocks.submit).toHaveBeenCalledWith(actor, expect.objectContaining({
+      requestId, fileName: "measurements.txt",
+    }), expect.any(Function));
+    expect(mocks.chat).not.toHaveBeenCalled();
+  });
+
   it("rejects cross-origin submissions and stale browser bindings", async () => {
     const command = { action: "cancel", taskId: task.id, session: await session() };
     expect((await post(command, { origin: "https://other.example" })).status).toBe(403);

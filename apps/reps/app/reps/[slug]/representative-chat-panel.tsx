@@ -24,6 +24,7 @@ import { PublicChatText } from "./public-chat-text";
 import { ArrowUp, FileText, MessagesSquare, Paperclip, UserRound, X } from "lucide-react";
 import { GuideQuestions, Portrait, PublishedStatus, ServiceHeader, ServiceOffers, type VisitorService } from "./visitor-service";
 import { saveCheckoutDraft, takeCheckoutDraft } from "./public-checkout-draft";
+import { createAttachmentRetry } from "./public-chat-attachment-retry";
 import { RepresentativeRequestPrompt, type RequestPromptApi } from "./representative-request-prompt";
 import { requestsHumanContact } from "@delegate/domain/representative-knowledge-settings";
 import { isRequestConfirmationText } from "./request-text-confirmation";
@@ -102,6 +103,7 @@ type PublicChatAccepted = {
   code?: string;
   governedMemoryDisclosure?: GovernedMemoryDisclosure;
 };
+type AttachmentPost = { accept?: () => void; acknowledge?: () => void; confirmedWhileHashing: Set<string> };
 
 type PublicSkillChoice = { slug: string; name: string; version: string; choice: string };
 type PublicSkillCatalog = { skills: PublicSkillChoice[]; state: "complete" | "partial"; nextOffset: number | null; snapshotKey: string | null };
@@ -227,7 +229,19 @@ export function RepresentativeChatPanel(props: {
     return () => window.clearTimeout(timer);
   }, [loginNotice]);
   const [pendingAttachments, setPendingAttachments] = useState<File[]>([]);
+  const [reserveAttachmentMessage] = useState(createAttachmentRetry);
+  const attachmentPost = useRef<AttachmentPost | null>(null);
+  const missingReceipts = useRef(new Map<string, () => void>());
+  const failedUploadDraft = useRef<{ id: string; clear(): void } | null>(null);
+  const inputEdits = useRef(0);
   const clearFileDraft = useCallback(() => {
+    failedUploadDraft.current = null;
+    missingReceipts.current.clear();
+    if (attachmentPost.current) {
+      attachmentPost.current = null;
+      activeClientMessageIdRef.current = null;
+      setBusy(false);
+    }
     setPendingAttachments([]);
     setInput("");
   }, []);
@@ -521,10 +535,31 @@ export function RepresentativeChatPanel(props: {
         setHumanActive(payload.humanActive);
         setActiveHandoffId(payload.handoffId);
         setUsage(payload.usage);
-        if (payload.humanActive || payload.state === "human_active" || payload.state === "needs_human" || payload.state === "waiting_human") {
+        if (!attachmentPost.current && (payload.humanActive || payload.state === "human_active" || payload.state === "needs_human" || payload.state === "waiting_human")) {
           settleActiveRun();
         }
         const activeClientMessageId = activeClientMessageIdRef.current;
+        // A transport error can precede the server's confirmation. Retire any
+        // matching key, but only the latest failed send still owns its draft.
+        for (const message of payload.messages) {
+          const id = message.generationInputClientMessageId;
+          if (!id || !["sent", "completed"].includes(message.status || "")) continue;
+          const post = attachmentPost.current;
+          if (post && !post.acknowledge) {
+            // Keep the old id available until a reselected file has been
+            // fingerprinted. The event may already have settled this retry.
+            post.confirmedWhileHashing.add(id);
+            continue;
+          }
+          const acknowledge = missingReceipts.current.get(id);
+          if (!acknowledge) continue;
+          acknowledge();
+          missingReceipts.current.delete(id);
+          if (failedUploadDraft.current?.id === id) {
+            failedUploadDraft.current.clear();
+            failedUploadDraft.current = null;
+          }
+        }
         if (
           activeClientMessageId
           && payload.messages.some((message) =>
@@ -532,6 +567,7 @@ export function RepresentativeChatPanel(props: {
             && ["sent", "completed"].includes(message.status || ""),
           )
         ) {
+          attachmentPost.current?.accept?.();
           settleActiveRun();
         }
       } catch {
@@ -545,6 +581,8 @@ export function RepresentativeChatPanel(props: {
     displayAckMountedRef.current = true;
     return () => {
       displayAckMountedRef.current = false;
+      // A file digest can finish after navigation or an account switch.
+      attachmentPost.current = null;
       activeRunSourceRef.current?.close();
       if (activeRunTimeoutRef.current !== null) {
         window.clearTimeout(activeRunTimeoutRef.current);
@@ -832,9 +870,54 @@ export function RepresentativeChatPanel(props: {
       if (outcome !== "not_applicable") return;
     }
 
+    if (attachmentPost.current) return;
+    const browserScope = draftScope.current;
+    if (submittedAttachments.length && !browserScope) {
+      setError(zh ? "暂时无法核验当前会话，请刷新页面后重新选择附件。"
+        : "Unable to verify this conversation. Reload and select your attachments again.");
+      return;
+    }
+    const wireMessage = !shortcut && selectedSkill ? `$${selectedSkill} ${text || "[附件]"}` : text;
+    const post: AttachmentPost | null = submittedAttachments.length ? { confirmedWhileHashing: new Set() } : null;
+    const inputAtSubmit = inputEdits.current;
+    if (!shortcut) failedUploadDraft.current = null;
+    let clientMessageId = createClientMessageId();
+    if (!shortcut) setInput(current => current.trim() === text ? "" : current);
+    setBusy(true);
+    setError(null);
+    if (post) {
+      // CSV and file-task answers were routed above. Keep this upload's id
+      // until either the POST or the matching conversation event accepts it.
+      attachmentPost.current = post;
+      const key = await reserveAttachmentMessage({
+        slug: props.representativeSlug, draftScope: browserScope,
+        accountScope: props.checkoutScope ?? null, message: wireMessage, files: submittedAttachments,
+      }, clientMessageId);
+      if (attachmentPost.current !== post) return;
+      clientMessageId = key.id;
+      post.acknowledge = key.acknowledge;
+      post.accept = () => {
+        if (attachmentPost.current !== post) return;
+        attachmentPost.current = null;
+        missingReceipts.current.delete(key.id);
+        key.acknowledge();
+        setPendingAttachments(current => current === pendingAttachments ? [] : current);
+        setSelectedSkill(current => current === selectedSkill ? "" : current);
+      };
+      for (const id of post.confirmedWhileHashing) {
+        if (id === key.id) continue;
+        missingReceipts.current.get(id)?.();
+        missingReceipts.current.delete(id);
+      }
+      if (post.confirmedWhileHashing.has(key.id)) {
+        post.accept();
+        setBusy(false);
+        return;
+      }
+    }
     keepChatPinnedRef.current = true;
     const userMessage = {
-      id: createClientMessageId(),
+      id: clientMessageId,
       role: "user" as const,
       text,
       status: "accepted",
@@ -851,15 +934,13 @@ export function RepresentativeChatPanel(props: {
           }
         : {}),
     };
-    setMessages((current) => [...current, userMessage]);
-    if (!shortcut) setInput("");
+    setMessages(current => [...current.filter(m => m.id !== userMessage.id), userMessage]);
     activeClientMessageIdRef.current = userMessage.id;
-    setBusy(true);
     setStreamingReply("");
-    setError(null);
+    let rejected = false;
     try {
       const requestBody = buildPublicChatRequestBody({
-        message: !shortcut && selectedSkill ? `$${selectedSkill} ${text || "[附件]"}` : text,
+        message: wireMessage,
         clientMessageId: userMessage.id,
         memoryDisclosure: {
           policyRevision: governedMemoryDisclosure.policyRevision,
@@ -870,14 +951,23 @@ export function RepresentativeChatPanel(props: {
       const response = await fetch(`/reps/${props.representativeSlug}/chat`, {
         method: "POST",
         ...(requestBody instanceof FormData
-          ? { body: requestBody }
+          ? { body: requestBody, headers: {
+              "X-Delegate-Draft-Scope": browserScope,
+              "X-Delegate-Checkout-Scope": props.checkoutScope ?? "anonymous",
+            } }
           : {
               headers: { "Content-Type": "application/json" },
               body: requestBody,
             }),
       });
       const payload = (await response.json()) as PublicChatAccepted;
+      if (post && attachmentPost.current !== post) return;
       if (!response.ok) {
+        rejected = response.status >= 400 && response.status < 500;
+        if (post && payload.code === "attachment_scope_changed") {
+          throw new Error(zh ? "访客身份已变化，请刷新页面并重新选择附件。"
+            : "Your visitor session changed. Reload and select your attachments again.");
+        }
         if (!shortcut && payload.code === "skill_selection_unavailable") {
           setMessages(current => removeRejectedPublicChatOptimisticMessage(current, userMessage.id));
           setInput(currentDraft => restoreRejectedPublicChatDraft({ currentDraft, submittedText: text }));
@@ -945,7 +1035,11 @@ export function RepresentativeChatPanel(props: {
         }
         throw new Error(payload.error || t.errorGeneric);
       }
-      if (!shortcut) {
+      if (!payload.reply && !payload.heldForOperator && payload.status !== "waiting_human" && !payload.runId) {
+        throw new Error(t.errorGeneric);
+      }
+      if (post) post.accept?.();
+      else if (!shortcut) {
         setSelectedSkill("");
         setPendingAttachments([]);
         if (attachmentInputRef.current) attachmentInputRef.current.value = "";
@@ -987,20 +1081,34 @@ export function RepresentativeChatPanel(props: {
         if (activeClientMessageIdRef.current === userMessage.id) {
           subscribeToRun(payload.runId);
         }
-      } else {
-        throw new Error(t.errorGeneric);
       }
     } catch (submitError) {
+      if (post && attachmentPost.current !== post) return;
       setMessages((current) => current.map((message) =>
         message.id === userMessage.id
           ? { ...message, status: "failed" }
           : message));
       if (!shortcut) setInput(draft => draft || value);
-      setError(service && submitError instanceof TypeError
-        ? (zh ? "消息未能发出，请检查网络后重试。" : "Could not send. Check your connection and try again.")
-        : submitError instanceof Error ? submitError.message : t.errorGeneric);
+      const reason = service && submitError instanceof TypeError
+        ? (zh ? "尚未收到发送回执，请检查网络后重试。" : "No delivery confirmation. Check your connection and try again.")
+        : submitError instanceof Error ? submitError.message : t.errorGeneric;
+      setError(reason);
+      if (post?.acknowledge && !rejected) {
+        missingReceipts.current.set(userMessage.id, post.acknowledge);
+        failedUploadDraft.current = {
+          id: userMessage.id,
+          clear() {
+            setPendingAttachments(current => current.filter(file => !submittedAttachments.includes(file)));
+            if (inputEdits.current === inputAtSubmit) setInput(current => current === value ? "" : current);
+            setSelectedSkill(current => current === selectedSkill ? "" : current);
+            setError(current => current === reason ? null : current);
+          },
+        };
+      }
       activeClientMessageIdRef.current = null;
       setBusy(false);
+    } finally {
+      if (post && attachmentPost.current === post) attachmentPost.current = null;
     }
   }
 
@@ -1773,7 +1881,7 @@ export function RepresentativeChatPanel(props: {
                 aria-label={t.inputLabel}
                 className={service ? undefined : "dashboard-textarea representative-chat-textarea"} maxLength={service ? 2000 : undefined}
                 id="representative-chat-input"
-                onChange={(event) => setInput(event.target.value)}
+                onChange={(event) => { inputEdits.current++; setInput(event.target.value); }}
                 onKeyDown={(event) => {
                   if (
                     event.key !== "Enter"

@@ -41,7 +41,8 @@ before(async () => {
       contents: `
         import { createRoot } from "react-dom/client";
         import { RepresentativeChatPanel } from "./app/reps/[slug]/representative-chat-panel";
-        createRoot(document.getElementById("root")).render(<RepresentativeChatPanel {...${JSON.stringify(props)}}/>);
+        createRoot(document.getElementById("root")).render(<RepresentativeChatPanel {...${JSON.stringify(props)}}
+          {...(window.guest ? { audienceAuthenticated: false, checkoutScope: null } : {})}/>);
       `,
       resolveDir: fileURLToPath(new URL("../", import.meta.url)), loader: "tsx",
     },
@@ -256,3 +257,202 @@ for (const operation of ["request", "cancel_request"]) {
     assert.equal(await expected.isVisible(), true);
   });
 }
+
+test("C018 ordinary attachment retries keep the request id after a lost receipt without overwriting edits", { timeout: 25000 }, async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5000);
+  const ids = [];
+  const markers = [];
+  let scope = "chat-session";
+  let drop = true;
+  let started;
+  const held = new Promise(resolve => { started = resolve; });
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const late = Promise.withResolvers();
+  const accepted = Promise.withResolvers();
+  await page.route("**/*", async route => {
+    const request = route.request();
+    const target = new URL(request.url());
+    if (target.origin !== "https://delegate.test") return route.abort();
+    if (target.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
+    if (target.pathname === path + "/chat/events") return route.fulfill({ status: 204 });
+    if (target.pathname === path + "/chat/file-tasks") return route.fulfill({ json: { session: "mock", tasks: [] } });
+    if (target.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
+    if (target.pathname !== path + "/chat") return route.abort();
+    if (request.method() === "GET") return route.fulfill({ headers: { "X-Delegate-Draft-Scope": scope },
+      json: { state: "new", humanActive: false, messages: [], usage } });
+    const raw = request.postDataBuffer().toString();
+    const id = raw.match(/name="clientMessageId"\r\n\r\n([^\r\n]+)/)?.[1];
+    ids.push(id);
+    markers.push([request.headers()["x-delegate-draft-scope"], request.headers()["x-delegate-checkout-scope"]]);
+    // The fixture records acceptance first. The response is lost afterwards.
+    if (ids.length === 3) { started(); await delayed; }
+    if (ids.length === 8) { accepted.resolve(id); await late.promise; }
+    if (drop) return route.abort("connectionreset");
+    return route.fulfill({ json: { status: "completed", reply: { role: "assistant", text: "已收到文件" } } });
+  });
+  const input = page.locator("#representative-chat-input");
+  const send = page.getByRole("button", { name: "发送", exact: true });
+  const attach = text => page.locator('input[type="file"]').first().setInputFiles({
+    name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from(text),
+  });
+  const open = async () => {
+    await page.goto("https://delegate.test" + path);
+    await page.addScriptTag({ content: bundle });
+    await input.waitFor();
+    await attach("AAA");
+  };
+  const failed = async count => {
+    await send.click();
+    await page.getByText(/请检查网络后重试/).waitFor();
+    assert.equal(ids.length, count);
+    assert.ok(ids.at(-1), "the multipart request must contain a clientMessageId");
+  };
+
+  await open();
+  await failed(1);
+  drop = false;
+  await send.click();
+  await page.getByText("已收到文件", { exact: true }).waitFor();
+  assert.equal(ids[1], ids[0], "a retry must replay the accepted message");
+  assert.equal(await page.locator(".d-public-message.is-visitor").count(), 1);
+  assert.equal(await page.locator(".d-public-attachments").count(), 0);
+
+  drop = true;
+  await attach("AAA");
+  await send.click();
+  await held;
+  await input.fill("第二条问题");
+  release();
+  await page.getByText(/请检查网络后重试/).waitFor();
+  assert.notEqual(ids[2], ids[1], "a new submission after acceptance must get a fresh id");
+  assert.equal(await input.inputValue(), "第二条问题");
+  await failed(4);
+  assert.notEqual(ids[3], ids[2], "an edited prompt must not reuse the previous id");
+  await page.locator(".d-public-attachments button").click();
+  await attach("BBB");
+  await failed(5);
+  assert.notEqual(ids[4], ids[3], "a same-name, same-size replacement has different bytes");
+  await open();
+  await input.fill("第二条问题");
+  await failed(6);
+  assert.equal(ids[5], ids[3], "reselecting the original content after reload should replay its lost receipt");
+  scope = "another-session";
+  await open();
+  await input.fill("第二条问题");
+  await failed(7);
+  assert.notEqual(ids[6], ids[5], "replays are scoped to the current audience session");
+
+  // A matching server event can settle a request before its HTTP response.
+  // A subsequent network error must not restore that old draft over a new one.
+  await page.addInitScript(() => {
+    window.EventSource = class extends EventTarget {
+      constructor(url) { super(); if (url.endsWith("/chat/events")) window.chatEvents = this; }
+      close() {}
+    };
+  });
+  await open();
+  await input.fill("回执会迟到");
+  await send.click();
+  const acceptedId = await accepted.promise;
+  await page.waitForFunction(() => !!window.chatEvents);
+  const confirm = id => page.evaluate(payload => window.chatEvents.dispatchEvent(
+    new MessageEvent("conversation", { data: JSON.stringify(payload) }),
+  ), { state: "active", humanActive: false, usage, messages: [
+    { role: "assistant", id: "reply", status: "sent", text: "流式回执", senderType: "representative",
+      generationInputClientMessageId: id, createdAt: new Date().toISOString() },
+  ] });
+  await confirm(acceptedId);
+  await page.getByText("流式回执", { exact: true }).waitFor();
+  await page.locator(".d-public-attachments").waitFor({ state: "detached" });
+  await input.fill("新的草稿");
+  await attach("CCC");
+  const failedRequest = page.waitForEvent("requestfailed", r => r.url().endsWith("/chat") && r.method() === "POST");
+  late.resolve();
+  await failedRequest;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await input.inputValue(), "新的草稿");
+  assert.equal(await page.locator(".d-public-attachments").count(), 1);
+  assert.equal(await page.getByText(/请检查网络后重试/).count(), 0);
+
+  // In the opposite order, the failed attempt still owns its attachment.
+  await failed(9);
+  assert.equal(await input.inputValue(), "新的草稿");
+  await confirm(ids[8]);
+  await page.locator(".d-public-attachments").waitFor({ state: "detached" });
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await page.getByText(/请检查网络后重试/).count(), 0);
+  await attach("CCC");
+  await input.fill("新的草稿");
+  await failed(10);
+  assert.notEqual(ids[9], ids[8], "the delayed event must acknowledge the original retry id");
+  await input.fill("下一条问题");
+  await confirm(ids[9]);
+  await page.locator(".d-public-attachments").waitFor({ state: "detached" });
+  assert.equal(await input.inputValue(), "下一条问题");
+  assert.deepEqual(markers[0], ["chat-session", props.checkoutScope]);
+  assert.deepEqual(markers[9], ["another-session", props.checkoutScope]);
+
+  await attach("DDD");
+  await failed(11);
+  await input.fill("这份附件的新问题");
+  await failed(12);
+  await confirm(ids[10]);
+  assert.equal(await input.inputValue(), "这份附件的新问题");
+  assert.equal(await page.locator(".d-public-attachments").count(), 1);
+  await page.getByText(/请检查网络后重试/).waitFor();
+  await confirm(ids[11]);
+  await page.locator(".d-public-attachments").waitFor({ state: "detached" });
+  assert.equal(await input.inputValue(), "");
+
+  await page.addInitScript(() => { window.guest = true; });
+  await open();
+  await failed(13);
+  assert.deepEqual(markers[12], ["another-session", "anonymous"]);
+
+  // Reselecting a file creates a new File object. The previous request can
+  // complete while the browser is still checking whether its bytes changed.
+  const retryDuringReceipt = async (bytes, id) => {
+    await page.locator(".d-public-attachments button").click();
+    await attach(bytes);
+    await page.evaluate(() => {
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      const gate = Promise.withResolvers();
+      window.hashStarted = false;
+      window.resumeHash = gate.resolve;
+      crypto.subtle.digest = async (...args) => {
+        crypto.subtle.digest = digest;
+        window.hashStarted = true;
+        await gate.promise;
+        return digest(...args);
+      };
+    });
+    await send.click();
+    await page.waitForFunction(() => window.hashStarted);
+    await confirm(id);
+    await input.fill("之后键入的新问题");
+    await page.evaluate(() => window.resumeHash());
+    await page.waitForFunction(() => !document.querySelector(".d-public-compose-actions button[type=submit]").disabled);
+    assert.equal(await input.inputValue(), "之后键入的新问题");
+  };
+  await retryDuringReceipt("AAA", ids[12]);
+  assert.equal(ids.length, 13, "a confirmed request must not be sent again after the digest finishes");
+  assert.equal(await page.locator(".d-public-attachments").count(), 0);
+  await input.fill("");
+  await attach("AAA");
+  await failed(14);
+  assert.notEqual(ids[13], ids[12], "a deliberate resend after confirmation uses a fresh id");
+  drop = false;
+  await retryDuringReceipt("BBB", ids[13]);
+  assert.equal(ids.length, 15, "a new file must still be submitted after an unrelated confirmation");
+  assert.notEqual(ids[14], ids[13]);
+  await page.getByText("已收到文件", { exact: true }).waitFor();
+
+  scope = "";
+  await open();
+  await send.click();
+  await page.getByText(/无法核验当前会话/).waitFor();
+  assert.equal(ids.length, 15, "the panel must not post an unscoped attachment after a failed history read");
+});

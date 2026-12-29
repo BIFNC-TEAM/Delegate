@@ -1,5 +1,6 @@
 import { resolvePublicChatClientAddress } from "../public-client-address";
-import { publicDraftScope } from "../public-checkout-scope";
+import { publicCheckoutScope, publicDraftScope } from "../public-checkout-scope";
+import { isCsv } from "../csv-file";
 import { withLocalTrace, localTraceEvent, localTraceEventLazy, markLocalTraceSensitive } from "@delegate/runtime/local-trace";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -29,6 +30,7 @@ import {
   enforcePublicChatPrincipalAdmission,
   deleteArtifactObject,
   PublicChatRateLimitError,
+  findWebAttachmentReplay,
   resolveWebAudienceContact,
   resolveWebAudienceConversation,
   ServiceCreditRequiredError,
@@ -141,9 +143,8 @@ async function postChat(
     const { body, attachmentFiles } = await readPublicChatRequest(request);
     if (body.message.startsWith("$@")) markLocalTraceSensitive();
     localTraceEvent("http.parsed", { body, attachments: attachmentFiles.map(file => ({ name: file.name, size: file.size, type: file.type })) });
-    // The conversation store and task runner require a non-empty turn. Keep
-    // attachment-only turns neutral, without inventing instructions for the agent.
-    if (/^\d{7}$/.test(slug)) {
+    const numericSlug = /^\d{7}$/.test(slug);
+    if (numericSlug) {
       // Exempt only the skill selector and one delimiter. Extra whitespace
       // counts against the prompt limit, and admission still checks the full wire message.
       const prefix = publicSkillSelectionPrefix.exec(body.message)?.[0];
@@ -151,9 +152,10 @@ async function postChat(
       if (body.message.length - prefixLength > 2000) {
         return privateJson({ error: "单条消息不能超过 2000 字。", code: "message_too_long" }, 400);
       }
-      if (!body.message && attachmentFiles.length) body.message = "[附件]";
     }
-    if (!body.message) return privateJson({ error: "Message is required." }, 400);
+    if (!body.message && (!numericSlug || !attachmentFiles.length)) {
+      return privateJson({ error: "Message is required." }, 400);
+    }
     const control = parseTaskControlCommand(body.message);
     if (control) {
       if (attachmentFiles.length) return privateJson({ error: "Task controls do not accept attachments.", code: "task_control_attachments_not_allowed" }, 400);
@@ -171,6 +173,15 @@ async function postChat(
     }
     const runtime = await getPublicRepresentativeRuntime(slug);
     if (runtime.status !== "available") return publicRuntimeError(runtime.status);
+    const workbench = numericSlug && runtime.setup.id.startsWith("onboarding-");
+    if (workbench && attachmentFiles.some(isCsv)) {
+      return privateJson({ error: "请登录后使用 CSV 文件任务入口单独上传。", code: "csv_requires_file_task" }, 400);
+    }
+    if (!body.message) {
+      if (!workbench) return privateJson({ error: "Message is required." }, 400);
+      // The conversation store requires text. Keep attachment-only turns neutral.
+      body.message = "[附件]";
+    }
     if (!publicMemoryDisclosureMatches(
       body.memoryDisclosure,
       runtime.governedMemoryDisclosure,
@@ -191,6 +202,19 @@ async function postChat(
       cookieStore: await cookies(),
     });
 
+    if (attachmentFiles.length) {
+      // Older clients sent neither marker. Once supplied, both the browser
+      // conversation and the page's signed-in (or anonymous) identity must match.
+      const draft = request.headers.get("X-Delegate-Draft-Scope");
+      const account = request.headers.get("X-Delegate-Checkout-Scope");
+      const expectedAccount = principal.mode === "authenticated"
+        ? publicCheckoutScope(slug, principal.audienceIdentityId) : "anonymous";
+      if ((draft !== null || account !== null) &&
+          (draft !== publicDraftScope(slug, sessionState.audienceId) || account !== expectedAccount)) {
+        return privateJson({ error: "访客身份已变化，请刷新页面并重新选择附件。", code: "attachment_scope_changed" }, 409);
+      }
+    }
+
     if (process.env.DATABASE_URL?.trim()) {
       await enforcePublicChatPrincipalAdmission({
         representativeId: runtime.setup.id,
@@ -198,13 +222,17 @@ async function postChat(
       });
     }
 
+    let replayOnly = false;
     if (body.message.startsWith("$@")) {
       const validSelection = await checkPublicClawHubSkillSelection({
         representativeSlug: slug,
         audienceIdentityId: principal.audienceIdentityId,
         audienceId: principal.audienceId,
       }, body.message).catch(() => false);
-      if (!validSelection) {
+      // A committed attachment can outlive the catalog that signed its selector.
+      // Compare its bytes under the conversation lock without writing another object.
+      replayOnly = !validSelection && workbench && attachmentFiles.length > 0 && !!body.clientMessageId;
+      if (!validSelection && !replayOnly) {
         const unavailable = privateJson({ error: "The selected skill is unavailable.", code: "skill_selection_unavailable" }, 409);
         setPublicAudienceSessionCookie(unavailable, request, slug, sessionState);
         return unavailable;
@@ -212,7 +240,16 @@ async function postChat(
     }
 
     try {
-      const contact = await resolveWebAudienceContact({
+      const prior = replayOnly && body.clientMessageId ? await findWebAttachmentReplay({
+        representativeId: runtime.setup.id,
+        audienceId: principal.audienceId,
+        audienceIdentityId: principal.audienceIdentityId,
+        clientMessageId: body.clientMessageId,
+      }) : null;
+      if (replayOnly && !prior?.contact) {
+        throw new ConversationIngressValidationError("skill_selection_unavailable", 409);
+      }
+      const contact = prior?.contact ?? await resolveWebAudienceContact({
         representativeId: runtime.setup.id,
         representativeSlug: slug,
         audienceId: principal.audienceId,
@@ -221,7 +258,7 @@ async function postChat(
         principal,
         contact.audienceIdentityId,
       );
-      const conversation = await resolveWebAudienceConversation({
+      const conversation = prior ?? await resolveWebAudienceConversation({
         representativeId: runtime.setup.id,
         contactId: contact.id,
         audienceId: principal.audienceId,
@@ -246,9 +283,10 @@ async function postChat(
         representativeSlug: slug,
       });
       let accepted: Awaited<ReturnType<typeof acceptInboundConversationMessage>>;
-      let uploadedAttachments: Awaited<ReturnType<typeof uploadPublicChatAttachments>> = [];
+      let uploadedAttachments: Awaited<ReturnType<typeof preparePublicChatAttachments>> = [];
       try {
-        uploadedAttachments = await uploadPublicChatAttachments({
+        uploadedAttachments = await preparePublicChatAttachments({
+          replayOnly,
           representativeId: runtime.setup.id,
           audienceIdentityId: principal.audienceIdentityId,
           clientMessageId,
@@ -258,6 +296,7 @@ async function postChat(
         accepted = await acceptInboundConversationMessage({
           representativeSlug: slug,
           conversationId: conversation.id,
+          ...(replayOnly ? { replayOnly: true } : {}),
           text: body.message,
           senderId: principal.audienceId,
           ...(principal.sourceIdentityLinkId
@@ -279,9 +318,9 @@ async function postChat(
             idempotencyKey: `public_chat:${conversation.id}:${clientMessageId}:reserve`,
           },
         });
-        if (accepted.replayed) await cleanupPublicChatAttachments(uploadedAttachments);
+        if (accepted.replayed && !replayOnly) await cleanupPublicChatAttachments(uploadedAttachments);
       } catch (acceptError) {
-        await cleanupPublicChatAttachments(uploadedAttachments);
+        if (!replayOnly) await cleanupPublicChatAttachments(uploadedAttachments);
         if (acceptError instanceof ServiceCreditRequiredError) {
           const usage = await derivePublicWalletUsage({
             representativeId: runtime.setup.id,
@@ -455,7 +494,8 @@ async function readPublicChatRequest(request: Request) {
   };
 }
 
-async function uploadPublicChatAttachments(input: {
+async function preparePublicChatAttachments(input: {
+  replayOnly: boolean;
   representativeId: string;
   audienceIdentityId: string;
   clientMessageId: string;
@@ -499,7 +539,7 @@ async function uploadPublicChatAttachments(input: {
     for (const [index, attachment] of attachmentDrafts.entries()) {
       const checksum = createHash("sha256").update(attachment.body).digest("hex");
       const objectKey = `${validated[index]!.objectKey}-${checksum}`;
-      await writeArtifactObject({
+      if (!input.replayOnly) await writeArtifactObject({
         objectKey,
         body: attachment.body,
         contentType: attachment.mimeType,
@@ -515,7 +555,7 @@ async function uploadPublicChatAttachments(input: {
     return uploaded;
   } catch (error) {
     localTraceEvent("http.error", { error });
-    await cleanupPublicChatAttachments(uploaded);
+    if (!input.replayOnly) await cleanupPublicChatAttachments(uploaded);
     throw error;
   }
 }

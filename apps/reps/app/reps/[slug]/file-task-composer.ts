@@ -19,9 +19,7 @@ export type FileTask = {
   current: boolean;
 };
 
-export function isCsv(file: Pick<File, "name" | "type">) {
-  return /\.csv$/i.test(file.name) || file.type.toLowerCase() === "text/csv";
-}
+export { isCsv } from "./csv-file";
 
 function match(text: string, tasks: FileTask[]) {
   const waiting = tasks.filter(task => task.current && task.status === "waiting_user" && !task.human);

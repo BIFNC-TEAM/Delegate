@@ -842,6 +842,8 @@ export type RepresentativeOperationsSnapshot = {
 };
 
 export type AcceptInboundMessageInput = {
+  /** A stale skill selection can recover a lost Web receipt but must never create a new message. */
+  replayOnly?: boolean;
   representativeSlug: string;
   conversationId: string;
   text: string;
@@ -1090,6 +1092,28 @@ function planInboundEpisodeVersion(latestEpisode: {
   const shouldAdvancePublishedVersion = Boolean(latestEpisode && latestState === "waiting_user"
     && activeVersionId && latestEpisode.representativeVersionId !== activeVersionId);
   return { latestState, action, shouldAdvancePublishedVersion };
+}
+
+/** Read only. Receipt recovery must not create a contact or move a thread to the top of the inbox.
+ * The locked ingress transaction still checks identity provenance, sender, text and every file. */
+export async function findWebAttachmentReplay(input: {
+  representativeId: string; audienceIdentityId: string; audienceId: string; clientMessageId: string;
+}) {
+  return prisma.conversation.findFirst({
+    where: {
+      representativeId: input.representativeId,
+      audienceIdentityId: input.audienceIdentityId,
+      channelThreadId: buildWebConversationThreadId(input.audienceId),
+      sourceChannel: "web",
+      contact: { audienceIdentityId: input.audienceIdentityId, representativeId: input.representativeId },
+      messages: { some: { clientMessageId: input.clientMessageId, senderId: input.audienceId,
+        senderType: "AUDIENCE", redactedAt: null, attachments: { some: {} } } },
+    },
+    select: {
+      id: true, audienceIdentityId: true, freeRepliesUsed: true,
+      contact: { select: { id: true, audienceIdentityId: true, displayName: true, username: true } },
+    },
+  });
 }
 
 export async function resolveWebConversationSkillVersion(input: {
@@ -2301,6 +2325,9 @@ async function acceptConversationInput(
     // A provider retry after handback must not turn that old message into a
     // new command. The conversation lock covers both the lookup and insert.
     const received = !reusedAnswer ? conversation.messages?.[0] : undefined;
+    if (input.replayOnly && !received) {
+      throw new ConversationIngressValidationError("skill_selection_unavailable", 409);
+    }
     const originalMessage = reusedAnswer?.message ?? existingRun?.inputMessage ?? received;
     if (originalMessage && (
       originalMessage.sourceIdentityLinkId !== (ingressIdentityProvenance?.sourceIdentityLinkId ?? null)

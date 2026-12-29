@@ -24,6 +24,8 @@ async function main() {
   const secret = randomBytes(32).toString("hex");
   type Prompt = { representative?: { name: string; description: string }; sources: { id: string; text: string }[]; count: number };
   const prompts: Prompt[] = [];
+  const attachmentTest = process.argv.includes("--attachments")
+    ? await (await import("./c018-attachment-http.mts")).attachmentFixture() : null;
   const inboxModel = process.argv.includes("--inbox") ? requestModelFixture() : null;
   let outcome: "success" | "empty" | "invalid" | "failure" = "success";
   const model = createServer(async (req, res) => {
@@ -31,6 +33,7 @@ async function main() {
     if (req.url !== "/v1/chat/completions") return res.writeHead(404).end("{}");
     let body = "";
     for await (const chunk of req) body += chunk;
+    if (attachmentTest) return attachmentTest.reply(JSON.parse(body).messages, res);
     const input = JSON.parse(JSON.parse(body).messages[1].content);
     if (inboxModel) {
       const content = JSON.stringify(inboxModel.reply(input));
@@ -48,6 +51,7 @@ async function main() {
   const provider = "http://127.0.0.1:" + address.port + "/v1";
   const children: ChildProcess[] = [];
   const stop = () => {
+    attachmentTest?.close();
     model.close();
     for (const child of children) {
       if (child.pid && child.exitCode === null && !child.signalCode) {
@@ -66,7 +70,7 @@ async function main() {
     await once(probe, "close");
     const child = spawn(process.execPath, ["node_modules/next/dist/bin/next", "dev", "--hostname", "127.0.0.1", "--port", String(bound.port)], {
       cwd: "apps/" + app, detached: true, stdio: ["ignore", "pipe", "ignore"],
-      env: { ...process.env, DELEGATE_MODEL_PROVIDER: "agicto", DELEGATE_MODEL_FALLBACK_PROVIDER: "",
+      env: { ...process.env, ...attachmentTest?.env, DELEGATE_MODEL_PROVIDER: "agicto", DELEGATE_MODEL_FALLBACK_PROVIDER: "",
         DELEGATE_V2_MODEL_BASE_URL: provider, DELEGATE_V2_MODEL_ID: "c018-stub", DELEGATE_V2_MODEL_API_KEY: "test",
         DELEGATE_AGICTO_BASE_URL: provider, DELEGATE_AGICTO_MODEL: "c018-stub", DELEGATE_AGICTO_API_KEY: "test",
         DELEGATE_ACCOUNT_SESSION_MODE: "legacy", DELEGATE_AUTH_SESSION_SECRET: secret,
@@ -105,6 +109,10 @@ async function main() {
     const session = { version: 1, provider: "logto", issuedAt: now - 5, expiresAt: now + 1200 } as const;
     const ownerLogin = DELEGATE_OWNER_AUTH_SESSION_COOKIE + "=" + signDelegateAuthSession({ ...session,
       actor: "owner", subject: owner.id, ownerId: owner.id }, secret);
+    if (attachmentTest) {
+      await attachmentTest.verify({ origin: await start("reps"), secret, provider, rep, ownerId: owner.id });
+      return;
+    }
     const web = await start("web");
     if (inboxModel) {
       await verifyInbox({ web, reps: await start("reps"), rep, ownerLogin, secret, model: inboxModel });

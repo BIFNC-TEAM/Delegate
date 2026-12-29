@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { trackFileDraft, needsFileSelection, fileRequestKey, routeFileInput, shouldCheckFileInput, type FileTask } from "../app/reps/[slug]/file-task-composer";
+import { trackFileDraft, needsFileSelection, fileRequestKey, routeFileInput, shouldCheckFileInput, isCsv, type FileTask } from "../app/reps/[slug]/file-task-composer";
+
+it("recognizes CSV extensions and MIME parameters without matching similarly named formats", () => {
+  expect(isCsv({ name: "notes.txt", type: " TEXT/CSV ; charset=utf-8" })).toBe(true);
+  expect(isCsv({ name: "data.CSV", type: "application/octet-stream" })).toBe(true);
+  expect(isCsv({ name: "data.csv.txt", type: "text/csv-extra" })).toBe(false);
+});
 
 const task: FileTask = {
   id: "file-a", createdAt: "2026-12-22T01:00:00Z", fileName: "measurements.csv",

@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { createPortal } from "react-dom";
 import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown";
 import { delegateMarkdown } from "@delegate/model-runtime/markdown";
@@ -14,11 +14,11 @@ function CitationSpan({ node, children, ...props }: ComponentProps<"span"> & Ext
   const interaction = useContext(CitationContext);
   const id = node?.properties["data-citation-range"] ?? node?.properties.dataCitationRange;
   return typeof id === "string" && interaction ? <button type="button" className="representative-citation-text"
-    aria-label={interaction.locale === "zh" ? "查看来源" : "View sources"} data-citation-range={id} aria-haspopup="dialog"
-    aria-controls={`citation-${interaction.messageId}-${id}`} aria-expanded={interaction.activeRange === id}
+    aria-description={interaction.locale === "zh" ? "查看来源" : "View sources"} data-citation-range={id} aria-haspopup="dialog"
+    aria-controls={interaction.activeRange === id ? `citation-${interaction.messageId}-${id}` : undefined} aria-expanded={interaction.activeRange === id}
     onClick={event => { event.stopPropagation(); void interaction.open(id, event.currentTarget); }}>{children}</button> : <span {...props}>{children}</span>;
 }
-export function PublicChatText({ text, ranges, messageId, representativeSlug, locale = "zh" }: {
+export const PublicChatText = memo(function PublicChatText({ text, ranges, messageId, representativeSlug, locale = "zh" }: {
   text: string; ranges?: CitationTextRange[] | undefined; messageId?: string; representativeSlug?: string; locale?: "zh" | "en";
 }) {
   const [card, setCard] = useState<Card | null>(null);
@@ -30,7 +30,7 @@ export function PublicChatText({ text, ranges, messageId, representativeSlug, lo
   useEffect(() => () => { abort.current?.abort(); request.current++; }, []);
   useEffect(() => {
     abort.current?.abort(); request.current++; setCard(null);
-  }, [messageId, text]);
+  }, [representativeSlug, messageId, text]);
   useEffect(() => {
     if (!card) return;
     popup.current?.focus({ preventScroll: true });
@@ -73,10 +73,12 @@ export function PublicChatText({ text, ranges, messageId, representativeSlug, lo
       if (sequence === request.current) setCard(current => current?.request === sequence ? { ...current, state: "unavailable", sources: [] } : current);
     }
   }
-  let end = 0;
-  const valid = (ranges ?? []).every(range => typeof range.id === "string" && Number.isSafeInteger(range.start) && Number.isSafeInteger(range.end)
-    && range.start >= end && range.end > range.start && range.end <= text.length && (end = range.end) > 0);
-  const visibleRanges = valid && messageId && representativeSlug ? ranges ?? [] : [];
+  const visibleRanges = useMemo(() => {
+    let end = 0;
+    const valid = (ranges ?? []).every(range => typeof range.id === "string" && Number.isSafeInteger(range.start) && Number.isSafeInteger(range.end)
+      && range.start >= end && range.end > range.start && range.end <= text.length && (end = range.end) > 0);
+    return valid && messageId && representativeSlug ? ranges ?? [] : [];
+  }, [ranges, text, messageId, representativeSlug]);
   // Stable renderer identities keep citation buttons mounted while the card
   // changes. Remounting table/text renderers moves the scroll anchor and loses
   // the opener used for keyboard focus restoration.
@@ -87,10 +89,14 @@ export function PublicChatText({ text, ranges, messageId, representativeSlug, lo
     table: ({ children }) => <div className="representative-chat-table"><table>{children}</table></div>,
     span: CitationSpan,
   }), [locale]);
-  return <CitationContext.Provider value={{ messageId, locale, activeRange: card?.rangeId, open }}><div className="representative-chat-rich-text">
+  // The portal and citation buttons update through context without reparsing Markdown.
+  const body = useMemo(() => (
     <ReactMarkdown skipHtml remarkPlugins={[delegateMarkdown, [citationRangePlugin, { text, ranges: visibleRanges }]]}
       components={components}>{text}</ReactMarkdown>
-    {card && typeof document !== "undefined" ? createPortal(<div ref={popup} tabIndex={-1} id={`citation-${messageId}-${card.rangeId}`} className="representative-citation-card" role="dialog"
+  ), [components, text, visibleRanges]);
+  return <CitationContext.Provider value={{ messageId, locale, activeRange: card?.rangeId, open }}><div className="representative-chat-rich-text">
+    {body}
+    {card && visibleRanges.some(range => range.id === card.rangeId) && typeof document !== "undefined" ? createPortal(<div ref={popup} tabIndex={-1} id={`citation-${messageId}-${card.rangeId}`} className="representative-citation-card" role="dialog"
       aria-label={locale === "zh" ? "引用来源" : "Citation sources"} style={{ left: card.left, top: card.top }}>
       <button type="button" className="representative-citation-close" onClick={() => close()} aria-label={locale === "zh" ? "关闭来源" : "Close sources"}>×</button>
       <div aria-live="polite">{card.state === "loading" ? (locale === "zh" ? "正在核验来源…" : "Checking sources…")
@@ -99,4 +105,4 @@ export function PublicChatText({ text, ranges, messageId, representativeSlug, lo
             ? `[${locale === "zh" ? "来源" : "Source"} ${source.number}] ${source.title}` : source.title}</li>)}</ul>}</div>
     </div>, document.body) : null}
   </div></CitationContext.Provider>;
-}
+});

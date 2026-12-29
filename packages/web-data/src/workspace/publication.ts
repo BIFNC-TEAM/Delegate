@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { agentBehaviorSchema, isAgentBehaviorSupportedByV2 } from "@delegate/domain";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { type Composition, publicationBaseline } from "./activation";
@@ -26,6 +27,17 @@ type Snapshot = Prisma.InputJsonObject;
 const reviewed = z.strictObject({ representativeId: id, local: id, owner: id.nullable() });
 const completed = z.strictObject({ representativeId: id, versionId: id, snapshotId: id });
 const previewKey = (ownerId: string, previewId: string) => ({ ownerId, operationId: "publication:preview:" + previewId });
+export class PublicationReviewError extends WorkspaceEditorError {
+  constructor(readonly reason: "knowledge_unchanged" | "knowledge_not_ready" | "full_release_required" | "answer_policy_unsupported") {
+    super("WORKSPACE_CONFLICT");
+  }
+}
+export function supportsPublicationPolicy(value: unknown): boolean {
+  // Absence is valid for legacy representatives. Never default a malformed policy.
+  if (value == null) return true;
+  const policy = agentBehaviorSchema.safeParse(value);
+  return policy.success && isAgentBehaviorSupportedByV2(policy.data);
+}
 function conflict(): never { throw new WorkspaceEditorError("WORKSPACE_CONFLICT"); }
 
 function json(value: unknown) {
@@ -52,21 +64,25 @@ function publicKnowledge(snapshot: Snapshot) {
 export function replacePublicKnowledge(active: Snapshot, draft: Snapshot) {
   const old = publicKnowledge(active);
   const next = publicKnowledge(draft);
-  if (json(old) === json(next)) conflict();
+  if (json(old) === json(next)) throw new PublicationReviewError("knowledge_unchanged");
   return { ...active, knowledge: { ...object(active.knowledge ?? {}), faq: next.faq, materials: next.materials },
     knowledgeAssets: next.knowledgeAssets };
 }
 
 // Match the publication trigger without transferring full extracted documents
 // into a preview. An approved metadata row alone cannot supply a knowledge pin.
-export async function hasKnowledgeContent(tx: Tx, ownerId: string, assetIds: string[]) {
-  if (!assetIds.length) return true;
-  const [row] = await tx.$queryRaw<{ count: number }[]>`
-    SELECT count(*)::int AS count FROM "KnowledgeAsset"
+export async function knowledgeContentIds(tx: Tx, ownerId: string, assetIds: string[]) {
+  if (!assetIds.length) return new Set<string>();
+  const rows = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM "KnowledgeAsset"
     WHERE "ownerId" = ${ownerId} AND id = ANY(${assetIds}::text[])
       AND btrim(COALESCE("extractedText", '')) <> '' AND "checksum" ~ '^[0-9a-f]{64}$'
   `;
-  return row?.count === assetIds.length;
+  return new Set(rows.map(row => row.id));
+}
+
+export async function hasKnowledgeContent(tx: Tx, ownerId: string, assetIds: string[]) {
+  return (await knowledgeContentIds(tx, ownerId, assetIds)).size === assetIds.length;
 }
 
 type PublicationTarget = Pick<Awaited<ReturnType<typeof lockEditor>>, "id" | "lifecycleState" | "activeVersionId">;
@@ -96,7 +112,8 @@ function versionedFields({ channels: _channels, knowledgeBaseVersionId: _base, .
   return fields;
 }
 
-export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Snapshot, assetGrants: string[][]) {
+export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Snapshot, assetGrants: string[][],
+  review: { signature: string; titles: { id: string; title: string }[]; draftIdentity: string }) {
   const scope = { ownerId: rep.ownerId, representativeId: rep.id };
   const active = rep.activeVersionId ? await tx.representativeVersion.findUniqueOrThrow({
     where: { id: rep.activeVersionId, representativeId: rep.id, status: "PUBLISHED" }, select: { snapshot: true },
@@ -111,6 +128,11 @@ export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Sna
   let snapshot: Snapshot;
   if (pinned) {
     if (!current || !prior) conflict();
+    if (!supportsPublicationPolicy(prior.agentBehavior)) throw new PublicationReviewError("answer_policy_unsupported");
+    if (json(publicKnowledge(prior)) === json(publicKnowledge(draft)) &&
+      review.draftIdentity !== (object(prior.knowledge ?? {}).identitySummary ?? "")) {
+      throw new PublicationReviewError("full_release_required");
+    }
     snapshot = { ...replacePublicKnowledge(prior, draft), knowledgeBaseVersionId: rep.activeVersionId };
     composition = current.composition;
   } else {
@@ -133,11 +155,11 @@ export async function publicationPlan(tx: Tx, input: Input, rep: Rep, draft: Sna
   const initial = !active && await tx.representativeSkillInitialization.findUnique({ where: scope, select: { content: true } });
   const skipped = initial ? initialization.parse(initial.content).filter(i => i.reason) : [];
   const digest = hash(["publication", input.mode, input.owner ?? null, input.changeSummary, scope, rep.activeVersionId, rep.workspaceSequence,
-    rep.publicationSequence, rep.workspaceAuthoritySequence, rep.computeEnabled, rep.publicMode, current?.basisId, current?.currentId, current?.confirmation, snapshot, assetGrants,
+    rep.publicationSequence, rep.workspaceAuthoritySequence, rep.computeEnabled, rep.publicMode, current?.basisId, current?.currentId, current?.confirmation, snapshot, assetGrants, review.signature, review.titles,
     declarations(basis.local, cache), segments, patches.map(p => [p.digest, p.useOwner, p.useLocal]), skipped]);
   const agentsPrompt = renderAgentsPrompt(segments);
   const skillPatches = new Map(patches.map(p => [p.source === "builtin" ? p.skillPackId : p.releaseId, patchSuffix(p.layers)]));
-  return { snapshot, composition, newerOwner, digest, agentsPrompt, skillPatches, pinned, scope, skipped, prior };
+  return { snapshot, composition, newerOwner, digest, review, previousVersionId: rep.activeVersionId, agentsPrompt, skillPatches, pinned, scope, skipped, prior };
 }
 type Plan = Awaited<ReturnType<typeof publicationPlan>>;
 
@@ -149,6 +171,24 @@ function fileState(file: { text: string } | null, selected: boolean): "unselecte
 
 export async function writeReview(tx: Tx, plan: Plan, input: Input) {
   const { composition, snapshot, scope, prior } = plan;
+  const previousResources = plan.previousVersionId && prior && publicKnowledge(prior).knowledgeAssets.length
+    ? await tx.representativeVersionResource.findMany({
+      where: { representativeId: scope.representativeId, publishedVersionId: plan.previousVersionId, knowledgeAssetId: { not: null } },
+      select: { knowledgeAssetId: true, citationTitle: true },
+    }) : [];
+  const previousTitles = new Map(previousResources.map(r => [r.knowledgeAssetId, r.citationTitle]));
+  const nextTitles = new Map(plan.review.titles.map(t => [t.id, t.title]));
+  function describe(version: Snapshot, titles: Map<string | null, string | null>) {
+    const knowledge = publicKnowledge(version);
+    const identity = object(version.identity ?? {});
+    const summary = object(version.knowledge ?? {}).identitySummary;
+    return { ...knowledge, name: String(identity.displayName ?? ""), summary: typeof summary === "string" ? summary : "",
+      knowledgeAssets: knowledge.knowledgeAssets.map(raw => {
+        const pin = object(raw);
+        const id = String(pin.assetId);
+        return { assetId: id, title: titles.get(id) ?? null, processingVersion: Number(pin.processingVersion), checksum: String(pin.checksum) };
+      }) };
+  }
   const previewId = randomUUID();
   const { local, owner } = composition.basis;
   const bySkill = new Map(composition.patches.map(p => [p.skillPackId, p]));
@@ -171,7 +211,8 @@ export async function writeReview(tx: Tx, plan: Plan, input: Input) {
         selection: patch ? { owner: patch.useOwner, representative: !!patch.useLocal } : null };
     }), skipped: plan.skipped.map(({ displayName, reason }) => ({ displayName, reason })),
     access: input.mode === "full" ? { publicMode: snapshot.publicMode === true, compute: object(snapshot.compute).enabled === true } : null,
-    before: prior ? publicKnowledge(prior) : null, after: publicKnowledge(snapshot) };
+    signature: plan.review.signature,
+    before: prior ? describe(prior, previousTitles) : null, after: describe(snapshot, nextTitles) };
 }
 
 export async function verifyReview(tx: Tx, plan: Plan, input: Pick<Commit, "ownerId" | "previewId">) {

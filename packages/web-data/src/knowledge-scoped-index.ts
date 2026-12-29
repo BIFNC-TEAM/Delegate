@@ -86,6 +86,7 @@ export async function reconcileKnowledgeIndexScopes(input: ScopedIndexInput): Pr
   });
 
   const deadline = Date.now() + 300_000;
+  let checkOnly = false;
   while (true) {
     const scopes = await prisma.knowledgeIndexScope.findMany({
       where: {
@@ -105,12 +106,13 @@ export async function reconcileKnowledgeIndexScopes(input: ScopedIndexInput): Pr
       if (failed) throw new Error(failed.failure ?? "检索索引失败，请检查文件详情。");
       return scopes.find((scope) => scope.scopeKey === "workspace")!.targetUri;
     }
+    if (checkOnly) throw new KnowledgeProcessingPending(INDEX_POLL_MESSAGE);
     await Promise.all(pending.map((scope) => reconcileScope(input, scope)));
 
-    if (knowledgeIngestionContext.getStore() || Date.now() >= deadline) {
-      throw new KnowledgeProcessingPending(INDEX_POLL_MESSAGE);
-    }
-    await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+    // Re-read durable, fenced receipts in this tick, even on the last poll.
+    // A worker must not dispatch twice, or wait another 10/30 s after success.
+    checkOnly = Boolean(knowledgeIngestionContext.getStore()) || Date.now() >= deadline;
+    if (!checkOnly) await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
   }
 }
 

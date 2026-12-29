@@ -29,6 +29,7 @@ import {
 } from "./file-task-access";
 
 export { FileTaskError, type FileActor };
+export { getFileUploadAvailability } from "./file-task-access";
 const id = z.string().trim().min(1).max(128);
 const text = z.string().max(2000);
 const operation = z.enum(["mean", "weekly", "count", "edges"]);
@@ -80,9 +81,11 @@ async function present(tx: Tx, s: Scope, t: FileTask, source: BoundSource) {
       })
     : null;
   const status = effectiveStatus(t, s, await clock(tx));
+  const inConversation = current(s, t);
   return {
     id: t.id,
     fileName: source.fileName,
+    ...(inConversation && status !== "blocked" && t.originalText ? { requestText: t.originalText } : {}),
     operation: t.operation,
     status,
     version: t.questionVersion,
@@ -95,7 +98,7 @@ async function present(tx: Tx, s: Scope, t: FileTask, source: BoundSource) {
     revision: s.rep.publicationSequence,
     publicationChanged: t.publicationSequence !== s.rep.publicationSequence,
     human: s.human,
-    current: current(s, t),
+    current: inConversation,
     createdAt: t.createdAt.toISOString(),
   };
 }

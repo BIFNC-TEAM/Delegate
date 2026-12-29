@@ -1,4 +1,4 @@
-import { taskKnowledgeFilter } from "./workspace/public-knowledge";
+import { publishedAssetVisibilities, taskKnowledgeFilter } from "./workspace/public-knowledge";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 
@@ -478,6 +478,9 @@ export async function recordMemoryUseSearchHitsInTransaction(
   );
   const governedById = new Map(governedRows.map((row) => [row.id, row]));
   const publicById = new Map(publicRows.map((row) => [row.id, row]));
+  const currentAssets = options.checkCurrentPublicAssets
+    ? await loadPublicAssetPermissions(tx, run, publicRows)
+    : undefined;
   let anonymousRejectedCount = 0;
   const eligibleItems: RecordMemoryUseSearchHitsResult["eligibleItems"] = [];
 
@@ -485,7 +488,8 @@ export async function recordMemoryUseSearchHitsInTransaction(
     if (hit.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE) {
       const source = publicById.get(hit.publicKnowledgeProjectionId);
       if (!source || !publicSourceMatchesRun(source, run)
-        || (options.checkCurrentPublicAssets && !await isCurrentPublicAsset(tx, run, source))) {
+        || (currentAssets && source.sourceKind === "KNOWLEDGE_ASSET"
+          && (!source.knowledgeAssetId || !currentAssets.get(source.knowledgeAssetId)))) {
         anonymousRejectedCount += 1;
         continue;
       }
@@ -673,6 +677,7 @@ export async function finalizeMemoryUseGenerationInTransaction(
   ) {
     throw rejectedSource();
   }
+  const publicSources = await authorizedPublicSourcesByItem(tx, run, items, options);
   for (const item of items) {
     await assertItemStillInjectable(
       tx,
@@ -680,7 +685,7 @@ export async function finalizeMemoryUseGenerationInTransaction(
       item,
       occurredAt,
       sharedSourceEvidence,
-      options,
+      publicSources,
     );
   }
 
@@ -708,6 +713,7 @@ export async function finalizeMemoryUseGenerationInTransaction(
       run,
       item,
       outputMessageId,
+      publicSources.get(item.id),
     );
     await tx.memoryUseItem.update({
       where: { id: citedItemId },
@@ -729,7 +735,7 @@ export async function finalizeMemoryUseGenerationInTransaction(
 
   const sourceById = new Map(items.map((item) => [item.id, item.sourceKind]));
   const webItems = options.lockPublicKnowledge ? items.flatMap(item => {
-    const assetId = item.publicKnowledgeProjection?.knowledgeAssetId;
+    const assetId = publicSources.get(item.id)?.knowledgeAssetId;
     return item.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE && item.publicKnowledgeProjectionId && item.contentHash && assetId
       ? [{ id: item.id, projectionId: item.publicKnowledgeProjectionId, assetId, contentHash: item.contentHash }]
       : [];
@@ -823,6 +829,7 @@ export async function revalidateMemoryUseDeliverySourcesInTransaction(
         ConversationEpisodeStatus.NEEDS_HUMAN,
       ],
     });
+    const publicSources = await authorizedPublicSourcesByItem(tx, run, deliveryItems, { authorizedWebKnowledge });
     for (const item of deliveryItems) {
       await assertItemStillInjectable(
         tx,
@@ -830,7 +837,7 @@ export async function revalidateMemoryUseDeliverySourcesInTransaction(
         item,
         occurredAt,
         sharedSourceEvidence,
-        { authorizedWebKnowledge },
+        publicSources,
       );
     }
   } catch (error) {
@@ -862,16 +869,13 @@ export async function revalidateMemoryUseContextSourcesInTransaction(
   const ids = uniqueOpaqueIds(input.itemIds, "itemIds");
   const items = await loadItemsForFinalization(tx, run.id, ids);
   if (items.length !== ids.length || items.some(item => !item.safetyPassedAt || item.rejectionReasonCode)) throw rejectedSource();
+  const publicSources = await authorizedPublicSourcesByItem(tx, run, items, options);
   const authorized: string[] = [];
   for (const item of items) {
-    try {
-      await assertItemStillInjectable(tx, run, item, new Date(), evidence, options);
-      authorized.push(item.id);
-    } catch (error) {
-      if (options.skipWithdrawnPublicKnowledge && item.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE
-        && error instanceof MemoryUseExecutionError && error.code === "memory_use_source_rejected") continue;
-      throw error;
-    }
+    if (options.skipWithdrawnPublicKnowledge && item.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE
+      && !publicSources.has(item.id)) continue;
+    await assertItemStillInjectable(tx, run, item, new Date(), evidence, publicSources);
+    authorized.push(item.id);
   }
   return authorized;
 }
@@ -1392,6 +1396,7 @@ async function loadPublicProjectionSources(
       },
       publishedResource: {
         select: {
+          citationTitle: true,
           representativeId: true,
           sourceKind: true,
           resourceKey: true,
@@ -1697,13 +1702,6 @@ const memoryUseItemFinalizationSelect = {
   memoryVersionId: true,
   projectionItemId: true,
   publicKnowledgeProjectionId: true,
-  publicKnowledgeProjection: {
-    select: {
-      publishedVersionId: true,
-      resourceKey: true,
-      knowledgeAssetId: true,
-    },
-  },
   contentHash: true,
 } as const;
 
@@ -1721,44 +1719,69 @@ async function loadItemsForFinalization(
 
 type FinalizationItem = Awaited<ReturnType<typeof loadItemsForFinalization>>[number];
 
-async function isCurrentPublicAsset(
+/** Missing means no owner match. A withdrawn asset can only be used with
+ * the exact Web enqueue grant, never for a fresh model request or admission. */
+async function loadPublicAssetPermissions(
   tx: MemoryUseTransaction,
   run: RunSnapshotRecord,
-  source: PublicProjectionSource,
-  options: { lockForAdmission?: true; permitWithdrawal?: true } = {},
+  sources: PublicProjectionSource[],
+  lockForAdmission = false,
 ) {
-  if (source.sourceKind !== "KNOWLEDGE_ASSET") return true;
-  const assetId = source.knowledgeAssetId;
-  if (!assetId) return false;
-  if (options.lockForAdmission) {
-    // Lock the rows that established permission. A concurrent change newer
-    // than the enclosing Serializable snapshot aborts that snapshot. NOWAIT
-    // avoids reversing lock order against either owner modification path.
-    const rows = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT asset."id"
-      FROM "KnowledgeAsset" asset
-      JOIN "KnowledgeAssetRepresentative" binding ON binding."assetId" = asset."id"
-      JOIN "Representative" rep ON rep."id" = binding."representativeId"
-      WHERE asset."id" = ${assetId} AND rep."id" = ${run.representativeId}
-        AND asset."ownerId" = rep."ownerId" AND asset."archivedAt" IS NULL AND asset."status" <> 'ARCHIVED'
-        AND binding."enabled" AND binding."reviewStatus" = 'APPROVED'
-      FOR SHARE OF asset, binding NOWAIT
-    `;
-    return rows.length === 1;
+  const ids = [...new Set(sources.flatMap(source =>
+    source.sourceKind === "KNOWLEDGE_ASSET" && source.knowledgeAssetId && publicSourceMatchesRun(source, run)
+      ? [source.knowledgeAssetId] : [],
+  ))];
+  if (!ids.length) return new Map<string, boolean>();
+  const active = Prisma.sql`asset."archivedAt" IS NULL AND asset."status" <> 'ARCHIVED'
+    AND asset."visibility"::text IN (${Prisma.join(publishedAssetVisibilities)})
+    AND binding."enabled" AND binding."reviewStatus" = 'APPROVED'`;
+  // Admission locks every qualifying asset and binding in stable order.
+  // NOWAIT avoids reversing lock order against the owner modification paths.
+  // Delivery still checks ownership when the binding has since been removed.
+  const rows = await tx.$queryRaw<Array<{ id: string; active: boolean }>>`
+    SELECT asset."id", ${lockForAdmission ? Prisma.sql`TRUE` : Prisma.sql`(${active}) IS TRUE`} AS active
+    FROM "KnowledgeAsset" asset
+    JOIN "Representative" rep ON rep."id" = ${run.representativeId} AND rep."ownerId" = asset."ownerId"
+    ${lockForAdmission ? Prisma.sql`JOIN` : Prisma.sql`LEFT JOIN`} "KnowledgeAssetRepresentative" binding
+      ON binding."assetId" = asset."id" AND binding."representativeId" = rep."id"
+    WHERE asset."id" IN (${Prisma.join(ids)})
+    ${lockForAdmission ? Prisma.sql`AND ${active} ORDER BY asset."id" FOR SHARE OF asset, binding NOWAIT` : Prisma.empty}
+  `;
+  return new Map(rows.map(({ id, active }) => [id, active]));
+}
+
+/** Scope the batch to this one check. Two projections of one asset may have
+ * different hashes, grants or versions, so keep the result keyed by use item. */
+async function authorizedPublicSourcesByItem(
+  tx: MemoryUseTransaction,
+  run: RunSnapshotRecord,
+  items: FinalizationItem[],
+  options: PublicKnowledgeCheckOptions,
+) {
+  const ids = items.flatMap(item => item.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE
+    && item.publicKnowledgeProjectionId ? [item.publicKnowledgeProjectionId] : []);
+  const sources = await loadPublicProjectionSources(tx, ids);
+  const byProjection = new Map(sources.map(source => [source.id, source]));
+  const permissions = await loadPublicAssetPermissions(tx, run, sources, options.lockPublicKnowledge);
+  const grant = options.authorizedWebKnowledge;
+  const authorized = new Map<string, PublicProjectionSource>();
+  for (const item of items) {
+    if (item.sourceKind !== MemoryUseSourceKind.PUBLIC_KNOWLEDGE || !item.publicKnowledgeProjectionId) continue;
+    const source = byProjection.get(item.publicKnowledgeProjectionId);
+    if (!source || !publicSourceMatchesRun(source, run) || source.contentHash !== item.contentHash) continue;
+    if (source.sourceKind === "KNOWLEDGE_ASSET") {
+      const assetId = source.knowledgeAssetId;
+      if (!assetId || !permissions.has(assetId)) continue;
+      if (!permissions.get(assetId)) {
+        const permitsWithdrawal = !options.lockPublicKnowledge && grant?.useRunId === run.id
+          && grant.items.some(verified => verified.id === item.id && verified.projectionId === source.id
+            && verified.assetId === assetId && verified.contentHash === source.contentHash);
+        if (!permitsWithdrawal) continue;
+      }
+    }
+    authorized.set(item.id, source);
   }
-  const [asset, binding] = await Promise.all([
-    tx.knowledgeAsset.findUnique({ where: { id: assetId }, select: { ownerId: true, status: true, archivedAt: true } }),
-    tx.knowledgeAssetRepresentative.findUnique({
-      where: { assetId_representativeId: { assetId, representativeId: run.representativeId } },
-      select: { enabled: true, reviewStatus: true },
-    }),
-  ]);
-  if (asset && options.permitWithdrawal) {
-    const representative = await tx.representative.findUnique({ where: { id: run.representativeId }, select: { ownerId: true } });
-    return representative?.ownerId === asset.ownerId;
-  }
-  return Boolean(asset && asset.status !== "ARCHIVED" && !asset.archivedAt
-    && binding?.enabled && binding.reviewStatus === "APPROVED");
+  return authorized;
 }
 
 async function assertItemStillInjectable(
@@ -1767,29 +1790,10 @@ async function assertItemStillInjectable(
   item: FinalizationItem,
   occurredAt: Date,
   sharedSourceEvidence: ExactMessageIdentityEvidence | null,
-  options: PublicKnowledgeCheckOptions = {},
+  publicSources: ReadonlyMap<string, PublicProjectionSource>,
 ) {
   if (item.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE) {
-    if (!item.publicKnowledgeProjectionId) throw rejectedSource();
-    const sources = await loadPublicProjectionSources(
-      tx,
-      [item.publicKnowledgeProjectionId],
-    );
-    const source = sources[0];
-    if (
-      !source
-      || !publicSourceMatchesRun(source, run)
-      || source.contentHash !== item.contentHash
-    ) throw rejectedSource();
-    const grant = options.authorizedWebKnowledge;
-    const permitsWithdrawal = grant?.useRunId === run.id && grant.items.some(verified =>
-      verified.id === item.id && verified.projectionId === source.id
-      && verified.assetId === source.knowledgeAssetId && verified.contentHash === source.contentHash,
-    );
-    if (!await isCurrentPublicAsset(tx, run, source, {
-      ...(options.lockPublicKnowledge ? { lockForAdmission: true } : {}),
-      ...(permitsWithdrawal ? { permitWithdrawal: true } : {}),
-    })) throw rejectedSource();
+    if (!publicSources.has(item.id)) throw rejectedSource();
     return;
   }
   if (!item.projectionItemId || !item.memoryVersionId) throw rejectedSource();
@@ -1867,6 +1871,7 @@ async function createAuthoritativeCitation(
   run: RunSnapshotRecord,
   item: FinalizationItem,
   outputMessageId: string,
+  projection: PublicProjectionSource | undefined,
 ) {
   if (item.sourceKind === MemoryUseSourceKind.CONTACT_MEMORY) {
     const citation = await tx.messageCitation.create({
@@ -1889,27 +1894,15 @@ async function createAuthoritativeCitation(
     return citation.id;
   }
 
-  const projection = item.publicKnowledgeProjection;
   if (
     !projection
     || projection.publishedVersionId !== run.representativeVersionId
   ) throw rejectedSource();
 
   let title = safePublicCitationTitle(projection.resourceKey);
-  if (projection.knowledgeAssetId) {
-    const [asset, representative] = await Promise.all([
-      tx.knowledgeAsset.findUnique({
-        where: { id: projection.knowledgeAssetId },
-        select: { ownerId: true, title: true },
-      }),
-      tx.representative.findUnique({
-        where: { id: run.representativeId },
-        select: { ownerId: true },
-      }),
-    ]);
-    if (asset && representative && asset.ownerId === representative.ownerId) {
-      title = safeCitationTitle(asset.title, title);
-    }
+  // The asset can already contain the Owner's next unpublished draft.
+  if (projection.knowledgeAssetId && projection.publishedResource.citationTitle) {
+    title = safeCitationTitle(projection.publishedResource.citationTitle, title);
   }
   const citation = await tx.messageCitation.create({
     data: {

@@ -78,9 +78,12 @@ suite("Agent source authorization on real isolated PostgreSQL", () => {
     expect(restored.memorySources().itemIds).toEqual([knowledge.itemId]);
     await expect(assertAgentContextForExecution(f.runId)).resolves.toBeUndefined();
   });
-  it.each(["asset_archived", "asset_deleted", "binding_disabled", "binding_unapproved"])("blocks recalled text and derived tool arguments after %s", async change => {
+  it.each(["asset_archived", "asset_deleted", "binding_disabled", "binding_unapproved", "OWNER_ONLY", "ORGANIZATION_SHARED"])("blocks recalled text and derived tool arguments after %s", async change => {
     const f = await fixture(); const guard = await createAgentContextAuthorization(f.input); const knowledge = await addKnowledge(f, true);
     await guard.registerKnowledge(knowledge.runId, [knowledge.itemId]);
+    if (change === "OWNER_ONLY" || change === "ORGANIZATION_SHARED") {
+      await prisma.knowledgeAsset.update({ where: { id: f.assetId }, data: { visibility: change } });
+    }
     if (change === "asset_archived") await prisma.knowledgeAsset.update({ where: { id: f.assetId }, data: { status: "ARCHIVED", archivedAt: new Date() } });
     if (change === "binding_disabled") await prisma.knowledgeAssetRepresentative.updateMany({ where: { assetId: f.assetId, representativeId: f.repId }, data: { enabled: false } });
     if (change === "asset_deleted") await prisma.knowledgeAsset.delete({ where: { id: f.assetId } });
@@ -368,7 +371,7 @@ async function fixture() {
   const id = randomUUID(); const owner = await prisma.owner.create({ data: { displayName: "Synthetic source owner" } });
   const rep = await prisma.representative.create({ data: { ownerId: owner.id, slug: `context-${id}`, displayName: "Synthetic", roleSummary: "Assistant", tone: "neutral", languages: ["zh"], freeScope: [], paywalledIntents: [], handoffPrompt: "Help", allowedSkills: [], actionGate: {}, computeEnabled: true, computeDefaultPolicyMode: "ASK", computeNetworkMode: "FULL", computeFilesystemMode: "EPHEMERAL_FULL", computeAutoApproveTokenLimit: 10000 } });
   await prisma.capabilityPolicyProfile.create({ data: { representativeId: rep.id, name: "Synthetic", isDefault: true, defaultDecision: "ASK", networkMode: "FULL", filesystemMode: "EPHEMERAL_FULL" } });
-  const asset = await prisma.knowledgeAsset.create({ data: { ownerId: owner.id, kind: "TEXT", status: "READY", title: "Synthetic source", extractedText: canary, checksum: digest(canary) } });
+  const asset = await prisma.knowledgeAsset.create({ data: { ownerId: owner.id, kind: "TEXT", status: "READY", visibility: "SELECTED_REPRESENTATIVES", title: "Synthetic source", extractedText: canary, checksum: digest(canary) } });
   await prisma.knowledgeAssetRepresentative.create({ data: { assetId: asset.id, representativeId: rep.id, enabled: true, reviewStatus: "APPROVED" } });
   const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1, status: "PUBLISHED", snapshot: { knowledgeAssets: [{ assetId: asset.id, checksum: digest(canary), processingVersion: 1 }], compute: { enabled: true, defaultPolicyMode: "ask", baseImage: rep.computeBaseImage, maxSessionMinutes: 15, autoApproveTokenLimit: 10000, artifactRetentionDays: 14, networkMode: "full", networkAllowlist: [], filesystemMode: "ephemeral_full", capabilityModes: { exec: "ask", read: "allow", write: "ask", process: "deny", browser: "allow", mcp: "ask" } } } } });
   await prisma.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id } });

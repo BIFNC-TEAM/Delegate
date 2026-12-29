@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../src/prisma";
+import * as memoryUse from "../src/memory-use-execution";
 import { createAgentContextAuthorization, captureAgentExecutionSources, persistAgentExecutionSourceReceipt, isAgentContextArtifactAuthorized, readInterruptedV2Generation } from "../src/agent-context-authorization";
 import {
   admitGenerationMessageProviderDelivery, completeInlineGenerationRun, editConversationMessage, markGenerationDeliveryComplete,
@@ -213,6 +214,25 @@ suite("safe citation conversation history on real PostgreSQL", () => {
     await expect(readInterruptedV2Generation({ ...input, leaseAttempt: 2 })).resolves.toEqual({ preparation: null, canUseRunEvidence: true });
     expect(transaction).toHaveBeenCalledTimes(2);
   });
+  it.each(["intake", "handoff", "compute", "other_input"])("limits interruption cautions to effects associated with this input (%s)", async effect => {
+    const f = await fixture();
+    const guard = await createAgentContextAuthorization(f.input);
+    const history = await loadSafeCitationHistory({ ...f.input, byteBudget: 0 });
+    await guard.registerDerivedHistory(history, { trackDispatch: true });
+    await guard.preparePublicKnowledgeDispatch([], () => ({ accepted: true, historyPairCount: 0 }));
+    if (effect === "intake") {
+      await prisma.message.update({ where: { id: f.messageId }, data: { content: { serviceRequest: { version: 1, type: "intake" } } } });
+    } else if (effect === "compute") {
+      await prisma.computeSession.create({ data: { representativeId: f.repId, conversationId: f.conversationId, generationRunId: f.runId,
+        requestedBy: "AUDIENCE", baseImage: "synthetic", leaseTokenHash: digest(randomUUID()) } });
+    } else {
+      await prisma.message.create({ data: { conversationId: f.conversationId, senderType: "SYSTEM",
+        clientMessageId: `service-handoff:${effect === "handoff" ? f.messageId : randomUUID()}` } });
+    }
+    await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { attemptCount: 2 } });
+    const recovery = await readInterruptedV2Generation({ ...f.input, leaseAttempt: 2 });
+    expect(recovery).toEqual({ preparation: null, canUseRunEvidence: true, ...(effect === "other_input" ? {} : { checkOperation: true }) });
+  });
   it.each(["draft", "published"])("recovers an existing %s by its original business ID after the lease expires", async status => {
     const f = await fixture();
     const scope = await prisma.representative.findUniqueOrThrow({ where: { id: f.repId }, select: { ownerId: true } });
@@ -268,6 +288,27 @@ suite("safe citation conversation history on real PostgreSQL", () => {
       authorize: boundary => nextGuard.check(boundary) });
     expect((await prisma.message.findUniqueOrThrow({ where: { id: result.message.id } })).text).toBe(original);
     expect(JSON.stringify(sanitized.proof)).not.toContain("资料事实");
+  });
+  it("checks repeated public acquisitions once per origin and masks only affected ranges after revocation", async () => {
+    const f = await prepared(true);
+    await allocateEpisodeCitationSource({ ...f.input, source: f.source });
+    const second = await addKnowledge(f);
+    await f.guard.registerKnowledge(second.runId, [second.itemId]);
+    await allocateEpisodeCitationSource({ ...f.input, source: { id: second.itemId, channel: "knowledge", title: "second" } });
+    const parts = Array.from({ length: 12 }, (_, i) => String(i).padStart(2, "0"));
+    await finish(f, parts.join("/"), parts.map((_, i) => ({
+      start: i * 3, end: i * 3 + 2, sourceIds: i % 3 === 0 ? ["1", "2"] : i % 3 === 1 ? ["1"] : ["2"],
+    })), [f.source.id, second.itemId]);
+    const current = await nextRun(f);
+    const checks = vi.spyOn(memoryUse, "revalidateMemoryUseContextSourcesInTransaction");
+    const read = () => loadSafeCitationHistory({ ...current.input, byteBudget: 20_000 });
+    expect((await read()).messages[1]!.text).toBe(parts.join("/"));
+    expect(checks).toHaveBeenCalledOnce();
+    expect(new Set(checks.mock.calls[0]![1].itemIds)).toEqual(new Set([f.source.id, second.itemId]));
+    checks.mockClear();
+    await prisma.knowledgeAssetRepresentative.updateMany({ where: { assetId: f.assetId, representativeId: f.repId }, data: { enabled: false } });
+    expect((await read()).messages[1]!.text).toBe(parts.map((part, i) => i % 3 === 2 ? part : CITATION_HISTORY_UNAVAILABLE).join("/"));
+    expect(checks.mock.calls.length).toBeLessThanOrEqual(3);
   });
   it("masks the whole multi-source range if just one source is revoked", async () => {
     const f = await prepared(true);

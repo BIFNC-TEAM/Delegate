@@ -8,6 +8,7 @@ import { reconcileLogtoIdentityLifecycleState } from "../src/logto-lifecycle";
 import { assignConversationOperator, returnConversationToAi } from "../src/conversation-platform";
 import { prisma as db } from "../src/prisma";
 import {
+  getFileUploadAvailability,
   submitFileTask,
   changeFileTask,
   listFileTasks,
@@ -76,6 +77,35 @@ const create = () => submitFileTask(actor, { ...request, objectKey: randomUUID()
 const answer = (taskId: string, text = "体重", version = 1) =>
   changeFileTask(actor, { action: "answer", taskId, version, text, choices: {} });
 const cancel = (taskId: string) => changeFileTask(actor, { action: "cancel", taskId });
+// Denied, approval-only and revoked requests must not write objects even
+// when an earlier read of the public page allowed file preparation.
+assert.equal(await getFileUploadAvailability(rep.slug), "preparation_only");
+const before = await db.fileTaskSource.count({ where: { conversationId: conv.id } });
+let writes = 0;
+async function deniedUpload() {
+  assert.equal(await getFileUploadAvailability(rep.slug), "disabled");
+  await assert.rejects(submitFileTask(actor, request, async () => { writes++; }), { code: "blocked" });
+  assert.equal(writes, 0);
+  assert.equal(await db.fileTaskSource.count({ where: { conversationId: conv.id } }), before);
+  assert.equal(await db.fileTask.count({ where: { conversationId: conv.id } }), 0);
+  assert.equal(await db.generationRun.count({ where: { conversationId: conv.id } }), 0);
+  assert.equal((await db.conversation.findUniqueOrThrow({ where: { id: conv.id } })).freeRepliesUsed, 0);
+}
+await db.representative.update({ where: { id: repId }, data: { computeEnabled: false } });
+await deniedUpload();
+await db.representative.update({ where: { id: repId }, data: { computeEnabled: true } });
+const profile = await db.capabilityPolicyProfile.findFirstOrThrow({
+  where: { representativeId: repId, isDefault: true, isManaged: false },
+  orderBy: { createdAt: "asc" },
+});
+for (const capability of ["read", "exec", "write"]) {
+  const where = { id: profile.id + "_" + capability + "_owner_mode" };
+  await db.capabilityPolicyRule.update({ where, data: { decision: "ASK" } });
+  await deniedUpload();
+  await db.capabilityPolicyRule.update({ where, data: { decision: "ALLOW" } });
+}
+assert.equal(await getFileUploadAvailability(rep.slug), "preparation_only");
+console.log("PASS disabled and approval-only CSV tasks leave no records, writes or usage");
 const [a, b] = await Promise.all([submitFileTask(actor, request), submitFileTask(actor, request)]);
 assert.equal(a.id, b.id);
 assert.equal(a.status, "waiting_user");

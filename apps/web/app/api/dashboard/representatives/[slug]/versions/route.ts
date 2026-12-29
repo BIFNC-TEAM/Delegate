@@ -1,4 +1,4 @@
-import { commitBody, reviewBody } from "@delegate/web-data/workspace-publication";
+import { commitBody, reviewBody, PublicationReviewError } from "@delegate/web-data/workspace-publication";
 import { WorkspaceEditorError } from "@delegate/web-data/workspace-editor";
 import { NextResponse } from "next/server";
 import { deliveryBudgetResponse } from "./delivery-budget";
@@ -64,6 +64,9 @@ export async function POST(
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
+    if (error instanceof PublicationReviewError) {
+      return NextResponse.json({ code: error.reason }, { status: 409, headers: { "Cache-Control": "private, no-store" } });
+    }
     if (error instanceof WorkspaceEditorError) {
       return NextResponse.json({ code: error.code, error: "Review the saved setup, selected changes and current release again." }, { status: 409 });
     }

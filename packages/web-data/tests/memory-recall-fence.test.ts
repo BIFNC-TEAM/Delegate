@@ -136,6 +136,119 @@ describe("governed memory recall fence", () => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
+
+  const catalog = "## 《借风的窗》\n片长 27 分钟。\n映后提问：如果能把今晚的风寄给一个人，你会寄给谁？";
+  const discover = (queryText: string, localDiscoveryText?: string) => recallRepresentativeContext({
+    representativeSlug, conversationId: "conversation-1", contactId, sourceChannel: "web", generationRunId: "generation-run-1",
+    queryText, allowedSourceKinds: ["PUBLIC_KNOWLEDGE"], discoverPublicKnowledge: true,
+    ...(localDiscoveryText ? { localDiscoveryText } : {}),
+    admitPublicKnowledge: async ({ hits }, options) => ({
+      ...await memoryUseMocks.record({ hits }, options),
+      run: (await memoryUseMocks.start()).run,
+      anonymousRejectedCount: 0,
+    }),
+  });
+
+  it.each(["《借风的窗》的映后提问原话是什么？", "借风的窗 原句摘录", "借风的窗"])(
+    "discovers an exact title lost in segmentation when vector search returns no candidates for %s", async query => {
+      installPublicKnowledgeAssets([
+        { assetId: "sequel", safeText: "## 《借风的窗续集》\n映后提问：后来的事？" },
+        { assetId: "catalog", safeText: catalog },
+      ]);
+      const recalled = await discover(query + " VisitorOnly");
+      expect(recalled.publicKnowledgeCandidates).toMatchObject([
+        { projectionId: "public-projection-catalog", title: "catalog", heading: "《借风的窗》" },
+      ]);
+      expect(JSON.stringify(recalled)).not.toContain("如果能把今晚的风");
+      expect(memoryUseMocks.record).toHaveBeenCalledWith({ hits: [
+        { sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: "public-projection-catalog", searchRank: 1 },
+      ] }, { discoveryOnly: true });
+      expect(clientMocks.search.mock.calls[0]?.[0].query).not.toMatch(/visitoronly/i);
+      expect(clientMocks.read).not.toHaveBeenCalled();
+    },
+  );
+
+  it("uses a fragmented constraint only in authorized local documents, never in remote search", async () => {
+    installPublicKnowledgeAssets([
+      { assetId: "guide", safeText: "单片夜场先用 4 分钟导入。" },
+      { assetId: "sequel", safeText: "## 《单片夜场续集》\n片长 46 分钟。" },
+    ]);
+    const result = await discover("主持", "visitoronly 改成单片夜场，算上主持");
+    expect(result.publicKnowledgeCandidates?.map(c => c.title)).toEqual(["guide"]);
+    expect(JSON.stringify(clientMocks.search.mock.calls)).not.toMatch(/visitoronly|单片夜场/);
+    expect(JSON.stringify(result)).not.toContain("4 分钟导入");
+  });
+
+  it("does not displace a focused match with a different constraint from the visitor", async () => {
+    const [film] = installPublicKnowledgeAssets([
+      { assetId: "film", safeText: "## 《潮声留白》\n以自然声为主，片长 46 分钟。" },
+      { assetId: "guide", safeText: "单片夜场先用 4 分钟导入。" },
+    ]);
+    mockPrisma.conversation.findFirst.mockResolvedValue(buildConversation({ openvikingRecallLimit: 1 }));
+    clientMocks.search.mockResolvedValue({ resources: [remoteMatch(film!.remoteUri, "resource", "untrusted")], memories: [] });
+    const result = await discover("自然声 片名", "改成以自然声为主的单片夜场，算上主持");
+    expect(result.publicKnowledgeCandidates?.map(c => c.title)).toEqual(["film"]);
+  });
+
+  it("prioritizes an exact section over incidental mentions within the configured discovery limit", async () => {
+    const [mention] = installPublicKnowledgeAssets([
+      { assetId: "schedule", safeText: "第一场播放《借风的窗》。" },
+      { assetId: "catalog", safeText: catalog },
+    ]);
+    mockPrisma.conversation.findFirst.mockResolvedValue(buildConversation({ openvikingRecallLimit: 1 }));
+    clientMocks.search.mockResolvedValue({ resources: [remoteMatch(mention!.remoteUri, "resource", "untrusted")], memories: [] });
+    const recalled = await discover("借风的窗的映后提问");
+    expect(recalled.publicKnowledgeCandidates?.map(c => c.title)).toEqual(["catalog"]);
+  });
+
+  it("deduplicates an exact published label and a vector match, retaining the actual score", async () => {
+    const uri = installPublicKnowledgeAsset("本季沿海短片共三部。", "catalog");
+    const [manifest] = await mockPrisma.representativeVersionResource.findMany();
+    mockPrisma.representativeVersionResource.findMany.mockResolvedValue([{ ...manifest, citationTitle: "沿海短片目录" }]);
+    expect((await discover("《沿海短片目录》收录多少部？")).publicKnowledgeCandidates?.map(c => c.title)).toEqual(["沿海短片目录"]);
+    clientMocks.search.mockResolvedValue({ resources: [remoteMatch(uri, "resource", "untrusted")], memories: [] });
+    const recalled = await discover("《沿海短片目录》收录多少部？");
+    expect(recalled.publicKnowledgeCandidates?.map(c => c.title)).toEqual(["沿海短片目录"]);
+    expect(memoryUseMocks.record).toHaveBeenLastCalledWith({ hits: [
+      { sourceKind: "PUBLIC_KNOWLEDGE", publicKnowledgeProjectionId: "public-projection-catalog", searchRank: 1, searchScore: 0.95 },
+    ] }, { discoveryOnly: true });
+  });
+
+  it("rejects a different installment and a replaced projection at the same URI", async () => {
+    installPublicKnowledgeAsset(catalog, "catalog");
+    const projections = await mockPrisma.publicKnowledgeProjectionItem.findMany();
+    for (const query of ["《借风的窗续集》的映后提问", "借风的窗续集的映后提问"]) {
+      expect((await discover(query)).publicKnowledgeCandidates).toEqual([]);
+    }
+    clientMocks.search.mockImplementationOnce(async () => {
+      mockPrisma.publicKnowledgeProjectionItem.findMany.mockResolvedValue([{ ...projections[0], id: "replacement" }]);
+      return { resources: [], memories: [] };
+    });
+    expect((await discover("《借风的窗》的映后提问")).publicKnowledgeCandidates).toEqual([]);
+    expect(memoryUseMocks.record).toHaveBeenLastCalledWith({ hits: [] }, { discoveryOnly: true });
+  });
+
+  it("does not override provider failure, withdrawal, blocked queries or denied admission with a local match", async () => {
+    installPublicKnowledgeAsset(catalog, "catalog");
+    const query = "《借风的窗》的映后提问";
+    const syntheticCredential = "sk-" + "synthetic".repeat(3);
+    const blocked = await discover(query + " api_key: " + syntheticCredential);
+    expect(blocked.publicKnowledgeCandidates).toBeUndefined();
+    expect(clientMocks.search).not.toHaveBeenCalled();
+    clientMocks.search.mockRejectedValueOnce(new Error("provider unavailable"));
+    const unavailable = await discover(query);
+    expect(unavailable.searchIncomplete).toBe(true);
+    expect(unavailable.publicKnowledgeCandidates).toEqual([]);
+    memoryUseMocks.record.mockResolvedValueOnce({ eligibleItems: [] });
+    expect((await discover(query)).publicKnowledgeCandidates).toEqual([]);
+    clientMocks.search.mockImplementationOnce(async () => {
+      mockPrisma.knowledgeAssetRepresentative.findMany.mockResolvedValue([]);
+      return { resources: [], memories: [] };
+    });
+    expect((await discover(query)).publicKnowledgeCandidates).toEqual([]);
+    expect(memoryUseMocks.record).toHaveBeenLastCalledWith({ hits: [] }, { discoveryOnly: true });
+  });
+
   it("checks live binding metadata before selecting any archived or unbound asset text", async () => {
     installPublicKnowledgeAsset("SYNTHETIC_REVOKED_BODY 等温线", "withdrawn-asset");
     mockPrisma.knowledgeAssetRepresentative.findMany.mockResolvedValue([]);

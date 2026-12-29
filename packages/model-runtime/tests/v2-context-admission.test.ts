@@ -104,6 +104,7 @@ describe("V2 SDK context admission", () => {
 
     expect(result).toMatchObject({ status: "partial", modelCalls: 1, toolCalls: 0, citationRanges: [] });
     expect(result.text).toMatch(/^本次无法继续准备申请/);
+    expect(result.failureNoticeOnly).toBe(true);
     expect(result.text).not.toContain("不可信的申请声明");
     expect(input.saveSession).not.toHaveBeenCalled();
     expect(input.finalFeedback).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("本次无法继续准备申请"), {

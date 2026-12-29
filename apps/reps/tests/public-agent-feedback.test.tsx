@@ -11,7 +11,9 @@ describe('public progress and provenance UI', () => {
   });
   it('renders an actual stage and elapsed time, not an invented percentage', () => {
     const html = renderToStaticMarkup(<PublicRunProgress locale="zh" now={Date.parse('2026-10-14T08:00:12Z')} progress={{ sequence: 3, stage: 'verifying', startedAt: '2026-10-14T08:00:00Z', updatedAt: '2026-10-14T08:00:11Z' }} />);
-    expect(html).toContain('正在核对回答与来源'); expect(html).toContain('已等待 12 秒'); expect(html).not.toContain('%');
+    expect(html).toContain('<span role="status">正在核对回答与来源</span>');
+    expect(html).toContain('aria-live="off">已等待 12 秒</span>');
+    expect(html).not.toContain('%');
   });
   it('renders public citations and provider links; empty evidence has no misleading footer', () => {
     expect(renderToStaticMarkup(<PublicAnswerSources locale="zh" />)).toBe('');

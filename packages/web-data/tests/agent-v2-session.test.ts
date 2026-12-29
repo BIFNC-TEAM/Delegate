@@ -19,6 +19,21 @@ describe("V2 clarification persistence fences", () => {
     expect(db.message.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ conversationId: "conversation", episodeId: "episode", redactedAt: null, senderType: "AUDIENCE" }) }));
     expect(db.generationRun.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ representativeVersionId: "version", conversationId: "conversation", episodeId: "episode" }) }));
   });
+  it.each(["prior", "current"])("keeps service-bound clarification budgets without returning raw %s content", async side => {
+    const content = { serviceRequest: { version: 1, type: "clarification_answer", preparationId: "secret", revision: 1 } };
+    if (side === "current") db.message.findFirst.mockResolvedValue({ createdAt: new Date(), episodeId: "episode", content });
+    else db.message.findMany.mockResolvedValue([{ id: "prior", text: "确认", createdAt: new Date(), content }]);
+    const result = await loadGenerationV2Task(request);
+    expect(result?.hasServiceInteraction).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("secret");
+  });
+  it("distinguishes a fresh intake from an existing business task", async () => {
+    const content = { serviceRequest: { version: 1, type: "intake" } };
+    db.message.findFirst.mockResolvedValue({ createdAt: new Date(), episodeId: "episode", content });
+    expect((await loadGenerationV2Task(request))?.hasServiceInteraction).toBe(false);
+    db.message.findMany.mockResolvedValue([{ id: "prior", text: "申请", createdAt: new Date(), content }]);
+    expect((await loadGenerationV2Task(request))?.hasServiceInteraction).toBe(true);
+  });
   it("honors disabled short-term memory", async () => {
     db.representativeMemoryPolicy.findUnique.mockResolvedValue({ shortTermMemoryEnabled: false });
     expect(await loadGenerationV2Task(request)).toBeNull(); expect(db.generationRun.findFirst).not.toHaveBeenCalled();

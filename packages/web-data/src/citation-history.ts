@@ -1,6 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { AgentContextAuthorizationError } from "@delegate/runtime";
-import { citationHistoryScopeInTransaction, matchesStoredCitationInput, readStoredCitationScope, revalidateCitationHistoryAcquisitionInTransaction, type CitationHistoryScope } from "./agent-context-authorization";
+import { authorizedHistoricalItemsInTransaction, citationHistoryScopeInTransaction, matchesStoredCitationInput, readStoredCitationScope, revalidateCitationHistoryAcquisitionInTransaction, type CitationHistoryScope } from "./agent-context-authorization";
 import {
   citationBodyHash, citationFingerprint, parseCitationAcquisition, readCitationRangesInTransaction,
   readDeliveredCitationOriginInTransaction, readHistoricalCitationAcquisition, readHistoricalPublicCitationProjectionInTransaction,
@@ -45,19 +45,35 @@ async function projectAnswer(tx: Tx, scope: CitationHistoryScope, run: { id: str
   if (content.citationProtocol === "reference-v1") {
     const ranges = await readCitationRangesInTransaction(tx, message.id, message.text);
     if (!ranges) return { text: CITATION_HISTORY_UNAVAILABLE, annotationHash: citationFingerprint(["corrupt", content.citationManifest]) };
+    const groups = new Map<string, Set<string>>();
+    const hidden = new Set<typeof ranges[number]>();
+    const dependencies = new Map<typeof ranges[number], Array<{ useRunId: string; itemId: string }>>();
+    for (const range of ranges) {
+      const required: Array<{ useRunId: string; itemId: string }> = [];
+      for (const item of range.sources) {
+        // A valid occurrence of a source cannot repair a different occurrence
+        // with a bad ordinal, receipt or pre-merge identity.
+        const acquisition = origin && readHistoricalCitationAcquisition(origin, item.source, item.acquisition);
+        if (!acquisition || (origin.merged && !await readHistoricalPublicCitationProjectionInTransaction(tx, origin, item.source, acquisition))) {
+          hidden.add(range);
+        } else if (item.source.sourceKind === "public_knowledge" && acquisition.kind === "memory") {
+          const ids = groups.get(acquisition.useRunId) ?? new Set<string>();
+          ids.add(acquisition.itemId);
+          groups.set(acquisition.useRunId, ids);
+          required.push(acquisition);
+        } else if (!await authorized(tx, scope, run.id, acquisition, modelTime, lockPublicKnowledge)) hidden.add(range);
+      }
+      dependencies.set(range, required);
+    }
+    const allowed = new Map<string, Set<string>>();
+    for (const [useRunId, ids] of groups) {
+      allowed.set(useRunId, await authorizedHistoricalItemsInTransaction(tx, scope, run.id, useRunId, ids, lockPublicKnowledge));
+    }
     let text = message.text;
     for (const range of [...ranges].reverse()) {
-      const checks = await Promise.all(range.sources.map(async item => {
-        if (!origin) return false;
-        const acquisition = readHistoricalCitationAcquisition(origin, item.source, item.acquisition);
-        if (!acquisition) return false;
-        if (origin.merged) {
-          const projection = await readHistoricalPublicCitationProjectionInTransaction(tx, origin, item.source, acquisition);
-          if (!projection) return false;
-        }
-        return authorized(tx, scope, run.id, acquisition, modelTime, lockPublicKnowledge);
-      }));
-      if (checks.some(value => !value)) text = text.slice(0, range.start) + CITATION_HISTORY_UNAVAILABLE + text.slice(range.end);
+      if (hidden.has(range) || dependencies.get(range)!.some(item => !allowed.get(item.useRunId)?.has(item.itemId))) {
+        text = text.slice(0, range.start) + CITATION_HISTORY_UNAVAILABLE + text.slice(range.end);
+      }
     }
     return { text, annotationHash: citationFingerprint(ranges) };
   }

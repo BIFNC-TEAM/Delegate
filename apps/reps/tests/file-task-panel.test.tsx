@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import type { FileTask } from "../app/reps/[slug]/file-task-composer";
-import { FileTaskCard } from "../app/reps/[slug]/file-task-panel";
+import { csvUploadState, type FileTask } from "../app/reps/[slug]/file-task-composer";
+import { CsvUploadHint, FileTaskCard } from "../app/reps/[slug]/file-task-panel";
 
 function render(change: Partial<FileTask> = {}, locale: "zh"|"en" = "zh") {
   const task:FileTask = {
@@ -30,6 +30,14 @@ it("renders the saved answers, remaining fields, deadline, and a combined free t
   expect(en).toContain("Monday");
   expect(en).toContain("Keep");
   expect(en).toContain("Submit answer");
+});
+
+it("lets the visitor check the submitted instructions without rendering HTML or implying execution", () => {
+  const request = { status:"uploaded" as const, operation:null, requestText:"按 <分组> 求和" };
+  expect(render(request)).toContain("按 &lt;分组&gt; 求和");
+  expect(render(request)).toContain("尚未执行");
+  expect(render(request, "en")).toContain("not executed");
+  expect(render({ ...request, current:false })).not.toContain("分组");
 });
 
 it("only permits serving the original task on a recovered conversation", () => {
@@ -88,4 +96,21 @@ it("requires a reviewed revision for a new computation after the original expire
   expect(html).toContain("已过期");
   expect(html).toContain("确认按新版本");
   expect(html).not.toContain("求均值");
+});
+
+it("shows upload availability before sending bytes and changes the hint with the file", () => {
+  const signed = { tasks: [], upload: "preparation_only" as const, invalid: false };
+  const files = [{ size: 114 }];
+  const hint = (state: ReturnType<typeof csvUploadState>, locale: "zh" | "en" = "zh") =>
+    renderToStaticMarkup(<CsvUploadHint state={state} locale={locale} />);
+  expect(hint(csvUploadState(files, false, signed))).toContain("请先登录");
+  expect(hint(csvUploadState(files, true, { ...signed, invalid: true }))).toContain("登录状态已变化");
+  expect(hint(csvUploadState(files, true, { tasks: [], invalid: false }))).toContain("正在核对");
+  expect(hint(csvUploadState(files, true, { ...signed, upload: "disabled" }))).toContain("暂不支持 CSV 计算");
+  expect(hint(csvUploadState(files, true, { ...signed, upload: "unavailable" }))).toContain("暂时无法核对");
+  expect(hint(csvUploadState([...files, ...files], true, signed))).toContain("单独上传");
+  expect(hint(csvUploadState([{ size: 1024 * 1024 + 1 }], true, signed))).toContain("文件过大");
+  expect(hint(csvUploadState([{ size: 1024 * 1024 }], true, signed))).toContain("暂不能执行计算");
+  expect(hint(csvUploadState(files, true, signed), "en")).toContain("Calculations are not yet available");
+  expect(render({status:"blocked"})).not.toMatch(/重新选择|重新上传/);
 });

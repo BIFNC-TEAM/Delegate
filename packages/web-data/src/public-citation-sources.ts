@@ -1,3 +1,4 @@
+import { containsToolProtocol } from "@delegate/model-runtime/tool-protocol";
 import { Prisma } from "@prisma/client";
 import { revalidateCitationHistoryAcquisitionInTransaction } from "./agent-context-authorization";
 import {
@@ -6,6 +7,7 @@ import {
   readHistoricalCitationAcquisition, readHistoricalPublicCitationProjectionInTransaction,
 } from "./citation-persistence";
 import { prisma } from "./prisma";
+import { publicKnowledgeAssetFilter } from "./workspace/public-knowledge";
 import { buildWebConversationThreadId } from "./web-audience";
 
 export type PublicCitationRange = { id: string; start: number; end: number };
@@ -46,7 +48,7 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
       select: { id: true, text: true, content: true, outputForGenerationRuns: { where: { status: "COMPLETED" }, take: 1, orderBy: { completedAt: "desc" }, select: { id: true } } } });
     if (!message) throw new PublicCitationSourceError(404);
     const origin = message.outputForGenerationRuns[0];
-    if (!origin || !message.text) return unavailable();
+    if (!origin || !message.text || containsToolProtocol(message.text)) return unavailable();
     const rangeExists = await tx.messageCitationRange.findFirst({ where: { id: input.rangeId, messageId: message.id }, select: { id: true } });
     if (!rangeExists) throw new PublicCitationSourceError(404);
     const ranges = await readCitationRangesInTransaction(tx, message.id, message.text);
@@ -67,17 +69,17 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
           // with live asset/binding checks; it does not grant model reuse.
           const projection = await readHistoricalPublicCitationProjectionInTransaction(tx, historical, source, acquisition);
           if (!projection) return unavailable();
+          if (projection.knowledgeAssetId) {
+            const asset = await tx.knowledgeAsset.findFirst({ where: { id: projection.knowledgeAssetId, ...publicKnowledgeAssetFilter(scope.ownerId),
+              representativeLinks: { some: { representativeId: scope.representativeId, enabled: true, reviewStatus: "APPROVED" } } }, select: { id: true } });
+            if (!asset) return unavailable();
+          }
           const resource = await tx.representativeVersionResource.findUnique({ where: { publishedVersionId_resourceKey: { publishedVersionId: source.versionKey, resourceKey: projection.resourceKey } },
             select: { representativeId: true, contentHash: true, safeText: true, sourceKind: true, knowledgeAssetId: true, publishedVersion: { select: { status: true } } } });
           if (!resource || resource.representativeId !== scope.representativeId || resource.contentHash !== source.contentHash
             || resource.knowledgeAssetId !== projection.knowledgeAssetId || resource.sourceKind !== projection.sourceKind
             || resource.publishedVersion.status !== "PUBLISHED" || !resource.safeText
             || citationBodyHash(resource.safeText) !== resource.contentHash) return unavailable();
-          if (resource.knowledgeAssetId) {
-            const asset = await tx.knowledgeAsset.findFirst({ where: { id: resource.knowledgeAssetId, ownerId: scope.ownerId, archivedAt: null, status: { not: "ARCHIVED" },
-              representativeLinks: { some: { representativeId: scope.representativeId, enabled: true, reviewStatus: "APPROVED" } } }, select: { id: true } });
-            if (!asset) return unavailable();
-          }
         } else if (!historical.merged && ["governed_memory", "web", "mcp"].includes(source.sourceKind)) {
           await revalidateCitationHistoryAcquisitionInTransaction(tx, scope, origin.id, acquisition, { delivery: true });
         } else return unavailable();

@@ -1,13 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentContextTemporaryError, AgentContextUnavailableError, agentContextTemporaryMessage } from "@delegate/runtime";
-const mocks = vi.hoisted(() => ({ claim: vi.fn(), operator: vi.fn(), deliveryWork: vi.fn(), setup: vi.fn(), pin: vi.fn(), fail: vi.fn(), run: vi.fn(), deliver: vi.fn(), defer: vi.fn(), cancel: vi.fn(), complete: vi.fn(), retryDelivery: vi.fn() }));
+const mocks = vi.hoisted(() => ({ claim: vi.fn(), operator: vi.fn(), deliveryWork: vi.fn(), setup: vi.fn(), pin: vi.fn(), fail: vi.fn(), run: vi.fn(), deliver: vi.fn(), defer: vi.fn(), cancel: vi.fn(), complete: vi.fn(), retryDelivery: vi.fn(), retryConversation: vi.fn() }));
 vi.mock("@delegate/web-data", async original => ({
   ...await original<typeof import("@delegate/web-data")>(),
   claimNextGenerationWorkItem: mocks.claim, claimNextOperatorMessageWorkItem: mocks.operator,
   claimNextConversationMessageDeliveryWorkItem: mocks.deliveryWork, getRepresentativeRuntimeSetupSnapshot: mocks.setup,
   pinGenerationAgentVariant: mocks.pin, failGenerationRun: mocks.fail, deferGenerationRunForHuman: mocks.defer,
   cancelGenerationPendingApprovals: mocks.cancel, completeInlineGenerationRun: mocks.complete,
-  retryGenerationDelivery: mocks.retryDelivery,
+  retryGenerationDelivery: mocks.retryDelivery, retryConversationMessageDelivery: mocks.retryConversation,
 }));
 vi.mock("../src/generation-lease", () => ({ startGenerationLeaseHeartbeat: () => ({ confirmOwned: async () => undefined, assertOwned() { }, isLost: () => false, stop() { } }) }));
 vi.mock("../src/processor-v2", () => ({ processV2ConversationTurn: mocks.run }));
@@ -114,4 +114,21 @@ describe("single V2 worker entry", () => {
     expect(await processNextConversationWork(config)).toEqual({ processed: false });
     expect(mocks.run).not.toHaveBeenCalled();
   });
+});
+
+it("terminally blocks historical protocol text without regenerating or admitting delivery", async () => {
+  const outputText = '<||DSML|| calls>';
+  mocks.claim.mockResolvedValueOnce({ ...item(), deliveryOnly: true, outputMessageId: "historical", outputText });
+  await expect(processNextConversationWork(config)).resolves.toMatchObject({ status: "failed" });
+  expect(mocks.retryDelivery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    outputMessageId: "historical", blockedToolProtocol: true, errorMessage: "tool_protocol_output_blocked",
+  }));
+  mocks.deliveryWork.mockResolvedValueOnce({ ...item(), messageId: "other", deliveryKind: "representative_result", text: outputText });
+  await expect(processNextConversationWork(config)).resolves.toMatchObject({ status: "failed" });
+  expect(mocks.retryConversation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    messageId: "other", blockedToolProtocol: true, errorMessage: "tool_protocol_output_blocked",
+  }));
+  expect(mocks.run).not.toHaveBeenCalled();
+  expect(mocks.deliver).not.toHaveBeenCalled();
+  expect(mocks.fail).not.toHaveBeenCalled();
 });

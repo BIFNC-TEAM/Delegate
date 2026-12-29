@@ -14,6 +14,7 @@ import {
   markMemoryUseItemsDisplayedInTransaction,
   markMemoryUseRunDegradedInTransaction,
   recordMemoryUseSearchHitsInTransaction,
+  revalidateMemoryUseContextSourcesInTransaction,
   revalidateMemoryUseDeliverySourcesInTransaction,
   startOrReuseMemoryUseRunInTransaction,
   type MemoryUseRunSnapshot,
@@ -761,6 +762,79 @@ describe("memory use execution", () => {
     });
   });
 
+  it("batches public projections and locks distinct admitted assets, verifying each item by ID", async () => {
+    const { tx, input, sources, permissions, load, check } = publicAssetBatch();
+    await expect(revalidateMemoryUseContextSourcesInTransaction(tx, input, { lockPublicKnowledge: true }))
+      .resolves.toEqual(input.itemIds);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        id: { in: sources.map(source => source.id) },
+        NOT: expect.objectContaining({ resourceKey: "identity/profile.md" }),
+      }),
+    }));
+    expect(check).toHaveBeenCalledTimes(1);
+    const query = Prisma.sql(check.mock.calls[0]![0], ...check.mock.calls[0]!.slice(1));
+    expect(query.text).toContain("FOR SHARE OF asset, binding NOWAIT");
+    expect(query.values.filter(value => String(value).startsWith("asset_"))).toEqual(["asset_a", "asset_b"]);
+
+    permissions.pop();
+    await expect(revalidateMemoryUseContextSourcesInTransaction(tx, input, { lockPublicKnowledge: true }))
+      .rejects.toMatchObject({ code: "memory_use_source_rejected" });
+    await expect(revalidateMemoryUseContextSourcesInTransaction(tx, input, { skipWithdrawnPublicKnowledge: true }))
+      .resolves.toEqual(["item_0", "item_2"]);
+    sources[2]!.publishedResource.contentHash = "f".repeat(64);
+    await expect(revalidateMemoryUseContextSourcesInTransaction(tx, input, { skipWithdrawnPublicKnowledge: true }))
+      .resolves.toEqual(["item_0"]);
+  });
+
+  it("limits withdrawal exceptions to the exact grant, even for two projections of one asset", async () => {
+    const { tx, input, sources, permissions } = publicAssetBatch();
+    permissions[0]!.active = false;
+    const grants = sources.map((source, index) => ({
+      id: input.itemIds[index]!, projectionId: source.id, assetId: source.knowledgeAssetId, contentHash: source.contentHash,
+    }));
+    const review = (items: typeof grants) => revalidateMemoryUseContextSourcesInTransaction(tx, input, {
+      skipWithdrawnPublicKnowledge: true,
+      authorizedWebKnowledge: { useRunId: input.useRunId, items },
+    });
+    await expect(review([grants[0]!])).resolves.toEqual(["item_0", "item_1"]);
+    await expect(review([{ ...grants[0]!, projectionId: sources[2]!.id }])).resolves.toEqual(["item_1"]);
+    await expect(review(grants)).resolves.toEqual(input.itemIds);
+    permissions.shift(); // Owner mismatch or a deleted asset cannot be waived by a grant.
+    await expect(review(grants)).resolves.toEqual(["item_1"]);
+  });
+
+  it("creates citations and the enqueue proof from the exact admitted batch in caller citation order", async () => {
+    const { tx, input, sources, load, check } = publicAssetBatch();
+    const run = runSnapshot();
+    const outputMessageId = "public_answer";
+    const create = vi.fn().mockResolvedValue({ id: "citation" });
+    Object.assign(tx.memoryUseRun, {
+      update: vi.fn(),
+      findUniqueOrThrow: vi.fn().mockResolvedValue({ ...run, outputMessageId, status: "COMPLETED" }),
+    });
+    Object.assign(tx.memoryUseItem, { update: vi.fn(), updateMany: vi.fn().mockResolvedValue({ count: 3 }) });
+    Object.assign(tx, {
+      message: { findUnique: vi.fn().mockResolvedValue({
+        id: outputMessageId, conversationId: run.conversationId, senderType: "REPRESENTATIVE", deliveryStatus: "QUEUED",
+      }) },
+      messageCitation: { create },
+    });
+    const result = await finalizeMemoryUseGenerationInTransaction(tx, {
+      useRunId: run.id, outputMessageId, injectedItemIds: input.itemIds, citedItemIds: ["item_2", "item_0"],
+    }, occurredAt, { lockPublicKnowledge: true });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls.map(([args]) => args.data.title)).toEqual(["title_2", "title_0"]);
+    expect(result.webPublicKnowledge).toEqual({
+      useRunId: run.id,
+      items: sources.map((source, index) => ({
+        id: input.itemIds[index], projectionId: source.id, assetId: source.knowledgeAssetId, contentHash: source.contentHash,
+      })),
+    });
+  });
+
   it("keeps a completed Episode-pinned public answer deliverable while waiting for the user", async () => {
     const run = runSnapshot({
       status: MemoryUseRunStatus.COMPLETED,
@@ -1095,6 +1169,35 @@ describe("memory use execution", () => {
     expect(update).not.toHaveBeenCalled();
   });
 });
+
+function publicAssetBatch() {
+  const run = runSnapshot();
+  const sources = ["asset_a", "asset_b", "asset_a"].map((knowledgeAssetId, index) => {
+    const resource = {
+      representativeId: run.representativeId, knowledgeAssetId, sourceKind: "KNOWLEDGE_ASSET",
+      resourceKey: `knowledge/${index}.md`, contentHash: String(index).repeat(64),
+    };
+    return {
+      ...resource, id: `projection_${index}`, projectedAt: occurredAt, publishedVersionId: run.representativeVersionId,
+      publishedVersion: { status: "PUBLISHED" }, publishedResource: { ...resource, citationTitle: `title_${index}` },
+    };
+  });
+  const items = sources.map((source, index) => ({
+    id: `item_${index}`, sourceKind: MemoryUseSourceKind.PUBLIC_KNOWLEDGE, safetyPassedAt: occurredAt,
+    publicKnowledgeProjectionId: source.id, contentHash: source.contentHash,
+  }));
+  const permissions = [{ id: "asset_a", active: true }, { id: "asset_b", active: true }];
+  const load = vi.fn().mockResolvedValue([...sources].reverse());
+  const check = vi.fn().mockResolvedValue(permissions);
+  const tx = asTransaction({
+    ...runScopeClient(run), $executeRaw: vi.fn().mockResolvedValue(1), $queryRaw: check,
+    memoryUseRun: { findUnique: vi.fn().mockResolvedValue(run) },
+    memoryUseItem: { findMany: vi.fn().mockResolvedValue(items) },
+    publicKnowledgeProjectionItem: { findMany: load },
+  });
+  const input = { generationRunId: run.generationRunId, conversationId: run.conversationId, useRunId: run.id, itemIds: items.map(item => item.id) };
+  return { tx, input, sources, permissions, load, check };
+}
 
 function runSnapshot(
   overrides: Partial<MemoryUseRunSnapshot> = {},

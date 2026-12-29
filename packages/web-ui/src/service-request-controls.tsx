@@ -41,7 +41,9 @@ const copy = {
     submitting: "已确认，正在提交申请…",
     working: "正在处理…",
     confirm: "确认并发送申请",
-    ownerQuestion: "owner需要你补充信息",
+    ownerQuestion: "来自 Owner 的补问",
+    questionToVisitor: "向访客补问",
+    reviewReply: "请检查并发送你的补充回复。",
     submitted: "已提交的申请",
     visitorToOwner: "访客 → owner",
     ownerToVisitor: "owner → 访客",
@@ -90,7 +92,9 @@ const copy = {
     submitting: "Confirmed. Submitting request…",
     working: "Working…",
     confirm: "Confirm and send request",
-    ownerQuestion: "The owner needs more information",
+    ownerQuestion: "Question from the owner",
+    questionToVisitor: "Question for the visitor",
+    reviewReply: "Review and send your reply.",
     submitted: "Submitted request",
     visitorToOwner: "Visitor → Owner",
     ownerToVisitor: "Owner → Visitor",
@@ -121,6 +125,18 @@ const enStatusLabels: Record<string, string> = {
 
 export function requestStatusLabel(status: string, locale: Locale) {
   return (locale === "zh" ? zhStatusLabels : enStatusLabels)[status] ?? status;
+}
+
+function replyLabel(reply: NonNullable<RequestRow["reply"]>, locale: Locale): string {
+  if (reply.selectedOptionLabel) return reply.selectedOptionLabel;
+  switch (reply.action) {
+    case "follow_up": return locale === "zh" ? "补问" : "Follow-up question";
+    case "answer": return locale === "zh" ? "补充回复" : "Additional details";
+    case "accepted":
+    case "rejected":
+    case "completed": return requestStatusLabel(reply.action, locale);
+    default: return "";
+  }
 }
 
 export function requestOptionLabel(option: Pick<Option, "id" | "label">, locale: Locale) {
@@ -175,10 +191,14 @@ export function RequestDetail({ row, canAct, role, busy, perform, rows, select, 
   const t = copy[locale];
   const [text, setText] = useState(""); const [other, setOther] = useState(false);
   const successor = rows.find(r => r.parentId === row.id);
-  return <article className={embedded ? "sr-inline-detail" : "sr-detail"}><div className="sr-section-heading"><h3>{row.direction === "owner_to_visitor" ? t.ownerQuestion : t.submitted}</h3><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></div>{!embedded && role === "owner" && <code>{row.id}</code>}<p className="sr-request-content">{requestConversationDisplay(row.displayContent ?? row.content, role, row)}</p><p className="sr-muted">{new Date(row.createdAt).toLocaleString(formatHtmlLang(locale))} · {row.direction === "visitor_to_owner" ? t.visitorToOwner : t.ownerToVisitor}</p>
+  const heading = row.direction === "owner_to_visitor"
+    ? role === "owner" ? t.questionToVisitor : t.ownerQuestion
+    : t.submitted;
+  const recipient = row.direction === (role === "owner" ? "visitor_to_owner" : "owner_to_visitor");
+  return <article className={embedded ? "sr-inline-detail" : "sr-detail"}><div className="sr-section-heading"><h3>{heading}</h3><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></div>{!embedded && role === "owner" && <code>{row.id}</code>}<p className="sr-request-content">{requestConversationDisplay(row.displayContent ?? row.content, role, row)}</p><p className="sr-muted">{new Date(row.createdAt).toLocaleString(formatHtmlLang(locale))} · {row.direction === "visitor_to_owner" ? t.visitorToOwner : t.ownerToVisitor}</p>
     <div className="sr-chain">{row.parentId && <button onClick={() => select(row.parentId!)}>{t.previous}</button>}{successor && <button onClick={() => select(successor.id)}>{t.next}</button>}</div>
-    {row.reply && <div className="sr-reply"><strong>{t.savedReply}</strong><p>{row.reply.selectedOptionLabel ?? requestStatusLabel(row.reply.action ?? "", locale)} {row.reply.text}</p></div>}
-    {!canAct && <p className="sr-muted">{row.status === "pending" ? t.waitingForReply : t.historyOnly}</p>}
+    {row.reply && <div className="sr-reply"><strong>{t.savedReply}</strong><p>{replyLabel(row.reply, locale)} {row.reply.text}</p></div>}
+    {!canAct && <p className="sr-muted">{row.status !== "pending" ? t.historyOnly : recipient ? t.reviewReply : t.waitingForReply}</p>}
     {canAct && preparations.length === 0 && <><h3>{role === "owner" ? t.chooseReply : t.answerOwner}</h3><div className="sr-actions">{row.options.map(option => <button key={option.id} disabled={busy} className={option.action === "accept" ? "sr-primary" : ""} onClick={() => {
       if (option.action === "other") { setOther(true); return; }
       setOther(false); void perform(["continue"].includes(option.action) ? { operation: "preview", parentId: row.id, selectedOptionId: option.id } : { operation: "select", id: row.id, selectedOptionId: option.id });

@@ -40,7 +40,7 @@ describe("public chat presentation", () => {
     expect(panelSource).toContain("usage.serviceCreditsReserved");
     expect(panelSource).toContain("t.remainingAllowance(remainingAllowance, totalAllowance)");
     expect(panelSource).toContain('purchasedServiceCreditsLabel: "已购服务额度"');
-    expect(panelSource).toContain('freeAllowanceLabel: "免费剩余额度"');
+    expect(panelSource).toContain('freeAllowanceLabel: "本次会话免费剩余额度"');
     expect(panelSource).toContain("value: t.allowanceValue(");
     expect(panelSource).not.toContain('accessModeLabel: "访问方式"');
     expect(panelSource).toContain("remainingPurchasedCredits,");
@@ -50,7 +50,7 @@ describe("public chat presentation", () => {
     expect(panelSource).toContain('openProfileSection("services", event.currentTarget)');
     expect(panelSource).toContain('className="representative-session-row is-purchased-credits"');
     expect(panelSource).toContain('className="representative-session-actions"');
-    expect(panelSource).toContain("免费剩余额度 ${remaining}/${limit}");
+    expect(panelSource).toContain("本次会话免费剩余额度 ${remaining}/${limit}");
     expect(panelSource).not.toContain('className={`representative-session-handoff');
     expect(panelSource).not.toContain("t.privacyAction");
   });

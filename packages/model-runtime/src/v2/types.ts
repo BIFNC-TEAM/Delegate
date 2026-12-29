@@ -43,6 +43,8 @@ export type V2RunInput = {
   /** Optional location already authorized by the host; never inferred from timezone/IP/tool output. */
   authorizedUserLocation?: string;
   context: PiToolContext; budget?: Partial<V2Budget>; session?: V2Session;
+  /** Host verified that this clarification has no bound service interaction. */
+  restartSpentReadOnlyTask?: boolean;
   /** Selected and resolved by the trusted request host to an exact installed version. */
   selectedSkill?: V2SkillIdentity;
   history?: AgentMessage[]; signal?: AbortSignal;
@@ -93,6 +95,12 @@ export type V2RunResult = {
   /** Trusted tool receipt coordinates for cited sources, only for host authorization. */
   citedSourceReceipts?: Record<string, { reference: string; toolName: string }>;
   publicKnowledgeIncomplete?: boolean;
+  /** Only the host's fixed index notice was delivered, without an answer. */
+  knowledgeNoticeOnly?: true;
+  /** Host-generated failure with no deliverable answer, regardless of model spend. */
+  failureNoticeOnly?: true;
+  /** The inherited clarification could not admit its first model call. */
+  restartedTask?: true;
   publicFaqLink?: "browse_only" | "also_answer";
   citationRanges?: CitationRange[];
   citationStatus?: CitationDiagnostics["status"];

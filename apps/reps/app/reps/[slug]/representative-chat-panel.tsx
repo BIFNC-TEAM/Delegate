@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import "./representative-chat-panel.css";
 import { useFileTasks } from "./use-file-tasks";
-import { isCsv } from "./file-task-composer";
-import { FileTaskPanel } from "./file-task-panel";
+import { csvUploadState, isCsv } from "./file-task-composer";
+import { CsvUploadHint, FileTaskPanel } from "./file-task-panel";
 import type { ReactNode } from "react";
 
 import { PublicAnswerSources, PublicRunProgress, PublicExecution, type PublicSourceCitation } from "./public-agent-feedback";
@@ -198,8 +199,10 @@ export function RepresentativeChatPanel(props: {
     setPendingAttachments([]);
     setInput("");
   }, []);
-  const files = useFileTasks(props.representativeSlug, Boolean(props.audienceAuthenticated), clearFileDraft, input);
   const csvPending = pendingAttachments.some(isCsv);
+  const files = useFileTasks(props.representativeSlug, Boolean(props.audienceAuthenticated), clearFileDraft, input, csvPending);
+  const csvState = csvPending ? csvUploadState(pendingAttachments, Boolean(props.audienceAuthenticated), files) : null;
+  const csvBlocked = csvState !== null && csvState !== "preparation_only";
   const fileQuestions = files.tasks?.filter(task => task.status === "waiting_user").length ?? 0;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [progress, setProgress] = useState<PublicAgentProgress | undefined>();
@@ -371,12 +374,12 @@ export function RepresentativeChatPanel(props: {
   }, [profileRailCompact, profileRailOpen]);
 
   useEffect(() => {
-    let cancelled = false;
-    fetch(`/reps/${props.representativeSlug}/chat`)
+    const controller = new AbortController();
+    fetch(`/reps/${props.representativeSlug}/chat`, { signal: controller.signal })
       .then(async (response) => {
         const payload = (await response.json()) as PublicChatHistory & { error?: string };
         if (!response.ok) throw new Error(payload.error || t.errorGeneric);
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         if (payload.messages.length) {
           setMessages(payload.messages.map((message) => ({
             id: message.id,
@@ -419,15 +422,15 @@ export function RepresentativeChatPanel(props: {
         setUsage(payload.usage);
       })
       .catch((historyError) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setConversationState("unavailable");
           setError(historyError instanceof Error ? historyError.message : t.errorGeneric);
         }
       })
       .finally(() => {
-        if (!cancelled) setHydrating(false);
+        if (!controller.signal.aborted) setHydrating(false);
       });
-    return () => { cancelled = true; };
+    return () => controller.abort();
   }, [props.representativeSlug, t.errorGeneric]);
 
   useEffect(() => {
@@ -733,10 +736,7 @@ export function RepresentativeChatPanel(props: {
   async function submitMessage(value: string) {
     const text = value.trim();
     if ((!text && !csvPending) || busy || hydrating || files.busy) return;
-    if (csvPending && !props.audienceAuthenticated) {
-      setError(props.locale === "zh" ? "请先登录再上传 CSV。" : "Sign in before uploading a CSV.");
-      return;
-    }
+    if (csvBlocked) return;
     const confirming = props.audienceAuthenticated && isRequestConfirmationText(text);
     const expectedKey = confirming ? requestPromptRef.current?.confirmationKey() : undefined;
     if (props.audienceAuthenticated) {
@@ -944,6 +944,10 @@ export function RepresentativeChatPanel(props: {
       setError(t.unsupportedAttachment(invalidType.name));
       return;
     }
+    if (next.some(file => isCsv(file) && (file.size === 0 || file.size > 1024 * 1024))) {
+      setError(props.locale === "zh" ? "请选择非空且不超过 1 MB 的 CSV。" : "Choose a nonempty CSV up to 1 MB.");
+      return;
+    }
     if (next.some((file) => file.size <= 0 || file.size > PUBLIC_CHAT_ATTACHMENT_MAX_BYTES)) {
       setError(t.attachmentTooLarge);
       return;
@@ -952,6 +956,7 @@ export function RepresentativeChatPanel(props: {
       setError(t.attachmentsTooLarge);
       return;
     }
+    files.clearNotice();
     setPendingAttachments(next);
     setError(null);
   }
@@ -1182,6 +1187,7 @@ export function RepresentativeChatPanel(props: {
   const allowancePresentation = accessMode === "FREE"
     ? t.unlimitedRemaining
     : t.remainingAllowance(remainingAllowance, totalAllowance);
+  const sendLabel = hydrating ? t.loadingHistory : busy || files.busy ? t.sending : csvPending ? t.uploadCsv : t.send;
   const serviceAttentionRequired =
     accessMode === "CREDITS_ONLY"
     || (
@@ -1223,9 +1229,12 @@ export function RepresentativeChatPanel(props: {
     hydrating,
     locale: props.locale,
   });
-  const composerDescription = computeAssist
-    ? "representative-compute-assist"
-    : undefined;
+  const attachmentDescription = [
+    csvPending && "csv-upload-hint",
+    csvPending && files.open && files.notice && !files.invalid && "file-task-notice",
+    error && !serviceGateCoversError && "representative-chat-error",
+  ].filter(Boolean).join(" ") || undefined;
+  const composerDescription = attachmentDescription ?? (computeAssist ? "representative-compute-assist" : undefined);
   const sessionSummary = responder.kind === "human"
     ? t.humanActiveDetail
     : responder.kind === "offline"
@@ -1274,8 +1283,10 @@ export function RepresentativeChatPanel(props: {
           <div
             ref={chatLogRef}
             className="representative-chat-log"
-            aria-busy={busy}
-            aria-live="polite"
+            role="log"
+            aria-label={props.locale === "zh" ? "对话记录" : "Conversation history"}
+            aria-relevant="additions"
+            aria-atomic="false"
             onScroll={(event) => {
               const chatLog = event.currentTarget;
               keepChatPinnedRef.current =
@@ -1424,7 +1435,7 @@ export function RepresentativeChatPanel(props: {
                   <b aria-label={t.aiAvatarBadgeLabel}>AI</b>
                 </div>
                 <div className="representative-message-content">
-                  <div className="representative-message-bubble" aria-live="polite">
+                  <div className="representative-message-bubble">
                     <PublicChatText
                       text={streamingReply || ""}
                     />
@@ -1594,12 +1605,17 @@ export function RepresentativeChatPanel(props: {
               <div className="representative-chat-pending-attachments" aria-label={t.selectedAttachments}>
                 {pendingAttachments.map((file, index) => (
                   <div key={`${file.name}-${file.size}-${index}`}>
-                    <span>{file.name}</span>
+                    <span title={file.name}>{file.name}</span>
                     <small>{formatAttachmentBytes(file.size)}</small>
                     <button
                       aria-label={t.removeAttachment(file.name)}
-                      disabled={busy || hydrating}
-                      onClick={() => setPendingAttachments((current) => current.filter((_, itemIndex) => itemIndex !== index))}
+                      disabled={busy || hydrating || files.busy}
+                      onClick={() => {
+                        files.clearNotice();
+                        setError(null);
+                        setPendingAttachments((current) => current.filter((_, itemIndex) => itemIndex !== index));
+                        inputRef.current?.focus({ preventScroll: true });
+                      }}
                       type="button"
                     >
                       ×
@@ -1608,7 +1624,8 @@ export function RepresentativeChatPanel(props: {
                 ))}
               </div>
             ) : null}
-            {computeAssist ? (
+            {csvState && <CsvUploadHint locale={props.locale} state={csvState} />}
+            {computeAssist && !csvPending ? (
               <div className="representative-compute-assist" id="representative-compute-assist" role="status">
                 <div><strong>{computeAssist.title}</strong><span>{computeAssist.detail}</span></div>
                 {computeAssist.examples.length ? (
@@ -1678,6 +1695,7 @@ export function RepresentativeChatPanel(props: {
                 <input
                   accept={PUBLIC_CHAT_ATTACHMENT_ACCEPT}
                   aria-label={t.addAttachments}
+                  aria-describedby={attachmentDescription}
                   hidden
                   multiple
                   onChange={selectAttachments}
@@ -1686,8 +1704,9 @@ export function RepresentativeChatPanel(props: {
                 />
                 <button
                   aria-label={t.addAttachments}
+                  aria-describedby={attachmentDescription}
                   className="button-secondary representative-chat-attach"
-                  disabled={busy || hydrating || pendingAttachments.length >= PUBLIC_CHAT_ATTACHMENT_MAX_FILES}
+                  disabled={busy || hydrating || files.busy || pendingAttachments.length >= PUBLIC_CHAT_ATTACHMENT_MAX_FILES}
                   onClick={() => attachmentInputRef.current?.click()}
                   type="button"
                 >
@@ -1695,12 +1714,13 @@ export function RepresentativeChatPanel(props: {
                   <span>{t.attach}</span>
                 </button>
                 <button
-                  aria-label={hydrating ? t.loadingHistory : busy || files.busy ? t.sending : csvPending ? t.uploadCsv : t.sendMessageAction}
+                  aria-label={sendLabel === t.send ? t.sendMessageAction : undefined}
                   className="button-primary representative-chat-send"
-                  disabled={busy || hydrating || files.busy || (!input.trim() && !csvPending)}
+                  aria-describedby={attachmentDescription}
+                  disabled={busy || hydrating || files.busy || csvBlocked || (!input.trim() && !csvPending)}
                   type="submit"
                 >
-                  <span>{hydrating ? t.loadingHistory : busy || files.busy ? t.sending : csvPending ? t.uploadCsv : t.send}</span>
+                  <span>{sendLabel}</span>
                   <span aria-hidden="true">&#8593;</span>
                 </button>
                 {activeTaskId ? (
@@ -1712,7 +1732,7 @@ export function RepresentativeChatPanel(props: {
             </footer>
           </form>
           </div>
-          {error && !serviceGateCoversError ? <p className="feedback-error" role="alert">{error}</p> : null}
+          {error && !serviceGateCoversError ? <p id="representative-chat-error" className="feedback-error" role="alert">{error}</p> : null}
         </div>
 
         <button
@@ -1743,7 +1763,7 @@ export function RepresentativeChatPanel(props: {
             </button>
           </header>
           <details className="representative-session-panel representative-session-details" open>
-            <summary>
+            <summary aria-label={`${t.sessionLabel} ${allowancePresentation}`}>
               <span>{t.sessionLabel}</span>
               <small>{allowancePresentation}</small>
             </summary>
@@ -2098,9 +2118,9 @@ const zhCopy = {
   unlimitedAccessValue: "不限",
   unlimitedRemaining: "剩余额度 不限",
   creditsOnlyAccess: "使用服务额度",
-  freeAllowanceLabel: "免费剩余额度",
+  freeAllowanceLabel: "本次会话免费剩余额度",
   allowanceValue: (remaining: number, limit: number) => `${remaining}/${limit}`,
-  trialAccess: (remaining: number, limit: number) => `免费剩余额度 ${remaining}/${limit}`,
+  trialAccess: (remaining: number, limit: number) => `本次会话免费剩余额度 ${remaining}/${limit}`,
   remainingAllowance: (remaining: number, total: number) => `剩余额度 ${remaining}/${total}`,
   purchasedServiceCredits: (remaining: number, total: number) => `${remaining}/${total}`,
   openServices: "查看服务与订单",
@@ -2184,9 +2204,9 @@ const enCopy = {
   unlimitedAccessValue: "Unlimited",
   unlimitedRemaining: "Unlimited remaining",
   creditsOnlyAccess: "Uses service credits",
-  freeAllowanceLabel: "Free allowance remaining",
+  freeAllowanceLabel: "Free replies left in this conversation",
   allowanceValue: (remaining: number, limit: number) => `${remaining}/${limit}`,
-  trialAccess: (remaining: number, limit: number) => `${remaining}/${limit} free allowance remaining`,
+  trialAccess: (remaining: number, limit: number) => `${remaining}/${limit} free replies left in this conversation`,
   remainingAllowance: (remaining: number, total: number) => `${remaining}/${total} remaining`,
   purchasedServiceCredits: (remaining: number, total: number) => `${remaining}/${total}`,
   openServices: "View services and orders",

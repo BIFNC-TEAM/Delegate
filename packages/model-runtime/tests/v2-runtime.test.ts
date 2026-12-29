@@ -525,6 +525,22 @@ it.each(["preparing", "unknown", "failed"] as const)("discloses only a fixed %s 
   expect(result.text).toContain(state === "preparing" ? "部分公开资料仍在准备中" : "部分公开资料暂不可用");
 });
 
+it("preserves the cited answer and its range when only part of the index is ready", async () => {
+  const answer = "开场用时六分钟。";
+  const discovery = tool("retrieve_authorized_knowledge", async () => ({
+    text: answer, status: "found", details: { searchIncomplete: true, publicKnowledgeStatus: "preparing" },
+    sources: [{ id: "a", title: "主持手册", channel: "knowledge" }],
+    sourceContents: [{ sourceId: "a", text: answer }],
+  }));
+  const result = await new DelegateAgentV2().run(input([
+    call(discovery.name), fauxAssistantMessage(`<reference source="1">${answer}</reference>`),
+  ], { tools: [discovery], citationSourceNumber: async () => "1" }));
+  expect(result.status).toBe("completed");
+  expect(result.knowledgeNoticeOnly).toBeUndefined();
+  expect(result.text).toContain(answer + "\n\n部分公开资料仍在准备中");
+  expect(result.citationRanges).toMatchObject([{ start: 0, end: answer.length, sourceIds: ["1"] }]);
+});
+
 it("keeps unavailable knowledge errors free of provider text and labels a pending index", async () => {
   const discovery = tool("retrieve_authorized_knowledge", async () => ({
     text: "untrusted provider failure", status: "unavailable", details: { searchIncomplete: true, publicKnowledgeStatus: "preparing" },

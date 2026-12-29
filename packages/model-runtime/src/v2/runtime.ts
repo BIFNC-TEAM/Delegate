@@ -1271,6 +1271,11 @@ export class DelegateAgentV2 {
     if (knowledgeNoticeOnly) {
       answer = indexNotice!;
       status = "partial";
+    } else if (indexNotice && (status === "completed" || status === "partial")
+      && [...cited].some(id => sources.get(id)?.channel === "knowledge") && !answer.includes(indexNotice)) {
+      // Preserve validated citation offsets and the answer from the ready
+      // subset. The model cannot silently discard the host's coverage caveat.
+      answer += "\n\n" + indexNotice;
     }
     // Release only final text, never speculative pre-tool drafts or hidden reasoning.
     if (status !== "failed" && status !== "cancelled") {

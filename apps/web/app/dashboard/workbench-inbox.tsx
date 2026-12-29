@@ -389,7 +389,7 @@ export function WorkbenchInbox({
                         : "对外代理接待";
             return (
               <button
-                className={"d-inbox-contact" + (isSelected ? " active" : "")}
+                className={"d-inbox-contact" + (row.lead ? " is-lead" : "") + (isSelected ? " active" : "")}
                 aria-pressed={isSelected}
                 key={row.id}
                 onClick={() => {
@@ -397,7 +397,7 @@ export function WorkbenchInbox({
                   setMobileDetail(true);
                 }}
               >
-                <span className="d-inbox-avatar slate">
+                <span className={"d-inbox-avatar " + (row.lead ? ((row.name.codePointAt(0) ?? 0) % 2 ? "green" : "purple") : "slate")}>
                   {Array.from(row.name)[0]}
                 </span>
                 <span className="d-inbox-contact-copy">
@@ -416,7 +416,9 @@ export function WorkbenchInbox({
                     <span
                       className={
                         "d-badge " +
-                        (tab === "handled"
+                        (row.lead
+                          ? label === "待评估" ? "warning" : "neutral"
+                          : tab === "handled"
                           ? "success"
                           : c?.assignedOperatorName
                             ? "teal"
@@ -427,7 +429,12 @@ export function WorkbenchInbox({
                     >
                       {label}
                     </span>
-                    {row.lead && <span>{row.lead.kind}</span>}
+                    {row.lead && <span className="d-inbox-lead-kind">
+                      {row.lead.kind !== row.summary ? row.lead.kind :
+                        /询价/.test(row.lead.kind) ? "明确询价" :
+                        /合作/.test(row.lead.kind) ? "合作意向" :
+                        /购房/.test(row.lead.kind) ? "需求待确认" : row.lead.source || "服务记录"}
+                    </span>}
                     {!!c?.unreadCount && (
                       <span className="d-inbox-unread">{c.unreadCount}</span>
                     )}

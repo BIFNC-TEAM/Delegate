@@ -51,6 +51,11 @@
 .representative-workbench .d-inbox-contact-preview{display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden;font-size:11px;line-height:1.6;color:var(--d-muted)}
 .representative-workbench .d-inbox-contact-footer{display:flex;align-items:center;gap:5px;justify-content:space-between;margin-top:2px;min-height:19px}
 .representative-workbench .d-inbox-contact-footer .d-badge{font-size:9px;padding:1px 5px;background:transparent;border-color:transparent}
+.representative-workbench .is-lead .d-inbox-contact-preview{font-size:12px;font-weight:650;color:var(--d-text);-webkit-line-clamp:2;overflow-wrap:anywhere}
+.representative-workbench .is-lead .d-inbox-contact-footer{justify-content:flex-start;flex-wrap:wrap;font-size:10px;color:var(--d-muted);line-height:1.55}
+.representative-workbench .is-lead .d-inbox-lead-kind{overflow-wrap:anywhere}
+.representative-workbench .is-lead .d-inbox-unread{margin-left:auto}
+.representative-workbench .is-lead .d-inbox-contact-footer .d-badge.neutral{background:var(--d-bg);border-color:var(--d-line);color:var(--d-muted)}
 .representative-workbench .d-inbox-contact-footer .d-badge.warning{background:#fff4e3;color:var(--d-warn)}
 .representative-workbench .d-inbox-contact-footer .d-badge.teal{background:var(--d-soft);color:var(--d-accent)}
 .representative-workbench .d-inbox-contact-footer .d-badge.success{background:var(--d-success-soft);color:var(--d-success)}

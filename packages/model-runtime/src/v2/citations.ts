@@ -62,7 +62,7 @@ function durationSpans(text: string, tokens: Array<{ sourceStart: number; source
     previous = sourceEnd;
   }
   const candidates = [];
-  for (const match of visible.matchAll(/(\p{Script=Han}{2,16}) *([1-9]\d{0,2}) ([1-9]\d{0,2}) *(分钟|小时|秒钟?)/gu)) {
+  for (const match of visible.matchAll(/(\p{Script=Han}{2,16}) *([1-9]\d{0,2}) +([1-9]\d{0,2}) *(分钟|小时|秒钟?)/gu)) {
     const [phrase, activity, first, second, unit] = match;
     if (!activity || !first || !second || !unit) continue;
     const stop = match.index + phrase.length;
@@ -74,7 +74,7 @@ function durationSpans(text: string, tokens: Array<{ sourceStart: number; source
 }
 
 function durationKey(phrase: string) {
-  return phrase.replace(/[*_]/gu, "").replace(/ *(\d+) (\d+) */u, "$1 $2");
+  return phrase.replace(/[*_]/gu, "").replace(/ *(\d+) +(\d+) */u, "$1 $2");
 }
 
 /** Check only a directly attributed activity. A space can group thousands,
@@ -150,7 +150,7 @@ export function parseReferences(raw: string, legalSources: ReadonlySet<string>, 
     if (["strong", "emphasis", "delete", "link", "image", "inlineCode", "code", "html"].includes(node.type)) formatted.push(node);
     if (node.type === "text" && typeof node.value === "string") tokenBoundaries.push(...(mapMarkdownText(text.slice(start(node), end(node)), node.value, start(node)) ?? []));
   });
-  const spans = (publicBody || rejectedDuration) && /\d[*_]* [*_]*\d/u.test(text) ? durationSpans(text, tokenBoundaries) : [];
+  const spans = (publicBody || rejectedDuration) && /\d[*_]* +[*_]*\d/u.test(text) ? durationSpans(text, tokenBoundaries) : [];
   for (const range of ranges) {
     const container = containers.find(node => start(node) <= range.start && end(node) >= range.end);
     let invalid = !container || splitsSurrogate(text, range.start) || splitsSurrogate(text, range.end);

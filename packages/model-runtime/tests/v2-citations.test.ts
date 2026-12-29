@@ -56,6 +56,7 @@ describe("public duration evidence", () => {
     }
   });
   it.each([
+    "训练 12  120 分钟", "训练 **12**    120分钟",
     "**映后**，训练 12 120 分钟", "总计 2 + 2 分钟，训练 12 120 分钟。",
     "**训练 12 120 分钟**", "训练 **12 120 分钟**", "训练 **12** 120 分钟",
   ])("checks the same visible duration across emphasis and unrelated calculations (%s)", span => {

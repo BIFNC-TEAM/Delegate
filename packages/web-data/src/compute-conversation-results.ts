@@ -293,12 +293,14 @@ export async function finalizeComputeApprovalConversation(input: {
     // V2 has no resumed model to select deliverables. Derive them again from
     // the execution receipt, including after a crash between execution and delivery.
     // Never attach logs, arbitrary provider JSON or artifacts from failed work.
+    let confirmedTimeout = false;
     if (v2) {
       const execution = await tx.toolExecution.findFirst({ where: { id: approval.toolExecutionId!,
         sessionId: approval.sessionId, approvalRequestId: approval.id, requestPayloadHash: approval.requestPayloadHash,
         session: { generationRunId: run.id, conversationId: run.conversationId, representativeId: approval.representativeId,
           contactId: approval.contactId, conversation: { audienceIdentityId: String(v2.audienceIdentityId) } } },
-        select: { status: true, transportOutcome: true, semanticOutcome: true, requestedPath: true, capability: true,
+        select: { id: true, status: true, transportOutcome: true, semanticOutcome: true, requestedPath: true, capability: true,
+          requestedCommand: true, responseSnapshot: true, exitCode: true, finishedAt: true,
           artifacts: { where: { sessionId: approval.sessionId, conversationId: run.conversationId,
             contactId: approval.contactId, representativeId: approval.representativeId },
             select: { id: true, objectKey: true, kind: true, summary: true, mimeType: true, sizeBytes: true } } } });
@@ -324,6 +326,20 @@ export async function finalizeComputeApprovalConversation(input: {
         return { message: notice };
       }
       if (input.outcome === "failed" && !["FAILED", "CANCELED"].includes(execution.status)) return null;
+      // A session can be reused. A timeout must come from this execution's
+      // own durable response, never the last error on the current session.
+      const response = execution.responseSnapshot;
+      if (input.outcome === "failed" && approval.status === "APPROVED" && execution.status === "FAILED"
+        && execution.capability === "EXEC" && execution.requestedCommand === "isolated_python"
+        && execution.transportOutcome === "response_received" && execution.semanticOutcome === "failed"
+        && execution.exitCode === 124 && execution.finishedAt && !execution.artifacts.some(a => a.kind === "FILE")
+        && response && typeof response === "object" && !Array.isArray(response)) {
+        const snapshot = response.execution, session = response.session;
+        confirmedTimeout = Boolean(response.outcome === "failed"
+          && snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) && snapshot.id === execution.id
+          && session && typeof session === "object" && !Array.isArray(session) && session.id === approval.sessionId
+          && session.failureReason === "isolated_python_command_timeout");
+      }
       const kind = execution.capability === "BROWSER" ? "SCREENSHOT" : execution.capability === "EXEC"
         ? execution.requestedPath ? "FILE" : "STDOUT" : null;
       const artifacts = input.outcome === "completed" ? execution.artifacts.filter(a => a.kind === kind).map(a => ({
@@ -331,7 +347,9 @@ export async function finalizeComputeApprovalConversation(input: {
       })) : [];
       input = { ...input, artifacts };
     }
-    const text = formatComputeOutcome(input);
+    const text = confirmedTimeout
+      ? "审批已通过，但隔离计算已超时，未交付结果。系统没有重新执行。"
+      : formatComputeOutcome(input);
     const message = await tx.message.upsert({
       where: {
         conversationId_clientMessageId: {

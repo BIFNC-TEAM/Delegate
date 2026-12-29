@@ -362,6 +362,18 @@ export function buildAgentCapabilities(input: {
       if(execution.approvalRequest) input.onPendingApproval(execution.approvalRequest.id);
       const unknown = execution.execution?.transportOutcome === "outcome_unknown";
       const outputRejection = execution.session?.failureReason;
+      const receipt = execution.execution;
+      if (execution.outcome === "failed" && outputRejection === "isolated_python_command_timeout"
+        && receipt?.capability === "exec" && receipt.requestedCommand === "isolated_python"
+        && receipt.status === "failed" && receipt.exitCode === 124 && receipt.transportOutcome === "response_received"
+        && receipt.semanticOutcome === "failed" && typeof receipt.finishedAt === "string"
+        && Number.isFinite(Date.parse(receipt.finishedAt)) && !execution.artifacts.some(artifact => artifact.kind === "file")) {
+        return {
+          status: "failed", confirmedCommandTimeout: true as const,
+          text: "隔离 Python 计算已确认超时，未交付文件。本轮不再执行工具。",
+          details: { reason: outputRejection, transportOutcome: "response_received" }, artifacts: [],
+        };
+      }
       // Only this verified no-egress profile can safely correct a terminated
       // program failure. A missing/contradictory receipt or published file is
       // not proof of a harmless failure; retain the conservative path below.

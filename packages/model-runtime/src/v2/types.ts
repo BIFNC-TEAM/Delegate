@@ -121,6 +121,11 @@ export class V2ContextLimitError extends V2Error {
   constructor(readonly reason: NonNullable<V2RunResult["contextLimitReason"]>) { super("context_limit"); }
 }
 
+/** Distinct from an expired wait for a receipt, where the effect is unknown. */
+export class V2ConfirmedCommandTimeout extends V2Error {
+  constructor() { super("timeout"); }
+}
+
 /** A trusted host has established that parameter correction is safe. */
 export class V2RecoverableToolError extends V2Error {
   constructor(readonly disposition: "not_dispatched" | "isolated_output_rejected" | "isolated_program_failed" | "read_failed", readonly reason: string, readonly feedback: string) {

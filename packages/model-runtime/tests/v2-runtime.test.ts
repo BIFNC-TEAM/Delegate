@@ -398,6 +398,46 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     expect(result.artifacts[0]?.fileName).toBe("temp-summary.csv");
     expect(tools.find(t => t.name === "execute_in_sandbox")?.description).toContain("Complete stdout");
   });
+  it("C018 gives the model a confirmed sandbox timeout and blocks further tools in this turn", async () => {
+    const execute = vi.fn().mockResolvedValue({
+      status: "failed", text: "PRIVATE_STDERR", confirmedCommandTimeout: true, artifacts: [],
+    });
+    const tools = await createV2Capabilities({ sandbox: { execute } }, input([]).context, new AbortController().signal);
+    const args = { language: "python", code: "long calculation", attachmentIds: [], expectedOutputs: [] };
+    const observed: string[] = [];
+    const result = await new DelegateAgentV2().run(input([
+      fauxAssistantMessage([fauxToolCall("execute_in_sandbox", args), fauxToolCall("execute_in_sandbox", { ...args, code: "second" })], { stopReason: "toolUse" }),
+      ctx => {
+        observed.push(JSON.stringify(ctx.messages.filter(m => m.role === "toolResult")), JSON.stringify(ctx.tools ?? []));
+        return fauxAssistantMessage("计算已确认超时，没有生成文件。");
+      },
+    ], { tools }));
+    expect(execute).toHaveBeenCalledOnce();
+    expect(observed[0]).toContain("isolated_python_command_timeout");
+    expect(observed[0]).toContain("超时");
+    expect(observed[0]).not.toContain("PRIVATE_STDERR");
+    expect(observed[1]).toBe("[]");
+    expect(result.calls[0]).toMatchObject({ status: "timeout", error: "isolated_python_command_timeout" });
+    expect(result.status).toBe("partial");
+    expect(result.error).not.toBe("unknown_effect");
+    expect(result.text).toContain("超时");
+  });
+  it.each([false, true])("C018 a confirmed timeout cannot reopen a paused task (citations=%s)", async citations => {
+    const execute = vi.fn().mockResolvedValue({ status: "failed", text: "timeout", confirmedCommandTimeout: true, artifacts: [] });
+    const saveSession = vi.fn();
+    const tools = await createV2Capabilities({ sandbox: { execute } }, input([]).context, new AbortController().signal);
+    const result = await new DelegateAgentV2().run(input([
+      call("execute_in_sandbox", { language: "python", code: "slow", attachmentIds: [], expectedOutputs: [] }),
+      fauxAssistantMessage("<waiting_user>调整参数后再试吗？"),
+    ], { tools, saveSession, ...(citations ? { citationSourceNumber: async () => "1" } : {}) }));
+    expect(result.status).toBe("partial");
+    expect(result.text).toContain("超时");
+    expect(result.text).not.toContain("再试");
+    expect(result.session).toBeUndefined();
+    expect(saveSession).not.toHaveBeenCalled();
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
   it("does not label a host-confirmed preflight failure as an unknown submitted write", async () => {
     const execute = vi.fn(async () => ({ status: "unavailable", text: "Execution preflight unavailable; no script was submitted.",
       recovery: { kind: "not_dispatched" as const, reason: "code_execution_preflight_unavailable" }, artifacts: [] }));

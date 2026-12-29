@@ -341,6 +341,27 @@ describe("governed V2 host capabilities", () => {
     expect(mocks.executeTool).toHaveBeenCalledOnce(); expect(mocks.publicArtifactDownload).not.toHaveBeenCalled();
   });
 
+  it.each(["confirmed", "missing-finish", "lost", "cancelled", "exit-124", "file"])(
+    "C018 only exposes a confirmed command timeout to V2 (%s)", async state => {
+      const execute = await sandboxFixture("synthetic");
+      mocks.executeTool.mockResolvedValueOnce({ outcome: "failed", session: {
+        failureReason: state === "exit-124" ? "isolated_python_program_failed" : "isolated_python_command_timeout",
+      }, execution: { id: "timeout", capability: "exec", requestedCommand: "isolated_python",
+        status: state === "cancelled" ? "canceled" : "failed", exitCode: 124, semanticOutcome: "failed",
+        transportOutcome: state === "lost" ? "outcome_unknown" : "response_received",
+        finishedAt: state === "missing-finish" ? null : "2026-10-20T01:00:00Z" },
+        artifacts: [{ kind: state === "file" ? "file" : "stderr", summary: "PRIVATE_STDERR" }] });
+      const result = await execute(["result.txt"]);
+      if (state === "confirmed") {
+        expect(result).toMatchObject({ status: "failed", confirmedCommandTimeout: true, artifacts: [] });
+        expect(result.text).toContain("超时");
+        expect(result).not.toHaveProperty("recovery");
+      } else expect(result).not.toHaveProperty("confirmedCommandTimeout");
+      expect(JSON.stringify(result)).not.toContain("PRIVATE_STDERR");
+      expect(mocks.executeTool).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each(["confirmed", "missing-finish", "unknown-transport", "unknown-semantics", "zero-exit", "published-file"])("only permits isolated program correction with a conclusive receipt: %s", async state => {
     const execute = await sandboxFixture("synthetic");
     mocks.executeTool.mockResolvedValueOnce({ outcome: "failed", session: { failureReason: "isolated_python_program_failed" },

@@ -16,7 +16,7 @@ import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type Citati
 import { REWRITE_FEEDBACK, unsupportedRewriteClaim } from "./rewrite";
 import { observeSkillDenial } from "./skill-denial";
 import { isSkillToolName, REQUIRED_RESOURCE_INSTRUCTIONS, skillEnvelope, type V2DeliveredSkillContent, type V2SkillDelivery } from "./skill-tools";
-import { emptyV2Usage, V2ContextLimitError, V2Error, V2RecoverableToolError, type V2RunInput, type V2RunResult, type V2Session, type V2Tool, type V2TraceCall } from "./types";
+import { emptyV2Usage, V2ConfirmedCommandTimeout, V2ContextLimitError, V2Error, V2RecoverableToolError, type V2RunInput, type V2RunResult, type V2Session, type V2Tool, type V2TraceCall } from "./types";
 
 function isEmptyFaqAnswer(raw: string) {
   // Tolerate leading blank lines and up to three spaces on a state tag.
@@ -162,6 +162,7 @@ export class DelegateAgentV2 {
     let modelOutputCeiling = 0;
     let lastModelPrefix: { revision: string; systemPrompt: string; toolsHash: string } | undefined;
     let finalMode = false;
+    let commandTimedOut = false;
     let shortAnswerMode = false;
     let shortResponse: { text: string; intent?: "consultation" | "application_deferred" } | undefined;
     let contextLimitReason: V2RunResult["contextLimitReason"];
@@ -377,7 +378,7 @@ export class DelegateAgentV2 {
       executionMode: tool.effect === "read" && tool.executionMode !== "sequential" ? "parallel" : "sequential",
       replay: tool.effect === "read" && tool.replay !== "never" ? "safe" : "never",
       execute: async (callId, args) => semaphore.run(signal, async () => {
-        if (clarification || stopped || citationRecoveryUsed || rewriteRecovery) throw new V2Error(stopped === "permission_denied" ? "permission_denied" : "budget_exhausted");
+        if (clarification || stopped || commandTimedOut || citationRecoveryUsed || rewriteRecovery) throw new V2Error(stopped === "permission_denied" ? "permission_denied" : "budget_exhausted");
         if (tool.effect === "unknown") throw new V2Error("permission_denied");
         const key = fingerprint([tool.name, args]);
         if (tool.effect === "write" && writes.has(key)) throw new V2Error("unknown_effect");
@@ -446,6 +447,13 @@ export class DelegateAgentV2 {
             } catch (error) {
               localTraceEvent("tool.attempt_failed", { callId, name: tool.name, attempt: attempt + 1,
                 ...(skillSensitive ? { errorCode: safeError(error) } : { error }) });
+              if (error instanceof V2ConfirmedCommandTimeout && !active.aborted) {
+                // Keep the attempted write recorded. Close this batch and all
+                // future dispatches, allowing only an answer about the receipt.
+                commandTimedOut = true;
+                finalMode = true;
+                throw error;
+              }
               if (tool.effect === "write") {
                 if (error instanceof V2RecoverableToolError && error.disposition !== "read_failed") writes.delete(key);
                 else stopped = "unknown_effect";
@@ -480,6 +488,14 @@ export class DelegateAgentV2 {
           const previous = repeated.get(key);
           const output = `error:${code}`;
           repeated.set(key, { output, count: previous?.output === output ? previous.count + 1 : 1 });
+        }
+        if (commandTimedOut && error instanceof V2ConfirmedCommandTimeout && !signal.aborted) {
+          const reason = "isolated_python_command_timeout";
+          const feedback = JSON.stringify({ status: "failed", error: "timeout", reason, correctionAllowed: false,
+            message: "隔离计算已确认超时，未交付结果。请说明限制，不要重新执行。" });
+          const record = callRecords.get(callId)?.trace;
+          if (record) { record.error = reason; record.outputBytes = byteLength(feedback); }
+          throw new Error(feedback);
         }
         if (tool.category !== "skill" && error instanceof V2RecoverableToolError && !signal.aborted
           && (error.disposition !== "read_failed" || tool.effect === "read")) {
@@ -614,7 +630,7 @@ export class DelegateAgentV2 {
           localTraceEvent("model.preflight", { nextTurn: totals().modelTurns + 1, usage: totals(), remaining: budgetSummary(), citationRecoveryUsed });
           try {
             await checkRecordedUsage();
-            finalMode = emptyTruncationFinalization || totals().modelTurns >= budget.modelTurns - 1 || totals().toolCalls >= budget.toolCalls
+            finalMode = commandTimedOut || emptyTruncationFinalization || totals().modelTurns >= budget.modelTurns - 1 || totals().toolCalls >= budget.toolCalls
               || totals().attempts >= budget.attempts - 1 || remainingMs() <= budget.finalReserveMs;
             const messages = [...context.messages];
             if (initialSkillTurn.length) {
@@ -1025,7 +1041,7 @@ export class DelegateAgentV2 {
             const code = ["permission_denied", "unavailable", "invalid_result", "empty_result", "transient", "timeout", "cancelled", "budget_exhausted", "no_progress", "unknown_effect"].find(c => raw === c);
             record.trace.durationMs = telemetry.offset() - record.start;
             record.trace.attempts = attempts.get(event.toolCallId) ?? 0;
-            record.trace.status = event.isError ? code === "timeout" ? "timeout" : code === "cancelled" ? "cancelled" : record.trace.attempts ? "error" : "blocked" : "ok";
+            record.trace.status = event.isError ? code === "timeout" || record.trace.error === "isolated_python_command_timeout" ? "timeout" : code === "cancelled" ? "cancelled" : record.trace.attempts ? "error" : "blocked" : "ok";
             if (event.isError) record.trace.error ??= code ?? "invalid_arguments_or_tool";
             telemetry.end(record.span, { status: event.isError ? "error" : "ok" });
             await telemetry.event({ type: event.isError ? "tool.failed" : "tool.completed", toolName: record.trace.toolName, spanId: record.span, status: event.isError ? "failed" : "completed", data: { toolCallId: event.toolCallId, sourceCount: record.trace.sourceIds.length } });
@@ -1077,6 +1093,14 @@ export class DelegateAgentV2 {
         && (finishReason === "stop" || finishReason === "length") && isEmptyFaqAnswer(answer);
       if (faqOnly) answer = faqLink?.available ? faqNavigation.browse : faqNavigation.empty;
       if (faqPartial) answer = faqNavigation.unanswered;
+      // A confirmed timeout closes this task. Never save a resumable
+      // clarification that would reopen its tools on the next message.
+      if (commandTimedOut && (clarification || recoveringClarification
+        || (referenceProtocol ? readCitationAnswer(answer).state === "waiting_user" : /(?:^|\n)<waiting_user>/u.test(answer)))) {
+        clarification = undefined;
+        recoveringClarification = false;
+        answer = "<partial>本次隔离计算已确认超时，未交付结果。";
+      }
       if (referenceProtocol) {
         declaredCitationState = clarification || recoveringClarification ? "waiting_user" : readCitationAnswer(answer).state;
         citationResult = inspectCitationDraft(clarification ?? answer);

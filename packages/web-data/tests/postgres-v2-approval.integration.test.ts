@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
 import { S3Client } from "@aws-sdk/client-s3";
+import { executeToolResponseSchema } from "@delegate/compute-protocol";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { prisma } from "../src/prisma";
 import {
@@ -1303,6 +1304,152 @@ type ApprovalFixture = Awaited<ReturnType<typeof fixture>>;
     });
     expect(await used(f)).toBe(4);
     expect(await prisma.agentUsageCharge.count({ where: { generationRunId: f.runId } })).toBe(0);
+  }, 30000);
+
+  it("delivers only a verified approved Python timeout to the next authorized model history", async () => {
+    const f = await pending("trial");
+    await f.approve();
+    python.mockImplementationOnce(async input => {
+      await input.beforeDispatch("/tmp/local-test");
+      return { profile: "delegate.aio.single-python.v1", termination: "command_timeout", exitCode: null,
+        cleanupConfirmed: true, stdout: "", stderr: "PRIVATE_TIMEOUT_DETAIL" };
+    });
+    expect(await f.run()).toBe(true);
+    expect(await f.run()).toBe(false);
+    const execution = await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.executionId } });
+    expect(execution).toMatchObject({
+      status: "FAILED", transportOutcome: "response_received", semanticOutcome: "failed", exitCode: 124,
+      responseSnapshot: { session: { failureReason: "isolated_python_command_timeout" } },
+    });
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId }, include: { outputMessage: true } });
+    expect(run.outputMessage?.text).toContain("计算已超时");
+    expect(run.outputMessage?.text).not.toContain("PRIVATE_TIMEOUT_DETAIL");
+    const event = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: f.runId, status: "PENDING" } });
+    await prisma.outboxEvent.update({ where: { id: event.id }, data: {
+      status: "PROCESSING", attemptCount: 1, availableAt: new Date(Date.now() + 60000),
+    } });
+    const delivery = { runId: f.runId, conversationId: f.conversationId, outputMessageId: run.outputMessageId!, outboxId: event.id, leaseAttempt: 1 };
+    const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(delivery);
+    await markGenerationDeliveryComplete({ ...delivery, deliveryAdmission });
+    expect(await used(f)).toBe(3);
+    const next = await acceptInboundConversationMessage(anotherInquiry(f));
+    const wake = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: next.run!.id, status: "PENDING" } });
+    await prisma.outboxEvent.update({ where: { id: wake.id }, data: {
+      status: "PROCESSING", attemptCount: 1, availableAt: new Date(Date.now() + 60000),
+    } });
+    await prisma.generationRun.update({ where: { id: next.run!.id }, data: { status: "PROCESSING" } });
+    const { loadSafeCitationHistory } = await import("../src/citation-history");
+    const history = await loadSafeCitationHistory({ runId: next.run!.id, outboxId: wake.id, leaseAttempt: 1, byteBudget: 20000 });
+    expect(JSON.stringify(history.messages)).toContain("计算已超时");
+    expect(JSON.stringify(history.messages)).not.toContain("PRIVATE_TIMEOUT_DETAIL");
+    expect(python).toHaveBeenCalledOnce();
+  }, 30000);
+
+  it("commits the paid approved Python timeout receipt with the terminal state and releases credits once", async () => {
+    const f = await pending("paid");
+    await f.approve();
+    const charge = () => prisma.agentUsageCharge.findFirstOrThrow({ where: { generationRunId: f.runId },
+      include: { entitlementAccount: true } });
+    const reserved = await charge();
+    expect(reserved).toMatchObject({ status: "RESERVED", reservedTokenAmount: 40, entitlementAccount: { reservedUnits: 40 } });
+    python.mockImplementationOnce(async input => {
+      await input.beforeDispatch("/tmp/local-test");
+      return { profile: "delegate.aio.single-python.v1", termination: "command_timeout", exitCode: null,
+        cleanupConfirmed: true, stdout: "", stderr: "PRIVATE_TIMEOUT_DETAIL" };
+    });
+    expect(await f.run()).toBe(true);
+    // PostgreSQL xmin identifies the transaction that wrote this row version.
+    // The session's terminal update is the commit where recovery can first see
+    // FAILED. A later snapshot update leaves a crash window even on a green run.
+    const receipt = await prisma.$queryRaw<{ sameCommit: boolean; snapshot: unknown }[]>`
+      SELECT e.xmin = s.xmin AS "sameCommit", e."responseSnapshot" AS snapshot
+      FROM "ToolExecution" e JOIN "ComputeSession" s ON s.id = e."sessionId"
+      WHERE e.id = ${f.executionId} AND e.status = 'FAILED' AND e."exitCode" = 124
+        AND e."transportOutcome" = 'response_received' AND e."semanticOutcome" = 'failed'
+        AND s."failureReason" = 'isolated_python_command_timeout'
+    `;
+    expect(receipt).toMatchObject([{ sameCommit: true, snapshot: {
+      outcome: "failed", execution: { id: f.executionId }, session: { failureReason: "isolated_python_command_timeout" },
+    } }]);
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId },
+      include: { outputMessage: { include: { attachments: true } } } });
+    expect(run.outputMessage).toMatchObject({ text: expect.stringContaining("计算已超时"),
+      attachments: [], content: { outcome: "failed", artifactIds: [] } });
+    const event = await prisma.outboxEvent.findFirstOrThrow({ where: { aggregateId: f.runId, status: "PENDING" } });
+    await prisma.outboxEvent.update({ where: { id: event.id }, data: {
+      status: "PROCESSING", attemptCount: 1, availableAt: new Date(Date.now() + 60000),
+    } });
+    const delivery = { runId: f.runId, conversationId: f.conversationId, outputMessageId: run.outputMessageId!, outboxId: event.id, leaseAttempt: 1 };
+    const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(delivery);
+    await markGenerationDeliveryComplete({ ...delivery, deliveryAdmission });
+    await finalizeComputeApprovalConversation({ approvalId: f.id, outcome: "failed" });
+    expect(await f.run()).toBe(false);
+    expect(python).toHaveBeenCalledOnce();
+    expect(await charge()).toMatchObject({ id: reserved.id, status: "FAILED", settledTokenAmount: 0,
+      releasedTokenAmount: 40, entitlementAccount: { reservedUnits: 0 } });
+    expect(await prisma.serviceEntitlementLedgerEntry.findMany({
+      where: { generationRunId: f.runId, kind: { in: ["RELEASE", "CONSUME"] } }, select: { kind: true },
+    })).toEqual([{ kind: "RELEASE" }]);
+  }, 30000);
+
+  it("retains the paid reservation if an approved Python timeout receipt cannot be committed", async () => {
+    const f = await pending("paid");
+    await f.approve();
+    python.mockImplementationOnce(async input => {
+      await input.beforeDispatch("/tmp/local-test");
+      return { profile: "delegate.aio.single-python.v1", termination: "command_timeout", exitCode: null,
+        cleanupConfirmed: true, stdout: "", stderr: "" };
+    });
+    // Fail serialization inside the terminal transaction, after the dispatch
+    // marker. Never infer a confirmed timeout from a rolled-back session.
+    const parse = executeToolResponseSchema.parse.bind(executeToolResponseSchema);
+    let rejected = 0;
+    const serialization = vi.spyOn(executeToolResponseSchema, "parse").mockImplementation((value, options) => {
+      const result = parse(value, options);
+      if (result.execution?.id === f.executionId && result.session.failureReason === "isolated_python_command_timeout") {
+        rejected++;
+        throw new Error("synthetic_receipt_failure");
+      }
+      return result;
+    });
+    try { expect(await f.run()).toBe(true); }
+    finally { serialization.mockRestore(); }
+    expect(rejected).toBe(1);
+    expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.executionId } })).toMatchObject({
+      status: "FAILED", transportOutcome: "outcome_unknown", exitCode: null, responseSnapshot: null,
+    });
+    await finalizeComputeApprovalConversation({ approvalId: f.id, outcome: "failed" });
+    expect(await f.run()).toBe(false);
+    expect(python).toHaveBeenCalledOnce();
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId }, include: { outputMessage: true } });
+    expect(run.errorCode).toBe("v2_receipt_unknown");
+    expect(run.outputMessage?.text).toContain("尚未确认");
+    expect(run.outputMessage?.text).not.toMatch(/超时|synthetic_receipt_failure/);
+    expect(await prisma.agentUsageCharge.findFirstOrThrow({ where: { generationRunId: f.runId } })).toMatchObject({
+      status: "RESERVED", reservedTokenAmount: 40, settledTokenAmount: 0, releasedTokenAmount: 0,
+    });
+    expect(await prisma.serviceEntitlementLedgerEntry.count({
+      where: { generationRunId: f.runId, kind: { in: ["RELEASE", "CONSUME"] } },
+    })).toBe(0);
+  }, 30000);
+
+  it("does not treat an ordinary exit 124 as an approved Python timeout", async () => {
+    const f = await pending("registered");
+    await f.approve();
+    python.mockImplementationOnce(async input => {
+      await input.beforeDispatch("/tmp/local-test");
+      return { profile: "delegate.aio.single-python.v1", termination: "exit", exitCode: 124,
+        cleanupConfirmed: true, stdout: "", stderr: "isolated_python_command_timeout" };
+    });
+    expect(await f.run()).toBe(true);
+    expect(await prisma.toolExecution.findUniqueOrThrow({ where: { id: f.executionId } })).toMatchObject({
+      status: "FAILED", exitCode: 124, transportOutcome: "response_received", semanticOutcome: "failed",
+      responseSnapshot: { session: { failureReason: "isolated_python_program_failed" } },
+    });
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId }, include: { outputMessage: true } });
+    expect(run.outputMessage?.text).toContain("执行失败");
+    expect(run.outputMessage?.text).not.toMatch(/超时|isolated_python_command_timeout/);
+    expect(python).toHaveBeenCalledOnce();
   }, 30000);
 
   it("keeps a late receipt on its original task after the conversation opens a new episode", async () => {

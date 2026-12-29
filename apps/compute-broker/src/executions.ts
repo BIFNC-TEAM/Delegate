@@ -1073,8 +1073,9 @@ export async function listSessionApprovals(sessionId: string) {
 async function persistGenerationExecutionResponse(
   executionId: string,
   response: ExecuteToolResponse,
+  db: Pick<Prisma.TransactionClient, "toolExecution"> = prisma,
 ) {
-  await prisma.toolExecution.updateMany({
+  await db.toolExecution.updateMany({
     where: {
       id: executionId,
       OR: [{ generationOutboxId: { not: null } }, { id: { startsWith: "py_" } }, { actionIdentity: { not: Prisma.DbNull } }],
@@ -1387,7 +1388,7 @@ async function runAllowedExecution(params: {
       },
   });
 
-  const [updatedExecution, updatedSession] = await prisma.$transaction(
+  return prisma.$transaction(
     async (tx) => {
       const finalized = await tx.toolExecution.updateMany({
         where: {
@@ -1422,53 +1423,33 @@ async function runAllowedExecution(params: {
         where: { id: execution.id },
       });
       const updatedSession = await tx.computeSession.update({
-      where: { id: leasedSession.id },
-      data: {
-        status: "IDLE",
-        leaseLastUsedAt: finishedAt,
-        lastHeartbeatAt: finishedAt,
-        failureReason:
-          runtimeResult.exitCode === 0
-            ? null
-            : truncate(runtimeResult.failureSummary ?? "", 240),
-      },
+        where: { id: leasedSession.id },
+        data: {
+          status: "IDLE",
+          leaseLastUsedAt: finishedAt,
+          lastHeartbeatAt: finishedAt,
+          failureReason: runtimeResult.exitCode === 0 ? null : truncate(runtimeResult.failureSummary ?? "", 240),
+        },
       });
-      return [updatedExecution, updatedSession] as const;
+      // Reconciliation may run as soon as the terminal status is visible.
+      // Its execution-specific receipt must already be durable at that point.
+      const result = {
+        outcome: resolveExecutionResponseOutcome({
+          runtimeExitCode: runtimeResult.exitCode,
+          execution: updatedExecution,
+        }),
+        session: serializeSession(updatedSession),
+        execution: serializeExecution(updatedExecution),
+        artifacts: runtimeResult.artifacts.map(artifact => serializeArtifact(artifact)),
+        billing,
+      };
+      const response = runtimeResult.nativeComputerUse
+        ? nativeComputerUseExecutionResponseSchema.parse({ ...result, nativeComputerUse: runtimeResult.nativeComputerUse })
+        : executeToolResponseSchema.parse(result);
+      await persistGenerationExecutionResponse(execution.id, response, tx);
+      return response;
     },
   );
-
-  const resultExecution = updatedExecution;
-
-  if (runtimeResult.nativeComputerUse) {
-    const responseOutcome = resolveExecutionResponseOutcome({
-      runtimeExitCode: runtimeResult.exitCode,
-      execution: resultExecution,
-    });
-    const response = nativeComputerUseExecutionResponseSchema.parse({
-      outcome: responseOutcome,
-      session: serializeSession(updatedSession),
-      execution: serializeExecution(resultExecution),
-      artifacts: runtimeResult.artifacts.map((artifact) => serializeArtifact(artifact)),
-      billing,
-      nativeComputerUse: runtimeResult.nativeComputerUse,
-    });
-    await persistGenerationExecutionResponse(execution.id, response);
-    return response;
-  }
-
-  const responseOutcome = resolveExecutionResponseOutcome({
-    runtimeExitCode: runtimeResult.exitCode,
-    execution: resultExecution,
-  });
-  const response = executeToolResponseSchema.parse({
-    outcome: responseOutcome,
-    session: serializeSession(updatedSession),
-    execution: serializeExecution(resultExecution),
-    artifacts: runtimeResult.artifacts.map((artifact) => serializeArtifact(artifact)),
-    billing,
-  });
-  await persistGenerationExecutionResponse(execution.id, response);
-  return response;
 }
 
 export async function resolveExecutionSessionForCapability(input: {

@@ -1,7 +1,7 @@
 import { Type, type TSchema } from "@earendil-works/pi-ai";
 import type { PiToolContext } from "../pi/types";
 import { createFixedSkillTools, type V2CapabilityAdapters } from "./skill-tools";
-import { V2Error, V2RecoverableToolError, type V2Tool } from "./types";
+import { V2ConfirmedCommandTimeout, V2Error, V2RecoverableToolError, type V2Tool } from "./types";
 import { fingerprint } from "./guards";
 
 export function createV2AttachmentReader(
@@ -103,6 +103,10 @@ export async function createV2Capabilities(adapters: V2CapabilityAdapters, conte
     execute: async (_id, args, signal, context) => {
       if (args.attachmentIds.some((id: string) => !context.attachments.some(a => a.id === id))) throw new V2Error("permission_denied");
       const result = await adapters.sandbox!.execute({ ...args, timeoutMs: args.timeoutMs ?? 20000, context, signal });
+      if (result.confirmedCommandTimeout && result.status === "failed" && !result.artifacts?.length
+        && !["unknown", "blocked"].includes(result.observation?.state ?? "")) {
+        throw new V2ConfirmedCommandTimeout();
+      }
       if (["failed", "unavailable"].includes(result.status ?? "") && !["unknown", "blocked"].includes(result.observation?.state ?? "")
         && !result.artifacts?.length && result.recovery
         && ["not_dispatched", "isolated_output_rejected", "isolated_program_failed"].includes(result.recovery.kind)

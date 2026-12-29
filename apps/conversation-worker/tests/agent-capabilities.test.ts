@@ -197,6 +197,24 @@ describe("governed V2 host capabilities", () => {
     expect(overrides.readPublicKnowledgeCandidate).not.toHaveBeenCalled();
   });
 
+  it("distinguishes preparing, unavailable, and no matches while retaining usable candidates", async () => {
+    const { publicKnowledge } = await capabilitiesFixture({ admitPublicKnowledge: vi.fn(), readPublicKnowledgeCandidate: vi.fn() });
+    const search = () => publicKnowledge!.search({ query: "场次", context: toolContext, signal: new AbortController().signal });
+    const empty = { items: [], citations: [] };
+    mocks.recallContext.mockResolvedValueOnce({ ...empty, publicKnowledgeStatus: "preparing" });
+    expect(await search()).toMatchObject({ status: "unavailable", text: expect.stringContaining("准备中") });
+    mocks.recallContext.mockResolvedValueOnce({ ...empty, publicKnowledgeStatus: "failed", memoryUseRunId: "run" });
+    expect(await search()).toMatchObject({ status: "unavailable", text: expect.stringContaining("暂不可用") });
+    mocks.recallContext.mockResolvedValueOnce({ ...empty, publicKnowledgeStatus: "ready" });
+    expect(await search()).toMatchObject({ status: "not_found" });
+    mocks.recallContext.mockResolvedValueOnce({ ...empty, publicKnowledgeStatus: "preparing", memoryUseRunId: "run",
+      publicKnowledgeCandidates: [{ projectionId: "published", contentHash: "a".repeat(64), memoryUseItemId: "item", title: "活动" }] });
+    expect(await search()).toMatchObject({
+      status: "completed", details: { searchIncomplete: true, publicKnowledgeStatus: "preparing" },
+      knowledgeCandidates: [expect.objectContaining({ title: "活动" })],
+    });
+  });
+
   it("对照知识检索空结果和异常", async () => {
     const capabilities = await capabilitiesFixture();
     mocks.recallContext.mockResolvedValueOnce({ items: [], citations: [], memoryUseRunId: "search-1" });

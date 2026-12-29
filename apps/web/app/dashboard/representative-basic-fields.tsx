@@ -1,4 +1,7 @@
 "use client";
+import { isAgentBehaviorSupportedByV2, type AgentBehavior } from "@delegate/domain";
+import { AgentBehaviorFields } from "./agent-behavior-fields";
+import { workbenchAnswerHint } from "./publication-readiness";
 import { WorkbenchPanelHeading } from "./representative-workbench";
 import {AccountEdit} from "./workbench-profile";
 import { RepresentativeAvatarEditor } from "./representative-avatar-editor";
@@ -7,6 +10,7 @@ export type BasicFields = {
   name: string;
   tagline: string;
   tone: string;
+  agentBehavior?: AgentBehavior;
   avatarUrl?: string | null;
   languages: string[];
   ownerName: string;
@@ -14,12 +18,14 @@ export type BasicFields = {
 };
 export function RepresentativeBasicFields({
   draft,
+  savedAgentBehavior,
   onChange,
   onAvatarBusy,
   toneField,
 }: {
   toneField?: React.ReactNode;
   draft: BasicFields;
+  savedAgentBehavior?: AgentBehavior | undefined;
   onChange: (
     patch: Partial<Omit<BasicFields, "knowledgePack">> & {
       identitySummary?: string;
@@ -27,6 +33,8 @@ export function RepresentativeBasicFields({
   ) => void;
   onAvatarBusy: (busy: boolean) => void;
 }) {
+  // Keep the controls mounted after a selection until the draft is saved.
+  const needsRepair = !isAgentBehaviorSupportedByV2(savedAgentBehavior) || !isAgentBehaviorSupportedByV2(draft.agentBehavior);
   return (
     <div className="d-grid2">
       <section className="d-panel">
@@ -116,6 +124,10 @@ export function RepresentativeBasicFields({
               <option value="en">英文</option>
             </select>
           </label>
+          {needsRepair && <>
+            <p className="d-help" role="status">{workbenchAnswerHint}</p>
+            <AgentBehaviorFields value={draft.agentBehavior} locale="zh" onChange={agentBehavior => onChange({ agentBehavior })} />
+          </>}
         </div>
       </section>
     </div>

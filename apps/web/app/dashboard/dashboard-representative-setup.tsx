@@ -849,6 +849,7 @@ export function DashboardRepresentativeSetup({
               onBusy={setAvatarBusy} onSkip={() => setActiveSection("pricing")}
             /> : <RepresentativeBasicFields
               draft={draft}
+              savedAgentBehavior={snapshot?.agentBehavior}
               toneField={initializing ? undefined : <ToneField control={tone} />}
               onAvatarBusy={setAvatarBusy}
               onChange={({ identitySummary, ...patch }) => updateDraft(value => ({

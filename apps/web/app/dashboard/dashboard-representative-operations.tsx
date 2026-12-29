@@ -12,7 +12,7 @@ import type {
 } from "@delegate/web-data";
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
 
-import { publicationReadiness } from "./publication-readiness";
+import { publicationReadiness, workbenchAnswerHint } from "./publication-readiness";
 import { PublicationDetails } from "./publication-details";
 import { WorkbenchRetrieval } from "./workbench-retrieval";
 import { InstructionTrial } from "./workspace-trial";
@@ -132,7 +132,7 @@ export function DashboardRepresentativeOperations({
       const next: RepresentativeOperationsSnapshot = await response.json();
       if (id === requestId.current) setSnapshot(next);
     } catch {
-      if (id === requestId.current) setError(zh ? "请刷新页面核对当前发布状态。" : "Refresh the page to check publication status.");
+      if (id === requestId.current) setError(zh ? "暂时无法读取发布状态，请刷新重试。" : "Unable to load release status. Refresh to retry.");
     }
   }
 
@@ -178,13 +178,29 @@ export function DashboardRepresentativeOperations({
         });
         const payload = (await response.json()) as { error?: string; code?: string; source?: string; version?: { versionNumber: number }; review?: Review };
         if (!response.ok && response.status < 500) setReview(undefined);
-        if (workbench && response.status === 409) await refreshOperations(false);
+        if (response.status === 409 && (workbench || payload.code === "knowledge_not_ready" || payload.code === "answer_policy_unsupported")) await refreshOperations(false);
         if (payload.code === "WORKSPACE_NO_RELEASE_CHANGE") throw new Error(zh
           ? "没有需要发布的新版本。仅修改指令或技能补充时，请在高级配置中选择“保存并生效”。"
           : "No versioned changes. Apply instructions or skill additions from advanced settings.");
-        if (zh && payload.code === "WORKSPACE_CONFLICT") throw new Error(mode === "knowledge"
-          ? "请核对公开知识是否有变化、资料是否已审核，以及在线版本是否已更新。"
-          : "配置或在线版本已变化，请核对已保存的草稿后重新预览。");
+        if (payload.code === "knowledge_unchanged") throw new Error(zh
+          ? "公开问答、资料与文件没有变化。其他配置请使用完整发布。"
+          : "No public knowledge changes. Use a full release for other settings.");
+        if (payload.code === "full_release_required") throw new Error(zh
+          ? "身份摘要需要完整发布。请预览完整发布并核对其他待发布变更。"
+          : "The identity summary requires a full release. Review all pending changes first.");
+        if (payload.code === "knowledge_not_ready") {
+          throw new Error(zh ? "资料尚未就绪，请在发布检查中查看文件。" : "Check the files listed under publish readiness.");
+        }
+        if (payload.code === "answer_policy_unsupported") {
+          if (workbench) throw new Error(zh ? workbenchAnswerHint
+            : "Review the answer scope and specialty evidence in Basic information, save, then review a full release.");
+          throw new Error(zh
+            ? "当前回答规则不支持发布。请在“身份与表达”中调整回答规则并重新预览完整发布。"
+            : "This answer policy cannot be published. Update it in Identity & voice and review a full release.");
+        }
+        if (payload.code === "WORKSPACE_CONFLICT") throw new Error(zh
+          ? "配置或在线版本已变化，请核对已保存的草稿后重新预览。"
+          : "The draft or release changed. Review it again.");
         if (zh && payload.code === "WORKSPACE_SETUP_INCOMPLETE") throw new Error("请先完成并保存基础配置。");
         if (payload.code === "skill_delivery_budget_exceeded") throw new Error(capacityMessage(zh, payload.source));
         if (zh && payload.code === "skill_verification_unavailable") throw new Error("暂时无法确认技能版本的信任状态，请检查技能来源后再发布。");
@@ -330,7 +346,7 @@ export function DashboardRepresentativeOperations({
         </header>
       ) : null}
 
-      {!readOnly && review && review.slug === activeSlug && <section className="workspace-editor representative-config-form">
+      {!readOnly && review && review.slug === activeSlug && <section className="workspace-editor representative-config-form publication-review">
         <h3>{review.mode === "knowledge" ? zh ? "仅更新公开知识" : "Update public knowledge only" : zh ? "确认完整发布" : "Review full publication"}</h3>
         <p>{review.mode === "knowledge" ? zh ? "保留线上指令、技能、补充和权限。其他草稿不生效。" : "Keep live instructions, skills, additions and permissions."
           : zh ? "将采用以下指令、技能和已保存的发布配置。试用可选。" : "Publish saved settings with these instructions and skills. Trials are optional."}</p>
@@ -417,11 +433,24 @@ export function DashboardRepresentativeOperations({
             <div className="representative-ops-grid">
               <section className="dashboard-v2-panel representative-readiness-panel">
                 <header><div><p>{zh ? "发布检查" : "Publish readiness"}</p><h2>{completed} / {required} {zh ? "项必填检查已完成" : "required checks complete"}</h2></div><span className={!readOnly && readyToPublish ? "is-ready" : undefined}>{readOnly ? (zh ? "仅可查看" : "View only") : readyToPublish ? (zh ? "可以发布" : "Ready") : (zh ? "需要补全" : "Needs work")}</span></header>
+                {snapshot.publicIndex && <PublicIndexStatus index={snapshot.publicIndex} zh={zh} />}
+                <button type="button" className="dashboard-v2-button-secondary" disabled={isPending} onClick={() => void refreshOperations(false)}>
+                  {zh ? "刷新发布状态" : "Refresh release status"}
+                </button>
                 <div className="representative-readiness-list">
                   {snapshot.readiness.map((item, index) => (
                     <article className={item.complete ? "is-complete" : undefined} key={item.id}>
                       <span>{item.complete ? "✓" : String(index + 1).padStart(2, "0")}</span>
-                      <div><strong>{localizeReadiness(item.label, locale)}{optional(item.id) && (zh ? "（可选）" : " (optional)")}</strong><small>{localizeReadinessDetail(item.id, item.detail, item.complete, locale)}</small></div>
+                      <div><strong>{localizeReadiness(item.label, locale)}{optional(item.id) && (zh ? "（可选）" : " (optional)")}</strong><small>{item.id === "knowledge" && snapshot.knowledgeBlockers?.length
+                        ? snapshot.knowledgeBlockers.map(({ title, version, reason }, position) => {
+                            const status = zh
+                              ? { restricted: "未授权", archived: "已归档", processing: "处理中", failed: "处理失败", pending: "待审核", rejected: "审核未通过", invalid: "缺少有效正文，请重新处理" }
+                              : { restricted: "Restricted", archived: "Archived", processing: "Processing", failed: "Processing failed", pending: "Pending approval", rejected: "Rejected", invalid: "Invalid content, reprocess this file" };
+                            return <span className="knowledge-blocker" key={position}>
+                              <b>{status[reason]}</b> · {title}{version != null && ` · v${version}`}
+                            </span>;
+                          })
+                        : localizeReadinessDetail(item.id, item.detail, item.complete, locale, workbench)}</small></div>
                       {item.id === "channel" ? (
                         <a href={buildChannelsHref(activeSlug, locale)}>
                           {zh ? "管理" : "Manage"} →
@@ -458,7 +487,7 @@ export function DashboardRepresentativeOperations({
                 <section className="dashboard-v2-panel">
                   <header><div><p>{zh ? "配置入口" : "Configuration"}</p><h2>{zh ? "继续完善代表" : "Continue setup"}</h2></div></header>
                   <div className="representative-config-links">
-                    {configurationLinks(locale).map((item, index) => <button key={item.label} onClick={() => navigateSection("setup", item.section)} type="button"><span>{String(index + 1).padStart(2, "0")}</span><strong>{item.label}</strong><b>→</b></button>)}
+                    {configurationLinks(locale, workbench).map((item, index) => <button key={item.label} onClick={() => navigateSection("setup", item.section)} type="button"><span>{String(index + 1).padStart(2, "0")}</span><strong>{item.label}</strong><b>→</b></button>)}
                   </div>
                 </section>
               </aside>
@@ -541,6 +570,7 @@ export function DashboardRepresentativeOperations({
 
 const readinessSetupSection: Record<string, RepresentativeSetupSectionId> = {
   identity: "basics",
+  answer_policy: "basics",
   knowledge: "knowledge",
   handoff: "pricing",
   pricing: "pricing",
@@ -554,10 +584,10 @@ function parseSetupSection(value: string | null): RepresentativeSetupSectionId {
     : "basics";
 }
 
-function configurationLinks(locale: Locale): Array<{ label: string; section: RepresentativeSetupSectionId }> {
+function configurationLinks(locale: Locale, workbench: boolean): Array<{ label: string; section: RepresentativeSetupSectionId }> {
   const zh = locale === "zh";
   return [
-    { label: zh ? "身份与表达" : "Identity & voice", section: "basics" },
+    { label: workbench ? (zh ? "基本信息" : "Basic information") : (zh ? "身份与表达" : "Identity & voice"), section: "basics" },
     { label: zh ? "知识" : "Knowledge", section: "knowledge" },
     { label: zh ? "记忆" : "Memory", section: "memory" },
     { label: zh ? "技能与工具" : "Skills & tools", section: "compute" },
@@ -606,16 +636,36 @@ function formatLifecycle(value: string, locale: Locale) {
 
 function localizeReadiness(value: string, locale: Locale) {
   if (locale === "en") return value;
+  if (value === "Answer policy") return "回答规则";
   const labels: Record<string, string> = { "Identity and role": "身份与角色", "Knowledge scope": "知识范围", "Human handoff": "人工接管", "Pricing and free scope": "价格与免费范围", "Skills and tools": "技能与工具", "Published channel": "发布渠道" };
   return labels[value] || value;
 }
 
-function localizeReadinessDetail(id: string, fallback: string, complete: boolean, locale: Locale) {
+function localizeReadinessDetail(id: string, fallback: string, complete: boolean, locale: Locale, workbench: boolean) {
+  if (workbench && id === "answer_policy" && !complete) return locale === "zh" ? workbenchAnswerHint
+    : "In Basic information, allow general answers and public lookups. Choose materials first or general explanations for specialty evidence.";
   if (locale === "en") return fallback;
-  const labels: Record<string, string> = { identity: "名称、角色说明与表达语气已配置。", knowledge: "至少包含一份已审核知识或知识包。", handoff: "人工介入路径和提示已经明确。", skills: complete ? "已启用技能通过当前治理检查。" : "存在尚未满足治理或连接要求的技能绑定。", channel: "至少启用了一个公开或已连接渠道。" };
+  if (id === "answer_policy") return complete
+    ? "当前版本支持这组回答规则。"
+    : "请在“身份与表达”中将回答范围设为“允许通用问答和公开查询”。专业知识依据可选“先查授权资料”或“通用解释可直答”。";
+  const labels: Record<string, string> = { identity: "名称、角色说明与表达语气已配置。", knowledge: complete ? "已核对资料处理状态与审核范围。" : "请添加已就绪的公开资料或知识包。", handoff: "人工介入路径和提示已经明确。", skills: complete ? "已启用技能通过当前治理检查。" : "存在尚未满足治理或连接要求的技能绑定。", channel: "至少启用了一个公开或已连接渠道。" };
   return labels[id] || fallback;
 }
 
 function buildChannelsHref(representativeSlug: string, locale: Locale) {
   return `/dashboard?rep=${encodeURIComponent(representativeSlug)}&view=channels&lang=${locale}`;
+}
+
+function PublicIndexStatus({ index, zh }: { index: NonNullable<RepresentativeOperationsSnapshot["publicIndex"]>; zh: boolean }) {
+  const messages = {
+    empty: ["暂无可检索的公开资料", "No searchable public material"],
+    preparing: ["版本已发布，正在准备访客检索。稍后刷新查看进度。", "Published. Search is being prepared. Refresh for progress."],
+    failed: ["公开索引失败，请检查知识处理日志并联系管理员重试同步。", "Indexing failed. Check processing logs and ask an administrator to retry sync."],
+    unknown: ["无法确认公开检索状态，请刷新重试。", "Search status is unknown. Refresh to retry."],
+    ready: ["公开索引已就绪", "Public index ready"],
+  };
+  return <p className="publication-index" role="status">{messages[index.status][zh ? 0 : 1]}
+    {index.expected > 0 && ` · ${index.projected}/${index.expected}`}
+    {index.missing.length > 0 && <small> · {zh ? "待确认" : "Pending"} · {index.missing.join("、")}</small>}
+  </p>;
 }

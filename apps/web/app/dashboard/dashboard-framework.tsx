@@ -359,6 +359,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
               <WorkspaceSummary {...props}/>
             ) : props.activeView === "knowledge" ? (
               <DashboardKnowledgeLibrary
+                key={props.activeSlug}
                 activeSlug={props.activeSlug}
                 locale={props.locale}
                 canManageKnowledgeTasks={Boolean(props.logoutHref)}

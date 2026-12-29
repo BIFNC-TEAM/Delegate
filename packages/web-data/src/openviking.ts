@@ -1,4 +1,4 @@
-import { profileResourceKey, taskKnowledgeFilter } from "./workspace/public-knowledge";
+import { profileResourceKey, publicKnowledgeAssetFilter, taskKnowledgeFilter } from "./workspace/public-knowledge";
 import { currentWorkbenchRetrieval, localVersionSyncAllowed, localVersionTrigger, ownerVersionTrigger } from "./workbench-retrieval";
 import { publishedKnowledgeExcerpt } from "./knowledge-excerpt";
 import { createHash, randomUUID } from "node:crypto";
@@ -37,7 +37,7 @@ import {
 import { z } from "zod";
 
 import { prisma } from "./prisma";
-import { knowledgePassageTerms, selectKnowledgePassage } from "./knowledge-passages";
+import { knowledgeTitleMatcher, selectKnowledgePassage } from "./knowledge-passages";
 import { hasCurrentMemoryChannelDisclosureForMessage } from "./memory-disclosure";
 import { resolveContactMemorySharingEligibility } from "./memory-extraction";
 import { lockAndResolveExactMessageIdentityEvidence } from "./contact-memory-source-evidence";
@@ -117,8 +117,8 @@ type PublishedResourceProjectionSpec = {
   sourceKind: PublicKnowledgeProjectionSourceKind;
   resourceKey: string;
   knowledgeAssetId?: string;
-  hasPublishedManifest?: boolean;
   citationTitle?: string;
+  manifestExists?: boolean;
 };
 
 const publishedKnowledgeDocumentSchema = z.object({
@@ -237,6 +237,15 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
   }
 
   const { job, leaseToken } = claimed;
+  if (claimed.exhausted) {
+    // The last worker lost its lease before it could settle the failure.
+    // This fenced claim is for settlement only. Never send another write.
+    const settled = await settleRepresentativeOpenVikingSyncJob({
+      job, leaseToken, status: "failed", itemCount: job.itemCount,
+      error: "OpenViking sync lease expired on the final attempt.", now: new Date(),
+    });
+    return settled ? { processed: true, status: "failed" } : { processed: false };
+  }
   const representative = job.representative;
   const env = resolveOpenVikingEnv();
   const localRequest = job.trigger === localVersionTrigger;
@@ -338,16 +347,27 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
       publishedVersionId: requestedVersion.id,
       specs: projectionSpecs,
     });
-    for (const spec of projectionSpecs) {
-      const leaseRenewed = await renewRepresentativeOpenVikingSyncJobLease({
-        jobId: job.id,
-        leaseToken,
-        leaseMs,
+    // Keep the immutable manifest intact. Send searchable documents first,
+    // leaving the profile for audit, and never project boilerplate as evidence.
+    const documents = projectionSpecs.filter(spec => hasPublishedContent(spec, runtime))
+      .sort((a, b) => Number(a.resourceKey === profileResourceKey) - Number(b.resourceKey === profileResourceKey));
+    const lease = {
+      jobId: job.id, leaseToken, leaseMs, representativeId: representative.id, requestedVersionId: requestedVersion.id,
+    };
+    // OpenViking locks the whole version tree for a write, even when the
+    // target file is unchanged. Recheck the next grant after each round trip.
+    for (const spec of documents) {
+      const authorized = await prisma.$transaction(async tx => {
+        await renewRepresentativeOpenVikingSyncJobLease(lease, tx);
+        if (workbench) {
+          await checkWorkbenchRelease(job, spec.knowledgeAssetId ? [spec.knowledgeAssetId] : [], tx);
+          return true;
+        }
+        if (!spec.knowledgeAssetId) return true;
+        const live = await livePublishedAssetIds(tx, representative, [spec.knowledgeAssetId]);
+        return live.includes(spec.knowledgeAssetId);
       });
-      if (!leaseRenewed) {
-        throw new Error("OpenViking sync job lease was lost.");
-      }
-      if (workbench) await checkWorkbenchRelease(job, spec.knowledgeAssetId ? [spec.knowledgeAssetId] : []);
+      if (!authorized) continue;
       const receipt = params.syncDocument
         ? await params.syncDocument({ client, document: spec.document })
         : await syncRepresentativeResourceDocumentToOpenViking({
@@ -356,18 +376,13 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
           expectedRootUri: versionResourceRoot,
           timeoutSeconds: REPRESENTATIVE_RESOURCE_SYNC_TIMEOUT_SECONDS,
         });
-      assertVerifiedPublishedResourceReceipt({
-        document: spec.document,
-        receipt,
-      });
-      await recordVerifiedPublicKnowledgeProjection({
-        representativeId: representative.id,
-        publishedVersionId: requestedVersion.id,
-        spec,
-        receipt,
-        projectedAt: new Date(),
-      });
-      verifiedItemCount += 1;
+      assertVerifiedPublishedResourceReceipt({ document: spec.document, receipt });
+      if (await recordVerifiedPublicKnowledgeProjection({
+        spec, receipt, projectedAt: new Date(), lease, ownerId: representative.ownerId,
+        ...(workbench ? { workbenchJob: job } : {}),
+      })) {
+        verifiedItemCount += 1;
+      }
     }
     if (workbench) await checkWorkbenchRelease(job, assetIds);
 
@@ -375,7 +390,7 @@ export async function processRepresentativeOpenVikingSyncJob(params: {
       job,
       leaseToken,
       status: "succeeded",
-      itemCount: projectionSpecs.length,
+      itemCount: verifiedItemCount,
       error: null,
       now: new Date(),
       targetUri: versionResourceRoot,
@@ -430,8 +445,12 @@ class ReleaseAuthorizationExpired extends Error {}
 
 // Re-read authority before each upload, including retries. Immutable bytes are
 // deliberately independent of a newer draft, but access never is.
-async function checkWorkbenchRelease(job: ClaimedRepresentativeOpenVikingSyncJob, assetIds: string[]) {
-  const rep = await prisma.representative.findFirst({
+async function checkWorkbenchRelease(
+  job: ClaimedRepresentativeOpenVikingSyncJob,
+  assetIds: string[],
+  db: Pick<Prisma.TransactionClient, "representative"> = prisma,
+) {
+  const rep = await db.representative.findFirst({
     where: {
       id: job.representativeId, ownerId: job.representative.ownerId, slug: job.representative.slug,
       lifecycleState: "PUBLISHED", activeVersionId: job.requestedVersionId,
@@ -443,7 +462,7 @@ async function checkWorkbenchRelease(job: ClaimedRepresentativeOpenVikingSyncJob
       knowledgeAssetLinks: {
         where: {
           assetId: { in: assetIds }, enabled: true, reviewStatus: "APPROVED",
-          asset: { ownerId: job.representative.ownerId, archivedAt: null, status: { not: "ARCHIVED" } },
+          asset: publicKnowledgeAssetFilter(job.representative.ownerId),
         },
         select: { assetId: true },
       },
@@ -462,6 +481,17 @@ const REPRESENTATIVE_AGGREGATE_RESOURCE_KEYS = {
   policies: "policies/index.md",
 } as const;
 
+function hasPublishedContent(
+  spec: PublishedResourceProjectionSpec,
+  snapshot: z.output<typeof publishedRepresentativeSnapshotSchema>,
+): boolean {
+  const category = spec.document.category;
+  if (category !== "faq" && category !== "materials" && category !== "policies") return true;
+  // The renderer always emits headings, and a conversation contract for policies.
+  // Only the pinned author-supplied entries constitute knowledge.
+  return Boolean(snapshot.knowledge?.[category].some(entry => entry.summary.trim() || entry.url?.trim()));
+}
+
 async function buildPublishedResourceProjectionSpecs(params: {
   representative: { id: string; ownerId: string; slug: string };
   publishedVersionId: string;
@@ -474,12 +504,17 @@ async function buildPublishedResourceProjectionSpecs(params: {
   if (new Set(pins.map(({ assetId }) => assetId)).size !== pins.length) {
     throw new Error("Published representative snapshot contains duplicate knowledge asset pins.");
   }
-  const storedResources = pins.length
+  // Do not load withdrawn bodies into the projection worker. Recheck each
+  // document before sending, since another document may take time to sync.
+  const live = new Set(await livePublishedAssetIds(prisma, params.representative, pins.map(pin => pin.assetId)));
+  const authorizedPins = pins.filter(pin => live.has(pin.assetId));
+  const storedResources = authorizedPins.length
     ? await prisma.representativeVersionResource.findMany({
         where: {
           publishedVersionId: params.publishedVersionId,
           representativeId: params.representative.id,
           sourceKind: PublicKnowledgeProjectionSourceKind.KNOWLEDGE_ASSET,
+          knowledgeAssetId: { in: [...live] },
         },
         select: {
           publishedVersionId: true,
@@ -497,10 +532,11 @@ async function buildPublishedResourceProjectionSpecs(params: {
     storedResources.flatMap((resource) =>
       resource.knowledgeAssetId ? [[resource.knowledgeAssetId, resource] as const] : []),
   );
-  const missingPins = pins.filter((pin) => !storedByAssetId.has(pin.assetId));
+  const missingPins = authorizedPins.filter((pin) => !storedByAssetId.has(pin.assetId));
   const assets = missingPins.length
     ? await prisma.knowledgeAsset.findMany({
         where: {
+          ...publicKnowledgeAssetFilter(params.representative.ownerId),
           id: { in: missingPins.map(({ assetId }) => assetId) },
           representativeLinks: {
             some: {
@@ -523,7 +559,7 @@ async function buildPublishedResourceProjectionSpecs(params: {
       })
     : [];
   const assetsById = new Map(assets.map((asset) => [asset.id, asset]));
-  const assetSpecs = pins.flatMap((pin): PublishedResourceProjectionSpec[] => {
+  const assetSpecs = authorizedPins.flatMap((pin): PublishedResourceProjectionSpec[] => {
     const expectedResourceKey = `knowledge/${pin.assetId}.md`;
     const stored = storedByAssetId.get(pin.assetId);
     if (stored) {
@@ -558,7 +594,7 @@ async function buildPublishedResourceProjectionSpecs(params: {
         sourceKind: PublicKnowledgeProjectionSourceKind.KNOWLEDGE_ASSET,
         resourceKey: expectedResourceKey,
         knowledgeAssetId: pin.assetId,
-        hasPublishedManifest: true,
+        manifestExists: true,
         citationTitle: sanitizePublicSafeText(stored.citationTitle ?? "", 200)
           ?? "Published knowledge",
       }];
@@ -655,7 +691,7 @@ function buildPublishedAggregateProjectionSpecs(params: {
     || new Set(aggregateSpecs.map(({ resourceKey }) => resourceKey)).size
       !== aggregateSpecs.length
   ) {
-    throw new Error("Published representative snapshot did not produce the expected canonical resources.");
+    throw new Error("Published representative snapshot did not produce the canonical resources.");
   }
   return aggregateSpecs;
 }
@@ -677,17 +713,13 @@ async function ensurePublishedResourceManifest(params: {
       ?? resolveRecallTitle(spec.document.content, spec.document.uri),
   }));
   await prisma.$transaction(async (tx) => {
-    // Postgres runs BEFORE INSERT guards even for ON CONFLICT DO NOTHING.
-    // Published bytes already exist for pinned files. Re-inserting them while
-    // their live binding is indexing would incorrectly require READY again.
-    // Recheck every stored field below, including rows we did not insert.
-    const missing = expected.filter((_, index) => !params.specs[index]?.hasPublishedManifest);
-    if (missing.length) {
-      await tx.representativeVersionResource.createMany({
-        data: missing,
-        skipDuplicates: true,
-      });
-    }
+    // PostgreSQL runs the snapshot guard BEFORE conflict handling. Inserting an
+    // already pinned asset would recheck its mutable draft and could block all
+    // other resources after a later edit or unbinding. Still verify every row.
+    await tx.representativeVersionResource.createMany({
+      data: expected.filter((_, index) => !params.specs[index]!.manifestExists),
+      skipDuplicates: true,
+    });
     const stored = await tx.representativeVersionResource.findMany({
       where: {
         publishedVersionId: params.publishedVersionId,
@@ -729,23 +761,40 @@ function assertVerifiedPublishedResourceReceipt(params: {
   }
 }
 
-async function recordVerifiedPublicKnowledgeProjection(params: {
+type ProjectionLease = {
+  jobId: string;
+  leaseToken: string;
+  leaseMs: number;
   representativeId: string;
-  publishedVersionId: string;
+  requestedVersionId: string;
+};
+
+async function recordVerifiedPublicKnowledgeProjection(params: {
   spec: PublishedResourceProjectionSpec;
   receipt: VerifiedRepresentativeResourceProjection;
   projectedAt: Date;
-}): Promise<void> {
-  await prisma.$transaction(async (tx) => {
-    const existing = await tx.publicKnowledgeProjectionItem.findFirst({
-      where: {
-        publishedVersionId: params.publishedVersionId,
-        resourceKey: params.spec.resourceKey,
-      },
-    });
+  lease: ProjectionLease;
+  ownerId: string;
+  workbenchJob?: ClaimedRepresentativeOpenVikingSyncJob;
+}): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    // Lock the job and verify ownership in the same transaction as the ledger
+    // write. A provider response can arrive after the lease was reclaimed.
+    await renewRepresentativeOpenVikingSyncJobLease(params.lease, tx);
+    const assetId = params.spec.knowledgeAssetId;
+    if (params.workbenchJob) {
+      // Workbench consent covers the selected release as a whole. A lost
+      // grant cannot be treated as a successful partial sync for this job.
+      await checkWorkbenchRelease(params.workbenchJob, assetId ? [assetId] : [], tx);
+    } else if (assetId) {
+      const live = await livePublishedAssetIds(tx, {
+        id: params.lease.representativeId, ownerId: params.ownerId,
+      }, [assetId]);
+      if (!live.includes(assetId)) return false;
+    }
     const expected = {
-      representativeId: params.representativeId,
-      publishedVersionId: params.publishedVersionId,
+      representativeId: params.lease.representativeId,
+      publishedVersionId: params.lease.requestedVersionId,
       sourceKind: params.spec.sourceKind,
       resourceKey: params.spec.resourceKey,
       knowledgeAssetId: params.spec.knowledgeAssetId ?? null,
@@ -753,31 +802,18 @@ async function recordVerifiedPublicKnowledgeProjection(params: {
       contentHash: params.receipt.contentHash,
       remoteUri: params.receipt.remoteUri,
     };
-    if (existing) {
-      if (
-        existing.representativeId !== expected.representativeId
-        || existing.publishedVersionId !== expected.publishedVersionId
-        || existing.sourceKind !== expected.sourceKind
-        || existing.resourceKey !== expected.resourceKey
-        || existing.knowledgeAssetId !== expected.knowledgeAssetId
-        || existing.provider !== expected.provider
-        || existing.contentHash !== expected.contentHash
-        || existing.remoteUri !== expected.remoteUri
-      ) {
-        throw new Error(
-          "Published knowledge projection ledger conflicts with the verified immutable resource.",
-        );
-      }
-      // Projection rows are immutable evidence. A matching retry is already
-      // idempotently complete; the sync job records the new attempt time.
-      return;
-    }
-    await tx.publicKnowledgeProjectionItem.create({
-      data: {
-        ...expected,
-        projectedAt: params.projectedAt,
-      },
+    // Two sync jobs may verify the same immutable resource. A duplicate
+    // receipt is accepted only when the stored evidence matches exactly.
+    const written = await tx.publicKnowledgeProjectionItem.createMany({
+      data: [{ ...expected, projectedAt: params.projectedAt }],
+      skipDuplicates: true,
     });
+    if (!written.count && !await tx.publicKnowledgeProjectionItem.findFirst({
+      where: expected, select: { id: true },
+    })) {
+      throw new Error("Published knowledge projection ledger conflicts with the verified immutable resource.");
+    }
+    return true;
   });
 }
 
@@ -810,23 +846,22 @@ export async function runRepresentativeOpenVikingSyncJobsTick(options?: {
   processJob?: typeof processRepresentativeOpenVikingSyncJob;
 }): Promise<OpenVikingSyncTickSummary> {
   const now = options?.now ?? new Date();
-  const jobs = await prisma.representativeContextSync.findMany({
-    where: {
-      status: {
-        in: ["queued", "retry_wait", "running"],
-      },
-      availableAt: {
-        lte: now,
-      },
-      OR: [
-        { leaseExpiresAt: null },
-        { leaseExpiresAt: { lte: now } },
-      ],
-    },
-    orderBy: [{ availableAt: "asc" }, { createdAt: "asc" }],
-    take: Math.max(1, Math.min(options?.limit ?? 4, 50)),
-    select: { id: true },
-  });
+  // Apply the limit *after* excluding busy roots. A backlog of duplicate jobs
+  // on one root must not starve the next version while its worker is busy.
+  const jobs = await prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
+    SELECT j."id" FROM "RepresentativeContextSync" j
+    WHERE j."status" IN ('queued', 'retry_wait', 'running')
+      AND j."availableAt" <= ${now}
+      AND (j."leaseExpiresAt" IS NULL OR j."leaseExpiresAt" <= ${now})
+      AND NOT EXISTS (
+        SELECT 1 FROM "RepresentativeContextSync" busy
+        WHERE busy."representativeId" = j."representativeId"
+          AND busy."requestedVersionId" = j."requestedVersionId"
+          AND busy."status" = 'running' AND busy."leaseExpiresAt" > ${now}
+      )
+    ORDER BY j."availableAt", j."createdAt", j."id"
+    LIMIT ${Math.max(1, Math.min(options?.limit ?? 4, 50))}
+  `);
   const summary: OpenVikingSyncTickSummary = {
     processed: 0,
     succeeded: 0,
@@ -837,7 +872,7 @@ export async function runRepresentativeOpenVikingSyncJobsTick(options?: {
   for (const job of jobs) {
     const result = await (options?.processJob ?? processRepresentativeOpenVikingSyncJob)({
       jobId: job.id,
-      now,
+      now: options?.now ?? new Date(),
     });
     if (!result.processed) continue;
     summary.processed += 1;
@@ -871,6 +906,20 @@ export async function runOpenVikingMaintenanceTick(options?: {
   return { sync, memoryDeletion };
 }
 
+// Claim and renewal must agree about which job owns a version root. Serialize
+// just these short database decisions, never the provider call or other roots.
+async function lockSyncVersion(
+  tx: Prisma.TransactionClient,
+  target: { representativeId: string; requestedVersionId: string | null },
+) {
+  if (!target.requestedVersionId) return;
+  await tx.$queryRaw(Prisma.sql`
+    SELECT "id" FROM "RepresentativeVersion"
+    WHERE "id" = ${target.requestedVersionId} AND "representativeId" = ${target.representativeId}
+    FOR NO KEY UPDATE
+  `);
+}
+
 async function claimRepresentativeOpenVikingSyncJob(params: {
   jobId: string;
   now: Date;
@@ -880,6 +929,8 @@ async function claimRepresentativeOpenVikingSyncJob(params: {
     where: { id: params.jobId },
     select: {
       id: true,
+      representativeId: true,
+      requestedVersionId: true,
       status: true,
       attemptCount: true,
       availableAt: true,
@@ -899,33 +950,43 @@ async function claimRepresentativeOpenVikingSyncJob(params: {
   }
 
   const leaseToken = randomUUID();
-  const leaseExpiresAt = new Date(params.now.getTime() + params.leaseMs);
-  const claimed = await prisma.representativeContextSync.updateMany({
-    where: {
-      id: candidate.id,
-      status: {
-        in: ["queued", "retry_wait", "running"],
+  const exhausted = candidate.attemptCount >= OPENVIKING_SYNC_JOB_MAX_ATTEMPTS;
+  const claimed = await prisma.$transaction(async tx => {
+    await lockSyncVersion(tx, candidate);
+    const now = new Date(Math.max(params.now.getTime(), Date.now()));
+    const root = {
+      representativeId: candidate.representativeId,
+      requestedVersionId: candidate.requestedVersionId,
+    };
+    if (root.requestedVersionId && await tx.representativeContextSync.findFirst({
+      where: { ...root, status: "running", leaseExpiresAt: { gt: now } },
+      select: { id: true },
+    })) return false;
+    const updated = await tx.representativeContextSync.updateMany({
+      where: {
+        id: candidate.id,
+        ...root,
+        status: { in: ["queued", "retry_wait", "running"] },
+        attemptCount: candidate.attemptCount,
+        availableAt: { lte: now },
+        OR: [
+          { leaseExpiresAt: null },
+          { leaseExpiresAt: { lte: now } },
+        ],
       },
-      attemptCount: candidate.attemptCount,
-      availableAt: {
-        lte: params.now,
+      data: {
+        status: "running",
+        attemptCount: { increment: exhausted ? 0 : 1 },
+        leaseToken,
+        leaseExpiresAt: new Date(now.getTime() + params.leaseMs),
+        startedAt: now,
+        finishedAt: null,
+        error: null,
       },
-      OR: [
-        { leaseExpiresAt: null },
-        { leaseExpiresAt: { lte: params.now } },
-      ],
-    },
-    data: {
-      status: "running",
-      attemptCount: { increment: 1 },
-      leaseToken,
-      leaseExpiresAt,
-      startedAt: params.now,
-      finishedAt: null,
-      error: null,
-    },
+    });
+    return updated.count === 1;
   });
-  if (!claimed.count) {
+  if (!claimed) {
     return null;
   }
 
@@ -944,7 +1005,7 @@ async function claimRepresentativeOpenVikingSyncJob(params: {
       openvikingLastSyncError: null,
     },
   });
-  return { job, leaseToken };
+  return { job, leaseToken, exhausted };
 }
 
 async function loadRepresentativeOpenVikingSyncJob(jobId: string) {
@@ -956,23 +1017,26 @@ async function loadRepresentativeOpenVikingSyncJob(jobId: string) {
   });
 }
 
-async function renewRepresentativeOpenVikingSyncJobLease(params: {
-  jobId: string;
-  leaseToken: string;
-  leaseMs: number;
-}): Promise<boolean> {
-  const renewed = await prisma.representativeContextSync.updateMany({
+async function renewRepresentativeOpenVikingSyncJobLease(
+  params: ProjectionLease,
+  db: Prisma.TransactionClient,
+): Promise<void> {
+  await lockSyncVersion(db, params);
+  const now = new Date();
+  const renewed = await db.representativeContextSync.updateMany({
     where: {
       id: params.jobId,
+      representativeId: params.representativeId,
+      requestedVersionId: params.requestedVersionId,
       status: "running",
       leaseToken: params.leaseToken,
-      leaseExpiresAt: { gt: new Date() },
+      leaseExpiresAt: { gt: now },
     },
     data: {
-      leaseExpiresAt: new Date(Date.now() + params.leaseMs),
+      leaseExpiresAt: new Date(now.getTime() + params.leaseMs),
     },
   });
-  return renewed.count === 1;
+  if (renewed.count !== 1) throw new Error("OpenViking sync job lease was lost.");
 }
 
 type ClaimedRepresentativeOpenVikingSyncJob = NonNullable<
@@ -1003,6 +1067,7 @@ async function settleRepresentativeOpenVikingSyncJob(params: {
         id: params.job.id,
         status: "running",
         leaseToken: params.leaseToken,
+        leaseExpiresAt: { gt: new Date() },
       },
       data: {
         status: params.status,
@@ -1113,7 +1178,15 @@ export type PublicKnowledgeCandidate = {
 
 export type PublicKnowledgeAdmissionOptions = { historical?: boolean; discoveryOnly?: boolean };
 
+export type PublishedKnowledgeReadiness = {
+  status: "empty" | "preparing" | "ready" | "failed" | "unknown";
+  expected: number;
+  projected: number;
+  missingKeys: string[];
+};
+
 export type RepresentativeRecallContext = {
+  publicKnowledgeStatus?: PublishedKnowledgeReadiness["status"];
   searchIncomplete?: boolean;
   publicKnowledgeCandidates?: PublicKnowledgeCandidate[];
   items: RepresentativeRecallItem[];
@@ -1383,6 +1456,8 @@ export async function recallRepresentativeContext(params: {
   queryText: string;
   allowedSourceKinds?: readonly RepresentativeRecallSourceKind[];
   discoverPublicKnowledge?: boolean;
+  /** Current user wording for local, already granted short documents only. */
+  localDiscoveryText?: string;
   admitPublicKnowledge?: (batch: PublicKnowledgeBatchInput, options?: PublicKnowledgeAdmissionOptions) => Promise<RecordMemoryUseSearchHitsResult>;
 }): Promise<RepresentativeRecallContext> {
   const recallQuery = prepareRecallQuery(params.queryText);
@@ -1490,6 +1565,9 @@ export async function recallRepresentativeContext(params: {
       : {
         publicKnowledgeGrantsByUri: new Map<string, PublicKnowledgeRecallGrant>(),
       };
+  const readiness = publicKnowledgeLaneEnabled && allowedSourceKinds.size === 1
+    ? { publicKnowledgeStatus: (await summarizePublicKnowledge(publicAuthorization, representative.id, pinnedVersion.id, prisma)).status }
+    : {};
   const governedAuthorizationInput = {
     representativeId: representative.id,
     contactId: params.contactId,
@@ -1509,7 +1587,7 @@ export async function recallRepresentativeContext(params: {
     && preflightMemoryAuthorization.memoryRoots.length > 0,
   );
   if (!hasPublicSearchLane && !hasGovernedMemorySearchLane) {
-    return { items: [], citations: [] };
+    return { items: [], citations: [], ...readiness };
   }
 
   let memoryUseRunId: string | undefined;
@@ -1612,7 +1690,12 @@ export async function recallRepresentativeContext(params: {
       Awaited<ReturnType<OpenVikingClient["search"]>>
     >;
   }> = [];
-  const authorizedPublicQuery = publicKnowledgeQuery.query;
+  // Discovery may also use exact names from this version's verified local
+  // projections. No visitor-only term is added to the sanitized remote query.
+  const exactTitles = params.discoverPublicKnowledge && publicClient && publicSearchConfig.limit > 0
+    ? matchPublishedTitles(params.queryText, authorization.publicKnowledgeGrantsByUri, params.localDiscoveryText)
+    : [];
+  const authorizedPublicQuery = publicKnowledgeQuery.query ?? (exactTitles.length ? SAFE_RECALL_QUERIES.general : null);
   if (publicClient && authorizedPublicQuery) {
     searchTargets.push(...uniqueRecallRoots([
       authorization.publishedVersionRoot,
@@ -1640,7 +1723,7 @@ export async function recallRepresentativeContext(params: {
     })));
   }
   if (!searchTargets.length) {
-    return { items: [], citations: [], ...(memoryUseRunId ? { memoryUseRunId } : {}) };
+    return { items: [], citations: [], ...readiness, ...(memoryUseRunId ? { memoryUseRunId } : {}) };
   }
   const searchResults = await Promise.allSettled(
     searchTargets.map((target) => {
@@ -1716,14 +1799,24 @@ export async function recallRepresentativeContext(params: {
       allowedSourceKinds,
     });
     if (!current) return { items: [], citations: [], searchIncomplete: true };
-    const selected = rankAuthorizedRecallCandidates(boundedAuditedCandidates.flatMap(candidate => {
+    const revalidate = (candidate: AuthorizedRemoteRecallCandidate) => {
       const source = authorizeRecallUri(candidate.item.uri, current);
       if (source?.sourceKind !== "PUBLIC_KNOWLEDGE"
         || recallSourceCoordinateKey(source) !== recallSourceCoordinateKey(candidate.source)
         || source.contentHash !== candidate.source.contentHash
         || !authorizedRecallSourceHasSafeText(source)) return [];
       return [{ item: candidate.item, source }];
-    }), publicSearchConfig);
+    };
+    const ranked = rankAuthorizedRecallCandidates(boundedAuditedCandidates.flatMap(revalidate), publicSearchConfig);
+    // A failed provider is not a successful search. Keep exact hits separate
+    // from vector scores and pass both through the same atomic admission.
+    const local = rejectedSearchCount ? [] : exactTitles;
+    const matches = local.filter(hit => !hit.supplemental).flatMap(revalidate);
+    const byUri = new Map([...matches, ...ranked].map(candidate => [candidate.item.uri, candidate]));
+    for (const candidate of local.filter(hit => hit.supplemental).flatMap(revalidate)) {
+      if (!byUri.has(candidate.item.uri)) byUri.set(candidate.item.uri, candidate);
+    }
+    const selected = Array.from(byUri.values()).slice(0, Math.min(100, publicSearchConfig.limit));
     const batch: PublicKnowledgeBatchInput = {
       hits: selected.map(({ item, source }, index) => ({
         sourceKind: "PUBLIC_KNOWLEDGE",
@@ -1743,13 +1836,12 @@ export async function recallRepresentativeContext(params: {
       ? [[item.publicKnowledgeProjectionId, item.memoryUseItemId] as const]
       : []));
     if (params.discoverPublicKnowledge) {
-      const terms = knowledgePassageTerms(params.queryText);
       return {
-        items: [], citations: [], memoryUseRunId: committed.run.id,
+        items: [], citations: [], memoryUseRunId: committed.run.id, ...readiness,
         publicKnowledgeCandidates: selected.flatMap(({ source }) => {
           const memoryUseItemId = committedIds.get(source.publicKnowledgeProjectionId);
           if (!memoryUseItemId) return [];
-          const heading = selectKnowledgePassage(source.safeText, terms)?.heading;
+          const heading = selectKnowledgePassage(source.safeText, params.queryText)?.heading;
           return [{ projectionId: source.publicKnowledgeProjectionId, contentHash: source.contentHash,
             memoryUseItemId, title: source.title, ...(heading ? { heading } : {}) }];
         }),
@@ -1763,6 +1855,7 @@ export async function recallRepresentativeContext(params: {
       }),
       citations: [],
       memoryUseRunId: committed.run.id,
+      ...readiness,
       ...(rejectedSearchCount ? { searchIncomplete: true } : {}),
     };
   }
@@ -1874,6 +1967,7 @@ export async function recallRepresentativeContext(params: {
     // aliases and the output transaction binds them to the reply.
     citations: [],
     memoryUseRunId,
+    ...readiness,
     ...(rejectedSearchCount > 0 ? { searchIncomplete: true } : {}),
   };
 }
@@ -1995,35 +2089,98 @@ async function revalidateRepresentativeRecallAuthorization(params: {
   };
 }
 
+type PublicKnowledgeAccessDb = Pick<Prisma.TransactionClient,
+  "$queryRaw" | "knowledgeAssetRepresentative" | "representativeVersionResource" | "publicKnowledgeProjectionItem">;
+type PublicKnowledgeAccess = Pick<RepresentativeRecallAuthorization, "publicKnowledgeGrantsByUri"> & {
+  expectedKeys?: string[];
+};
+
+async function summarizePublicKnowledge(
+  authorization: PublicKnowledgeAccess,
+  representativeId: string,
+  requestedVersionId: string,
+  db: Pick<Prisma.TransactionClient, "representativeContextSync">,
+): Promise<PublishedKnowledgeReadiness> {
+  if (!authorization.expectedKeys) return { status: "unknown", expected: 0, projected: 0, missingKeys: [] };
+  const verified = new Set([...authorization.publicKnowledgeGrantsByUri.values()].map(grant => grant.resourceKey));
+  const missingKeys = authorization.expectedKeys.filter(key => !verified.has(key));
+  const expected = authorization.expectedKeys.length;
+  const counts = { expected, projected: expected - missingKeys.length, missingKeys };
+  if (!missingKeys.length) return { ...counts, status: expected ? "ready" : "empty" };
+  // A job can outlive another publication. Never use the representative-wide
+  // status (or a job's item count) as evidence about this particular version.
+  const job = await db.representativeContextSync.findFirst({
+    where: { representativeId, requestedVersionId },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    select: { status: true },
+  }).catch(() => null);
+  switch (job?.status) {
+    case "queued": case "running": case "retry_wait": return { ...counts, status: "preparing" };
+    case "failed": case "disabled": case "blocked_unpublished": case "blocked_missing_credentials":
+      return { ...counts, status: "failed" };
+    default: return { ...counts, status: "unknown" };
+  }
+}
+
+/** Owner-only projection evidence. Does not assert current provider health. */
+export async function getPublishedKnowledgeReadiness(params: {
+  representative: { id: string; ownerId: string; slug: string };
+  publishedVersionId: string;
+  snapshot: unknown;
+}, db: PublicKnowledgeAccessDb & Pick<Prisma.TransactionClient, "representativeContextSync"> = prisma): Promise<PublishedKnowledgeReadiness> {
+  const snapshot = publishedRepresentativeSnapshotSchema.safeParse(params.snapshot);
+  if (!snapshot.success) return { status: "unknown", expected: 0, projected: 0, missingKeys: [] };
+  const access = await loadPublicKnowledgeRecallAuthorization({ ...params, snapshot: snapshot.data }, db);
+  return summarizePublicKnowledge(access, params.representative.id, params.publishedVersionId, db);
+}
+
+async function livePublishedAssetIds(
+  db: Pick<Prisma.TransactionClient, "knowledgeAssetRepresentative">,
+  representative: { id: string; ownerId: string },
+  assetIds: string[],
+) {
+  if (!assetIds.length) return [];
+  const liveBindings = await db.knowledgeAssetRepresentative.findMany({
+    where: {
+      representativeId: representative.id, assetId: { in: assetIds }, enabled: true, reviewStatus: "APPROVED",
+      asset: publicKnowledgeAssetFilter(representative.ownerId),
+    },
+    select: { assetId: true },
+  });
+  return liveBindings.map(binding => binding.assetId);
+}
+
 async function loadPublicKnowledgeRecallAuthorization(params: {
   representative: { id: string; ownerId: string; slug: string };
   publishedVersionId: string;
   snapshot: z.output<typeof publishedRepresentativeSnapshotSchema>;
   projectionIds?: string[];
-}, db: Pick<Prisma.TransactionClient, "$queryRaw" | "knowledgeAssetRepresentative" | "representativeVersionResource" | "publicKnowledgeProjectionItem"> = prisma,
-  strict = false): Promise<Pick<RepresentativeRecallAuthorization, "publicKnowledgeGrantsByUri">> {
+}, db: PublicKnowledgeAccessDb = prisma, strict = false): Promise<PublicKnowledgeAccess> {
   const empty = {
     publicKnowledgeGrantsByUri: new Map<string, PublicKnowledgeRecallGrant>(),
   };
   try {
-    // Older conversations can retain their episode metadata but may not
-    // rehydrate old citations or partially uploaded knowledge after republish.
-    if (params.representative.id.startsWith("onboarding-") &&
-        !await currentWorkbenchRetrieval(db, params.representative.id, params.publishedVersionId)) return empty;
     const aggregateByKey = new Map(
-      buildPublishedAggregateProjectionSpecs(params).map((spec) => [spec.resourceKey, spec]),
+      buildPublishedAggregateProjectionSpecs(params)
+        .filter(spec => hasPublishedContent(spec, params.snapshot))
+        .map(spec => [spec.resourceKey, spec]),
     );
     const pinByAssetId = new Map(
       params.snapshot.knowledgeAssets.map((pin) => [pin.assetId, pin]),
     );
     // Determine current visibility from metadata BEFORE selecting stored text.
     // A published pin preserves bytes, not permission after archive/unbinding.
-    const liveBindings = pinByAssetId.size ? await db.knowledgeAssetRepresentative.findMany({
-      where: { representativeId: params.representative.id, assetId: { in: [...pinByAssetId.keys()] }, enabled: true, reviewStatus: "APPROVED",
-        asset: { ownerId: params.representative.ownerId, archivedAt: null, status: { not: "ARCHIVED" } } },
-      select: { assetId: true },
-    }) : [];
-    const liveAssetIds = liveBindings.map(binding => binding.assetId);
+    const liveAssetIds = await livePublishedAssetIds(db, params.representative, [...pinByAssetId.keys()]);
+    const expectedKeys = [
+      ...[...aggregateByKey.keys()].filter(key => key !== profileResourceKey),
+      ...liveAssetIds.map(assetId => `knowledge/${assetId}.md`),
+    ];
+    // The Owner can see that a release is still preparing. Its partial
+    // receipts and any earlier release remain unavailable to the model.
+    if (params.representative.id.startsWith("onboarding-") &&
+        !await currentWorkbenchRetrieval(db, params.representative.id, params.publishedVersionId)) {
+      return { ...empty, expectedKeys };
+    }
     const [manifestItems, ledgerItems] = await Promise.all([
       db.representativeVersionResource.findMany({
         where: {
@@ -2146,7 +2303,7 @@ async function loadPublicKnowledgeRecallAuthorization(params: {
           : {}),
       });
     }
-    return { publicKnowledgeGrantsByUri };
+    return { publicKnowledgeGrantsByUri, expectedKeys };
   } catch (error) {
     // A missing or changed authoritative snapshot removes only public
     // knowledge from this recall. Remote bytes are never used as fallback.
@@ -2190,11 +2347,10 @@ export type PublishedKnowledgePassage = {
 };
 
 export async function readPublishedKnowledgePassagesInTransaction(tx: Prisma.TransactionClient, representativeId: string,
-  publishedVersionId: string, projectionIds: string[], query: string, options?: { contentHash?: string; allowShortDocument?: boolean }) {
+  publishedVersionId: string, projectionIds: string[], query: string, options?: { contentHash?: string; allowShortDocument?: boolean; requestText?: string }) {
   const grants = await loadPublishedKnowledgeByProjectionInTransaction(tx, representativeId, publishedVersionId, projectionIds, true);
-  const terms = knowledgePassageTerms(query);
   return grants.filter(grant => !options?.contentHash || options.contentHash === grant.contentHash).map((grant): PublishedKnowledgePassage => {
-    const passage = selectKnowledgePassage(grant.safeText, terms, options?.allowShortDocument);
+    const passage = selectKnowledgePassage(grant.safeText, query, options?.allowShortDocument, grant.title, options?.requestText);
     return { projectionId: grant.publicKnowledgeProjectionId, title: grant.title, text: passage?.text ?? null,
       ...(passage?.leadingContext ? { leadingContext: passage.leadingContext } : {}) };
   });
@@ -2838,6 +2994,20 @@ function memoryUseSearchCoordinate(source: AuthorizedRecallSource) {
       : MemoryUseSourceKind.REPRESENTATIVE_EXPERIENCE,
     projectionItemId: source.projectionItemId,
   } as const;
+}
+
+function matchPublishedTitles(query: string, grants: ReadonlyMap<string, PublicKnowledgeRecallGrant>, requestText?: string) {
+  const matchTitle = knowledgeTitleMatcher(query, requestText);
+  return Array.from(grants.values())
+    .map(source => ({ source, priority: matchTitle(source.safeText, source.title) }))
+    .filter(hit => hit.priority > 0 && authorizedRecallSourceHasSafeText(hit.source))
+    .sort((a, b) => b.priority - a.priority)
+    .slice(0, 100)
+    .map(({ source, priority }) => ({
+      supplemental: priority < 1,
+      item: { uri: source.uri, context_type: "resource" },
+      source,
+    } satisfies AuthorizedRemoteRecallCandidate & { supplemental: boolean }));
 }
 
 function deduplicateAuthorizedRecallCandidates(

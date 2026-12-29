@@ -586,6 +586,29 @@ describe("reference recovery within the native PI loop", () => {
     expect(toolText?.includes(prefix)).toBe(false);
   });
 
+  it.each([
+    ["请找《寻子遇仙记》的映后讨论题原话", 72_000],
+    ["请找寻子遇仙记的映后讨论题原话", 72_000],
+    ["《寻子遇仙记》", 1_024],
+  ] as const)("keeps an exact title at the end through public excerpt limits (%s, %i)", async (userText, toolOutputBytes) => {
+    const target = "《寻子遇仙记》映后聊聊：哪一个日常动作让你感到他们是一家人？";
+    const body = "《寻子遇仙记续集》映后讨论题原话在附录。\n" + "无关的背景资料。".repeat(2_000) + "\n" + target;
+    let text: string | undefined;
+    const result = await new DelegateAgentV2().run(input([call(), context => {
+      const message = context.messages.find(entry => entry.role === "toolResult");
+      if (message?.content[0]?.type === "text") text = JSON.parse(message.content[0].text).text;
+      return fauxAssistantMessage(answer);
+    }], {
+      userText, tools: [{ ...tool, execute: async () => knowledgeItem("guide", body) }],
+      budget: { contextBytes: 32_000, toolOutputBytes },
+      publicKnowledgeDispatch: { reviewBatch: retainKnowledgeIds, expose: prepareExposure() },
+    }));
+    expect(result).toMatchObject({ status: "completed", modelCalls: 2, sourceBindings: { "1": "guide" } });
+    expect(text).toContain(target);
+    expect(text).not.toContain("续集");
+    expect(result.calls[0]!.outputBytes).toBeLessThanOrEqual(toolOutputBytes);
+  });
+
   it("keeps the more relevant later batch when only one source fits", async () => {
     const relevant = "冷藏时间以食品标签为准。";
     async function run(contextBytes: number, selectGuideOnly = false) {
@@ -975,6 +998,7 @@ describe("reference recovery within the native PI loop", () => {
   it("[citation-recovery-02] does not extend an exhausted attempt budget", async () => {
     const result = await new DelegateAgentV2().run(input([fauxAssistantMessage(answer), fauxAssistantMessage("must not run")], { budget: { attempts: 1 } }));
     expect(result.modelCalls).toBe(1); expect(result.text).toBe(CITATION_FAILURE_TEXT);
+    expect(result.failureNoticeOnly).toBe(true);
     expect(result.citationDiagnostics?.recovery).toBe("budget_exhausted");
   });
   it("does not schedule a third turn when the original turn budget is exhausted", async () => {
@@ -1063,4 +1087,118 @@ describe("reference recovery within the native PI loop", () => {
     expect(result.status).toBe("cancelled"); expect(result.session).toBeUndefined();
     expect((await runtime.run(input([fauxAssistantMessage("新请求")]))).text).toBe("新请求");
   });
+});
+
+describe("public replies containing serialized tool calls", () => {
+  const leak = '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="read_authorized_knowledge">\n'
+    + '<｜｜DSML｜｜ parameter name="candidateId" string="true">fixture-private-id</｜｜DSML｜｜ parameter>\n'
+    + '</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>';
+
+  it("repairs a plain-text call after a valid lookup, with no replay or unsafe delta", async () => {
+    const execute = vi.fn(evidence);
+    const request = input([call(), fauxAssistantMessage("排片结果：" + leak), fauxAssistantMessage(answer)], {
+      tools: [{ ...tool, execute }],
+    });
+    const stream = vi.fn(request.model.streamFn);
+    request.model.streamFn = stream;
+    const result = await new DelegateAgentV2().run(request);
+    expect(result).toMatchObject({ status: "completed", text: "**结论😀**", citationStatus: "valid", modelCalls: 3,
+      citationDiagnostics: { recoveryCount: 1, firstErrors: [{ code: "tool_protocol" }] } });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(stream.mock.calls[2]?.[1].tools).toEqual([]);
+    expect(JSON.stringify(stream.mock.calls[2]?.[1].messages)).not.toContain("fixture-private-id");
+    expect(result.events.filter(event => event.type === "response.delta")).toHaveLength(1);
+    expect(JSON.stringify(result)).not.toContain("fixture-private-id");
+  });
+
+  it.each([
+    ["second malformed answer", fauxAssistantMessage(leak)],
+    ["structured call", call()],
+    ["invalid citation", fauxAssistantMessage(answer)],
+    ["empty text", fauxAssistantMessage([])],
+  ] as const)("fails safely when the one answer-only correction returns %s", async (_, second) => {
+    const execute = vi.fn(evidence);
+    const result = await new DelegateAgentV2().run(input([fauxAssistantMessage(leak), second, fauxAssistantMessage("must not run")], {
+      tools: [{ ...tool, execute }],
+    }));
+    expect(result).toMatchObject({ status: "failed", error: "invalid_result", text: "本次未能生成有效回答，请重试。",
+      citationRanges: [], sources: [], modelCalls: 2, citationDiagnostics: { recoveryCount: 1 } });
+    expect(execute).not.toHaveBeenCalled();
+    expect(result.events.some(event => event.type === "response.delta")).toBe(false);
+    expect(JSON.stringify(result)).not.toContain("fixture-private-id");
+  });
+
+  it("shares the existing recovery with citation repair and never saves an unsafe clarification", async () => {
+    const saveSession = vi.fn();
+    const result = await new DelegateAgentV2().run(input([
+      fauxAssistantMessage(answer), fauxAssistantMessage("<waiting_user>" + leak), fauxAssistantMessage("must not run"),
+    ], { saveSession }));
+    expect(result).toMatchObject({ status: "failed", error: "invalid_result", modelCalls: 2, citationRanges: [], sources: [] });
+    expect(saveSession).not.toHaveBeenCalled();
+    expect(result.session).toBeUndefined();
+  });
+
+  it("only saves the corrected question after an unsafe native clarification", async () => {
+    const saveSession = vi.fn();
+    const request = input([call("request_clarification", { question: leak }), fauxAssistantMessage("<waiting_user>想看哪一场？")], { saveSession });
+    const stream = vi.fn(request.model.streamFn);
+    request.model.streamFn = stream;
+    const result = await new DelegateAgentV2().run(request);
+    expect(result).toMatchObject({ status: "waiting_user", text: "想看哪一场？", modelCalls: 2 });
+    expect(saveSession).toHaveBeenCalledOnce();
+    expect(JSON.stringify([result, saveSession.mock.calls, stream.mock.calls[1]?.[1].messages])).not.toContain("fixture-private-id");
+  });
+
+  it("rejects even a validly cited, truncated call at the turn limit", async () => {
+    const result = await new DelegateAgentV2().run(input([call(), fauxAssistantMessage(answer + '<||DSML|| para', { stopReason: "length" })],
+      { budget: { modelTurns: 2 } }));
+    expect(result).toMatchObject({ status: "failed", error: "invalid_result", modelCalls: 2,
+      citationRanges: [], sources: [], sourceBindings: {}, citationDiagnostics: { recoveryCount: 0 } });
+    expect(result.events.some(event => event.type === "response.delta")).toBe(false);
+  });
+});
+
+it("buffers split SDK text frames until the answer has passed the shared output guard", async () => {
+  const { createV2ModelBindingFromEnv } = await import("../src/v2/provider");
+  const binding = createV2ModelBindingFromEnv({ DELEGATE_MODEL_PROVIDER: "agicto", DELEGATE_AGICTO_API_KEY: "fixture",
+    DELEGATE_AGICTO_BASE_URL: "https://fixture.invalid/v1", DELEGATE_AGICTO_MODEL: "fixture" });
+  if (!binding.ok) throw new Error(binding.reason);
+  const turns = [["完整建议：", "<｜", "｜DS", "ML｜｜ parameter name=\"candidate", "Id\">fixture-private-id"], ["已核实的回答"]];
+  const requests: string[] = [];
+  const deltas: string[] = [];
+  const { createObservedStreamFn: _observed, ...sdk } = binding.binding;
+  const request = input([], {
+    model: { ...sdk, streamFn: (model, context, options) => sdk.streamFn(model, context, { ...options, fetch: async (_, init) => {
+      requests.push(String(init?.body));
+      const parts = turns.shift()!;
+      const frames = parts.map((content, index) => "data: " + JSON.stringify({
+        id: "fixture", choices: [{ index: 0, delta: { content }, finish_reason: index === parts.length - 1 ? "stop" : null }],
+      }) + "\n\n");
+      return new Response(frames.join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+    } }) },
+    onEvent: event => { if (event.type === "response.delta") deltas.push(event.delta!); },
+  });
+  const result = await new DelegateAgentV2().run(request);
+  expect(deltas).toEqual(["已核实的回答"]);
+  expect(result).toMatchObject({ status: "completed", modelCalls: 2, toolCalls: 0 });
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).not.toContain("fixture-private-id");
+  expect(JSON.parse(requests[1]!)).not.toHaveProperty("tools");
+});
+
+it("keeps cancellation and revocation authoritative while correcting malformed text", async () => {
+  for (const cancel of [true, false]) {
+    const controller = new AbortController();
+    const result = await new DelegateAgentV2().run(input([fauxAssistantMessage("<||DSML|| calls>"), () => {
+      if (cancel) controller.abort();
+      return fauxAssistantMessage("never deliver");
+    }], {
+      signal: controller.signal,
+      authorize: async stage => { if (stage === "release") throw new AgentContextAuthorizationError(); },
+    }));
+    expect(result.status).toBe(cancel ? "cancelled" : "failed");
+    expect(result.error).toBe(cancel ? "cancelled" : "permission_denied");
+    expect(result.events.some(event => event.type === "response.delta")).toBe(false);
+    expect(result.text).not.toContain("never deliver");
+  }
 });

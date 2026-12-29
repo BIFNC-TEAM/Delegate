@@ -18,8 +18,8 @@ const labels: Record<PublicAgentStage, [string, string]> = {
 export function PublicRunProgress({ progress, now, locale }: { progress?: PublicAgentProgress | undefined; now: number; locale: 'zh' | 'en' }) {
   const zh = locale === 'zh';
   const elapsed = progress ? Math.max(0, Math.floor((now - Date.parse(progress.startedAt)) / 1000)) : undefined;
-  return <p className="representative-run-progress" role="status" aria-live="polite">
-    <span>{progress ? labels[progress.stage][zh ? 0 : 1] : zh ? '请求已提交，等待处理' : 'Request submitted; waiting for processing'}</span>
+  return <p className="representative-run-progress">
+    <span role="status">{progress ? labels[progress.stage][zh ? 0 : 1] : zh ? '请求已提交，等待处理' : 'Request submitted; waiting for processing'}</span>
     {elapsed !== undefined ? <span className="representative-run-elapsed" aria-live="off">{zh ? `已等待 ${elapsed} 秒` : `${elapsed}s elapsed`}</span> : null}
   </p>;
 }

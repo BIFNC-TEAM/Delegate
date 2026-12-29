@@ -168,14 +168,18 @@ describe("OpenViking memory safety", () => {
     const activateSource = readFileSync(new URL("../src/workspace/restore.ts", import.meta.url), "utf8");
     const snapshotSource = source.slice(snapshotStart);
 
-    expect(publishSource).toContain(
-      "reviewStatus !== KnowledgeAssetReviewStatus.APPROVED",
-    );
-    expect(publishSource).toContain("asset.status !== KnowledgeAssetStatus.READY");
-    expect(publishSource).toContain("asset.archivedAt || !asset.checksum");
-    expect(publishSource).toContain("asset.ownerId !== input.ownerId");
-    expect(publishSource).toContain("checksum: true");
-    expect(publishSource).toContain("processingVersion: true");
+    const gate = source.slice(source.indexOf("const releaseAssetFields"), source.indexOf("export async function getRepresentativeOperationsSnapshot"));
+    expect(publishSource).toContain("await unavailableKnowledge(tx, input.ownerId, representative.knowledgeAssetLinks)");
+    expect(publishSource).toContain("asset: { select: { ...releaseAssetFields, sourceObjectKey: true, sourceObjectBucket: true, sourceObjectChecksum: true } }");
+    expect(gate).toContain("visibility: true");
+    expect(gate).toContain("!publishedAssetVisibilities.includes(asset.visibility)");
+    expect(gate).toContain("reviewStatus !== KnowledgeAssetReviewStatus.APPROVED");
+    expect(gate).toContain("asset.status !== KnowledgeAssetStatus.READY");
+    expect(gate).toContain("asset.archivedAt");
+    expect(gate).toContain("!asset.checksum || !valid.has(assetId)");
+    expect(gate).toContain("asset.ownerId !== ownerId");
+    expect(gate).toContain("checksum: true");
+    expect(gate).toContain("processingVersion: true");
     expect(publishSource).toContain("await tx.representativeContextSync.create");
     expect(publishSource).not.toContain("maybeSyncRepresentativeOpenVikingResources");
     expect(publishSource).toContain("requestedVersionId: version.id");

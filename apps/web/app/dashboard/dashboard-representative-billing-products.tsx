@@ -768,7 +768,7 @@ function CommerceSettingsPanel({
 
         {settings.accessMode === "TRIAL_THEN_CREDITS" ? (
           <label className="representative-commerce-field">
-            <span>{zh ? "免费回复次数" : "Free reply limit"}</span>
+            <span>{zh ? "每次会话的免费回复次数" : "Free reply limit per conversation"}</span>
             <input
               aria-describedby={errors.freeReplyLimit ? fieldErrorId("settings-free-reply-limit") : undefined}
               aria-invalid={Boolean(errors.freeReplyLimit)}
@@ -782,7 +782,7 @@ function CommerceSettingsPanel({
               type="number"
               value={settings.freeReplyLimit}
             />
-            <small>{zh ? "仅试用模式可配置；0 表示不提供免费回复。" : "Available only in trial mode; 0 means no free replies."}</small>
+            <small>{zh ? "仅试用模式可配置。不同会话分别计数，0 表示不提供免费回复。" : "Trial mode only. Each conversation is counted separately. Set to 0 to disable free replies."}</small>
             <FieldError id={fieldErrorId("settings-free-reply-limit")} message={errors.freeReplyLimit} />
           </label>
         ) : null}

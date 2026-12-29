@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { trackFileDraft, needsFileSelection, fileRequestKey, routeFileInput, shouldCheckFileInput, isCsv, type FileTask } from "../app/reps/[slug]/file-task-composer";
+import { trackFileDraft, needsFileSelection, fileRequestKey, resolveVisibleFileTask, routeFileInput, shouldCheckFileInput, isCsv, type FileTask } from "../app/reps/[slug]/file-task-composer";
 
 it("recognizes CSV extensions and MIME parameters without matching similarly named formats", () => {
   expect(isCsv({ name: "notes.txt", type: " TEXT/CSV ; charset=utf-8" })).toBe(true);
@@ -168,4 +168,16 @@ describe("method questions versus operations with a follow-up", () => {
     "Please compute the mean of the attached CSV and explain the result.",
     "请计算附件中两组平均值的差异，并解释结果", "用附件算一下平均值和中位数，再解释区别",
   ])("asks for the source of an explicit operation: %s", text => expect(needsFileSelection(text)).toBe(true));
+});
+
+it("surfaces a new question after an interrupted action while respecting an explicit historical selection", () => {
+  const history = [
+    {id:"other", current:false, status:"waiting_user"},
+    {id:"new", current:true, status:"waiting_user"},
+    {id:"old", current:true, status:"unavailable"},
+  ] as FileTask[];
+  expect(resolveVisibleFileTask(history, "")?.id).toBe("new");
+  expect(resolveVisibleFileTask(history, "old")?.id).toBe("old");
+  expect(resolveVisibleFileTask(history, "other")?.id).toBe("other");
+  expect(resolveVisibleFileTask([], "")).toBeUndefined();
 });

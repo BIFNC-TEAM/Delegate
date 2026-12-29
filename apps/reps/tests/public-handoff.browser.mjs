@@ -117,6 +117,54 @@ for (const scenario of ["FAQ only", "direct handoff", "handoff after a rejected 
   });
 }
 
+test("a disabled CSV stays local while a separate FAQ sends only the question", async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5000);
+  const posts = [];
+  await page.route("**/*", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== "https://delegate.test") return route.abort();
+    if (request.method() === "POST") {
+      posts.push({ path: url.pathname, body: request.postData() });
+      return route.fulfill({ status: 402, json: { code: "service_credit_required", usage } });
+    }
+    if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
+    if (url.pathname === path + "/chat") return route.fulfill({
+      headers: { "X-Delegate-Draft-Scope": "chat-session" }, json: { state: "active", humanActive: false, messages: [], usage },
+    });
+    if (url.pathname === path + "/chat/file-tasks") return route.fulfill({ json: {
+      session: "current", tasks: [], ...(url.searchParams.get("upload") === "1" ? { upload: "disabled" } : {}),
+    } });
+    if (url.pathname === path + "/chat/events") return route.fulfill({ status: 204 });
+    if (url.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
+    return route.abort();
+  });
+  await page.goto("https://delegate.test" + path);
+  await page.addScriptTag({ content: bundle });
+  const draft = page.locator("#representative-chat-input");
+  await page.getByRole("button", { name: question, exact: true }).waitFor();
+  await draft.fill("本地草稿");
+  await page.locator(".d-public-form input[type=file]").setInputFiles({
+    name: "local-only.csv", mimeType: "text/csv", buffer: Buffer.from("title\nlocal-only-value"),
+  });
+  await page.getByText("此对外代理暂不支持 CSV 计算。", { exact: true }).waitFor();
+  const upload = page.getByRole("button", { name: "上传 CSV", exact: true });
+  assert.equal(await upload.isDisabled(), true);
+  assert.equal(await upload.getAttribute("aria-describedby"), "csv-upload-hint");
+  await draft.press("Enter");
+  const faq = page.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname === path + "/chat");
+  await page.getByRole("button", { name: question, exact: true }).click();
+  await faq;
+  assert.equal(posts.length, 1);
+  assert.equal(JSON.parse(posts[0].body).message, question);
+  assert.doesNotMatch(posts[0].body, /local-only|本地草稿/);
+  assert.equal(await draft.inputValue(), "本地草稿");
+  await page.getByRole("button", { name: "移除附件 local-only.csv" }).click();
+  assert.equal(await page.locator("#csv-upload-hint").count(), 0);
+});
+
 test("queries an original task without changing the active handoff", async t => {
   const page = await browser.newPage();
   t.after(() => page.close());
@@ -516,5 +564,105 @@ for (const scenario of ["missing scope", "stop button", "late response after log
     await page.getByRole("button", { name: "停止任务", exact: true }).click();
     await page.getByText(/访客身份已变化/).first().waitFor();
     assert.deepEqual(posts, [["上一条草稿", "shown", props.checkoutScope], ["/cancel original", "shown", props.checkoutScope]]);
+  });
+}
+
+async function mountLiveTranscript(t) {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(4000);
+  const receipt = Promise.withResolvers();
+  const nextReceipt = Promise.withResolvers();
+  let sends = 0;
+  t.after(() => { receipt.resolve(); nextReceipt.resolve(); });
+  const initial = { state: "new", humanActive: false, messages: [], usage: { ...usage, serviceCreditsAvailable: 10 } };
+  await page.route("**/*", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== "https://delegate.test") return route.abort();
+    if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
+    if (url.pathname === path + "/chat/file-tasks") return route.fulfill({ json: { session: "mock", tasks: [] } });
+    if (url.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
+    if (url.pathname !== path + "/chat") return route.abort();
+    if (request.method() === "GET") return route.fulfill({ headers: { "X-Delegate-Draft-Scope": "shown" }, json: initial });
+    await (++sends === 1 ? receipt : nextReceipt).promise;
+    return route.fulfill({ status: 202, json: { status: "queued", runId: "original" } });
+  });
+  await page.addInitScript(() => {
+    window.EventSource = class extends EventTarget {
+      constructor(url) {
+        super();
+        if (url.endsWith("/chat/events")) window.conversation = this;
+        if (url.includes("/chat/runs/original/events")) window.run = this;
+      }
+      close() {}
+    };
+  });
+  await page.goto("https://delegate.test" + path);
+  await page.addScriptTag({ content: bundle });
+  await page.waitForFunction(() => window.conversation);
+  const emit = async (kind, payload) => {
+    await page.evaluate(({ kind, payload }) => {
+      window[kind].dispatchEvent(new MessageEvent(kind, { data: JSON.stringify(payload) }));
+      return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, { kind, payload });
+  };
+  const send = async () => {
+    const sent = page.waitForRequest(r => r.url().endsWith("/chat") && r.method() === "POST");
+    await page.locator("#representative-chat-input").fill("本地未确认提问");
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await sent;
+  };
+  return { page, emit, initial, send, receipt, log: page.getByRole("log") };
+}
+
+test("C018 live transcript drops withdrawn history on an empty snapshot but keeps an in-flight local send", async t => {
+  const { page, emit, initial, send, receipt, log } = await mountLiveTranscript(t);
+  await emit("conversation", initial);
+  assert.match(await log.textContent(), /你好，我是咨询顾问/);
+  const active = { state: "active", humanActive: false, usage: initial.usage };
+  const base = { role: "assistant", status: "sent", createdAt: new Date().toISOString() };
+  await emit("conversation", { ...active, messages: [
+    { ...base, id: "old", senderType: "representative", text: "已送达正文", corrected: true },
+    { ...base, id: "notice", senderType: "system", text: "修正通知",
+      correctionNotice: { sequence: 1, before: "撤回前", after: "撤回后", note: "已过期备注" },
+      attachments: [{ id: "old-file", fileName: "旧文件", url: path + "/chat/artifacts/old-file/download" }] },
+    { ...base, id: "server-user", role: "user", senderType: "audience", status: "accepted", text: "已接收旧提问" },
+  ] });
+  await log.getByText("查看修正详情").click();
+  await emit("conversation", active); // No message list is not an empty list.
+  for (const text of ["已送达正文", "已过期备注", "旧文件", "已接收旧提问"]) assert.ok((await log.textContent()).includes(text));
+  await send();
+  await emit("conversation", { ...active, messages: [] });
+  assert.match(await log.textContent(), /本地未确认提问/);
+  assert.doesNotMatch(await log.textContent(), /已送达正文|修正通知|撤回前|撤回后|已过期备注|旧文件|已接收旧提问|你好，我是/);
+  assert.equal(await log.locator("a, details").count(), 0);
+  receipt.resolve();
+  await page.waitForFunction(() => window.run);
+  await emit("conversation", { ...active, messages: [] });
+  assert.doesNotMatch(await log.textContent(), /本地未确认提问/);
+  // A previous task can still be awaiting approval while the next POST is in flight.
+  await emit("run", { status: "waiting_approval", statusOnly: true });
+  await send();
+  await emit("conversation", { ...active, messages: [] });
+  assert.match(await log.textContent(), /本地未确认提问/);
+});
+
+for (const statusOnly of [false, true]) {
+  test("C018 live transcript " + (statusOnly ? "withholds run details after service withdrawal" : "labels a corrected run before the next history refresh"), async t => {
+    const { page, emit, receipt, send, log } = await mountLiveTranscript(t);
+    receipt.resolve();
+    await send();
+    await page.waitForFunction(() => window.run);
+    await emit("run", { status: "completed", statusOnly, message: {
+      id: "corrected", text: "最新更正", corrected: true, status: "sent", citations: [],
+    } });
+    if (statusOnly) {
+      assert.match(await log.textContent(), /当前仅提供任务状态/);
+      assert.doesNotMatch(await log.textContent(), /委托人已纠正|最新更正/);
+    } else {
+      assert.match(await log.textContent(), /最新更正/);
+      assert.match(await log.textContent(), /委托人已纠正/);
+    }
   });
 }

@@ -45,6 +45,8 @@ export type V2RunInput = {
   /** Optional location already authorized by the host; never inferred from timezone/IP/tool output. */
   authorizedUserLocation?: string;
   context: PiToolContext; budget?: Partial<V2Budget>; session?: V2Session;
+  /** Host verified that this clarification has no bound service interaction. */
+  restartSpentReadOnlyTask?: boolean;
   /** Selected and resolved by the trusted request host to an exact installed version. */
   selectedSkill?: V2SkillIdentity;
   history?: AgentMessage[]; signal?: AbortSignal;
@@ -68,6 +70,8 @@ export type V2RunInput = {
   /** Required together for live public knowledge. Offline fixtures can omit the group. */
   publicKnowledgeDispatch?: {
     reviewBatch(itemIds: string[]): Promise<string[]>;
+    /** Host-only labels from committed model requests, for validating the eventual reply. */
+    recordCandidates?(candidates: Array<{ title: string; heading?: string; memoryUseItemId: string }>): void;
     /** Prepare the actual request from the final eligible IDs before committing them. The callback can run again on transaction retry. */
     expose<T extends { accepted: boolean; selectedItemIds?: string[]; historyPairCount?: number }>(input: {
       itemIds: string[];
@@ -95,6 +99,12 @@ export type V2RunResult = {
   /** Trusted tool receipt coordinates for cited sources, only for host authorization. */
   citedSourceReceipts?: Record<string, { reference: string; toolName: string }>;
   publicKnowledgeIncomplete?: boolean;
+  /** Only the host's fixed index notice was delivered, without an answer. */
+  knowledgeNoticeOnly?: true;
+  /** Host-generated failure with no deliverable answer, regardless of model spend. */
+  failureNoticeOnly?: true;
+  /** The inherited clarification could not admit its first model call. */
+  restartedTask?: true;
   publicFaqLink?: "browse_only" | "also_answer";
   citationRanges?: CitationRange[];
   citationStatus?: CitationDiagnostics["status"];

@@ -142,6 +142,26 @@ type RequestView = "conversation" | "applications";
 type Snapshot = { conversationId?: string; preparations: Preparation[]; requests: { items: RequestRow[]; nextCursor?: string | null }; catalog?: { items: { id: string; label: string; action: string; canApply: boolean }[] } };
 const empty: Snapshot = { preparations: [], requests: { items: [] } };
 
+type RequestNotice = {
+  text: string;
+  requestId: string | undefined;
+  intakeMessageId?: string;
+  confirmationId?: string;
+  clarificationId?: string;
+};
+
+export function requestNoticeText(notice: RequestNotice | undefined, currentId: string | undefined, preparations: Preparation[], messages: Message[] = []) {
+  if (!notice || notice.requestId !== currentId) return "";
+  if (notice.intakeMessageId) {
+    const index = messages.findIndex(message => message.id === notice.intakeMessageId);
+    if (index >= 0 && messages.slice(index + 1).some(m => m.senderType !== "audience" && m.role !== "user")) return "";
+  }
+  if (notice.confirmationId && !preparations.some(p => p.id === notice.confirmationId && p.confirmationPending)) return "";
+  if (notice.clarificationId && !preparations.some(p => p.id === notice.clarificationId
+    && p.status === "clarifying" && p.payload.awaitingAgent && p.clarificationState !== "failed")) return "";
+  return notice.text;
+}
+
 function key() { return crypto.randomUUID(); }
 async function read(url: string, body?: unknown, signal?: AbortSignal) {
   const response = await fetch(url, { method: body ? "POST" : "GET", credentials: "same-origin", cache: "no-store", ...(signal ? { signal } : {}), headers: body ? { "Content-Type": "application/json" } : {}, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -154,7 +174,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   const [snapshot, setSnapshot] = useState<Snapshot>(empty);
   const [messages, setMessages] = useState<Message[]>([]);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [feedback, setNotice] = useState<RequestNotice>();
   const [login, setLogin] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -212,15 +232,19 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   }, [reload]);
   async function perform(body: Record<string, unknown>) {
     if (busyRef.current) return;
-    busyRef.current = true; ++epoch.current; followTimeline.current = true; setBusy(true); setError(""); setNotice("");
+    busyRef.current = true; ++epoch.current; followTimeline.current = true; setBusy(true); setError(""); setNotice(undefined);
     const operationKey = requestOperationKey(operationKeys.current, body);
     try {
       const result = await read(endpoint, ["form", "preview", "clarify"].includes(String(body.operation)) ? { ...body, key: operationKey } : body);
       acknowledgeOperationKeys(operationKeys.current, body);
-      if (body.operation === "confirm" && result.status === "draft") setNotice(t.submitting);
-      else if (body.operation === "preview") setNotice(t.prepared);
-      else if (body.operation === "clarify") setNotice(result.heldForOperator ? t.savedForHuman : t.savedForPreparation);
-      else setNotice(t.saved);
+      const requestId = current?.id;
+      if (body.operation === "confirm" && result.status === "draft") {
+        setNotice({ requestId, text: t.submitting, confirmationId: String(body.id) });
+      } else if (body.operation === "clarify") {
+        setNotice({ requestId, text: result.heldForOperator ? t.savedForHuman : t.savedForPreparation, clarificationId: String(body.id) });
+      } else {
+        setNotice({ requestId, text: body.operation === "preview" ? t.prepared : t.saved });
+      }
       await reload();
       return result;
     } catch (cause) { const e = cause as Error & { status?: number }; setError(requestWorkflowErrorMessage(cause, locale, t.unavailable)); if (e.status === 401) { setLogin(true); setSnapshot(empty); setMessages([]); } await reload(); return null; }
@@ -228,13 +252,15 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   }
   async function sendChat(event: FormEvent) {
     event.preventDefault(); if (!chatText.trim() || busyRef.current) return;
-    busyRef.current = true; followTimeline.current = true; setBusy(true); setError("");
+    busyRef.current = true; followTimeline.current = true; setBusy(true); setError(""); setNotice(undefined);
     const text = chatText.trim();
     if (!chatSubmission.current || chatSubmission.current.text !== text) chatSubmission.current = { text, id: key() };
     try {
       const response = await read(endpoint, { operation: "intake", text, key: chatSubmission.current.id });
       if (response.error) throw new Error(response.error);
-      setChatText(""); chatSubmission.current = null; setNotice(response.heldForOperator ? t.intakeHeld : t.intakeReceived); await reload();
+      setChatText(""); chatSubmission.current = null;
+      setNotice({ requestId: current?.id, intakeMessageId: response.messageId, text: response.heldForOperator ? t.intakeHeld : t.intakeReceived });
+      await reload();
     } catch (cause) { setError(requestWorkflowErrorMessage(cause, locale, t.unavailable)); }
     finally { busyRef.current = false; setBusy(false); }
   }
@@ -242,11 +268,16 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   const rows = snapshot.requests.items;
   const current = rows.find(r => r.id === selected) ?? rows.find(canReceive) ?? rows[0];
   const preparations = snapshot.preparations.filter(p => ["draft", "clarifying"].includes(p.status));
+  const notice = requestNoticeText(feedback, current?.id, preparations, messages);
+  const replyDraft = preparations.some(p => p.parentId === current?.id);
   const timelineVersion = `${messages.at(-1)?.id ?? ""}:${preparations.map(p => `${p.id}:${p.revision}:${p.status}:${p.confirmationPending}`).join(",")}`;
   useEffect(() => {
     if (tab === "conversation" && followTimeline.current && timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight;
   }, [timelineVersion, tab]);
-  function selectRequest(id: string) { selectedId.current = id; setSelected(id); void reload(); }
+  function selectRequest(id: string) {
+    if (id !== current?.id) { setNotice(undefined); setError(""); }
+    selectedId.current = id; setSelected(id); void reload();
+  }
   function switchView(view: RequestView) {
     setTab(view);
     (view === "conversation" ? conversationTab : applicationsTab).current?.focus();
@@ -308,7 +339,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
         {snapshot.requests.nextCursor && <button disabled={busy} onClick={() => void loadMore()}>{t.loadMore}</button>}
         {role === "visitor" && preparations.length > 0 && <button onClick={() => switchView("conversation")}>{t.returnToDraft}</button>}
         </div>
-        {current && <RequestDetail key={current.id} row={current} canAct={canReceive(current)} role={role} busy={busy} perform={perform} rows={rows} select={selectRequest} locale={locale} preparations={role === "owner" ? preparations.filter(p => p.parentId === current.id) : []} />}
+        {current && <RequestDetail key={current.id} row={current} canAct={canReceive(current) && !(role === "visitor" && replyDraft)} role={role} busy={busy} perform={perform} rows={rows} select={selectRequest} locale={locale} preparations={role === "owner" ? preparations.filter(p => p.parentId === current.id) : []} />}
       </section>}
     </section><aside className="sr-aside"><section className="sr-panel"><h2>{t.stages}</h2><ol className="sr-steps"><li>{t.detailsStep}</li><li>{t.reviewStep}</li><li>{t.ownerStep}</li><li>{t.followUpStep}</li><li>{t.resultStep}</li></ol><p className="sr-muted">{t.chainHint}</p></section>
       {!login && loaded && role === "visitor" && snapshot.catalog && <ApplicationForm locale={locale} catalog={snapshot.catalog.items} busy={busy} perform={perform} />}

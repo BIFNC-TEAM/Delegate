@@ -43,6 +43,21 @@ import {
 } from "./attachment-inputs";
 import type { GenerationItem, GenerationLease, WorkLease } from "./generation-lease";
 type PiSandboxExecute = PiSandboxAdapter["execute"];
+
+function knowledgeSearchFeedback(recalled: RepresentativeRecallContext) {
+  const status = recalled.publicKnowledgeStatus;
+  const incomplete = status === "preparing" || status === "failed" || status === "unknown";
+  const details = incomplete
+    ? { searchIncomplete: true, publicKnowledgeStatus: status }
+    : { searchIncomplete: recalled.searchIncomplete === true };
+  const unavailable = details.searchIncomplete || (!recalled.memoryUseRunId && status !== "ready" && status !== "empty");
+  const warning = status === "preparing"
+    ? "部分公开资料仍在准备中，未查到的内容不能判为不存在。请稍后再试。"
+    : incomplete ? "部分公开资料暂不可用，请稍后再试。" : "授权知识检索当前不可用。";
+  return { unavailable, warning, details };
+}
+
+
 export function buildAgentCapabilities(input: {
   config: ConversationWorkerConfig;
   item: GenerationItem;
@@ -569,7 +584,7 @@ export function buildAgentCapabilities(input: {
       generationRunId: input.item.runId,
       queryText: query,
       allowedSourceKinds: ["PUBLIC_KNOWLEDGE"],
-      ...(discoverPublicKnowledge ? { discoverPublicKnowledge } : {}),
+      ...(discoverPublicKnowledge ? { discoverPublicKnowledge, localDiscoveryText: input.item.userText } : {}),
       ...(input.admitPublicKnowledge ? { admitPublicKnowledge: input.admitPublicKnowledge } : {}),
     }).catch(error => {
       localTraceEvent("knowledge.recall_failed", { error });
@@ -587,7 +602,7 @@ export function buildAgentCapabilities(input: {
     search: async ({ query }) => {
       const recalled = await recall(query, true);
       input.onMemoryUse(recalled.memoryUseRunId, []);
-      const searchIncomplete = recalled.searchIncomplete === true;
+      const feedback = knowledgeSearchFeedback(recalled);
       const offered = (recalled.publicKnowledgeCandidates ?? []).map(candidate => {
         const evidenceKey = `${candidate.memoryUseItemId}:${candidate.contentHash}`;
         const candidateId = candidateIdsByEvidence.get(evidenceKey) ?? randomUUID();
@@ -596,10 +611,10 @@ export function buildAgentCapabilities(input: {
         return { candidateId, title: candidate.title, memoryUseItemId: candidate.memoryUseItemId,
           ...(candidate.heading ? { heading: candidate.heading } : {}) };
       });
-      if (!offered.length) return searchIncomplete || !recalled.memoryUseRunId
-        ? { status: "unavailable", text: "授权知识检索当前不可用。" }
+      if (!offered.length) return feedback.unavailable
+        ? { status: "unavailable", text: feedback.warning, details: feedback.details }
         : { status: "not_found", text: "授权知识库没有找到相关候选资料。" };
-      return { status: "completed", text: "授权资料候选待复核。", knowledgeCandidates: offered, details: { searchIncomplete } };
+      return { status: "completed", text: "授权资料候选待复核。", knowledgeCandidates: offered, details: feedback.details };
     },
     read: async ({ candidateId, query }) => {
       const candidate = candidates.get(candidateId);
@@ -635,13 +650,15 @@ export function buildAgentCapabilities(input: {
         },
         text: entry.content || entry.abstract,
       }));
+      const feedback = knowledgeSearchFeedback(recalled);
+      const warning = recalled.publicKnowledgeStatus === "preparing" ? feedback.warning : "部分知识搜索失败，以下结果可能不完整。";
       // Only live authorized ledger entries may supply evidence.
       return {
-        status: recalled.items.length ? "found" : recalled.searchIncomplete || !recalled.memoryUseRunId ? "unavailable" : "not_found",
+        status: recalled.items.length ? "found" : feedback.unavailable ? "unavailable" : "not_found",
         text: recalled.items.length
-          ? `${recalled.searchIncomplete ? "部分知识搜索失败，以下结果可能不完整。\n\n" : ""}${matches.map(({ source, text }) => `[S:${source.id}] ${source.title}\n${text}`).join("\n\n")}`
-          : recalled.searchIncomplete || !recalled.memoryUseRunId ? "授权知识检索当前不可用。" : "授权知识库没有找到支持该问题的资料。",
-        details: { allowedCitationTitles: matches.map(({ source }) => source.title), ...(recalled.searchIncomplete ? { searchIncomplete: true } : {}) },
+          ? `${feedback.details.searchIncomplete ? warning + "\n\n" : ""}${matches.map(({ source, text }) => `[S:${source.id}] ${source.title}\n${text}`).join("\n\n")}`
+          : feedback.unavailable ? feedback.warning : "授权知识库没有找到支持该问题的资料。",
+        details: { allowedCitationTitles: matches.map(({ source }) => source.title), ...(feedback.details.searchIncomplete ? feedback.details : {}) },
         sourceContents: matches.map(({ source, text }) => ({ sourceId: source.id, text })),
         sources: matches.map(({ source }) => source),
       };

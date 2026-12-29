@@ -37,8 +37,8 @@ export async function fixture(sourceChannel: "web" | "telegram" | "matrix" = "we
   const id = randomUUID(); const owner = await prisma.owner.create({ data: { displayName: "Synthetic source owner" } });
   const rep = await prisma.representative.create({ data: { ownerId: owner.id, slug: `context-${id}`, displayName: "Synthetic", roleSummary: "Assistant", tone: "neutral", languages: ["zh"], freeScope: [], paywalledIntents: [], handoffPrompt: "Help", allowedSkills: [], actionGate: {}, computeEnabled: true, computeDefaultPolicyMode: "ASK", computeNetworkMode: "FULL", computeFilesystemMode: "EPHEMERAL_FULL", computeAutoApproveTokenLimit: 10000 } });
   await prisma.capabilityPolicyProfile.create({ data: { representativeId: rep.id, name: "Synthetic", isDefault: true, defaultDecision: "ASK", networkMode: "FULL", filesystemMode: "EPHEMERAL_FULL" } });
-  const asset = await prisma.knowledgeAsset.create({ data: { ownerId: owner.id, kind: "TEXT", status: "READY", title: "Synthetic source", extractedText: canary, checksum: digest(canary),
-    ...(original ? { visibility: "SELECTED_REPRESENTATIVES", sourceObjectChecksum: digest(original),
+  const asset = await prisma.knowledgeAsset.create({ data: { ownerId: owner.id, kind: "TEXT", status: "READY", visibility: "SELECTED_REPRESENTATIVES", title: "Synthetic source", extractedText: canary, checksum: digest(canary),
+    ...(original ? { sourceObjectChecksum: digest(original),
       sourceObjectBucket: "synthetic", sourceObjectKey: "test-document" } : {}) } });
   await prisma.knowledgeAssetRepresentative.create({ data: { assetId: asset.id, representativeId: rep.id, enabled: true, reviewStatus: "APPROVED" } });
   const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1, status: "PUBLISHED", snapshot: {

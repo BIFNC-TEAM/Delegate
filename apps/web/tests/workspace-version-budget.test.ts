@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkbenchPublicationConflict } from "@delegate/web-data";
 import { SkillDeliveryBudgetError } from "@delegate/web-data/workspace-live";
+import { PublicationReviewError } from "@delegate/web-data/workspace-publication";
 import { POST as publish } from "../app/api/dashboard/representatives/[slug]/versions/route";
 import { POST as restore } from "../app/api/dashboard/representatives/[slug]/versions/[versionId]/activate/route";
 
@@ -22,6 +23,14 @@ const request = (body: object) => new Request("http://localhost/versions", { met
 describe.each(["preview", "confirm"])("capacity at %s", action => {
   const body = action === "preview" ? { action } : { action, previewId: randomUUID(), operationId: randomUUID() };
   beforeEach(() => { run.mockReset(); });
+
+  it("returns a correctable conflict for unsupported answer policies", async () => {
+    run.mockRejectedValue(new PublicationReviewError("answer_policy_unsupported"));
+    const response = await publish(request({ ...body, mode: "full" }), { params });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ code: "answer_policy_unsupported" });
+    expect(response.headers.get("Cache-Control")).toContain("no-store");
+  });
 
   it.each([undefined, "@example/refund"])("identifies only the blocked source %s", async source => {
     run.mockRejectedValue(new SkillDeliveryBudgetError("Skill delivery exceeds the model budget. PRIVATE", source));

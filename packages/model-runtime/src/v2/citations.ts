@@ -1,7 +1,7 @@
 import { parseDelegateMarkdown, mapMarkdownText } from "../markdown";
 
 export type CitationRange = { start: number; end: number; sourceIds: string[] };
-export type CitationErrorCode = "invalid_tag" | "invalid_source_list" | "unknown_source" | "nested_reference" | "unclosed_reference" | "unexpected_close" | "empty_reference" | "invalid_boundary" | "legacy_reference" | "tool_call_during_recovery";
+export type CitationErrorCode = "invalid_tag" | "invalid_source_list" | "unknown_source" | "nested_reference" | "unclosed_reference" | "unexpected_close" | "empty_reference" | "invalid_boundary" | "legacy_reference" | "tool_call_during_recovery" | "tool_protocol";
 export type CitationError = { code: CitationErrorCode; offset: number; offsetSpace: "draft" | "body" };
 export type CitationParseResult = { text: string; ranges: CitationRange[]; errors: CitationError[] };
 export type CitationDiagnostics = {

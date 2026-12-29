@@ -44,11 +44,12 @@ export function PublicationDetails({ review, zh, isPending, onOwnerChange }: {
           {skill.additions.map(layer => <p key={layer.scope} style={{ whiteSpace: "pre-wrap" }}>
             {layer.scope === "owner" ? "Owner" : zh ? "本代表" : "Representative"} · {layer.text}</p>)}</div>)}
         {review.skipped.map((item, i) => <p key={i}>{zh ? "未加入" : "Skipped"} · {item.displayName} · {item.reason}</p>)}
-        <details open={review.mode === "knowledge" || !!review.after.files?.length || !!review.before?.files?.length}>
-          <summary>{zh ? "公开问答、资料和资产变更" : "Public FAQs, materials and assets"}</summary>
+        <p>{zh ? "对外署名" : "Public byline"} · {review.signature}</p>
+        <details open>
+          <summary>{zh ? "公开身份、问答与资料变更" : "Public identity and knowledge changes"}</summary>
           <KnowledgeChanges review={review} zh={zh} />
-          {review.before && <KnowledgeReview data={review.before} label={zh ? "目前线上" : "Current"} zh={zh} />}
-          <KnowledgeReview data={review.after} label={zh ? "发布后" : "After publication"} zh={zh} />
+          {review.before && <KnowledgeReview data={review.before} other={review.after} current label={zh ? "目前线上" : "Current"} zh={zh} />}
+          <KnowledgeReview data={review.after} other={review.before} label={zh ? "发布后" : "After publication"} zh={zh} />
         </details>
     </>
   );
@@ -76,9 +77,21 @@ function KnowledgeChanges({ review, zh }: { review: PublicationReview; zh: boole
   </>;
 }
 
-function KnowledgeReview({ data, label, zh }: { data: PublicationReview["after"]; label: string; zh: boolean }) {
-  const names = zh ? ["常见问答", "公开资料", "知识资产"] : ["FAQs", "Materials", "Assets"];
-  return <div><strong>{label}</strong>
+type KnowledgeView = PublicationReview["after"];
+function KnowledgeReview({ data, other, current, label, zh }: {
+  data: KnowledgeView; other: KnowledgeView | null; current?: boolean; label: string; zh: boolean;
+}) {
+  const names = zh ? ["常见问答", "公开资料"] : ["FAQs", "Materials"];
+  const byId = new Map(other?.knowledgeAssets.map(asset => [asset.assetId, asset]));
+  return <div className="publication-knowledge"><strong>{label} · {data.name}</strong>
+    <p>{zh ? "身份摘要" : "Identity summary"} · {data.summary || "—"}</p>
+    {data.knowledgeAssets.map(asset => {
+      const pair = byId.get(asset.assetId);
+      const change = !pair ? current ? (zh ? "移除" : "Removed") : (zh ? "新增" : "Added")
+        : pair.checksum !== asset.checksum || pair.processingVersion !== asset.processingVersion || pair.title !== asset.title
+          ? (zh ? "变更" : "Changed") : (zh ? "未变" : "Unchanged");
+      return <p key={asset.assetId}>{change} · {asset.title || (zh ? "未记录标题" : "No title recorded")} · v{asset.processingVersion} · {asset.checksum.slice(0, 10)}</p>;
+    })}
     {!!data.featuredFaqIds?.length && <p>{zh ? "置顶" : "Featured"} · {data.featuredFaqIds.map(id => questionTitle(data,id)).join(" / ")}</p>}
     {Object.entries(data.faqSources ?? {}).map(([id, source]) => (
       <p key={id}>{questionTitle(data, id)} · {zh ? "出处" : "Source"} · {source}</p>
@@ -90,7 +103,7 @@ function KnowledgeReview({ data, label, zh }: { data: PublicationReview["after"]
           ? zh ? "仅登录访客可下载" : "Signed-in visitors only"
           : zh ? "下载已关闭，开放需单独授权" : "Downloads off. Grant access separately."}
     </p>)}
-    {[data.faq, data.materials, data.knowledgeAssets].map((list, index) => <details key={index}>
+    {[data.faq, data.materials].map((list, index) => <details key={index}>
       <summary>{names[index]} · {list.length}</summary>
       {list.map((item, n) => <div key={n} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
         {typeof item === "object" && item ? Object.entries(item).map(([k, v]) =>

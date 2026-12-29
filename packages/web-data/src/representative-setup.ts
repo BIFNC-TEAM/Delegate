@@ -1,6 +1,7 @@
 import { RepresentativeAccessError } from "./owner-access";
 import { lockManagedWorkspace, lockWorkspaceManager } from "./workspace/scope";
-import { taskKnowledgeFilter } from "./workspace/public-knowledge";
+import { publicKnowledgeAssetFilter, taskKnowledgeFilter } from "./workspace/public-knowledge";
+import { currentWorkbenchRetrieval } from "./workbench-retrieval";
 import { initializeWorkspaceDraft, stream } from "./workspace/editor";
 import { createHash, randomInt } from "node:crypto";
 import { defaultKnowledgeSettings, knowledgeSettingsSchema, featuredQuestions, normalizeFaqQuestion, type KnowledgeSettings, ownerChangeSchema, type OwnerChange } from "@delegate/domain/representative-knowledge-settings";
@@ -914,6 +915,13 @@ async function loadRuntimeSetup(slug: string, versionId: string | null) {
   return { setup, snapshot: version.snapshot };
 }
 
+const runtimeKnowledgeLabels = {
+  where: taskKnowledgeFilter,
+  orderBy: { createdAt: "asc" },
+  take: 24,
+  select: { citationTitle: true, sourceKind: true, knowledgeAssetId: true },
+} as const;
+
 /**
  * Resolve the effective authority for execution surfaces. The immutable
  * published version is the ceiling; mutable workspace state may only disable
@@ -944,12 +952,7 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
     include: {
       activeVersion: {
         include: {
-          publishedResources: {
-            where: taskKnowledgeFilter,
-            orderBy: { createdAt: "asc" },
-            take: 24,
-            select: { citationTitle: true, sourceKind: true },
-          },
+          publishedResources: runtimeKnowledgeLabels,
         },
       },
       capabilityProfiles: {
@@ -1011,12 +1014,7 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
           representativeId: representative.id,
         },
         include: {
-          publishedResources: {
-            where: taskKnowledgeFilter,
-            orderBy: { createdAt: "asc" },
-            take: 24,
-            select: { citationTitle: true, sourceKind: true },
-          },
+          publishedResources: runtimeKnowledgeLabels,
         },
       })
     : representative.activeVersion;
@@ -1037,6 +1035,23 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
           ? [{ id: row.id, title: row.title.trim(), summary: row.summary.trim() }] : [];
       }), publishedSettings.data.featuredFaqIds).map(({ title, summary }) => ({ title, summary }))
     : [];
+  // The host checks whether any published material is still authorized.
+  // Only the search tools disclose individual file names to the model.
+  const resources = version.publishedResources ?? [];
+  const assetIds = resources.flatMap(row => row.sourceKind === "KNOWLEDGE_ASSET" && row.knowledgeAssetId
+    ? [row.knowledgeAssetId] : []);
+  const allowed = new Set<string>();
+  if (assetIds.length && (!representative.id.startsWith("onboarding-") ||
+    await currentWorkbenchRetrieval(client, representative.id, version.id))) {
+    const links = await client.knowledgeAssetRepresentative.findMany({
+      where: {
+        representativeId: representative.id, assetId: { in: assetIds }, enabled: true, reviewStatus: "APPROVED",
+        asset: publicKnowledgeAssetFilter(representative.ownerId),
+      },
+      select: { assetId: true },
+    });
+    for (const link of links) allowed.add(link.assetId);
+  }
   const currentCompute = liveCompute(representative);
   return {
     representativeVersionId: version.id,
@@ -1046,7 +1061,9 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
       representative.mcpBindings,
       version.snapshot,
     ),
-    knowledgeResources: (version.publishedResources ?? []).flatMap((resource) => {
+    knowledgeResources: resources.flatMap((resource) => {
+      if (resource.sourceKind === "KNOWLEDGE_ASSET" &&
+          (!resource.knowledgeAssetId || !allowed.has(resource.knowledgeAssetId))) return [];
       const title = resource.citationTitle?.trim();
       return title
         ? [{ title, sourceKind: resource.sourceKind.toLowerCase() }]

@@ -92,6 +92,9 @@ test("a reachable Broker with waiting switched off still allows rejection and st
     return route.abort();
   });
   await page.getByRole("button", { name: /技术操作审批/ }).click();
+  // The initial snapshot stays visible while opening the drawer refreshes it.
+  // Only the refreshed state can enable the stop and reject actions.
+  await page.getByText("当前环境未开启技术操作审批。已有待办仍可拒绝或请求停止。", { exact: true }).waitFor();
   await page.getByText("执行完成", { exact: true }).waitFor();
   assert.equal(await button("请求停止").isEnabled(), true);
   await button("查看并处理").click();

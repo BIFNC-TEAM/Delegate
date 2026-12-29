@@ -29,13 +29,20 @@ describe("public original visibility in dashboard previews", () => {
   });
   it("makes changes to featured answers, sources and replaced originals visible before confirmation", () => {
     const review = {
-      mode:"knowledge", files:{owner:"off",representative:"on"}, skills:[], skipped:[],
-      before:{faq:[{id:"old",title:"旧问题"}], materials:[], knowledgeAssets:[],
+      mode:"knowledge", signature:"已发布署名", files:{owner:"off",representative:"on"}, skills:[], skipped:[],
+      before:{name:"顾问",summary:"保留线上身份",faq:[{id:"old",title:"旧问题"}], materials:[],
+        knowledgeAssets:[{assetId:"a",title:"报价单",processingVersion:1,checksum:"1234567890old"}],
         featuredFaqIds:["old"],faqSources:{old:"旧出处"},files:[{id:"a",title:"报价单",allowDownload:true}]},
-      after:{faq:[{id:"new",title:"新问题"}],materials:[], knowledgeAssets:[],
+      after:{name:"顾问",summary:"保留线上身份",faq:[{id:"new",title:"新问题"}],materials:[],
+        knowledgeAssets:[{assetId:"a",title:"报价单",processingVersion:2,checksum:"abcdefghijnew"}],
         featuredFaqIds:["new"],faqSources:{new:"新出处"},files:[{id:"a",title:"报价单",allowDownload:false,originalAvailable:true}]},
     } as unknown as PublicationReview;
     const html = renderToStaticMarkup(<PublicationDetails review={review} zh isPending={false} onOwnerChange={()=>{}} />);
+    expect(html).toContain("对外署名 · 已发布署名");
+    expect(html.match(/身份摘要 · 保留线上身份/g)).toHaveLength(2);
+    expect(html).toContain("变更 · 报价单 · v1 · 1234567890");
+    expect(html).toContain("变更 · 报价单 · v2 · abcdefghij");
+    expect(html).not.toMatch(/1234567890old|abcdefghijnew/);
     for (const text of ["移除置顶","旧问题","新问题","旧出处","新出处","报价单","单独授权"]) expect(html).toContain(text);
   });
 });

@@ -18,6 +18,7 @@ import {
   withGenerationMessageProviderDeliveryFence,
   type GenerationMessageDeliveryAdmission
 } from "@delegate/web-data";
+import { containsToolProtocol } from "@delegate/model-runtime/tool-protocol";
 import { publicKnowledgeIncompleteMessage } from "@delegate/runtime";
 
 import type { ConversationWorkerConfig } from "./config";
@@ -25,12 +26,17 @@ import type { ConversationWorkerConfig } from "./config";
 import { sendMatrixRepresentativeMessage } from "./matrix-outbound";
 
 import type { GenerationItem } from "./generation-lease";
+export class BlockedToolProtocolError extends Error {
+  constructor() { super("tool_protocol_output_blocked"); }
+}
+
 export async function deliverGenerationOutput(input: {
   config: ConversationWorkerConfig;
   item: GenerationItem;
   text: string;
   outputMessageId: string;
 }) {
+  if (containsToolProtocol(input.text)) throw new BlockedToolProtocolError();
   const preparation = await prepareGenerationMessageChannelDelivery({
     conversationId: input.item.conversationId,
     runId: input.item.runId,
@@ -65,6 +71,7 @@ export async function deliverGenerationOutput(input: {
       deliveryText = privateChannelSourceVerificationUnavailableStatement;
     }
   }
+  if (containsToolProtocol(deliveryText)) throw new BlockedToolProtocolError();
   let externalMessageId: string | undefined;
   const providerDeliveryFence = {
     runId: input.item.runId,

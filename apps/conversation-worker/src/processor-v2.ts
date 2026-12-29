@@ -1,3 +1,4 @@
+import { containsToolProtocol, TOOL_PROTOCOL_FAILURE_TEXT } from "@delegate/model-runtime/tool-protocol";
 import { createServiceRequestReceiptGuard } from "./service-request-receipts";
 import { publishedServiceRequestText } from "./service-request-publication";
 import { localTraceEvent, markLocalTraceSensitive } from "@delegate/runtime/local-trace";
@@ -6,7 +7,7 @@ import {
   createV2Capabilities, createV2PairedConversationHistory, readPlatformSystemPrompt,
   createV2AttachmentReader, createV2ReplyFileTool,
   createV2ModelBindingFromEnv,
-  delegateAgentV2, resolveV2Budget,
+  canStartV2ModelTurn, delegateAgentV2, resolveV2Budget,
   v2PublishedPolicy, publishedRoleInstructions,
   type V2RunResult, type V2Session, type V2Tool
 } from "@delegate/model-runtime/v2";
@@ -40,12 +41,14 @@ export async function processV2ConversationTurn(input: HostInput & {
 }) {
   const { item, setup, workLease, leaseGuard } = input;
   let attachmentRead = false;
+  const discoveryLabels = new Map<string, Set<string>>();
   const hasFixedSkills = !!item.workspaceExecution?.patches?.length || hasClawHubSkillContent(setup.skillPacks ?? []) || setup.clawHubCatalogIncomplete === true;
   if (item.workspaceExecution || hasFixedSkills || item.userText.startsWith("$@")) markLocalTraceSensitive();
   const selection = parseClawHubSkillSelection(
     item.userText, setup.skillPacks ?? [], item.representativeVersionId ?? undefined, item.workspaceExecution?.snapshotId,
   );
   const suggestionCodes = new Set<string>();
+  let blockedProtocol = false;
   const budget = resolveV2Budget();
   localTraceEvent("worker.preparing", { runId: item.runId, userText: item.userText, budget });
   // Disable hidden SDK retries. Explicit tool retries are counted by V2.
@@ -81,11 +84,16 @@ export async function processV2ConversationTurn(input: HostInput & {
 
   const scope = createHash("sha256").update(JSON.stringify([setup.id, item.representativeVersionId, item.conversationId, item.contactId, item.audienceIdentityId, item.channel,
     ...(item.workspaceExecution ? [item.workspaceExecution.snapshotId] : [])])).digest("hex");
-  const [authority, previous] = await Promise.all([
+  const [authority, waiting] = await Promise.all([
     offlineSnapshot ?? readAuthority(),
     item.clarificationInputFromPreviousEpisode ? Promise.resolve(null)
       : loadGenerationV2Task({ conversationId: item.conversationId, representativeId: setup.id, representativeVersionId: item.representativeVersionId ?? null, beforeMessageId: item.inputMessageId, scope }),
   ]);
+  // A spent read-only clarification cannot start another model turn. Keep its
+  // conversation in authorized history, but do not inherit the dead task.
+  // Bound applications and attempted writes must retain their replay fence.
+  const previous = waiting && !waiting.hasServiceInteraction && waiting.record.attemptedWrites.length === 0
+    && !canStartV2ModelTurn(waiting.record.usage, budget, binding.ok ? binding.binding : undefined, selection.text) ? null : waiting;
   localTraceEvent("history.candidates", { authority, previous });
   const contextMessages = new Map<string, { id: string; text: string }>();
   for (const message of previous?.messages ?? []) {
@@ -113,7 +121,10 @@ export async function processV2ConversationTurn(input: HostInput & {
         return complete(`本次处理中断，原草稿（第 ${preparation.revision} 版）已保留，请在申请记录查看。\n草稿编号：${preparation.id}`, interrupted.canUseRunEvidence,
           undefined, "business_receipt", !interrupted.canUseRunEvidence);
       }
-      return complete("本次处理中断，请先查看已有草稿或申请状态，再决定是否重试。", false, undefined, "other_notice", true);
+      const notice = interrupted.checkOperation || !interrupted.canUseRunEvidence
+        ? "本次回复中断。请先核对相关操作的处理结果，避免重复提交。"
+        : "本次回复中断，未能完成回答。这条提示不计入回复次数。";
+      return complete(notice, false, undefined, "other_notice", true);
     }
   }
   const contextAuthorization = await createAgentContextAuthorization({ runId: item.runId, ...workLease, representativeId: setup.id,
@@ -233,7 +244,10 @@ export async function processV2ConversationTurn(input: HostInput & {
   const invalidLimitExplanation = (text: string) => suggestionCodes.has("too_many_requests")
     && !suggestionCodes.has("authentication_required")
     && /登[录陆]|匿名|sign[ -]?in|log[ -]?in|anonymous|too_many_requests/iu.test(text);
-  const observeServiceReceipt = async <T>(value: Promise<T>, write = false) => { try { const result = await value; serviceReceipts.observe(result); return result; }
+  let serviceToolUsed = false;
+  const observeServiceReceipt = async <T>(value: Promise<T>, write = false) => {
+    serviceToolUsed = true;
+    try { const result = await value; serviceReceipts.observe(result); return result; }
     catch (error) {
       if (error instanceof ServiceRequestError) {
         suggestionCodes.add(error.code);
@@ -380,10 +394,12 @@ export async function processV2ConversationTurn(input: HostInput & {
       if (privateItems.size) await contextAuthorization.registerKnowledge(memoryUseRunId, [...privateItems]);
     }
   }
+  // File-only representatives must also substantiate claims about their service.
+  const hasPublishedKnowledge = capabilityManifest.knowledgeLabels.length > 0 || !!authority?.knowledgeResources?.length;
   const needsServiceEvidence = (draft: string) => visitorWeb && !knowledgeRead &&
     !item.inputAttachments.length && !preparedServiceRequest && !serviceHandoffAttempted &&
     capabilityManifest.availableCapabilities.knowledgeSearch &&
-    capabilityManifest.knowledgeLabels.length > 0 && unsupportedServiceClaim(draft);
+    hasPublishedKnowledge && unsupportedServiceClaim(draft);
   const identity = publishedRoleInstructions(item.workspaceExecution, { ...setup, name: item.representativeName });
   const instructions = [...identity,
       ...(preferences.length ? [
@@ -416,6 +432,8 @@ export async function processV2ConversationTurn(input: HostInput & {
           : "When asked who you are, what you know, or what you can do, use only the published role and positive capabilities in this data. ")
         + "Do not invent company systems, databases, file formats, or operations that are not present. Skill names describe available methods, not completed work or extra permission. The actual tool schemas remain authoritative. Do not call tools merely to introduce yourself.",
       v2PublishedPolicy(setup.agentBehavior),
+      "For simple addition, subtraction or elapsed-time questions using a few verified facts, show the arithmetic directly and do not call a sandbox. This does not apply to attachments, requested program execution, requested computation tools or file outputs.",
+      "When combining published facts, reuse relevant candidates within this turn. When the user changes a condition, verify its specific rules in the current sources before calculating. Do not carry over parameters that only applied to the old case. Include the exact document title and changed condition when looking up a missed rule in a short guide. Check units, sums and finish times. Answer concisely. A reference wraps visible answer text, so write each fact once without appending a duplicate excerpt or punctuation.",
       verifiedVisitor
         ? "The host verified the current visitor is signed in to Delegate. Earlier login failures are obsolete. Never ask for login unless a current operation returns authentication_required. For a new explicit request use the appropriate service tool and report its actual result. Login alone does not authorize resuming previous requests. Handoff availability and entitlements must still be checked by the tool."
         : "Anonymous visitors may chat but service requests require a verified Delegate account. If authentication_required is returned, explain that login/binding is needed; never claim submission. Login does not submit or resume any request. The visitor must try again after logging in; do not proactively detect, recover, or ask to confirm earlier anonymous application intents.",
@@ -459,6 +477,8 @@ export async function processV2ConversationTurn(input: HostInput & {
     ...(selection.kind === "explicit" ? { selectedSkill: selection.selectedSkill } : {}),
     signal: leaseGuard.signal ? AbortSignal.any([pause.signal, leaseGuard.signal]) : pause.signal,
     timezone: context.timezone, context, model: binding.binding, budget, tools, ...(session ? { session } : {}),
+    ...(previous && !previous.hasServiceInteraction && !previous.record.attemptedWrites.length
+      ? { restartSpentReadOnlyTask: true } : {}),
     history: modelHistory, historyPairCount: safeHistory.proof.pairs.length,
     ...(item.channel === "web" ? { faqNavigation: {
       ...faqCopy,
@@ -471,6 +491,15 @@ export async function processV2ConversationTurn(input: HostInput & {
     recordModelUsage: contextAuthorization.recordModelUsage,
     publicKnowledgeDispatch: {
       reviewBatch: contextAuthorization.reviewPublicKnowledgeBatch,
+      recordCandidates: candidates => {
+        for (const { title, heading, memoryUseItemId } of candidates) {
+          for (const label of [title, heading]) {
+            if (!label || item.userText.includes(label)) continue;
+            const ids = discoveryLabels.get(label) ?? new Set<string>();
+            discoveryLabels.set(label, ids.add(memoryUseItemId));
+          }
+        }
+      },
       expose: async ({ itemIds, prepare }) => {
         const { eligible, prepared } = await contextAuthorization.preparePublicKnowledgeDispatch(itemIds, prepare);
         if (prepared.accepted) eligible.forEach(id => memoryItems.add(id));
@@ -496,7 +525,10 @@ export async function processV2ConversationTurn(input: HostInput & {
       : linkedApplication && !preparedServiceRequest && !serviceHandoffAttempted && mode?.intent !== "application_deferred"
       ? "This is an explicit application-preparation interaction. You must persist the clarification or draft through prepare_service_requests, not only ask a question or print options in prose. If a published rule prohibits the service, explain the refusal instead. Use the provided authorized preparation context, never publish without confirmation."
       : serviceRules && !serviceReceipts.permits(draft, linkedApplication)
-      ? "No host receipt supports the claimed service request status in this turn. Query actual status if needed and explain the limitation. A prepared draft is not submitted. Existing formal requests are read-only in this chat: do not select a target or submit an answer, replacement or withdrawal, and do not turn a follow-up reply into a new application. Do not replay completed or unknown-outcome writes. Never invent success or an available reply UI." : undefined,
+      ? !linkedApplication && !serviceToolUsed
+        ? "No host receipt supports a service action. Answer the question using verified facts only. If the information was unavailable, say exactly which details you could not verify. Omit any claims about publishing, submitting or approving anything."
+        : "No host receipt supports the claimed service request status in this turn. Query actual status if needed and explain the limitation. A prepared draft is not submitted. Existing formal requests are read-only in this chat: do not select a target or submit an answer, replacement or withdrawal, and do not turn a follow-up reply into a new application. Do not replay completed or unknown-outcome writes. Never invent success or an available reply UI."
+      : undefined,
     authorize: async (boundary, tool) => {
       await contextAuthorization.check(boundary);
       await leaseGuard.confirmOwned();
@@ -514,17 +546,48 @@ export async function processV2ConversationTurn(input: HostInput & {
   const invalidHandoff = serviceReceipts.invalidHandoffExplanation(result.text);
   const invalidLimit = invalidLimitExplanation(result.text);
   const staleLogin = staleLoginClaim(result.text);
-  if (serviceRules && (invalidHandoff || invalidLimit || staleLogin || !serviceReceipts.permits(result.text, linkedApplication))) {
+  blockedProtocol = containsToolProtocol(result.text)
+    || (result.error === "invalid_result" && result.text === TOOL_PROTOCOL_FAILURE_TEXT);
+  if (blockedProtocol) {
+    result.text = TOOL_PROTOCOL_FAILURE_TEXT;
+    if (result.status !== "cancelled") {
+      result.status = "failed";
+      result.error ??= "invalid_result";
+    }
+    result.sources = [];
+    result.citationRanges = [];
+    result.citationStatus = "invalid";
+    result.sourceBindings = {};
+    result.artifacts = [];
+    delete result.citedSourceReceipts;
+    delete result.session;
+    delete result.publicKnowledgeIncomplete;
+    delete result.publicFaqLink;
+    suggestionCodes.clear();
+  } else if (webPreparationNotice && !serviceHandoffAttempted && !result.error
+    && result.status !== "failed" && result.status !== "cancelled" && !result.failureNoticeOnly && !result.knowledgeNoticeOnly
+    && !result.sources.length && !result.citationRanges?.length && !result.artifacts.length
+    && result.calls.every(call => call.toolName === "prepare_service_requests" && call.status === "ok")) {
+    // The saved card is a real receipt, even when the draft prose invents
+    // submission. Give its original next step before classifying failures.
+    result.text = webPreparationNotice;
+  } else if (result.status !== "failed" && result.status !== "cancelled" && serviceRules
+    && (invalidHandoff || invalidLimit || staleLogin || !serviceReceipts.permits(result.text, linkedApplication))) {
+    const knowledgeOnly = !linkedApplication && !serviceToolUsed && result.calls.length > 0
+      && result.calls.every(call => ["retrieve_authorized_knowledge", "read_authorized_knowledge", "retrieve_recent_cited_knowledge"].includes(call.toolName));
     result.text = invalidHandoff
       ? "当前没有可用的人工服务次数，未能转接。你可以在服务与订单中查看剩余额度。"
       : invalidLimit
       ? `每条消息最多可申请 ${readServiceRequestLimit()} 件独立事项。同一笔订单的多件商品算一项。请查看当前申请状态，再分开发送未处理的事项。`
       : staleLogin
       ? "你已登录。请以当前会话中的申请状态为准，人工接待还需符合该代理的服务条件。"
+      : knowledgeOnly
+      ? "本次检索未能核实所问内容。这条提示不计入回复次数。"
       : serviceReceipts.needsPreparation(result.text, linkedApplication)
       ? "本次尚未保存申请草稿。"
       : "本次尚未取得能够确认该申请状态的业务回执，请查询申请状态后再确认。";
     result.status = "partial";
+    result.failureNoticeOnly = true;
     result.citationRanges = [];
     result.citationStatus = "not_cited";
     result.sources = [];
@@ -566,15 +629,12 @@ export async function processV2ConversationTurn(input: HostInput & {
   // The completed message and its citation ranges must commit together before
   // the answer can be delivered. Progress events carry stages, never drafts.
   const contextNotice = result.error === "context_limit";
-  const countUsage = !contextNotice && result.status !== "failed" && result.status !== "cancelled";
+  const countUsage = !contextNotice && !result.knowledgeNoticeOnly && !result.failureNoticeOnly
+    && result.status !== "failed" && result.status !== "cancelled";
   let reply = result.text;
   if (countUsage && !result.error && !result.sources.length && !result.citationRanges?.length && !result.artifacts.length) {
     const chinese = /\p{Script=Han}/u.test(item.userText);
-    // The persisted card stays authoritative, even after the visitor edits it.
-    if (webPreparationNotice && !serviceHandoffAttempted
-      && result.calls.every(call => call.toolName === "prepare_service_requests" && call.status === "ok")) {
-      reply = webPreparationNotice;
-    } else if (handoffNeedsAllowance && !preparedServiceRequest
+    if (handoffNeedsAllowance && !preparedServiceRequest
       && result.calls.length === 1 && result.calls[0]?.toolName === "request_service_handoff") {
       reply = chinese
         ? "当前没有可用的人工服务次数，本次未转接。请在「服务与订单」中查看套餐权益，有可用次数后再申请。"
@@ -622,6 +682,12 @@ export async function processV2ConversationTurn(input: HostInput & {
     deliveryKind?: "answer" | "business_receipt" | "context_limit_notice" | "other_notice", sourceIndependentRecovery = false, includeFaqLink = false) {
     await leaseGuard.confirmOwned();
     if (attachmentRead) await checkAttachmentRead("output");
+    // Apply this to the final answer, after any service-policy replacement.
+    // Select complete titles before shorter headings contained inside them.
+    if (discoveryLabels.size && !blockedProtocol && !sourceIndependentRecovery) {
+      const matches = quotedKnowledgeLabels(text, discoveryLabels, memoryItems);
+      if (matches.length) await contextAuthorization.bindPublicKnowledgeLabels(matches);
+    }
     const completed = await completeInlineGenerationRun({ conversationId: item.conversationId, runId: item.runId, ...workLease,
       suggestedActions: [
         ...[...suggestionCodes].flatMap(suggestedActionsForError),
@@ -629,7 +695,9 @@ export async function processV2ConversationTurn(input: HostInput & {
       ],
       replyText: text, senderDisplayName: item.representativeName, intent: "agent_v2", completeOutbox: false, countUsage,
       ...(deliveryKind ? { deliveryKind } : {}),
-      ...(sourceIndependentRecovery ? { sourceIndependentPublicRecovery: { reasonCode: "worker_interrupted" } } : {}),
+      ...(blockedProtocol || sourceIndependentRecovery ? { sourceIndependentPublicRecovery: {
+        reasonCode: blockedProtocol ? "tool_protocol_output_blocked" : "worker_interrupted",
+      } } : {}),
       ...(!result && deliveryKind ? { runtimeOutcome: {
         mode: "fallback" as const, fallbackStrategy: "deterministic_preview" as const,
         modelRuntimeState: binding.ok ? "ready" as const : "disabled" as const, fallbackReason: "policy_fallback" as const,
@@ -642,16 +710,18 @@ export async function processV2ConversationTurn(input: HostInput & {
         platformSystemRevisions: result.platformSystemRevisions,
         runtimeOutcome: { mode: "model" as const }, publicSources: projectPublicAnswerSources(result.sources),
         ...(result.publicKnowledgeIncomplete && result.status !== "cancelled" ? { publicKnowledgeIncomplete: true as const } : {}),
-        publicExecution: readPublicExecution({ publicExecution: result.calls }),
+        publicExecution: blockedProtocol ? [] : readPublicExecution({ publicExecution: result.calls }),
         agentTrace: { ...(result.error ? { error: result.error } : {}), runtime: result.runtime, traceId: result.traceId, status: result.status, totalDurationMs: result.totalDurationMs,
           modelCalls: result.modelCalls, toolCalls: result.toolCalls, ...(result.firstTextMs !== undefined ? { firstTextMs: result.firstTextMs } : {}),
           ...(result.citationStatus ? { citationStatus: result.citationStatus, citationDiagnostics: { ...result.citationDiagnostics } } : {}),
           events: result.events.map(e => ({ ...e })), spans: result.spans.map(s => ({ ...s })), calls: result.calls,
           sources: result.sources.map(s => ({ id: auditReference(s.id), channel: s.channel })),
-          v2Task: { version: 1 as const, scope, taskId: result.session?.taskId ?? previous?.record.taskId ?? item.runId, status: result.status,
-            inputMessageIds: [...(previous?.record.inputMessageIds ?? []), item.inputMessageId],
+          v2Task: { version: 1 as const, scope, taskId: result.session?.taskId ?? (result.restartedTask ? item.runId : previous?.record.taskId ?? item.runId), status: result.status,
+            inputMessageIds: [...(result.restartedTask ? [] : previous?.record.inputMessageIds ?? []), item.inputMessageId],
             attemptedWrites: result.session?.attemptedWrites ?? [], usage: result.taskUsage } },
-        ...(memoryUseRunId ? { memoryUse: { runId: memoryUseRunId, outcome: "completed" as const, injectedItemIds: [...memoryItems, ...privateItems],
+        ...(memoryUseRunId ? { memoryUse: blockedProtocol
+          ? { runId: memoryUseRunId, outcome: "generation_failed" as const }
+          : { runId: memoryUseRunId, outcome: "completed" as const, injectedItemIds: [...memoryItems, ...privateItems],
           citedItemIds: result.sources.map(s => result.sourceBindings[s.id]).filter((id): id is string => !!id && memoryItems.has(id)) } } : {}),
         ...(result.artifacts.length ? { attachments: computeAttachments.filter(a => result.artifacts.some(r => r.id === a.artifactId)) }
           : replyFormat && deliveryKind === "answer" && result.status === "completed" && !result.error
@@ -669,6 +739,19 @@ export async function processV2ConversationTurn(input: HostInput & {
     } catch (error) { localTraceEvent("delivery.failed", { messageId: completed.message.id, error }); throw error; }
     return { processed: true as const, runId: item.runId, status: result?.status ?? "completed" };
   }
+}
+
+function quotedKnowledgeLabels(text: string, labels: Map<string, Set<string>>, passages: Set<string>) {
+  const matches = [];
+  const ordered = [...labels.keys()].sort((a, b) => b.length - a.length);
+  for (let start = 0; start < text.length;) {
+    const label = ordered.find(value => text.startsWith(value, start));
+    if (!label) { start++; continue; }
+    const itemIds = [...labels.get(label)!].sort((a, b) => Number(passages.has(b)) - Number(passages.has(a)));
+    matches.push({ label, start, itemIds });
+    start += label.length;
+  }
+  return matches;
 }
 
 export function requestedReplyFormat(text: string): "txt" | "md" | undefined {
@@ -689,7 +772,10 @@ export function buildV2RuntimeCapabilityManifest(
     ...(setup.knowledgePack?.policies ?? []),
   ].map((entry) => entry.title);
   const publishedKnowledgeLabels = uniqueStrings([
-    ...(authority?.knowledgeResources ?? []).map((resource) => resource.title),
+    // File titles belong to the revocable search results, not the standing prompt.
+    ...(authority?.knowledgeResources ?? [])
+      .filter(resource => resource.sourceKind === "representative_version_resource")
+      .map(resource => resource.title),
     ...knowledgePackTitles,
   ].map(sanitizeCapabilityLabel)).slice(0, 24);
   const availableToolNames = new Set(tools.map((tool) => tool.name));

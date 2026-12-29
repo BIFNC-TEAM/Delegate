@@ -26,7 +26,7 @@ import { prisma } from "../src/prisma";
 import { WorkbenchPublicationConflict } from "../src/workbench-publication";
 import { currentWorkbenchRetrieval, workbenchRetrieval } from "../src/workbench-retrieval";
 import { processRepresentativeOpenVikingSyncJob, readPublishedKnowledgeByProjectionInTransaction } from "../src/openviking";
-import { createRepresentative, getPublicRepresentativeRuntime, getRepresentativeRuntimeSetupSnapshot, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
+import { createRepresentative, getPublicRepresentativeRuntime, getRepresentativeRuntimeAuthoritySnapshot, getRepresentativeRuntimeSetupSnapshot, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
 import {
   previewRepresentativeVersion, publishRepresentativeVersion, getRepresentativeOperationsSnapshot,
   previewRepresentativeRestore, activateRepresentativeVersion,
@@ -744,6 +744,14 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
       where:{representativeId:rep.id, requestedVersionId:version.id},
     });
     const current = () => prisma.$transaction(tx => currentWorkbenchRetrieval(tx, rep.id, version.id, true));
+    const expectLabels = async (allowed: boolean) => {
+      for (const id of [undefined, version.id]) {
+        const authority = await getRepresentativeRuntimeAuthoritySnapshot(rep.slug, id);
+        expect(authority?.knowledgeResources.filter(row => row.sourceKind === "knowledge_asset").map(row => row.title))
+          .toEqual(allowed ? [asset!.title] : []);
+      }
+    };
+    await expectLabels(false);
     enableTestIndex();
     vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION","true");
     try {
@@ -755,14 +763,22 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
         }});
       expect(await upload(new Date())).toMatchObject({status:"retry_wait"});
       expect(await current()).toBe(false);
+      await expectLabels(false);
       const retry = await prisma.representativeContextSync.findUniqueOrThrow({where:{id:job.id}});
       expect(retry).toMatchObject({itemCount:1,attemptCount:1});
       expect(await workbenchRetrieval(rep.slug,owner.id,1)).toBeNull();
       expect(await upload(retry.availableAt)).toMatchObject({status:"succeeded"});
       expect(await current()).toBe(true);
+      await expectLabels(true);
       expect(await workbenchRetrieval(rep.slug,owner.id)).toMatchObject({indexed:true,canSync:false});
       expect(await upload(retry.availableAt)).toMatchObject({processed:false});
-      expect(await prisma.publicKnowledgeProjectionItem.count({where:{publishedVersionId:version.id}})).toBe(5);
+      // Empty FAQ, materials and policies remain in the immutable manifest;
+      // only real content and the audit profile should have remote receipts.
+      expect(await prisma.representativeVersionResource.count({ where: { publishedVersionId: version.id } })).toBe(5);
+      const receipts = await prisma.publicKnowledgeProjectionItem.findMany({
+        where: { publishedVersionId: version.id }, select: { resourceKey: true }, orderBy: { resourceKey: "asc" },
+      });
+      expect(receipts.map(row => row.resourceKey)).toEqual(["identity/profile.md", "knowledge/" + asset!.id + ".md"]);
       await prisma.knowledgeAsset.update({where:{id:asset!.id},data:{status:"READY"}});
       const pack = await prisma.knowledgePack.findUniqueOrThrow({where:{representativeId:rep.id}});
       const draft = await saveRepresentativeChannelDraft(rep.slug,pack.revision,{publicMode:true,groupActivation:"mention_only"}, owner.id);
@@ -773,6 +789,7 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
       await expect(publishWorkbenchRelease(next)).rejects.toThrow(WorkbenchPublicationConflict);
       expect(await current()).toBe(false);
       expect(await workbenchRetrieval(rep.slug,owner.id,1)).toBeNull();
+      await expectLabels(false);
       expect(await workbenchRetrieval(rep.slug,owner.id)).toMatchObject({version:2,indexed:false,canSync:true});
       expect(await prisma.representativeContextSync.count({where:{requestedVersionId:second.id}})).toBe(0);
     } finally { vi.unstubAllEnvs(); }

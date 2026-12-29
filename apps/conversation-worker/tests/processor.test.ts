@@ -189,3 +189,22 @@ describe("single V2 worker entry", () => {
     expect(mocks.run).not.toHaveBeenCalled();
   });
 });
+
+it("terminally blocks historical protocol text without regenerating or admitting delivery", async () => {
+  const outputText = '<||DSML|| calls>';
+  mocks.claim.mockResolvedValueOnce({ ...item(), deliveryOnly: true, outputMessageId: "historical", outputText });
+  await expect(processNextConversationWork(config)).resolves.toMatchObject({ status: "failed" });
+  expect(mocks.retryDelivery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    outputMessageId: "historical", blockedToolProtocol: true, errorMessage: "tool_protocol_output_blocked",
+  }));
+  mocks.deliveryWork.mockResolvedValueOnce({ ...item(), messageId: "other", deliveryKind: "representative_result", text: outputText });
+  await expect(processNextConversationWork(config)).resolves.toMatchObject({ status: "failed" });
+  expect(mocks.available).not.toHaveBeenCalled();
+  expect(mocks.finishDelivery).not.toHaveBeenCalled();
+  expect(delivery.retry).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    messageId: "other", blockedToolProtocol: true, errorMessage: "tool_protocol_output_blocked",
+  }));
+  expect(mocks.run).not.toHaveBeenCalled();
+  expect(mocks.deliver).not.toHaveBeenCalled();
+  expect(mocks.fail).not.toHaveBeenCalled();
+});

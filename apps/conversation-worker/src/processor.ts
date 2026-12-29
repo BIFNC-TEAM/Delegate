@@ -53,8 +53,9 @@ import {
 
 import { sendMatrixRepresentativeMessage } from "./matrix-outbound";
 
+import { containsToolProtocol } from "@delegate/model-runtime/tool-protocol";
 import { delegateAgentV2 } from "@delegate/model-runtime/v2";
-import { buildProviderOutcomeUnknownRetry, deliverGenerationOutput, GenerationProviderPreSendError, isConversationHumanControlError, isProviderAcceptancePendingCommit, isRecoverableOperatorPause, sendTelegramMessage } from "./generation-delivery";
+import { BlockedToolProtocolError, buildProviderOutcomeUnknownRetry, deliverGenerationOutput, GenerationProviderPreSendError, isConversationHumanControlError, isProviderAcceptancePendingCommit, isRecoverableOperatorPause, sendTelegramMessage } from "./generation-delivery";
 import { startGenerationLeaseHeartbeat, type GenerationItem, type WorkLease } from "./generation-lease";
 export async function processNextConversationWork(config: ConversationWorkerConfig) {
   const telegramWorkerEnabled = config.telegramConversationPlatformMode === "worker";
@@ -84,6 +85,7 @@ export async function processNextConversationWork(config: ConversationWorkerConf
   });
   if(!item) return { processed: false as const };
   return withLocalTrace("worker", { runId: item.runId, conversationId: item.conversationId, inputMessageId: item.inputMessageId, leaseAttempt: item.leaseAttempt }, async () => {
+    if (item.outputText && containsToolProtocol(item.outputText)) markLocalTraceSensitive();
     if (item.workspaceExecution) {
       markLocalTraceSensitive();
       localTraceEvent("worker.claimed", { runId: item.runId, snapshotId: item.workspaceExecution.snapshotId });
@@ -116,6 +118,7 @@ async function deliverQueuedMessage(
     onProviderAccepted: (id: string) => { externalMessageId = id; },
   };
   try {
+    if (!operator && !systemDelivery && containsToolProtocol(item.text)) throw new BlockedToolProtocolError();
     await assertConversationChannelDeliveryAvailable({
       conversationId: item.conversationId,
       channel: item.channel,
@@ -170,6 +173,7 @@ async function deliverQueuedMessage(
       // Once the request has started, only a confirmed rejection permits a resend.
       await retry({
         ...lease, errorMessage,
+        ...(error instanceof BlockedToolProtocolError ? { blockedToolProtocol: true as const } : {}),
         ...(started && !outcome.providerRejected
           ? { providerOutcomeUnknown: true, providerOutcomeCode: item.channel === "matrix"
               ? "matrix_provider_outcome_unknown" as const : "telegram_provider_outcome_unknown" as const }
@@ -209,6 +213,7 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
         throw new Error("Completed generation is missing its persisted delivery output.");
       }
       outputMessageId = item.outputMessageId;
+      if (containsToolProtocol(item.outputText)) throw new BlockedToolProtocolError();
       await deliverGenerationOutput({
         config,
         item,
@@ -359,6 +364,7 @@ async function processGenerationItem(config: ConversationWorkerConfig, item: Gen
     try {
       if(outputMessageId) {
         await retryGenerationDelivery({
+          ...(error instanceof BlockedToolProtocolError ? { blockedToolProtocol: true as const } : {}),
           runId: item.runId,
           ...workLease,
           outputMessageId,

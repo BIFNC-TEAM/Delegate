@@ -7,7 +7,7 @@ import { checkPublicClawHubSkillSelection, listPublicClawHubSkillCatalog } from 
 import { duringOwnerSave, edit, newChat } from "./workspace-activation-fixture";
 import { claw, textInstallFixture } from "./workspace-skill-fixture";
 import { getRepresentativeComputePolicyView, disableRepresentativeCompute } from "../src/compute-policy-view";
-import { acceptInboundConversationMessage, editConversationMessage, redactConversationMessage } from "../src/conversation-platform";
+import { getRepresentativeOperationsSnapshot, acceptInboundConversationMessage, editConversationMessage, redactConversationMessage } from "../src/conversation-platform";
 import { getRepresentativeRuntimeAuthoritySnapshot, getRepresentativeRuntimeSetupSnapshot, getRepresentativeSetupSnapshot } from "../src/representative-setup";
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it, vi, afterEach } from "vitest";
@@ -53,6 +53,30 @@ async function fixture() {
   return { target, full, knowledge, command, setup, edit, rep, ownerId, execution, counts, where };
 }
 describe.skipIf(!enabled)("reviewed publication", () => {
+  it("rejects unsupported answer policy in readiness, preview and stale confirmation, then accepts a compatible policy", async () => {
+    const { setup, full, command, rep, ownerId, counts } = await fixture();
+    await setup();
+    const stale = command((await preview(full)).previewId);
+    const before = await counts();
+    const readiness = async () => (await getRepresentativeOperationsSnapshot({
+      ownerId, representativeSlug: rep.slug,
+    }))?.readiness.find(row => row.id === "answer_policy")?.complete;
+    const update = (knowledgePolicy: string) => db.representative.update({ where: { id: rep.id }, data: {
+      agentBehavior: { version: 1, answerScope: "open_public", knowledgePolicy, commitmentPolicy: "information_only" },
+    } });
+    await update("domain_only");
+    expect(await readiness()).toBe(false);
+    await expect(preview(full)).rejects.toMatchObject({ reason: "answer_policy_unsupported" });
+    await expect(publish(stale)).rejects.toMatchObject({ reason: "answer_policy_unsupported" });
+    expect(await counts()).toEqual(before);
+    await update("domain_first");
+    expect(await readiness()).toBe(true);
+    const accepted = command((await preview(full)).previewId);
+    const release = await publish(accepted);
+    expect((await publish(accepted)).id).toBe(release.id);
+    expect(await counts()).toEqual([1, 1, 1, 1, 0]);
+  });
+
   it("replays a committed publication after pausing or archiving without allowing a fresh publication", async () => {
     const { setup, full, command, rep, counts } = await fixture();
     await setup();
@@ -284,6 +308,69 @@ describe.skipIf(!enabled)("reviewed publication", () => {
     await expect(restore({ ...restoration, previewId: original.previewId, operationId: randomUUID(), activatedBy: ownerId }))
       .rejects.toThrow("Skill verification");
     expect(await counts()).toEqual([1, 1, 1, 1, 0]);
+  });
+
+  it("filters revoked knowledge labels from both active and pinned model authority while keeping the published FAQ", async () => {
+    const { ownerId, rep, where, full, command, setup } = await fixture();
+    await setup();
+    const titles = ["ARCHIVED", "DETACHED", "PRIVATE", "REJECTED", "RETAINED"];
+    const assets = await Promise.all(titles.map(title => db.knowledgeAsset.create({ data: {
+      ownerId, kind: "TEXT", status: "READY", title, extractedText: title, visibility: "SELECTED_REPRESENTATIVES",
+      checksum: createHash("sha256").update(title).digest("hex"),
+      representativeLinks: { create: { ...where, enabled: true, reviewStatus: "APPROVED" } },
+    } })));
+    const release = await publish(command((await preview(full)).previewId));
+    await db.representativeVersionResource.create({ data: {
+      ...where, publishedVersionId: release.id, sourceKind: "REPRESENTATIVE_VERSION_RESOURCE",
+      resourceKey: "faq/index.md", citationTitle: "Refund", safeText: "7 days",
+      contentHash: createHash("sha256").update("7 days").digest("hex"),
+    } });
+    const labels = async (id?: string) =>
+      (await getRepresentativeRuntimeAuthoritySnapshot(rep.slug, id))?.knowledgeResources.map(row => row.title).sort();
+    for (const id of [undefined, release.id]) expect(await labels(id)).toEqual([...titles, "Refund"].sort());
+
+    await db.knowledgeAsset.update({ where: { id: assets[0]!.id }, data: { archivedAt: new Date() } });
+    await db.knowledgeAssetRepresentative.updateMany({ where: { ...where, assetId: assets[1]!.id }, data: { enabled: false } });
+    await db.knowledgeAsset.update({ where: { id: assets[2]!.id }, data: { visibility: "OWNER_ONLY" } });
+    await db.knowledgeAssetRepresentative.updateMany({ where: { ...where, assetId: assets[3]!.id }, data: { reviewStatus: "REJECTED" } });
+    await db.knowledgeAsset.update({ where: { id: assets[4]!.id }, data: { title: "PRIVATE_DRAFT", visibility: "PUBLIC_MATERIAL" } });
+    for (const id of [undefined, release.id]) expect(await labels(id)).toEqual(["RETAINED", "Refund"]);
+  });
+
+  it("checks the same bound assets in review and readiness, including stale signatures and title changes", async () => {
+    const { ownerId, rep, where, full, knowledge, command, setup } = await fixture();
+    await setup();
+    const operations = () => getRepresentativeOperationsSnapshot({ representativeSlug: rep.slug, ownerId });
+    const asset = await db.knowledgeAsset.create({ data: { ownerId, kind: "TEXT", status: "PROCESSING", title: "双片搭配指南",
+      visibility: "SELECTED_REPRESENTATIVES", representativeLinks: { create: { ...where, enabled: true, reviewStatus: "APPROVED" } } } });
+    const current = await operations();
+    expect(current?.readiness.find(item => item.id === "knowledge")?.complete).toBe(false);
+    expect(current?.knowledgeBlockers).toEqual([{ title: "双片搭配指南", version: 1, reason: "processing" }]);
+    await expect(preview(full)).rejects.toMatchObject({ reason: "knowledge_not_ready" });
+    await db.knowledgeAsset.update({ where: { id: asset.id }, data: { status: "READY", extractedText: "搭配",
+      checksum: createHash("sha256").update("搭配").digest("hex") } });
+    expect((await operations())?.readiness.find(item => item.id === "knowledge")?.complete).toBe(true);
+    const empty = await db.knowledgeAsset.create({ data: { ownerId, kind: "TEXT", status: "READY", title: "空文档",
+      visibility: "SELECTED_REPRESENTATIVES", representativeLinks: { create: { ...where, enabled: true, reviewStatus: "APPROVED" } } } });
+    expect((await operations())?.knowledgeBlockers).toEqual([{ title: "空文档", version: 1, reason: "invalid" }]);
+    await db.knowledgeAssetRepresentative.updateMany({ where: { ...where, assetId: empty.id }, data: { enabled: false } });
+    const first = await preview(full);
+    expect(first.signature).toBe("Store");
+    expect(first.after.knowledgeAssets[0]).toMatchObject({ title: "双片搭配指南", processingVersion: 1 });
+    await db.owner.update({ where: { id: ownerId }, data: { displayName: "选片组" } });
+    await expect(publish(command(first.previewId))).rejects.toThrow("WORKSPACE_CONFLICT");
+    const second = await preview(full);
+    await db.knowledgeAsset.update({ where: { id: asset.id }, data: { title: "主持手册" } });
+    await expect(publish(command(second.previewId))).rejects.toThrow("WORKSPACE_CONFLICT");
+    await publish(command((await preview(full)).previewId));
+    await expect(preview(knowledge)).rejects.toMatchObject({ reason: "knowledge_unchanged" });
+    await db.knowledgePack.update({ where, data: { identitySummary: "新的简介" } });
+    await expect(preview(knowledge)).rejects.toMatchObject({ reason: "full_release_required" });
+    const changed = await preview(full);
+    expect(changed.before?.knowledgeAssets[0]?.title).toBe("主持手册");
+    expect(changed.after.summary).toBe("新的简介");
+    expect(changed.before?.summary).not.toBe(changed.after.summary);
+    expect((await operations())?.publicIndex).toMatchObject({ projected: 0 });
   });
 
   it("reviews public sources as one set and stops the trial and release when the tool or grant is revoked", async () => {

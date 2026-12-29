@@ -1,4 +1,4 @@
-import { commitBody, reviewBody } from "@delegate/web-data/workspace-publication";
+import { commitBody, reviewBody, PublicationReviewError } from "@delegate/web-data/workspace-publication";
 import { WorkspaceEditorError } from "@delegate/web-data/workspace-editor";
 import { NextResponse } from "next/server";
 import { deliveryBudgetResponse } from "./delivery-budget";
@@ -86,6 +86,9 @@ export async function POST(
     );
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;
+    if (error instanceof PublicationReviewError) {
+      return NextResponse.json({ code: error.reason }, { status: 409, headers: { "Cache-Control": "private, no-store" } });
+    }
     if (error instanceof WorkspaceEditorError) {
       return NextResponse.json({ code: error.code, error: error.code === "WORKSPACE_NO_RELEASE_CHANGE"
         ? "没有需要发布的新版本。仅修改指令或技能补充时，请在高级配置中选择保存并生效。"

@@ -43,7 +43,7 @@ export async function createV2Capabilities(adapters: V2CapabilityAdapters, conte
     execute: (_id, args, signal, context) => publicKnowledge.search({ query: args.query, context, signal }),
   }, {
     name: "read_authorized_knowledge", label: "读取授权资料原文", category: "knowledge", effect: "read",
-    description: "Read a relevant passage in a document returned by retrieve_authorized_knowledge in this turn. A candidate ID is neither a citation number nor a URL. Cite only passage sources you receive. On no_relevant_passage, retry once with different focused terms and the same candidate ID if budget permits. On candidate_unavailable or a second miss, explain what could not be verified. Read-only.",
+    description: "Read a relevant passage in a document returned by retrieve_authorized_knowledge in this turn. A candidate ID is neither a citation number nor a URL. Cite only passage sources you receive. On no_relevant_passage, retry once with different focused terms and the same candidate ID if budget permits. On candidate_unavailable, discard that candidate. For a general question you may read another authorized candidate if relevant. Never substitute it for a specifically requested document. Explain what remains unverified after a second miss or when no suitable evidence remains. Read-only.",
     parameters: Type.Object({ candidateId: Type.String({ minLength: 1, maxLength: 64 }), query: Type.String({ minLength: 1, maxLength: 2000, description: "The precise clause or fact to locate in this document." }) }),
     execute: (_id, args, signal, context) => publicKnowledge.read({ candidateId: args.candidateId, query: args.query, context, signal }),
   });

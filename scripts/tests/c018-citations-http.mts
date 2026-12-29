@@ -62,6 +62,7 @@ export async function verifyCitations(input: Input) {
   let searches = 0, downloads = 0, turns = 0;
   let number: number | undefined;
   let askedHistory = false, providerError: unknown;
+  let unbound = false, historyDenied = false;
   let release: Awaited<ReturnType<typeof publish>>;
   const stub = createServer(async (req, res) => {
     try {
@@ -82,6 +83,18 @@ export async function verifyCitations(input: Input) {
       }
       assert.equal(req.url, "/v1/chat/completions");
       assert.equal(data.model, "c018-stub");
+      const instructions = JSON.stringify(data.messages.filter((m: { role: string }) =>
+        m.role === "system" || m.role === "developer"));
+      assert.ok(instructions.includes("PUBLISHED_CAPABILITY_DATA="));
+      for (const label of [title, "orchard.txt", release.assetId]) {
+        assert.ok(!instructions.includes(label), "Static capability instructions exposed a knowledge file");
+      }
+      if (unbound) {
+        const messages = JSON.stringify(data.messages);
+        for (const value of [title, "orchard.txt", release.assetId, "ORCHARD_7291", "签收后七天"]) {
+          assert.ok(!messages.includes(value), "Unbound knowledge appeared in a later model request");
+        }
+      }
       let choices;
       if (number && !askedHistory) {
         assert.ok(JSON.stringify(data.messages).includes("#" + number));
@@ -89,6 +102,14 @@ export async function verifyCitations(input: Input) {
         choices = [{ delta: { role: "assistant", tool_calls: [{ id: "call_" + randomUUID(), index: 0, type: "function",
           function: { name: "retrieve_recent_cited_knowledge", arguments: JSON.stringify({ query: "#" + number + " 退货期限" }) } }] },
           finish_reason: "tool_calls" }];
+      } else if (unbound) {
+        const previous = data.messages.at(-1);
+        assert.equal(previous.role, "tool");
+        const result = JSON.parse(previous.content);
+        assert.equal(result.status, "not_found");
+        assert.deepEqual(result.sources, []);
+        historyDenied = true;
+        choices = previewVisitorChoices(data.messages, { knowledge: false, answer: "<partial>无法核验原引用。</partial>" });
       } else {
         // A missed historical passage must fail this case. Never let the
         // generic preview model silently issue a replacement search instead.
@@ -102,6 +123,7 @@ export async function verifyCitations(input: Input) {
         if (choices.some(choice => choice.finish_reason === "stop")) {
           const last = data.messages.at(-1);
           assert.equal(last.role, "tool");
+          assert.equal(JSON.parse(last.content).sources[0].title, title);
           assert.ok(JSON.stringify(last.content).includes("ORCHARD_7291"));
           assert.ok(JSON.stringify(last.content).includes("签收后七天"));
           turns++;
@@ -155,7 +177,7 @@ export async function verifyCitations(input: Input) {
       assert.equal(response.headers.get("cache-control"), "private, no-store");
       return response;
     };
-    const ask = async (message: string, expected: string) => {
+    const send = async (message: string, expectedStatus: "completed" | "partial") => {
       const turn = { message, clientMessageId: randomUUID() };
       const policy = await (await request(chat, 409, turn)).json();
       const { policyRevision, fingerprint } = policy.governedMemoryDisclosure;
@@ -165,16 +187,20 @@ export async function verifyCitations(input: Input) {
       let result = await work();
       for (let i = 0; i < 40 && !result.processed; i++) { await delay(50); result = await work(); }
       if (providerError) throw providerError;
-      assert.ok(result.processed && result.runId === runId && result.status === "completed", JSON.stringify(result));
+      assert.ok(result.processed && result.runId === runId && result.status === expectedStatus, JSON.stringify(result));
       const generation = await prisma.generationRun.findUniqueOrThrow({ where: { id: runId } });
       assert.equal(generation.model, "c018-stub");
       assert.equal(generation.representativeVersionId, release.versionId);
-      assert.equal(await prisma.memoryUseItem.count({ where: { useRun: { generationRunId: runId },
-        publicKnowledgeProjectionId: release.projectionId, injectedAt: { not: null }, citedAt: { not: null } } }), 1);
       const history = await (await request(chat, 200)).json();
       const answer = history.messages.find((m: { generationInputClientMessageId?: string }) => m.generationInputClientMessageId === turn.clientMessageId);
       assert.equal(answer?.id, generation.outputMessageId);
       assert.equal(answer.status, "sent");
+      return { answer, generation };
+    };
+    const ask = async (message: string, expected: string) => {
+      const { answer, generation } = await send(message, "completed");
+      assert.equal(await prisma.memoryUseItem.count({ where: { useRun: { generationRunId: generation.id },
+        publicKnowledgeProjectionId: release.projectionId, injectedAt: { not: null }, citedAt: { not: null } } }), 1);
       assert.equal(answer.citationRanges.length, 1);
       const range = answer.citationRanges[0];
       assert.equal(answer.text.slice(range.start, range.end), expected);
@@ -188,7 +214,7 @@ export async function verifyCitations(input: Input) {
         versionId: release.versionId, ...scope, ordinal: String(source.number),
       });
       assert.equal(source.downloadUrl, expectedUrl);
-      return { scope, source };
+      return { scope, source, generation };
     };
     const first = await ask("请查 orchard 的售后核对码", firstAnswer);
     number = first.source.number;
@@ -219,12 +245,25 @@ export async function verifyCitations(input: Input) {
     await confirmWorkbenchOriginal({ ...revoke, previewId, operationId: randomUUID() });
     const revoked = await (await request(sources, 200, first.scope)).json();
     assert.equal(revoked.status, "available");
+    assert.equal(revoked.sources[0].title, first.source.title);
+    assert.equal(revoked.sources[0].number, number);
     assert.equal(revoked.sources[0].downloadUrl, undefined);
     await request(url, 403);
     await prisma.knowledgeAssetRepresentative.updateMany({ where: { representativeId: rep.id, assetId: release.assetId },
       data: { enabled: false } });
     assert.deepEqual(await (await request(sources, 200, next.scope)).json(), { status: "unavailable", sources: [] });
     await request(next.source.downloadUrl, 403);
+    unbound = true;
+    askedHistory = false;
+    const followup = await send("请再核查引用 #" + number + " 的退货期限。", "partial");
+    assert.equal(followup.generation.conversationId, next.generation.conversationId);
+    assert.equal(followup.generation.episodeId, next.generation.episodeId);
+    assert.deepEqual({ askedHistory, historyDenied, searches }, { askedHistory: true, historyDenied: true, searches: 1 });
+    assert.equal(followup.answer.citationRanges?.length ?? 0, 0);
+    assert.ok(!JSON.stringify(followup.answer).includes(title));
+    assert.equal(await prisma.memoryUseItem.count({ where: { useRun: { generationRunId: followup.generation.id },
+      publicKnowledgeProjectionId: release.projectionId, OR: [{ injectedAt: { not: null } }, { citedAt: { not: null } }] } }), 0);
+    console.log("File titles restricted to authorized results and unbound history lookup denied");
     assert.equal(downloads, 1);
     console.log("Citation card, original bytes, cross-visitor isolation and live revocation verified");
   } finally { stub.closeAllConnections(); stub.close(); }

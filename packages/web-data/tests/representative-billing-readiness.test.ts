@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
+import { defaultV2AgentBehavior } from "@delegate/domain";
 
 import { buildRepresentativeReadiness } from "../src/conversation-platform";
 
@@ -19,6 +20,18 @@ const baseReadinessInput = {
 };
 
 describe("representative billing readiness", () => {
+  it.each([
+    [undefined, true],
+    [defaultV2AgentBehavior, true],
+    [{ ...defaultV2AgentBehavior, knowledgePolicy: "domain_only" }, false],
+    [{ ...defaultV2AgentBehavior, answerScope: "owner_and_domain" }, false],
+    [{ ...defaultV2AgentBehavior, knowledgePolicy: "bad-policy" }, false],
+  ] as const)("checks the actual runtime answer policy before showing ready: %j", (agentBehavior, complete) => {
+    const checks = buildRepresentativeReadiness({ ...baseReadinessInput, agentBehavior });
+    expect(checks.find(row => row.id === "answer_policy")?.complete).toBe(complete);
+    expect(checks.every(row => row.complete)).toBe(complete);
+  });
+
   it("initializes a wallet and three immutable CNY service packages with every representative", () => {
     const source = readFileSync(
       new URL("../src/representative-setup.ts", import.meta.url),

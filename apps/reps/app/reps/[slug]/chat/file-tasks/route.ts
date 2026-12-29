@@ -14,6 +14,7 @@ import {
   enforcePublicChatNetworkAdmission,
   enforcePublicChatPrincipalAdmission,
   fileTaskCommandSchema,
+  getFileUploadAvailability,
   getPublicRepresentativeAccess,
   inspectCsv,
   listFileTasks,
@@ -161,6 +162,22 @@ async function upload(
   principal: PublicAudiencePrincipal,
   input: { file: File; requestId: string; text: string },
 ) {
+  // The signed request passed admission. Reject a known denial before creating
+  // a visitor contact or thread. submitFileTask still rechecks the locked scope.
+  const availability = await getFileUploadAvailability(slug);
+  if (availability === "disabled") throw new InputError("compute_disabled", 403);
+  if (availability !== "preparation_only") throw new InputError("unavailable", 503);
+
+  // Inspect only this request's bounded payload. No stored file or thread
+  // is read until the authenticated visitor supplies a valid CSV.
+  const bytes = Buffer.from(await input.file.arrayBuffer());
+  let columns;
+  try {
+    columns = inspectCsv(bytes);
+  } catch {
+    throw new InputError("invalid_csv", 422);
+  }
+
   const { representativeId } = actor;
   const { audienceId } = principal;
   const contact = await resolveWebAudienceContact({ representativeId, representativeSlug: slug, audienceId });
@@ -171,14 +188,6 @@ async function upload(
     audienceId,
   });
   assertPublicAudienceResourceOwner(principal, conversation.audienceIdentityId);
-
-  const bytes = Buffer.from(await input.file.arrayBuffer());
-  let columns;
-  try {
-    columns = inspectCsv(bytes);
-  } catch {
-    throw new InputError("invalid_csv", 422);
-  }
 
   const objectKey = `file-task-inputs/${randomUUID()}`;
   // Only the winning request writes an object. A transaction outcome may be
@@ -235,9 +244,15 @@ async function handle(request: Request, context: Context) {
     };
     const session = sessionBinding(slug, principal, jar);
     if (request.method === "GET") {
-      const tasks = await listFileTasks(actor, new URL(request.url).searchParams.get("recover") === "1");
+      const query = new URL(request.url).searchParams;
+      const tasks = await listFileTasks(actor, query.get("recover") === "1");
+      // Avoid loading authority on every background poll. A failed upload
+      // check must not prevent reading or cancelling an existing task.
+      const upload = query.get("upload") === "1"
+        ? await getFileUploadAvailability(slug).catch(() => "unavailable")
+        : undefined;
       await auth.revalidate();
-      return reply({ tasks, session });
+      return reply({ tasks, session, upload });
     }
 
     const input = await parseInput(request, session);
@@ -262,7 +277,7 @@ async function handle(request: Request, context: Context) {
     }
     if (error instanceof InputError) return reply({ code: error.code }, error.status);
     if (error instanceof Error && error.message === "unsupported_csv_operation") {
-      return reply({ code: "invalid_csv" }, 422);
+      return reply({ code: "unsupported_csv_operation" }, 422);
     }
     if (error instanceof FileTaskError) {
       const statuses = {

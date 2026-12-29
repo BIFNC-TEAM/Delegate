@@ -31,3 +31,7 @@ button.representative-request-history {
 .file-task-panel ~ .representative-request-compact {
   display: none;
 }
+.file-task-instructions p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

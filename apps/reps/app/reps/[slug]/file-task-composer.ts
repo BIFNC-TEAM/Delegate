@@ -5,6 +5,7 @@ export type FileOperation = "mean" | "weekly" | "count" | "edges";
 export type FileTask = {
   id: string;
   fileName: string;
+  requestText?: string;
   createdAt: string;
   status: "uploaded" | "waiting_user" | "queued" | "processing" | "unavailable" | "expired" |
     "restarted" | "cancelled" | "paused" | "version_changed" | "credit_required" | "blocked";
@@ -20,6 +21,30 @@ export type FileTask = {
 };
 
 export { isCsv } from "./csv-file";
+
+export function resolveVisibleFileTask(tasks: FileTask[], selected: string) {
+  return tasks.find(t => t.id === selected)
+    ?? tasks.find(t => t.current && t.status === "waiting_user")
+    ?? tasks.find(t => t.current)
+    ?? tasks[0];
+}
+
+export type UploadAvailability = Awaited<ReturnType<typeof import("@delegate/web-data").getFileUploadAvailability>>;
+
+export function csvUploadState(
+  files: Pick<File, "size">[],
+  authenticated: boolean,
+  taskList: { invalid: boolean; upload?: UploadAvailability | undefined; tasks?: FileTask[] | undefined },
+) {
+  if (!authenticated) return "sign_in";
+  if (taskList.invalid) return "session_changed";
+  if (files.length > 1) return "single";
+  if (files[0] && files[0].size > 1024 * 1024) return "too_large";
+  if (!taskList.tasks) return "unavailable";
+  if (!taskList.upload) return "checking";
+  if (taskList.upload === "disabled") return "compute_disabled";
+  return taskList.upload;
+}
 
 function match(text: string, tasks: FileTask[]) {
   const waiting = tasks.filter(task => task.current && task.status === "waiting_user" && !task.human);

@@ -68,8 +68,11 @@ export async function verifyTone(page: any, setup: string, ownerId: string, slug
   await old.getByRole("button", { name: "关闭管理对话" }).click();
   const inspectEditor = async (expected: string) => {
     await page.getByRole("button", { name: "高级设置", exact: true }).click();
-    const editor = page.locator("details.workspace-editor");
-    await editor.locator("summary").first().click();
+    // The skills panel can finish loading before the instruction draft.
+    const editor = page.locator("details.workspace-editor").filter({
+      has: page.locator("summary", { hasText: "工作指令 · 基础配置与高级配置" }),
+    });
+    await editor.locator(":scope > summary").click();
     await editor.getByRole("button", { name: "当前代表 AGENTS.md", exact: true }).click();
     assert.equal(await editor.locator("textarea.workspace-code").inputValue(), expected);
   };

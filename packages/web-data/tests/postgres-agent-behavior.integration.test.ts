@@ -107,7 +107,7 @@ suite("Agent behavior save/publish/pin against isolated PostgreSQL", () => {
     }
     expect(await prisma.representativeVersion.count({ where: { representativeId: fixture.id } })).toBe(1);
     expect((await prisma.representative.findUniqueOrThrow({ where: { id: fixture.id } })).activeVersionId).toBe(legacy.id);
-    await expect(publish(fixture)).rejects.toThrow("not supported by the current V2 runtime");
+    await expect(publish(fixture)).rejects.toMatchObject({ reason: "answer_policy_unsupported" });
     await updateRepresentativeSetup({ changedBy: fixture.ownerId, operationId: randomUUID(), representativeSlug: fixture.slug, input: { ...closedDraft, agentBehavior: open }, syncOpenViking: false });
     expect((await publish(fixture)).versionNumber).toBe(2);
   });

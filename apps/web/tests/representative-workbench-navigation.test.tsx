@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import { RepresentativeBasicFields } from "../app/dashboard/representative-basic-fields";
 import { RepresentativePricing } from "../app/dashboard/representative-pricing";
 import { RepresentativeWorkbench } from "../app/dashboard/representative-workbench";
 
@@ -40,4 +41,23 @@ describe("C018 workbench management links", () => {
 it("keeps the hidden billing tab out of the workbench DOM", () => {
   expect(renderToStaticMarkup(<RepresentativePricing visible={false} slug="1234567" locale="zh"
     draftDirty={false} onPending={vi.fn()} onSaved={vi.fn()} onBack={vi.fn()} />)).toBe("");
+});
+
+it("offers answer policy repair only for incompatible drafts and keeps choices editable until saved", () => {
+  const onChange = vi.fn();
+  const invalid = { version: 1, answerScope: "owner_and_domain", knowledgePolicy: "domain_only", commitmentPolicy: "authorized_terms" } as const;
+  const fixed = { ...invalid, answerScope: "open_public", knowledgePolicy: "domain_first" } as const;
+  const base = { name: "顾问", tagline: "咨询", ownerName: "林", languages: ["zh"], tone: "自然", knowledgePack: {identitySummary: "顾问"} };
+  const render = (saved?: typeof invalid | typeof fixed, draft = saved) => renderToStaticMarkup(
+    <RepresentativeBasicFields draft={{ ...base, ...(draft ? { agentBehavior: draft } : {}) }}
+      savedAgentBehavior={saved} onChange={onChange} onAvatarBusy={vi.fn()} />,
+  );
+  const html = render(invalid);
+  expect(html).toContain("回答规则（草稿）");
+  for (const value of ["owner_and_domain", "domain_only", "authorized_terms"])
+    expect(html).toContain('value="' + value + '" selected=""');
+  expect(render(invalid, fixed)).toContain("回答规则（草稿）");
+  expect(render(fixed)).not.toContain("回答规则（草稿）");
+  expect(render()).not.toContain("回答规则（草稿）");
+  expect(onChange).not.toHaveBeenCalled();
 });

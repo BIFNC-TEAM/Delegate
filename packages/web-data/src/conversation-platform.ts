@@ -1,7 +1,9 @@
 import { ownerEventFilter } from "./workbench-inbox-visibility";
 import { readClosedV2TaskResult } from "./v2-task-results";
 import { closeV2Episode, currentV2Delivery, stopV2Run, v2Binding, v2UnsentResult } from "./v2-approval-control";
+import { containsToolProtocol, containsToolProtocolPrefix, TOOL_PROTOCOL_FAILURE_TEXT } from "@delegate/model-runtime/tool-protocol";
 import { applyReleasedAccess, readAccessDraft } from "./representative-setup";
+import { commitKnowledgeAnswer } from "./knowledge-completion";
 import { verificationFailed } from "./skill-publication-bindings";
 import { generationEvent, generationRequests, matchesEnqueueRecord, matchesReplacementSource, pinForGeneration, versionMapping } from "./workspace/generation";
 import type { FrozenPatch } from "./workspace/patch-content";
@@ -9,7 +11,7 @@ import { InvalidWorkspacePin, readExecution } from "./workspace/history";
 import { stripPublicSkillSelectionPrefix } from "./public-skill-selection";
 export { withSkillSelectionRefresh } from "./skill-publication";
 import { withSkillSelectionRefresh, authorizedSkillSelection, refreshSkillPublication, refreshPinnedSkillPublication, validateSkillPublication, checkPublicationCapacity } from "./skill-publication";
-import { checkPublicationTarget, reviewRequest, commitRequest, hasKnowledgeContent, lockPublication, publicationTransaction, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication } from "./workspace/publication";
+import { PublicationReviewError, checkPublicationTarget, reviewRequest, commitRequest, knowledgeContentIds, lockPublication, publicationTransaction, priorPublication, publicationPlan, writeReview, verifyReview, recordPublication, supportsPublicationPolicy } from "./workspace/publication";
 import { createPublishedInstructions } from "./workspace/activation";
 import { lockEditor, WorkspaceEditorError } from "./workspace/editor";
 import { indexClawHubPins } from "./clawhub-runtime-release";
@@ -19,7 +21,7 @@ import { originalChecksum, switchOriginalGrants } from "./workbench-original-pin
 import { countFreeRepliesInFlight } from "./free-replies-in-flight";
 import type { listWorkbenchOriginals } from "./workbench-originals";
 import { hasOwnerOrganizationPermission, ownerPermissionSelect } from "./owner-access";
-import { ownerVersionTrigger, publishedVersionSyncAllowed } from "./workbench-retrieval";
+import { currentWorkbenchRetrieval, ownerVersionTrigger, publishedVersionSyncAllowed } from "./workbench-retrieval";
 import { serviceRequestBusinessText } from "@delegate/domain/service-request-content";
 import { boundaryPresets } from "@delegate/domain/representative-knowledge-settings";
 import { readRequestOptions, type RequestOption } from "./conversation-service-request-contract";
@@ -35,7 +37,6 @@ import { getOwnerRepresentativeBillingCatalog } from "./owner-billing-products";
 import { publicationPricingIssue, readPublicationPricing, workbenchGroupActivation, prepareWorkbenchPublication, syncWorkbenchPublishedLinks, workbenchPublicationRestriction, WorkbenchPublicationConflict } from "./workbench-publication";
 
 import {
-  isAgentBehaviorSupportedByV2,
   normalizeRepresentativeHandoffPrompt,
   readAgentBehavior,
 } from "@delegate/domain";
@@ -43,6 +44,7 @@ import {
 import { revalidateAgentContextDeliveryInTransaction } from "./agent-context-authorization";
 import { citationBodyHash, persistCitationRangesInTransaction, type PersistedCitationRangeInput } from "./citation-persistence";
 import { publicCitationRangeProjection, projectPublicCitationRanges } from "./public-citation-sources";
+import { publishedAssetVisibilities } from "./workspace/public-knowledge";
 import { privateChannelSourceVerificationUnavailableStatement, renderNumberedPrivateChannelCitationsInTransaction } from "./private-channel-answer-source";
 import {
   ChannelDesiredState,
@@ -797,6 +799,11 @@ export type RepresentativeOperationsSnapshot = {
     languages?: string[];
     groupActivation?: string;
     compute?: {enabled:boolean; rows: [string,string][]};
+  };
+  knowledgeBlockers?: Array<{ title: string; version: number | null; reason: KnowledgeBlockReason }>;
+  publicIndex?: {
+    status: "preparing" | "ready" | "empty" | "failed" | "unknown";
+    expected: number; projected: number; missing: string[];
   };
   representative: {
     id: string;
@@ -1926,6 +1933,31 @@ export function publishedPreview(snapshot: unknown): RepresentativeOperationsSna
   };
 }
 
+const releaseAssetFields = {
+  title: true, checksum: true, status: true, visibility: true,
+  ownerId: true, archivedAt: true, processingVersion: true,
+} as const;
+
+type ReleaseAssetLink = { assetId: string; reviewStatus: KnowledgeAssetReviewStatus;
+  asset: Prisma.KnowledgeAssetGetPayload<{ select: typeof releaseAssetFields }> };
+
+function knowledgeBlockReason({ assetId, asset, reviewStatus }: ReleaseAssetLink, ownerId: string, valid: Set<string>): KnowledgeBlockReason | null {
+  if (asset.ownerId !== ownerId || !publishedAssetVisibilities.includes(asset.visibility)) return "restricted";
+  if (asset.archivedAt || asset.status === "ARCHIVED") return "archived";
+  if (asset.status !== KnowledgeAssetStatus.READY) return asset.status === "PROCESSING" ? "processing" : "failed";
+  if (reviewStatus !== KnowledgeAssetReviewStatus.APPROVED) return reviewStatus === "PENDING" ? "pending" : "rejected";
+  return !asset.checksum || !valid.has(assetId) ? "invalid" : null;
+}
+type KnowledgeBlockReason = "restricted" | "archived" | "processing" | "failed" | "pending" | "rejected" | "invalid";
+
+async function unavailableKnowledge(db: Prisma.TransactionClient, ownerId: string, links: ReleaseAssetLink[]) {
+  const valid = await knowledgeContentIds(db, ownerId, links.map(l => l.assetId));
+  return links.flatMap(link => {
+    const reason = knowledgeBlockReason(link, ownerId, valid);
+    return reason ? [{ asset: link.asset, reason }] : [];
+  });
+}
+
 export async function getRepresentativeOperationsSnapshot(
   input: {
     representativeSlug: string;
@@ -1961,7 +1993,7 @@ export async function getRepresentativeOperationsSnapshot(
           workspaceVersion: { select: { currentId: true, publishedId: true } },
         } },
         channelBindings: { orderBy: { kind: "asc" } },
-        knowledgeAssetLinks: { where: { enabled: true } },
+        knowledgeAssetLinks: { where: { enabled: true }, select: { assetId: true, reviewStatus: true, asset: { select: releaseAssetFields } } },
         skillPackLinks: {
           where: { enabled: true },
           include: {
@@ -1984,7 +2016,23 @@ export async function getRepresentativeOperationsSnapshot(
     });
     if (!representative) return null;
 
+    const blocked = await unavailableKnowledge(prisma, representative.ownerId, representative.knowledgeAssetLinks);
+    const blockers = blocked.map(({ asset, reason }) => asset.ownerId === ownerId
+      ? { title: asset.title, version: asset.processingVersion, reason }
+      : { title: "—", version: null, reason: "restricted" as const });
+    const version = representative.activeVersion;
+    // WorkbenchRetrieval already reports consent and pending sync. Only
+    // report projection counts after this exact release has been authorized.
+    const index = ownerId && version && (!representative.id.startsWith("onboarding-") ||
+      (representative.openvikingEnabled && representative.openvikingAutoRecall &&
+        await currentWorkbenchRetrieval(prisma, representative.id, version.id)))
+      ? await (await import("./openviking")).getPublishedKnowledgeReadiness({
+      representative, publishedVersionId: version.id, snapshot: version.snapshot,
+    }) : null;
+    const titles = new Map(representative.knowledgeAssetLinks.filter(l => l.asset.ownerId === ownerId)
+      .map(l => ["knowledge/" + l.assetId + ".md", l.asset.title]));
     const readiness = buildRepresentativeReadiness({
+      agentBehavior: representative.agentBehavior,
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
       tone: representative.tone,
@@ -1992,6 +2040,7 @@ export async function getRepresentativeOperationsSnapshot(
       humanInLoop: representative.humanInLoop,
       handoffPrompt: normalizeRepresentativeHandoffPrompt(representative.handoffPrompt),
       knowledgeCount: representative.knowledgeAssetLinks.length,
+      knowledgeBlocked: !!blocked.length,
       knowledgePackItemCount: countKnowledgePackItems(representative.knowledgePack),
       channelCount: representative.channelBindings.length,
       enabledSkillCount: representative.skillPackLinks.length,
@@ -2052,6 +2101,9 @@ export async function getRepresentativeOperationsSnapshot(
         updatedAt: representative.updatedAt.toISOString(),
       },
       readiness,
+      ...(blockers.length ? { knowledgeBlockers: blockers } : {}),
+      ...(index ? { publicIndex: { status: index.status, expected: index.expected, projected: index.projected,
+        missing: index.missingKeys.map(key => titles.get(key) ?? key.split("/")[0]!) } } : {}),
       channels: representative.channelBindings.map((binding) => ({
         kind: binding.kind.toLowerCase() as "web" | "matrix" | "telegram",
         status: binding.status.toLowerCase(),
@@ -3127,6 +3179,18 @@ export async function completeInlineGenerationRun(input: {
     reasonCode: string;
   };
 }) {
+  // Last pre-commit guard for all generation adapters. Reuse the original
+  // lease and failure path without retaining model-provided side effects.
+  if (containsToolProtocol(input.replyText)) {
+    input = {
+      conversationId: input.conversationId, runId: input.runId, outboxId: input.outboxId,
+      leaseAttempt: input.leaseAttempt, senderDisplayName: input.senderDisplayName,
+      replyText: TOOL_PROTOCOL_FAILURE_TEXT, countUsage: false, deliveryKind: "other_notice",
+      ...(input.completeOutbox !== undefined ? { completeOutbox: input.completeOutbox } : {}),
+      ...(input.memoryUse ? { memoryUse: { runId: input.memoryUse.runId, outcome: "generation_failed" } } : {}),
+      sourceIndependentPublicRecovery: { reasonCode: "tool_protocol_output_blocked" },
+    };
+  }
   const replyText = input.citationRanges ? input.replyText : input.replyText.trim();
   if (!replyText.trim()) throw new Error("Reply text is required.");
   if (input.keepConversationQueued && input.humanHandoff) {
@@ -3162,7 +3226,7 @@ export async function completeInlineGenerationRun(input: {
 
   const queuedV2 = input.intent === "agent_v2" && input.completeOutbox === false && input.memoryUse?.outcome === "completed";
   const retryableKnowledgeLocks = queuedV2 ? [POSTGRES_LOCK_NOT_AVAILABLE] : [];
-  const completedResult = await runConversationWriteTransaction(async (tx) => {
+  const complete = async (tx: Prisma.TransactionClient, markWebAnswer?: () => void) => {
     await tx.$executeRaw`
       SELECT pg_advisory_xact_lock(hashtext(${input.conversationId}))
     `;
@@ -3623,6 +3687,7 @@ export async function completeInlineGenerationRun(input: {
     });
     const checkWebEnqueue = queuedV2 && run.conversation.sourceChannel === "web"
       && input.memoryUse?.outcome === "completed" && input.memoryUse.injectedItemIds.length > 0;
+    if (checkWebEnqueue && !input.humanHandoff) markWebAnswer?.();
     const rethrowSourceError = (error: unknown): never => {
       if (checkWebEnqueue && error instanceof MemoryUseExecutionError && error.code === "memory_use_source_rejected") {
         throw new AgentContextAuthorizationError();
@@ -3819,7 +3884,11 @@ export async function completeInlineGenerationRun(input: {
       }
     }
     return { run: completed, message };
-  }, retryableKnowledgeLocks).catch(error => {
+  };
+  const completedResult = await (queuedV2
+    ? commitKnowledgeAnswer(complete)
+    : runConversationWriteTransaction(complete)
+  ).catch(error => {
     if (queuedV2 && isPrismaWriteConflict(error, retryableKnowledgeLocks)) throw new AgentContextTemporaryError();
     throw error;
   });
@@ -4357,7 +4426,7 @@ export async function updateGenerationPiStream(input: {
   if (!Number.isSafeInteger(input.sequence) || input.sequence < 1) {
     throw new Error("Pi stream sequence must be a positive integer.");
   }
-  const text = input.previewPhase === "withheld" || input.previewPhase === "revising" ? "" : input.text.slice(-32_000);
+  const text = input.previewPhase === "withheld" || input.previewPhase === "revising" || containsToolProtocolPrefix(input.text) ? "" : input.text.slice(-32_000);
   return runConversationWriteTransaction(async (tx) => {
     await fenceGenerationWorkLease(tx, input);
     const run = await tx.generationRun.findUnique({
@@ -6991,6 +7060,7 @@ export async function retryGenerationDelivery(input: {
   leaseAttempt: number;
   outputMessageId?: string;
   errorMessage: string;
+  blockedToolProtocol?: true;
   providerOutcomeUnknown?: boolean;
   providerRejected?: boolean;
   providerRequestNotSent?: boolean;
@@ -7023,11 +7093,12 @@ export async function retryGenerationDelivery(input: {
         || attempt.attemptPhase === MessageDeliveryAttemptPhase.RECONCILIATION_REQUIRED
         || (!providerRequestNotSent && !input.providerRejected && generationDeliveryMayHaveReachedProvider(attempt.attemptPhase))
       ));
-    const deadLetter = providerOutcomeUnknown || input.leaseAttempt >= GENERATION_WORK_MAX_ATTEMPTS;
+    const deadLetter = input.blockedToolProtocol === true || providerOutcomeUnknown || input.leaseAttempt >= GENERATION_WORK_MAX_ATTEMPTS;
     const failureCode = providerOutcomeUnknown
       ? input.providerOutcomeCode ?? (input.providerOutcomeUnknown
         ? "telegram_provider_outcome_unknown"
         : "provider_outcome_unknown_after_dispatch")
+      : input.blockedToolProtocol ? "tool_protocol_output_blocked"
       : deadLetter
         ? "generation_delivery_attempts_exhausted"
         : "channel_delivery_failed";
@@ -8464,15 +8535,17 @@ export async function retryConversationMessageDelivery(input: {
   errorMessage: string;
   providerRejected?: boolean;
   providerRetryAfterMs?: number;
+  blockedToolProtocol?: true;
   providerOutcomeUnknown?: boolean;
   providerOutcomeCode?:
     | "telegram_provider_outcome_unknown"
     | "matrix_provider_outcome_unknown";
 }) {
   return prisma.$transaction(async (tx) => {
-    const deadLetter = input.providerOutcomeUnknown === true || input.leaseAttempt >= 5;
+    const deadLetter = input.blockedToolProtocol === true || input.providerOutcomeUnknown === true || input.leaseAttempt >= 5;
     const failureCode = input.providerOutcomeUnknown
       ? input.providerOutcomeCode ?? "telegram_provider_outcome_unknown"
+      : input.blockedToolProtocol ? "tool_protocol_output_blocked"
       : deadLetter
         ? "conversation_message_delivery_attempts_exhausted"
         : "conversation_message_delivery_failed";
@@ -9323,6 +9396,58 @@ export async function controlPublicAudienceTask(input: PublicTaskControlPrincipa
   });
 }
 
+// Legacy citation titles and excerpts also accompany the message itself.
+// Revalidate the entire page in one statement, independently of range lookups.
+async function publicCitationAccess(
+  representativeId: string,
+  citations: Array<{ knowledgeAssetId: string | null }>,
+) {
+  const ids = [...new Set(citations.flatMap(c => c.knowledgeAssetId ? [c.knowledgeAssetId] : []))];
+  const bindings = ids.length ? await prisma.$queryRaw<Array<{ assetId: string }>>`
+    SELECT binding."assetId"
+    FROM "KnowledgeAssetRepresentative" binding
+    JOIN "KnowledgeAsset" asset ON asset.id = binding."assetId"
+    JOIN "Representative" rep ON rep.id = binding."representativeId"
+    WHERE rep.id = ${representativeId} AND binding."assetId" = ANY(${ids}::text[])
+      AND binding.enabled AND binding."reviewStatus" = 'APPROVED'
+      AND asset."ownerId" = rep."ownerId" AND asset."archivedAt" IS NULL AND asset.status <> 'ARCHIVED'
+      AND asset.visibility::text IN (${Prisma.join(publishedAssetVisibilities)})
+  ` : [];
+  const allowed = new Set(bindings.map(row => row.assetId));
+  return (citation: { knowledgeAssetId: string | null }) =>
+    citation.knowledgeAssetId == null || allowed.has(citation.knowledgeAssetId);
+}
+
+const latestPublicCorrection = {
+  where: { kind: "correction" }, select: { after: true }, orderBy: { sequence: "desc" }, take: 1,
+} as const;
+
+function publicFeedbackText(text: string) {
+  return containsToolProtocol(text) ? TOOL_PROTOCOL_FAILURE_TEXT : text;
+}
+
+function publicCorrectionNotice(record: Parameters<typeof feedbackRecord>[0]) {
+  const notice = feedbackRecord(record);
+  return { ...notice, before: publicFeedbackText(notice.before), after: publicFeedbackText(notice.after),
+    note: publicFeedbackText(notice.note) };
+}
+
+// A correction replaces the delivered reply, including its evidence and files.
+// The original remains intact for delivery state checks and the Owner's audit.
+function publicReply<T extends Parameters<typeof readableMessage>[0] & {
+  text: string | null; content: unknown; inboxFeedback: Array<{ after: string }>;
+}>(original: T) {
+  const correction = readableMessage(original) && ["SENT", "EDITED"].includes(original.deliveryStatus)
+    ? original.inboxFeedback?.[0] : undefined;
+  const blocked = containsToolProtocol(original.text ?? "");
+  const correctedText = correction && publicFeedbackText(correction.after);
+  const message = blocked || correction
+    ? { ...original, text: correctedText ?? TOOL_PROTOCOL_FAILURE_TEXT, content: null,
+        citations: [], citationRanges: [], attachments: [] }
+    : original;
+  return { message, blocked, correctedText };
+}
+
 export async function getPublicGenerationRunSnapshot(input: {
   representativeSlug: string;
   runId: string;
@@ -9343,6 +9468,7 @@ export async function getPublicGenerationRunSnapshot(input: {
     include: {
       conversation: {
         select: {
+          representativeId: true,
           outboxEvents: {
             where: {
               aggregateType: "generation_run",
@@ -9361,12 +9487,12 @@ export async function getPublicGenerationRunSnapshot(input: {
           text: true,
           content: true,
           citationRanges: publicCitationRangeProjection,
-          deliveryStatus: true,
-          failureCode: true,
+          ...visibilityFields,
+          inboxFeedback: latestPublicCorrection,
           createdAt: true,
-          redactedAt: true,
           citations: {
             select: {
+              knowledgeAssetId: true,
               title: true,
               excerpt: true,
               memoryUseItem: { select: { id: true, sourceKind: true } },
@@ -9382,11 +9508,14 @@ export async function getPublicGenerationRunSnapshot(input: {
   if (!run) return null;
 
   const presentationRun = run;
-  const outputMessage = presentationRun.outputMessage;
+  const originalOutput = presentationRun.outputMessage;
+  const reply = originalOutput && publicReply(originalOutput);
+  const outputMessage = reply?.message;
+  const blockedOutput = reply?.blocked || reply?.correctedText !== undefined;
   const memoryDeliveryBlocked =
     outputMessage?.failureCode === GENERATION_MEMORY_DELIVERY_BLOCKED_ERROR;
   const generationOutbox = run.conversation.outboxEvents[0];
-  const outputAwaitingDelivery = Boolean(outputMessage && isUnpublishedGenerationOutput(outputMessage));
+  const outputAwaitingDelivery = Boolean(originalOutput && isUnpublishedGenerationOutput(originalOutput));
   const deliveryCanceled = outputAwaitingDelivery && outputMessage?.deliveryStatus === MessageDeliveryStatus.CANCELED;
   const retryPending = presentationRun.status === GenerationRunStatus.FAILED
     && Boolean(
@@ -9398,17 +9527,20 @@ export async function getPublicGenerationRunSnapshot(input: {
   if (memoryDeliveryBlocked || deliveryCanceled) status = "canceled";
   else if (outputAwaitingDelivery && generationOutbox?.status === "DEAD_LETTER") status = "failed";
   else if (outputAwaitingDelivery || retryPending) status = "processing";
-  const statusOnly = Boolean(outputMessage?.redactedAt);
+  const statusOnly = Boolean(outputMessage?.redactedAt || (outputMessage?.retentionExpiresAt && outputMessage.retentionExpiresAt <= new Date()));
   const showRunDetails = !statusOnly && !memoryDeliveryBlocked && !retryPending && !outputAwaitingDelivery;
   const visibleOutput = outputMessage && !statusOnly && !memoryDeliveryBlocked && !outputAwaitingDelivery;
 
+  const citations = visibleOutput
+    ? outputMessage.citations.filter(await publicCitationAccess(run.conversation.representativeId, outputMessage.citations))
+    : [];
   const runtimeOutcome = readConversationGenerationRuntimeOutcome(
     presentationRun.contextSnapshot,
   );
-  const sourceDisclosure = visibleOutput
+  const sourceDisclosure = visibleOutput && !blockedOutput
     ? resolvePublicWebAnswerSourceDisclosure({
         modelGenerated: runtimeOutcome?.mode === "model",
-        hasAuthorizedCitation: outputMessage.citations.length > 0,
+        hasAuthorizedCitation: citations.length > 0,
         ...(runtimeOutcome?.verifiedToolEvidence
           ? { hasVerifiedToolEvidence: true }
           : {}),
@@ -9457,7 +9589,8 @@ export async function getPublicGenerationRunSnapshot(input: {
       ? {
           message: {
             id: outputMessage.id,
-            text: renderPublicConversationMessageText(outputMessage),
+            text: reply?.correctedText ?? renderPublicConversationMessageText(outputMessage),
+            ...(reply?.correctedText !== undefined ? { corrected: true as const } : {}),
             status: outputMessage.deliveryStatus.toLowerCase(),
             createdAt: outputMessage.createdAt.toISOString(),
             ...(projectPublicCitationRanges(outputMessage) ? { citationRanges: projectPublicCitationRanges(outputMessage) } : {}),
@@ -9467,13 +9600,13 @@ export async function getPublicGenerationRunSnapshot(input: {
             suggestedActions: readPublicSuggestedActions(outputMessage.content),
             sources: readPublicAnswerSources(outputMessage.content),
             execution: readPublicExecution(outputMessage.content),
-            citations: outputMessage.citations.map((citation) => ({
+            citations: citations.map((citation) => ({
               title: citation.title,
               kind: citation.memoryUseItem?.sourceKind === "PUBLIC_KNOWLEDGE" ? "knowledge" as const
                 : citation.memoryUseItem?.sourceKind ? "memory" as const : "authorized" as const,
               ...(citation.excerpt ? { excerpt: citation.excerpt } : {}),
             })),
-            ...(outputMessage.citations.some(
+            ...(citations.some(
               (citation) => Boolean(citation.memoryUseItem),
             )
               ? {
@@ -9517,7 +9650,7 @@ function readGenerationPiStream(value: unknown): {
     || !Number.isSafeInteger(stream.leaseAttempt) || Number(stream.leaseAttempt) < 1)) return null;
   return {
     sequence: stream.sequence,
-    text: stream.version === 2 && ["withheld", "revising"].includes(String(stream.phase)) ? "" : stream.text.slice(-32_000),
+    text: containsToolProtocolPrefix(stream.text) || (stream.version === 2 && ["withheld", "revising"].includes(String(stream.phase))) ? "" : stream.text.slice(-32_000),
     updatedAt: stream.updatedAt,
     ...(stream.version === 2 ? { phase: stream.phase as "generating" | "verifying" | "revising" | "withheld", leaseAttempt: Number(stream.leaseAttempt) } : {}),
   };
@@ -9548,7 +9681,7 @@ export async function getPublicReplyFile(input: {
       select: { fileName: true, checksum: true } } },
   });
   const file = message?.attachments[0];
-  if (!message?.text || !file || !["result.md", "result.txt"].includes(file.fileName)
+  if (!message?.text || containsToolProtocol(message.text) || !file || !["result.md", "result.txt"].includes(file.fileName)
     || createHash("sha256").update(message.text).digest("hex") !== file.checksum) return null;
   return { text: message.text, fileName: file.fileName };
 }
@@ -9581,11 +9714,12 @@ export async function getPublicConversationHistory(input: {
           ],
         },
         include: {
-          inboxFeedback:{where:{kind:"correction"},select:{after:true},orderBy:{sequence:"desc"},take:1},
+          inboxFeedback: latestPublicCorrection,
           feedbackNotice:{select:{...feedbackFields,message:{select:visibilityFields}}},
           citationRanges: publicCitationRangeProjection,
           citations: {
             select: {
+              knowledgeAssetId: true,
               title: true,
               excerpt: true,
               memoryUseItem: {
@@ -9648,9 +9782,10 @@ export async function getPublicConversationHistory(input: {
   const interactions = conversation.messages.map(message => readRequestInteraction(message.content));
   const preparationIds = [...new Set(interactions.flatMap(i => i?.preparationId ? [i.preparationId] : []))];
   const requestIds = [...new Set(interactions.flatMap(i => i?.requestId ? [i.requestId] : []))];
-  const [preparations, requests] = await Promise.all([
+  const [preparations, requests, canDisplayCitation] = await Promise.all([
     preparationIds.length ? prisma.serviceRequestPreparation.findMany({ where: { id: { in: preparationIds }, conversationId: conversation.id, actorRole: "visitor", audienceIdentityId: input.audienceIdentityId }, select: { id: true, status: true, revision: true } }) : Promise.resolve([]),
     requestIds.length ? prisma.serviceRequest.findMany({ where: { id: { in: requestIds }, conversationId: conversation.id, audienceIdentityId: input.audienceIdentityId }, select: { id: true, direction: true, parentId: true } }) : Promise.resolve([]),
+    publicCitationAccess(conversation.representativeId, conversation.messages.flatMap(message => message.citations)),
   ]);
   const preparationById = new Map(preparations.map(p => [p.id, p]));
   const requestById = new Map(requests.map(r => [r.id, r]));
@@ -9662,6 +9797,7 @@ export async function getPublicConversationHistory(input: {
     messages: [...conversation.messages]
       .reverse()
       .filter((message) => {
+        if (message.retentionExpiresAt && message.retentionExpiresAt <= new Date()) return false;
         if (message.senderType === MessageSenderType.REPRESENTATIVE) {
           return message.failureCode !== GENERATION_MEMORY_DELIVERY_BLOCKED_ERROR
             && !isUnpublishedGenerationOutput(message);
@@ -9680,22 +9816,25 @@ export async function getPublicConversationHistory(input: {
         }
         return true;
       })
-      .map((message) => {
-      const correction = readableMessage(message) && ["SENT", "EDITED"].includes(message.deliveryStatus)
-        ? message.inboxFeedback?.[0] : undefined;
-      const notice = message.feedbackNotice;
+      .map((original) => {
+      const reply = original.senderType === MessageSenderType.REPRESENTATIVE ? publicReply(original) : undefined;
+      const message = reply?.message ?? original;
+      const blockedOutput = reply?.blocked;
+      const correction = reply?.correctedText !== undefined;
+      const notice = blockedOutput ? null : message.feedbackNotice;
       const interaction = message.redactedAt ? null : readRequestInteraction(message.content);
-      const displayRunId = message.citations.find(
+      const citations = message.citations.filter(canDisplayCitation);
+      const displayRunId = citations.find(
         (citation) => Boolean(citation.memoryUseItem),
       )?.memoryUseItem?.useRun.generationRunId;
       const generation = message.outputForGenerationRuns[0];
       const runtimeOutcome = readConversationGenerationRuntimeOutcome(
         generation?.contextSnapshot,
       );
-      const sourceDisclosure = message.senderType === MessageSenderType.REPRESENTATIVE
+      const sourceDisclosure = !blockedOutput && message.senderType === MessageSenderType.REPRESENTATIVE
         ? resolvePublicWebAnswerSourceDisclosure({
           modelGenerated: runtimeOutcome?.mode === "model",
-          hasAuthorizedCitation: message.citations.length > 0,
+          hasAuthorizedCitation: citations.length > 0,
           ...(runtimeOutcome?.verifiedToolEvidence
             ? { hasVerifiedToolEvidence: true }
             : {}),
@@ -9713,12 +9852,12 @@ export async function getPublicConversationHistory(input: {
         role: message.senderType === MessageSenderType.AUDIENCE ? ("user" as const) : ("assistant" as const),
         senderType: normalizeSenderType(message.senderType),
         ...(message.senderDisplayName ? { senderDisplayName: message.senderDisplayName } : {}),
-        text: correction?.after ?? requestInteractionDisplayText(
+        text: reply?.correctedText ?? requestInteractionDisplayText(
           message.senderType === MessageSenderType.AUDIENCE ? stripPublicSkillSelectionPrefix(renderPublicConversationMessageText(message)) : renderPublicConversationMessageText(message),
           interaction, preparationById.get(interaction?.preparationId ?? ""), requestById.get(interaction?.requestId ?? ""),
         ),
         ...(correction ? {corrected:true} : {}),
-        ...(notice?.kind==="correction" && readableMessage(notice.message) && readableMessage(message)?{correctionNotice:feedbackRecord(notice)}:{}),
+        ...(notice?.kind==="correction" && readableMessage(notice.message) && readableMessage(message)?{correctionNotice:publicCorrectionNotice(notice)}:{}),
         ...(!correction && projectPublicCitationRanges(message) ? { citationRanges: projectPublicCitationRanges(message) } : {}),
         status: message.deliveryStatus.toLowerCase(),
         createdAt: message.createdAt.toISOString(),
@@ -9734,7 +9873,7 @@ export async function getPublicConversationHistory(input: {
         suggestedActions: correction || message.redactedAt ? [] : readPublicSuggestedActions(message.content),
         sources: correction ? [] : readPublicAnswerSources(message.content),
         execution: correction || message.redactedAt ? [] : readPublicExecution(message.content),
-        citations: correction ? [] : message.citations.map((citation) => ({
+        citations: correction ? [] : citations.map((citation) => ({
           title: citation.title,
           kind: citation.memoryUseItem?.sourceKind === "PUBLIC_KNOWLEDGE" ? "knowledge" as const
             : citation.memoryUseItem?.sourceKind ? "memory" as const : "authorized" as const,
@@ -9772,10 +9911,14 @@ function isUnpublishedGenerationOutput(message: { content: unknown; deliveryStat
 }
 
 export function renderPublicConversationMessageText(message: {
+  senderType?: MessageSenderType;
   text?: string | null;
   content?: unknown;
   attachments?: Array<{ fileName: string }>;
 }) {
+  if ((!message.senderType || message.senderType === MessageSenderType.REPRESENTATIVE) && containsToolProtocol(message.text ?? "")) {
+    return TOOL_PROTOCOL_FAILURE_TEXT;
+  }
   if (isJsonRecord(message.content) && message.content.citationProtocol === "reference-v1") return message.text ?? "";
   const text = stripLegacyUnverifiedToolFallbackPrefix(message.text || "");
   const publicText = text
@@ -12989,12 +13132,7 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
         orderBy: { assetId: "asc" },
         select: {
           id: true, assetId: true, reviewStatus: true, usageMode: true,
-          asset: {
-            select: {
-              checksum: true, status: true, visibility: true, ownerId: true, archivedAt: true,
-              processingVersion: true, title: true, sourceObjectKey: true, sourceObjectBucket: true, sourceObjectChecksum: true,
-            },
-          },
+          asset: { select: { ...releaseAssetFields, sourceObjectKey: true, sourceObjectBucket: true, sourceObjectChecksum: true } },
         },
       },
       capabilityProfiles: {
@@ -13063,11 +13201,9 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
     representativeId: target.id, ownerId: input.ownerId, faq: pack?.faq,
     settings: pack?.workbenchSettings ?? defaultKnowledgeSettings(representative.knowledgeAssetLinks.map(link => link.assetId)),
   }) : null;
-  if (target.id !== representative.id || (!workbench && representative.knowledgeAssetLinks.some(({ asset, reviewStatus }) =>
-    reviewStatus !== KnowledgeAssetReviewStatus.APPROVED || asset.status !== KnowledgeAssetStatus.READY ||
-    asset.ownerId !== input.ownerId || asset.archivedAt || !asset.checksum ||
-    !["SELECTED_REPRESENTATIVES", "PUBLIC_MATERIAL"].includes(asset.visibility)))) {
-    throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  if (target.id !== representative.id) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  if (!workbench && (await unavailableKnowledge(tx, input.ownerId, representative.knowledgeAssetLinks)).length) {
+    throw new PublicationReviewError("knowledge_not_ready");
   }
   const links = workbench?.links ?? representative.knowledgeAssetLinks;
   const access = full ? readAccessDraft(representative.workspaceAccessDraft) : null;
@@ -13076,6 +13212,7 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
   const groupActivation = channels ? workbenchGroupActivation[channels.groupActivation] : representative.groupActivation;
   if (full) {
     const readiness = buildRepresentativeReadiness({
+      agentBehavior: representative.agentBehavior,
       displayName: representative.displayName,
       roleSummary: representative.roleSummary,
       tone: representative.tone,
@@ -13090,14 +13227,11 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
     });
     const incomplete = readiness.filter(item => !item.complete &&
       !(isWorkbench && (item.id === "channel" || item.id === "knowledge")));
+    if (incomplete.some(item => item.id === "answer_policy")) throw new PublicationReviewError("answer_policy_unsupported");
     if (incomplete.some(item => item.id === "skills")) throw verificationFailed();
     if (incomplete.length) {
       throw new Error(`Representative is not publish-ready: ${incomplete.map((item) => item.label).join(", ")}.`);
     }
-    if (!isAgentBehaviorSupportedByV2(readAgentBehavior(representative.agentBehavior))) {
-      throw new Error("Representative answer policy is not supported by the current V2 runtime.");
-    }
-
   }
   const { owner, ...release } = representative;
   const draft = input.mode === "knowledge" ? {
@@ -13118,12 +13252,15 @@ async function prepareRepresentativePublication(tx: Prisma.TransactionClient, in
     ...access, publicMode,
     ...(workbench ? { knowledgeSettings: workbench.settings, workbenchDraftRevision: pack!.revision } : {}),
   };
-  if (!await hasKnowledgeContent(tx, input.ownerId, links.map(l => l.assetId))) {
-    throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  if (workbench && (await knowledgeContentIds(tx, input.ownerId, links.map(l => l.assetId))).size !== links.length) {
+    throw new PublicationReviewError("knowledge_not_ready");
   }
   const assetGrants = representative.knowledgeAssetLinks.map(({ id, usageMode, asset }) => [id, usageMode, asset.visibility]);
-  const plan = await publicationPlan(tx, input, representative, draft, assetGrants, catalog,
-    new Map(links.map(link => [link.assetId, link.asset.title])));
+  const plan = await publicationPlan(tx, input, representative, draft, assetGrants, {
+    signature: full && isWorkbench ? owner.accountDisplayName ?? owner.displayName : owner.displayName,
+    titles: links.map(l => ({ id: l.assetId, title: l.asset.title })),
+    draftIdentity: pack?.identitySummary ?? "",
+  }, catalog);
   return { representative, plan, workbench, isWorkbench, authorizedSync, groupActivation };
 }
 
@@ -14867,6 +15004,7 @@ function countRepresentativeSkillIssues(links: Array<{
 }
 
 export function buildRepresentativeReadiness(input: {
+  agentBehavior?: unknown;
   displayName: string;
   roleSummary: string;
   tone: string;
@@ -14874,11 +15012,13 @@ export function buildRepresentativeReadiness(input: {
   humanInLoop: boolean;
   handoffPrompt: string;
   knowledgeCount: number;
+  knowledgeBlocked?: boolean;
   knowledgePackItemCount: number;
   channelCount: number;
   enabledSkillCount: number;
   skillIssueCount: number;
 }): RepresentativeOperationsSnapshot["readiness"] {
+  const supportedPolicy = supportsPublicationPolicy(input.agentBehavior);
   return [
     {
       id: "identity",
@@ -14887,9 +15027,17 @@ export function buildRepresentativeReadiness(input: {
       detail: "Name, role summary, and response tone are configured.",
     },
     {
+      id: "answer_policy",
+      label: "Answer policy",
+      complete: supportedPolicy,
+      detail: supportedPolicy
+        ? "The answer policy is supported."
+        : "Review the answer policy in Identity & voice. Publishing requires general answers and public lookups. For specialty evidence, choose materials first or general explanations.",
+    },
+    {
       id: "knowledge",
       label: "Knowledge scope",
-      complete: input.knowledgeCount > 0 || input.knowledgePackItemCount > 0,
+      complete: !input.knowledgeBlocked && (input.knowledgeCount > 0 || input.knowledgePackItemCount > 0),
       detail: "At least one reviewed source or knowledge pack is available.",
     },
     {

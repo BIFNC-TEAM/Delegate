@@ -257,6 +257,7 @@ export async function verifyRelease(env: Environment) {
   const visible = await api("versions?preview=1");
   assert.equal(visible.representative.activeVersion, 2);
   assert.equal(visible.versions.length, 2);
+  assert.equal(visible.publicIndex, undefined, "Unapproved retrieval must not be reported as an index failure");
   assert.equal(await prisma.representativeContextSync.count({ where: { representativeId: t.id } }), 0);
 
   if (!env.enabled) {
@@ -278,6 +279,16 @@ export async function verifyRelease(env: Environment) {
   } else {
     assert.equal(visible.publicationRestriction, null);
     const outdated = await reviewRestore(api, first);
+    // An account rename is outside the scope of a knowledge correction.
+    const newName = "尚未发布的署名";
+    await prisma.owner.update({ where: { id: owner.id }, data: { accountDisplayName: newName } });
+    const { review: correction } = await api("versions", { ...knowledge, action: "preview" });
+    assert.equal(correction.signature, firstDraft.ownerName);
+    assert.equal(correction.after.summary, correction.before.summary);
+    assert.equal(correction.after.faq.length, correction.before.faq.length + 1);
+    const { review: renamed } = await api("versions", { ...fields, expectedOwnerName: newName, action: "preview" });
+    assert.equal(renamed.signature, newName);
+    await prisma.owner.update({ where: { id: owner.id }, data: { accountDisplayName: owner.accountDisplayName } });
     const staleKnowledge = await preview(api, knowledge);
     await replacePrice(api, t);
     await checkUnchanged(t, async () => {

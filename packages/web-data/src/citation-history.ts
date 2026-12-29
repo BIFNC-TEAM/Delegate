@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { AgentContextAuthorizationError } from "@delegate/runtime";
-import { citationHistoryScopeInTransaction, matchesStoredCitationInput, readStoredCitationScope, revalidateCitationHistoryAcquisitionInTransaction, type CitationHistoryScope } from "./agent-context-authorization";
+import { containsToolProtocol } from "@delegate/model-runtime/tool-protocol";
+import { authorizedHistoricalItemsInTransaction, citationHistoryScopeInTransaction, matchesStoredCitationInput, readOutputLabelDependencies, readStoredCitationScope, revalidateCitationHistoryAcquisitionInTransaction, type CitationHistoryScope } from "./agent-context-authorization";
 import {
   citationBodyHash, citationFingerprint, parseCitationAcquisition, readCitationRangesInTransaction,
   readDeliveredCitationOriginInTransaction, readHistoricalCitationAcquisition, readHistoricalPublicCitationProjectionInTransaction,
@@ -36,6 +37,38 @@ async function authorized(tx: Tx, scope: CitationHistoryScope, originRunId: stri
   }
 }
 
+// Keep a file label from being copied into an untracked answer on the next
+// turn. A new search can provide the name again under the current grant.
+function projectHistoryText(snapshot: unknown, text: string, unavailable: Array<{ start: number; end: number }> = []) {
+  let labels;
+  try { labels = readOutputLabelDependencies(snapshot, text); }
+  catch (error) {
+    if (error instanceof AgentContextAuthorizationError) return CITATION_HISTORY_UNAVAILABLE;
+    throw error;
+  }
+  const spans = [
+    ...labels.map(range => ({ ...range, replacement: "〔资料名称请重新检索〕" })),
+    ...unavailable.map(({ start, end }) => ({ start, end, replacement: CITATION_HISTORY_UNAVAILABLE })),
+  ].sort((a, b) => a.start - b.start);
+  // Use original offsets for both sources. A withdrawn span takes priority
+  // even when its boundary falls inside a quoted name.
+  const merged: typeof spans = [];
+  for (const span of spans) {
+    const last = merged.at(-1);
+    if (last && last.end > span.start) {
+      last.end = Math.max(last.end, span.end);
+      last.replacement = CITATION_HISTORY_UNAVAILABLE;
+    } else merged.push(span);
+  }
+  let result = "";
+  let offset = 0;
+  for (const { start, end, replacement } of merged) {
+    result += text.slice(offset, start) + replacement;
+    offset = end;
+  }
+  return result + text.slice(offset);
+}
+
 async function projectAnswer(tx: Tx, scope: CitationHistoryScope, run: { id: string; contextSnapshot: unknown }, message: { id: string; text: string; content: unknown }, modelTime: number,
   origin: Awaited<ReturnType<typeof readDeliveredCitationOriginInTransaction>>, lockPublicKnowledge?: true) {
   const content = object(message.content);
@@ -46,20 +79,33 @@ async function projectAnswer(tx: Tx, scope: CitationHistoryScope, run: { id: str
   if (content.citationProtocol === "reference-v1") {
     const ranges = await readCitationRangesInTransaction(tx, message.id, message.text);
     if (!ranges) return { text: CITATION_HISTORY_UNAVAILABLE, annotationHash: citationFingerprint(["corrupt", content.citationManifest]) };
-    let text = message.text;
-    for (const range of [...ranges].reverse()) {
-      const checks = await Promise.all(range.sources.map(async item => {
-        if (!origin) return false;
-        const acquisition = readHistoricalCitationAcquisition(origin, item.source, item.acquisition);
-        if (!acquisition) return false;
-        if (origin.merged) {
-          const projection = await readHistoricalPublicCitationProjectionInTransaction(tx, origin, item.source, acquisition);
-          if (!projection) return false;
-        }
-        return authorized(tx, scope, run.id, acquisition, modelTime, lockPublicKnowledge);
-      }));
-      if (checks.some(value => !value)) text = text.slice(0, range.start) + CITATION_HISTORY_UNAVAILABLE + text.slice(range.end);
+    const groups = new Map<string, Set<string>>();
+    const hidden = new Set<typeof ranges[number]>();
+    const dependencies = new Map<typeof ranges[number], Array<{ useRunId: string; itemId: string }>>();
+    for (const range of ranges) {
+      const required: Array<{ useRunId: string; itemId: string }> = [];
+      for (const item of range.sources) {
+        // A valid occurrence of a source cannot repair a different occurrence
+        // with a bad ordinal, receipt or pre-merge identity.
+        const acquisition = origin && readHistoricalCitationAcquisition(origin, item.source, item.acquisition);
+        if (!acquisition || (origin.merged && !await readHistoricalPublicCitationProjectionInTransaction(tx, origin, item.source, acquisition))) {
+          hidden.add(range);
+        } else if (item.source.sourceKind === "public_knowledge" && acquisition.kind === "memory") {
+          const ids = groups.get(acquisition.useRunId) ?? new Set<string>();
+          ids.add(acquisition.itemId);
+          groups.set(acquisition.useRunId, ids);
+          required.push(acquisition);
+        } else if (!await authorized(tx, scope, run.id, acquisition, modelTime, lockPublicKnowledge)) hidden.add(range);
+      }
+      dependencies.set(range, required);
     }
+    const allowed = new Map<string, Set<string>>();
+    for (const [useRunId, ids] of groups) {
+      allowed.set(useRunId, await authorizedHistoricalItemsInTransaction(tx, scope, run.id, useRunId, ids, lockPublicKnowledge));
+    }
+    const unavailable = ranges.filter(range => hidden.has(range)
+      || dependencies.get(range)!.some(item => !allowed.get(item.useRunId)?.has(item.itemId)));
+    const text = projectHistoryText(run.contextSnapshot, message.text, unavailable);
     return { text, annotationHash: citationFingerprint(ranges) };
   }
 
@@ -83,7 +129,7 @@ async function projectAnswer(tx: Tx, scope: CitationHistoryScope, run: { id: str
     || (Array.isArray(traceSources) && traceSources.length > 0) || /\[S:[^\]\s]+\]/u.test(message.text);
   const checks = await Promise.all(dependencies.map(item => authorized(tx, scope, run.id, item, modelTime, lockPublicKnowledge)));
   const valid = !missing && (!known || (!origin?.merged && dependencies.length > 0)) && checks.every(Boolean);
-  return { text: known && !valid ? CITATION_HISTORY_UNAVAILABLE : message.text,
+  return { text: known && !valid ? CITATION_HISTORY_UNAVAILABLE : projectHistoryText(run.contextSnapshot, message.text),
     annotationHash: citationFingerprint([citations.map(citation => ({ id: citation.id, memoryUseItem: citation.memoryUseItem })), dependencies, knownPublic]) };
 }
 
@@ -91,7 +137,7 @@ async function readPair(tx: Tx, scope: CitationHistoryScope, runId: string, befo
   const run = await tx.generationRun.findFirst({ where: { id: runId, conversationId: scope.conversationId, episodeId: scope.episodeId,
     representativeVersionId: scope.representativeVersionId, status: "COMPLETED" }, include: { inputMessage: true, outputMessage: true } });
   if (!run || !run.outputMessage || run.inputMessage.senderType !== "AUDIENCE" || run.outputMessage.senderType !== "REPRESENTATIVE"
-    || run.outputMessage.deliveryStatus !== "SENT"
+    || run.outputMessage.deliveryStatus !== "SENT" || containsToolProtocol(run.outputMessage.text ?? "")
     || run.inputMessage.episodeId !== scope.episodeId || run.outputMessage.episodeId !== scope.episodeId
     || run.inputMessage.conversationId !== scope.conversationId || run.outputMessage.conversationId !== scope.conversationId
     || run.inputMessage.createdAt >= before || run.outputMessage.createdAt >= before

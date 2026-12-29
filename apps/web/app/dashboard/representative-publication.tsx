@@ -1,6 +1,6 @@
 "use client";
 
-import { publicationPriceReadiness } from "./publication-readiness";
+import { publicationAnswerIssue, publicationPriceReadiness, readPublicationResponse } from "./publication-readiness";
 import { useEffect, useRef, useState } from "react";
 import {
   CircleAlert,
@@ -137,7 +137,8 @@ export function RepresentativePublication(p: Props) {
   const missing = processing + failed;
   const delayed = assets.filter(a => ids.includes(a.id) && slowFile(a)).length;
   const checkingFiles = ids.length > 0 && (loading || !!readError);
-  const basicOk = [p.saved.ownerName, p.saved.name, p.saved.tagline].every(
+  const answerIssue = ops ? publicationAnswerIssue(p.saved.agentBehavior, ops.readiness) : "";
+  const basicOk = !answerIssue && [p.saved.ownerName, p.saved.name, p.saved.tagline].every(
     (v) => v.trim(),
   );
   const pricing = publicationPriceReadiness(
@@ -157,7 +158,7 @@ export function RepresentativePublication(p: Props) {
       ok: basicOk,
       note: basicOk
         ? "名称与简介已填写"
-        : "请填写创建者昵称、对外代理名称和简介。",
+        : answerIssue || "请填写创建者昵称、对外代理名称和简介。",
     },
     {
       section: "knowledge",
@@ -261,13 +262,13 @@ export function RepresentativePublication(p: Props) {
         return;
       }
       if (action === "preview") {
-        const { review: preview } = await readResponse<{ review: PublicationReview }>(response);
+        const { review: preview } = await readPublicationResponse<{ review: PublicationReview }>(response);
         if (!preview?.previewId || preview.mode !== "full") throw new Error("未能读取发布预览，请重试。");
         setReview({ preview, controls, operationId: crypto.randomUUID() });
         setModal("confirm");
         return;
       }
-      const result = await readResponse<{ version: { versionNumber: number } }>(response);
+      const result = await readPublicationResponse<{ version: { versionNumber: number } }>(response);
       setConfirmedVersion(result.version.versionNumber);
       setReview(undefined);
       setModal("success");
@@ -467,7 +468,7 @@ export function RepresentativePublication(p: Props) {
             </div>
           ))}
           {opsError && <WorkbenchNotice kind="error">{opsError}</WorkbenchNotice>}
-          {(opsError || (!pricing.waiting && !pricing.ok)) && (
+          {(opsError || answerIssue || (!pricing.waiting && !pricing.ok)) && (
             <button
               className="d-button"
               onClick={() => setAttempt((n) => n + 1)}

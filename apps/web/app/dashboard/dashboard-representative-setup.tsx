@@ -542,6 +542,7 @@ export function DashboardRepresentativeSetup({
   const localizedSetupSections = locale === "zh" ? setupSections : setupSectionsEn;
 
   const bindingRead = useRef<AbortController | null>(null);
+  const bindingsOnly = operations.representative.id.startsWith("onboarding-");
   const reloadKnowledgeAssets = useCallback(() => {
     bindingRead.current?.abort();
     const controller = new AbortController();
@@ -552,9 +553,9 @@ export function DashboardRepresentativeSetup({
     setKnowledgeAssetIds([]);
     setSavedKnowledgeAssetIds([]);
     setAssetReadError(null);
-    return refreshRepresentativeKnowledgeAssets(representativeSlug, setKnowledgeAssets,
+    return refreshRepresentativeKnowledgeAssets(representativeSlug, bindingsOnly, setKnowledgeAssets,
       setKnowledgeAssetIds, setSavedKnowledgeAssetIds, setKnowledgeAssetsLoading, setAssetReadError, controller.signal);
-  }, [representativeSlug]);
+  }, [representativeSlug, bindingsOnly]);
 
   useEffect(() => {
     void refreshSetup(representativeSlug, setSnapshot, setDraft, setError).catch(() =>
@@ -2401,6 +2402,7 @@ async function refreshSetupAfterConflict(
 
 async function refreshRepresentativeKnowledgeAssets(
   representativeSlug: string,
+  bindingsOnly: boolean,
   setAssets: (value: RepresentativeKnowledgeAsset[]) => void,
   setSelectedIds: (value: string[]) => void,
   setSavedIds: (value: string[]) => void,
@@ -2411,20 +2413,30 @@ async function refreshRepresentativeKnowledgeAssets(
   setLoading(true);
   try {
     const response = await fetch(
-      `/api/dashboard/representatives/${representativeSlug}/knowledge-assets`,
+      `/api/dashboard/representatives/${encodeURIComponent(representativeSlug)}/knowledge-assets${bindingsOnly ? "?view=bindings" : ""}`,
       { signal, cache: "no-store" },
     );
     if (!response.ok) throw new Error(await extractError(response));
-    const payload = (await response.json()) as { assets: RepresentativeKnowledgeAsset[] };
-    const selectedIds = payload.assets
+    const payload = await response.json();
+    if (signal.aborted) return;
+    if (bindingsOnly) {
+      // A missing or malformed response must not clear the draft's file links.
+      if (!Array.isArray(payload.selectedAssetIds) || !payload.selectedAssetIds.every((id: unknown) => typeof id === "string" && id)) {
+        throw new Error("无法核对当前关联资料，请重试。");
+      }
+      setSelectedIds(payload.selectedAssetIds);
+      setSavedIds(payload.selectedAssetIds);
+      return;
+    }
+    const assets = payload.assets as RepresentativeKnowledgeAsset[];
+    const selectedIds = assets
       .filter((asset) =>
         asset.representativeLinks.some(
           (link) => link.representativeSlug === representativeSlug && link.enabled,
         ),
       )
       .map((asset) => asset.id);
-    if (signal.aborted) return;
-    setAssets(payload.assets);
+    setAssets(assets);
     setSelectedIds(selectedIds);
     setSavedIds(selectedIds);
   } catch (nextError) {

@@ -1,7 +1,8 @@
 import { readKnowledgeSource, deleteKnowledgeSource } from "./knowledge-storage";
 import { randomUUID } from "node:crypto";
 import { prisma } from "./prisma";
-import { getKnowledgeAsset, processKnowledgeAsset, extractKnowledgeFile, replaceKnowledgeAssetSource, KnowledgeLibraryError, type KnowledgeAssetSourceReplacementInput } from "./knowledge-library";
+import { currentWorkbenchFileRetry, getKnowledgeAsset, listWorkbenchKnowledgeFiles, processKnowledgeAsset, extractKnowledgeFile, replaceKnowledgeAssetSource, KnowledgeLibraryError, type KnowledgeAssetSourceReplacementInput } from "./knowledge-library";
+import type { Prisma } from "@prisma/client";
 import { knowledgeIngestionContext, KnowledgeProcessingPending, KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS, lockKnowledgeAssetRows, type IngestionCheckpoint } from "./knowledge-ingestion-context";
 import { hasCurrentKnowledgeBinding } from "./knowledge-scoped-index";
 
@@ -26,25 +27,61 @@ export async function enqueueKnowledgeIngestion(ownerId: string | null | undefin
         throw new KnowledgeLibraryError("该文件仍在处理中，请完成后再替换。", 409);
       }
     }
-    const checkpoint = replacement ? { replacement: JSON.stringify(replacement) } : {};
-    await tx.knowledgeIngestionJob.upsert({
-      where: { assetId },
-      create: { assetId, ownerId: record.ownerId, checkpoint },
-      update: { status: "pending", checkpoint, availableAt: new Date(), attempts: 0, error: null, leaseToken: null, leaseExpiresAt: null },
-    });
+    await queueIngestion(tx, record.ownerId, assetId, replacement);
   });
   return replacement ? { ...asset, status: "processing" as const, processingError: null } : asset;
+}
+
+async function queueIngestion(tx: Prisma.TransactionClient, ownerId: string, assetId: string, replacement?: KnowledgeAssetSourceReplacementInput) {
+  const checkpoint = replacement ? { replacement: JSON.stringify(replacement) } : {};
+  await tx.knowledgeIngestionJob.upsert({
+    where: { assetId },
+    create: { assetId, ownerId, checkpoint },
+    update: { status: "pending", checkpoint, availableAt: new Date(), attempts: 0, error: null, leaseToken: null, leaseExpiresAt: null },
+  });
+}
+
+type WorkbenchRetry = "retry_index" | "reprocess";
+
+export async function retryWorkbenchKnowledgeFile(ownerId: string, assetId: string, action: WorkbenchRetry) {
+  if (!process.env.DATABASE_URL) {
+    const file = (await listWorkbenchKnowledgeFiles(ownerId)).find(row => row.id === assetId);
+    if (!file || file.retryAction !== action) throw retryConflict();
+    return processKnowledgeAsset(ownerId, assetId);
+  }
+  return recoverKnowledgeFile(ownerId, assetId, action);
+}
+
+function retryConflict() {
+  return new KnowledgeLibraryError("文件状态已变化，请刷新后核对可用的重试方式。", 409);
 }
 
 export async function enqueueKnowledgeIndexRecovery(ownerId: string | null | undefined, assetId: string) {
   const visible = await getKnowledgeAsset(ownerId, assetId);
   if (!process.env.DATABASE_URL) return visible;
+  return recoverKnowledgeFile(ownerId, assetId);
+}
+
+async function recoverKnowledgeFile(ownerId: string | null | undefined, assetId: string, workbenchAction?: WorkbenchRetry) {
   await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${assetId}))`;
+    if (workbenchAction) await lockKnowledgeAssetRows(tx, ownerId ?? "", [assetId]);
     const asset = await tx.knowledgeAsset.findFirst({
       where: { id: assetId, ownerId: ownerId ?? "", archivedAt: null },
     });
     if (!asset) throw new KnowledgeLibraryError("找不到可恢复的知识文件。", 404);
+    if (workbenchAction) {
+      if (await currentWorkbenchFileRetry(tx, asset) !== workbenchAction) throw retryConflict();
+      if (workbenchAction === "reprocess") {
+        await tx.knowledgeAsset.update({
+          where: { id: assetId, ownerId: asset.ownerId },
+          data: { status: "PROCESSING", processingError: null,
+            processingLogs: { create: { stage: "queued", message: "知识已加入后台重新处理队列。" } } },
+        });
+        await queueIngestion(tx, asset.ownerId, asset.id);
+        return;
+      }
+    }
     const job = await tx.knowledgeIngestionJob.findUnique({ where: { assetId } });
     if (job && ["pending", "running", "reconciling"].includes(job.status)) return;
     if (asset.status !== "FAILED" && job?.status !== "failed") return;

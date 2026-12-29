@@ -97,3 +97,27 @@ Markdown支持表格、删除线和只读任务列表，不启用自动链接、
 }
 
 export const V2_REFERENCE_SYSTEM_PROMPT = v2ReferenceSystemPrompt(V2_SYSTEM_PROMPT);
+
+export function buildV2LanguageInstruction(languages: readonly string[] = []) {
+  const configured = [...new Set(languages.map(language => language.trim()).filter(Boolean))];
+  const simplifiedChinese = configured.some((language) =>
+    ["zh-cn", "zh-hans"].includes(language.toLowerCase()));
+  return [
+    `Published response languages: ${configured.length ? configured.join(", ") : "not specified"}.`,
+    "Reply in the language used by the user's current message when it is supported by the published languages.",
+    simplifiedChinese
+      ? "For Chinese messages, use Simplified Chinese. A tone, accent, persona, or regional speaking style never changes the writing system to Traditional Chinese."
+      : "Do not infer a different writing system from tone, accent, persona, or regional speaking style.",
+  ].join(" ");
+}
+
+// A workspace snapshot can intentionally have an empty prompt. Only the
+// explicit legacy marker permits using the old public profile as a role.
+export function publishedRoleInstructions(
+  workspace: { legacyRole?: boolean | undefined; prompt: string } | null | undefined,
+  published: { ownerName: string; name: string; tagline: string; tone: string; languages?: readonly string[] },
+) {
+  if (workspace && !workspace.legacyRole) return [workspace.prompt];
+  return [`Represented owner: ${published.ownerName}. Representative: ${published.name}. Role: ${published.tagline}. Tone: ${published.tone}.`,
+    buildV2LanguageInstruction(published.languages)];
+}

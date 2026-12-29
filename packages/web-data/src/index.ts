@@ -170,7 +170,7 @@ export * from "./agent-context-authorization";
 export * from "./public-agent-presentation";
 export { performInboxAction, inboxActionSchema, InboxActionError, recordWorkbenchApproval } from "./workbench-inbox-actions";
 
-export { enqueueKnowledgeIngestion, enqueueKnowledgeIndexRecovery, runKnowledgeIndexReconciliationTick, runKnowledgeIngestionTick, getKnowledgeIngestionProgress } from "./knowledge-ingestion";
+export { enqueueKnowledgeIngestion, enqueueKnowledgeIndexRecovery, retryWorkbenchKnowledgeFile, runKnowledgeIndexReconciliationTick, runKnowledgeIngestionTick, getKnowledgeIngestionProgress } from "./knowledge-ingestion";
 export { getKnowledgeTaskDetails, retryKnowledgeMemory, runKnowledgeMemoryTick } from "./knowledge-memory-attempts";
 export { runKnowledgeIndexCleanupTick } from "./knowledge-index-cleanup";
 export { runKnowledgeSourceCleanupTick } from "./knowledge-source-cleanup";
@@ -199,3 +199,4 @@ export * from "./file-tasks";
 export { inspectCsv } from "./file-task-fields";
 export * from "./chat-attachment-text";
 export * from "./representative-preview";
+export { runPublishedPreview } from "./workspace/published-preview";

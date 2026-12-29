@@ -257,29 +257,114 @@ export async function resolveKnowledgeLibraryOwnerId(
   return representative.ownerId;
 }
 
+// Setup needs the saved links, not the owner's document bodies or storage coordinates.
+export async function listWorkbenchKnowledgeBindingIds(ownerId: string | null | undefined, slug: string) {
+  if (shouldUseDemoKnowledge(ownerId)) {
+    return (await listKnowledgeAssets(ownerId)).filter(asset =>
+      asset.representativeLinks.some(link => link.enabled && link.representativeSlug === slug),
+    ).map(asset => asset.id);
+  }
+  const owner = requireOwnerId(ownerId);
+  const rows = await prisma.knowledgeAsset.findMany({
+    where: {
+      ownerId: owner, archivedAt: null, status: { not: KnowledgeAssetStatus.ARCHIVED },
+      representativeLinks: { some: { enabled: true, representative: { slug, ownerId: owner } } },
+    },
+    select: { id: true },
+    orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }],
+  });
+  return rows.map(row => row.id);
+}
+
+type FileRecovery = { id: string; processingVersion: number; busy: boolean; indexOnly: boolean };
+
+// Old extracted text can survive a later failed extraction. Only the current
+// checkpoint or a matching failed index proves that extraction can be skipped.
+async function failedFileRecovery(ownerId: string, db: Prisma.TransactionClient = prisma, assetId: string | null = null) {
+  const evidence = await db.$queryRaw<FileRecovery[]>`
+    SELECT a.id, a."processingVersion",
+           coalesce(j.status IN ('pending', 'running', 'reconciling'), false) AS busy,
+           (coalesce(a."extractedText" <> '', false) AND coalesce(a.checksum <> '', false)
+             AND (coalesce(j.status = 'failed' AND j.checkpoint->>'extracted' = 'yes', false)
+               OR EXISTS (SELECT 1 FROM "KnowledgeIndexScope" s
+                          WHERE s."assetId" = a.id AND s.version = a."processingVersion"
+                            AND s.checksum = a.checksum AND s.status = 'failed'))) AS "indexOnly"
+      FROM "KnowledgeAsset" a
+      LEFT JOIN "KnowledgeIngestionJob" j ON j."assetId" = a.id AND j."ownerId" = a."ownerId"
+     WHERE a."ownerId" = ${ownerId} AND a.status = 'FAILED' AND a."archivedAt" IS NULL
+       AND (${assetId}::text IS NULL OR a.id = ${assetId})
+  `;
+  return new Map(evidence.map(row => [row.id, row]));
+}
+
+function fileRetryAction(match: FileRecovery | undefined, message: string | null) {
+  if (!match || match.busy || requiresKnowledgeSourceChange(message)) return undefined;
+  return match.indexOnly ? "retry_index" as const : "reprocess" as const;
+}
+
+// Caller holds the ingestion and asset locks. Reuse the projection's evidence
+// even if the client sends a different action or a previous panel stayed open.
+export async function currentWorkbenchFileRetry(tx: Prisma.TransactionClient, asset: {
+  id: string; ownerId: string; processingVersion: number; processingError: string | null;
+}) {
+  const current = (await failedFileRecovery(asset.ownerId, tx, asset.id)).get(asset.id);
+  return fileRetryAction(current?.processingVersion === asset.processingVersion ? current : undefined, asset.processingError);
+}
+
+// Persisted diagnostics may contain paths, source keys or raw provider errors.
+// Classify them before serialization. Never include the original text in a badge.
+function workbenchProcessingError(message: string | null, indexing = false) {
+  if (!message) return null;
+  if (requiresKnowledgeSourceChange(message)) {
+    return /文件不能超过\s*\d+\s*MB/i.test(message)
+      ? "文件不能超过 150 MB，请拆分后重新上传。"
+      : "正文超过字符上限，请拆分后重新导入。";
+  }
+  if (/OpenViking is disabled; knowledge cannot be marked ready|OpenViking embedding credentials are not configured/.test(message)) {
+    return "知识检索服务尚未配置完成，请联系管理员，待服务可用后重试。";
+  }
+  if (message.includes("提取内容过短")) return "提取内容过短，请提供至少 20 个字符的有效正文。";
+  if (/network|ECONNRESET|ETIMEDOUT|超时|fetch failed/i.test(message)) return "处理文件时网络中断或超时，请稍后重试。";
+  return indexing ? "建立检索索引失败，请稍后重试索引。" : "文件处理失败，请检查源文件后重试。";
+}
+
 // Poll only the file badges and the last completed processing milestone.
 // File contents, storage keys and the full processing history stay on the server.
 export async function listWorkbenchKnowledgeFiles(ownerId?: string | null) {
   if (shouldUseDemoKnowledge(ownerId)) {
     return (await listKnowledgeAssets(ownerId)).map(({id, title, originalFileName, kind, status, processingError, processingLogs}) =>
-      ({id, title, originalFileName, kind, status, processingError, originalAvailable: false, stage: processingLogs.at(-1)?.stage}));
+      ({id, title, originalFileName, kind, status, processingError: workbenchProcessingError(processingError),
+        originalAvailable: false, stage: processingLogs.at(-1)?.stage,
+        retryAction: status === "failed" && !requiresKnowledgeSourceChange(processingError) ? "reprocess" as const : undefined }));
   }
+  const owner = requireOwnerId(ownerId);
   const rows = await prisma.knowledgeAsset.findMany({
-    where: { ownerId: requireOwnerId(ownerId), archivedAt: null, status: { not: KnowledgeAssetStatus.ARCHIVED } },
+    where: { ownerId: owner, archivedAt: null, status: { not: KnowledgeAssetStatus.ARCHIVED } },
     orderBy: [{createdAt: "desc"}, {id: "asc"}],
     select: {
       id: true, title: true, originalFileName: true, kind: true, status: true, processingError: true,
-      sourceObjectKey: true, sourceObjectBucket: true, sourceObjectChecksum: true,
+      sourceObjectKey: true, sourceObjectBucket: true, sourceObjectChecksum: true, processingVersion: true,
       processingLogs: { orderBy: {createdAt: "desc"}, take: 1, select: {stage: true, createdAt: true} },
     },
   });
-  return rows.map(({processingLogs, kind, status, sourceObjectKey, sourceObjectBucket, sourceObjectChecksum, ...file}) => ({
-    originalAvailable: !!originalChecksum({ sourceObjectKey, sourceObjectBucket, sourceObjectChecksum }),
-    ...file, kind: fromAssetKind(kind), status: fromAssetStatus(status), stage: processingLogs[0]?.stage,
-    ...(status === KnowledgeAssetStatus.PROCESSING && processingLogs[0] ? {
-      stageMinutes: Math.max(0, Math.floor((Date.now() - processingLogs[0].createdAt.getTime()) / 60_000)),
-    } : {}),
-  }));
+  const recovery = rows.some(row => row.status === KnowledgeAssetStatus.FAILED) ? await failedFileRecovery(owner) : undefined;
+  return rows.map(({processingLogs, processingVersion, kind, status, sourceObjectKey, sourceObjectBucket, sourceObjectChecksum, ...file}) => {
+    const current = status === KnowledgeAssetStatus.FAILED ? recovery?.get(file.id) : undefined;
+    const match = current?.processingVersion === processingVersion ? current : undefined;
+    const retryAction = fileRetryAction(match, file.processingError);
+    return {
+      ...file,
+      originalAvailable: !!originalChecksum({ sourceObjectKey, sourceObjectBucket, sourceObjectChecksum }),
+      kind: fromAssetKind(kind),
+      status: match?.busy ? "processing" as const : fromAssetStatus(status),
+      processingError: match?.busy ? null : workbenchProcessingError(file.processingError, match?.indexOnly),
+      stage: match?.busy ? "vectorize" : processingLogs[0]?.stage,
+      retryAction,
+      ...(status === KnowledgeAssetStatus.PROCESSING && processingLogs[0] ? {
+        stageMinutes: Math.max(0, Math.floor((Date.now() - processingLogs[0].createdAt.getTime()) / 60_000)),
+      } : {}),
+    };
+  });
 }
 
 export async function listKnowledgeAssets(

@@ -17,7 +17,9 @@ assert.equal(db.port, process.env.C018_DISPOSABLE_PORT);
 assert.equal(process.env.DELEGATE_WORKBENCH_PUBLICATION, "true");
 const { chromium } = await import(process.env.HANDOFF_PLAYWRIGHT_MODULE || "playwright");
 
-async function run(enabled: boolean) {
+async function run(enabled: boolean, preview?: { model: string; verify: (input: {
+  origin: string; secret: string;
+}) => Promise<void> }) {
   const secret = randomBytes(32).toString("hex");
   const probe = createServer().listen(0, "127.0.0.1");
   await once(probe, "listening");
@@ -30,7 +32,7 @@ async function run(enabled: boolean) {
     env: { ...process.env, DELEGATE_AUTH_SESSION_SECRET: secret, DELEGATE_ACCOUNT_SESSION_MODE: "legacy",
       DELEGATE_DASHBOARD_AUTH_MODE: "required", DELEGATE_AUTH_DEV_LOGIN: "false", NEXT_TELEMETRY_DISABLED: "1",
       NEXT_PUBLIC_DASHBOARD_URL: origin, DELEGATE_WORKBENCH_PUBLICATION: String(enabled),
-      DELEGATE_V2_MODEL_BASE_URL: "http://127.0.0.1:1", DELEGATE_AGICTO_BASE_URL: "http://127.0.0.1:1",
+      DELEGATE_V2_MODEL_BASE_URL: preview?.model ?? "http://127.0.0.1:1", DELEGATE_AGICTO_BASE_URL: "http://127.0.0.1:1",
       OWNER_PROFILE_INTERNAL_ENDPOINT: "", OWNER_PROFILE_INTERNAL_TOKEN: "", LOCAL_WORKBENCH_VERSION_SYNC: "0",
       OPENVIKING_ENABLED: "true", OPENVIKING_RESOURCE_SYNC_ENABLED: "true", OPENVIKING_MODEL_CREDENTIALS_CONFIGURED: "true",
       OPENVIKING_BASE_URL: "http://127.0.0.1:1", OPENVIKING_INTERNAL_BASE_URL: "http://127.0.0.1:1",
@@ -47,6 +49,7 @@ async function run(enabled: boolean) {
     next.stdout.on("data", line => { if (/Ready/i.test(String(line))) ready = true; });
     for (let i = 0; !ready && i < 600 && next.exitCode === null; i++) await delay(100);
     assert.ok(ready, "Dashboard not ready");
+    if (preview) return await preview.verify({ origin, secret });
     const { slug, ownerId } = await verifyRelease({ origin, secret, enabled });
     const issuedAt = Math.floor(Date.now() / 1000) - 1;
     const cookie = signDelegateAuthSession({ version: 1, provider: "logto", actor: "owner", ownerId,
@@ -54,7 +57,7 @@ async function run(enabled: boolean) {
     const browser = await chromium.launch({ headless: true, executablePath: process.env.HANDOFF_CHROMIUM_PATH });
     try {
       const context = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 1000 } });
-      await context.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+      await context.route("**/*", (route: any) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
       await context.addCookies([{ name: DELEGATE_OWNER_AUTH_SESSION_COOKIE, value: cookie, url: origin, httpOnly: true }]);
       const page = await context.newPage();
       page.setDefaultTimeout(20_000);
@@ -116,6 +119,11 @@ async function run(enabled: boolean) {
 process.once("SIGINT", () => process.exit(130));
 process.once("SIGTERM", () => process.exit(143));
 try {
-  await run(false);
-  await run(true);
+  if (process.argv[2] === "--preview") {
+    const { withPreviewModel } = await import("./c018-preview-http.mts");
+    await withPreviewModel(preview => run(true, preview));
+  } else {
+    await run(false);
+    await run(true);
+  }
 } finally { await prisma.$disconnect(); }

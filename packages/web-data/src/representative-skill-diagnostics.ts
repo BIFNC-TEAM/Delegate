@@ -145,6 +145,16 @@ async function checkPublicDelivery(
   }
 }
 
+// Read-only trials use the same byte ranges, required resources and live
+// skill grants as public diagnostics, without creating a public run or audit row.
+export async function completePublishedTrialSkills(representativeId: string, scope: PublishedRead,
+  selection: Selection, result: SkillRunEvidence) {
+  if (!result.deliveredSkillContent?.length) return selection !== "explicit";
+  const evidence = summarizeRepresentativeSkillDiagnostic({ selection, result });
+  if (evidence.stage !== "loaded" || evidence.delivered.length !== result.deliveredSkillContent.length) return false;
+  return !await checkPublicDelivery(representativeId, scope, evidence, []);
+}
+
 export async function recordRepresentativeSkillDiagnostic(input: {
   representativeId: string;
   ownerId?: string;

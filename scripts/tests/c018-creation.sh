@@ -2,8 +2,8 @@
 # Isolated local profile, onboarding and dashboard browser regression.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --release ) ]]; then
-  echo "Usage: bash scripts/tests/c018-creation.sh [--release]" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --release && $1 != --preview ) ]]; then
+  echo "Usage: bash scripts/tests/c018-creation.sh [--release|--preview]" >&2
   exit 2
 fi
 db=delegate_post_test
@@ -24,8 +24,8 @@ export DATABASE_URL="postgresql://postgres:$password@$address/$db"
 export DELEGATE_WORKBENCH_PUBLICATION=true DELEGATE_LOCAL_TRACE_ENABLED=0
 export COMPUTE_BROKER_INTERNAL_TOKEN="c018-broker-$password" PUBLIC_CHAT_RATE_LIMIT_SECRET="c018-chat-$password"
 pnpm exec prisma migrate deploy --schema prisma/schema.prisma | tail -n 2
-if [[ ${1:-} == --release ]]; then
-  NODE_ENV=development pnpm exec tsx --tsconfig tsconfig.base.json scripts/tests/c018-release-runner.mts
+if [[ ${1:-} == --release || ${1:-} == --preview ]]; then
+  NODE_ENV=development pnpm exec tsx --tsconfig tsconfig.base.json scripts/tests/c018-release-runner.mts "$1"
 else
   NODE_ENV=development pnpm exec tsx --tsconfig tsconfig.base.json scripts/tests/c018-creation-http.mts
 fi

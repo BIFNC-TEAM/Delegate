@@ -1,6 +1,6 @@
 // Run with c018-creation.sh on a disposable PostgreSQL database only.
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -20,16 +20,21 @@ const secret = randomBytes(32).toString("hex");
 const sharp = createRequire(new URL("../../packages/web-data/package.json", import.meta.url))("sharp");
 const png = await sharp({ create: { width: 320, height: 160, channels: 3, background: "#057885" } }).png().toBuffer();
 
-// Only implement the S3 HTTP operations used by the local portrait adapters.
+// Only implement the S3 HTTP operations used by the local portrait and upload adapters.
 // Refuse to start if this allowlisted port belongs to another service.
 const objects = new Map<string, Buffer>();
 const storage = createServer(async (req, res) => {
   const path = new URL(req.url!, "http://127.0.0.1").pathname;
-  if (!/^\/c018\/(avatars|local-account-portraits)\//.test(path)) return res.writeHead(403).end();
-  if (req.method === "PUT" && req.headers["x-amz-acl"] === "private") {
+  const ownerKey = /^\/c018\/knowledge\/([a-z0-9_-]+)\//i.exec(path)?.[1];
+  if (!ownerKey && !/^\/c018\/(avatars|local-account-portraits)\//.test(path)) return res.writeHead(403).end();
+  if (req.method === "PUT" && (ownerKey ? req.headers["x-amz-meta-delegate-owner"] === ownerKey
+    : req.headers["x-amz-acl"] === "private")) {
     const chunks = [];
     for await (const data of req) chunks.push(data);
-    objects.set(path, Buffer.concat(chunks));
+    const bytes = Buffer.concat(chunks);
+    if (ownerKey && req.headers["x-amz-meta-delegate-sha256"] !== createHash("sha256").update(bytes).digest("hex"))
+      return res.writeHead(400).end();
+    objects.set(path, bytes);
     return res.writeHead(200).end();
   }
   if (req.method === "DELETE") {
@@ -106,7 +111,7 @@ try {
   const session = (ownerId: string) => signDelegateAuthSession({ version: 1, provider: "logto", actor: "owner",
     issuer: "https://synthetic.invalid", subject: ownerId, ownerId, issuedAt: now - 1, expiresAt: now + 600 }, secret);
   const api = async (path: string, status = 200, user = owner.id, method = "GET", body?: BodyInit) => {
-    const response = await fetch(origin + "/api/dashboard/" + path, { method, body, redirect: "manual",
+    const response = await fetch(origin + "/api/dashboard/" + path, { method, ...(body !== undefined ? { body } : {}), redirect: "manual",
       headers: { origin, cookie: user ? DELEGATE_OWNER_AUTH_SESSION_COOKIE + "=" + session(user) : "",
         ...(typeof body === "string" ? { "Content-Type": "application/json" } : {}) } });
     assert.equal(response.status, status, method + " " + path + " got " + response.status);
@@ -130,7 +135,7 @@ try {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.HANDOFF_CHROMIUM_PATH });
   try {
     const context = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 1000 } });
-    await context.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    await context.route("**/*", (route: any) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     await context.addCookies([{ name: DELEGATE_OWNER_AUTH_SESSION_COOKIE, value: session(owner.id), url: origin, httpOnly: true }]);
     const page = await context.newPage();
     page.setDefaultTimeout(15_000);
@@ -140,7 +145,7 @@ try {
     const firstReceipt = Promise.withResolvers<void>();
     const submissions: any[] = [];
     const receipts: any[] = [];
-    await page.route(create, async route => {
+    await page.route(create, async (route: any) => {
       if (route.request().method() !== "POST") return route.fallback();
       submissions.push(route.request().postDataJSON());
       const response = await route.fetch({ timeout: 40_000, maxRedirects: 0 }).catch(() => null);
@@ -172,7 +177,7 @@ try {
     await btn("继续创建").click();
     await btn("下一步 →").click();
     assert.equal(await field.inputValue(), "产品顾问");
-    const uploaded = page.waitForResponse(r => r.url() === create + "/avatar");
+    const uploaded = page.waitForResponse((r: { url(): string }) => r.url() === create + "/avatar");
     await page.locator('input[type="file"]').first().setInputFiles({ name: "avatar.png", mimeType: "image/png", buffer: png });
     const avatarResponse = await uploaded;
     assert.equal(avatarResponse.status(), 200);
@@ -192,6 +197,7 @@ try {
     assert.equal(receipts[0].result.id, receipts[1].result.id);
     const [rep] = await prisma.representative.findMany({ where: { ownerId: owner.id } });
     assert.equal(await prisma.representative.count({ where: { ownerId: owner.id } }), 1);
+    assert.ok(rep);
     assert.equal(rep.id, receipts[1].result.id);
     assert.match(rep.slug, /^\d+$/);
     assert.equal(rep.activeVersionId, null);
@@ -223,7 +229,7 @@ try {
     await btn("高级设置").click();
     await page.getByText("创建时跳过了以下默认技能", { exact: false }).first().waitFor();
     const skillPanel = page.locator("details", { has: page.getByText("高级配置 · 技能与补充", { exact: true }) }).last();
-    if (!await skillPanel.evaluate(node => node.open)) await skillPanel.locator("summary").first().click();
+    if (!await skillPanel.evaluate((node: HTMLDetailsElement) => node.open)) await skillPanel.locator("summary").first().click();
     await skillPanel.getByText("Polish", { exact: false }).first().waitFor();
     assert.ok(await skillPanel.locator("input[type=checkbox]:checked").count() >= 3);
     const inbox = start.replace("view=representatives", "view=inbox") + "&rep=" + rep.slug;
@@ -253,6 +259,7 @@ try {
     assert.equal(foreignPage.status, 404, "An explicit inaccessible slug must not select another representative");
     console.log("Both workbench entries open knowledge, skills and wallet and return to the original representative");
     await verifyTone(page, setup, owner.id, rep.slug, prompts);
+    await (await import("./c018-upload-http.mts")).verifyUploads({ page, origin, ownerId: owner.id, slug: rep.slug });
   } finally { await browser.close(); }
 } finally {
   stop();

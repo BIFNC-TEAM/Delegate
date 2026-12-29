@@ -10,12 +10,13 @@ export type WorkbenchFile = {
   status: string;
   kind: string;
   processingError?: string | null;
+  retryAction?: "retry_index" | "reprocess";
   stage?: string;
   stageMinutes?: number;
 };
 
 export function fileStep(stage?: string) {
-  if (stage === "vectorize") return { value: 3, label: "建立检索索引" };
+  if (stage === "vectorize" || stage === "index_retry") return { value: 3, label: "建立检索索引" };
   if (stage === "extract") return { value: 2, label: "提取正文" };
   return { value: 1, label: "等待处理" };
 }

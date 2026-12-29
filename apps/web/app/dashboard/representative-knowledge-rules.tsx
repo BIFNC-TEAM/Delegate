@@ -219,7 +219,8 @@ export function RepresentativeKnowledgeRules(p: Props) {
     }
     activity(true);
     setError("");
-    const uploaded: Asset[] = [];
+    const uploaded = new Set<string>();
+    let duplicates = 0;
     const failures: string[] = [];
     for (const file of files) {
       if (
@@ -238,6 +239,8 @@ export function RepresentativeKnowledgeRules(p: Props) {
       form.set("representativeLinks", "[]");
       form.set("conflictPolicy", "skip_duplicates");
       try {
+        setUploadPercent(0);
+        setUploadNote(`${file.name} · 正在上传 0%`);
         const result = await uploadKnowledgeFile(
           p.representativeSlug,
           form,
@@ -247,8 +250,10 @@ export function RepresentativeKnowledgeRules(p: Props) {
             setUploadNote(progress === 100 ? `${file.name} · 正在保存文件…` : `${file.name} · 正在上传 ${progress}%`);
           },
           100,
+          "files",
         );
-        uploaded.push(result.asset);
+        if (result.upload.outcome === "skipped_duplicate" || uploaded.has(result.asset.id)) duplicates++;
+        uploaded.add(result.asset.id);
         if (mounted.current) refresh();
         if (mounted.current)
           setAssets((old) => [
@@ -263,53 +268,55 @@ export function RepresentativeKnowledgeRules(p: Props) {
     }
     if (!mounted.current) return;
     const current = latest.current.settings;
-    p.onChange({
-      knowledgeSettings: {
-        ...current,
-        files: [
-          ...current.files,
-          ...uploaded
-            .filter((a) => !current.files.some((f) => f.id === a.id))
-            .map((a) => ({ id: a.id, allowDownload: false })),
-        ],
-      },
+    const additions = [...uploaded].filter(id => !current.files.some(f => f.id === id));
+    if (additions.length) p.onChange({
+      knowledgeSettings: { ...current, files: [...current.files, ...additions.map(id => ({ id, allowDownload: false }))] },
     });
-    setPicker((old) => [...new Set([...old, ...uploaded.map((a) => a.id)])]);
+    setPicker((old) => [...new Set([...old, ...uploaded])]);
     setUploadPercent(null);
-    setUploadNote(
-      uploaded.length ? `已上传 ${uploaded.length} 份文件。` : "",
-    );
+    const created = files.length - failures.length - duplicates;
+    setUploadNote([
+      created ? `已上传 ${created} 份文件。` : "",
+      duplicates ? `${duplicates} 份内容重复，已沿用知识库中的文件。` : "",
+    ].join(""));
     setError(failures.join("\n"));
     activity(false);
   }
   async function retry(asset: Asset) {
-    if (busy) return;
+    if (busy || activeRequest.current || asset.status !== "failed" || !asset.retryAction) return;
+    const controller = new AbortController();
+    activeRequest.current = controller;
     activity(true);
     setError("");
     try {
       const r = await fetch(
-        `/api/dashboard/knowledge-assets/${asset.id}/actions`,
+        `/api/dashboard/knowledge-assets/${encodeURIComponent(asset.id)}/actions?view=files`,
         {
           method: "POST",
+          signal: controller.signal,
           headers: {
             "Content-Type": "application/json",
             "X-Delegate-Representative": p.representativeSlug,
           },
-          body: JSON.stringify({ action: "reprocess" }),
+          body: JSON.stringify({ action: asset.retryAction }),
         },
       );
       const data = await r.json();
+      if (r.status === 409) refresh();
       if (!r.ok) throw Error(data.error || "重试失败");
+      if (controller.signal.aborted) return;
       refresh();
       setAssets((old) =>
         old.map((a) =>
-          a.id === asset.id ? { ...a, status: "processing" } : a,
+          a.id === asset.id ? { ...a, status: data.asset.status, processingError: null,
+            stage: asset.retryAction === "retry_index" ? "vectorize" : "queued" } : a,
         ),
       );
     } catch (e) {
-      setError(String(e));
+      if (!controller.signal.aborted) setError(String(e));
     } finally {
-      activity(false);
+      if (activeRequest.current === controller) activeRequest.current = null;
+      if (mounted.current) activity(false);
     }
   }
   async function generate(
@@ -366,18 +373,14 @@ export function RepresentativeKnowledgeRules(p: Props) {
         seen.add(key);
         const introSource = fromDescription || item.sourceIds.length > 1
           ? "代表简介 · AI 生成" : "代表简介 · 固定模板";
+        const source = item.sourceIds.map((id: string) => id === "representative"
+          ? introSource : assets.find((a) => a.id === id)?.title || "所选资料").join("、");
         rows.push({
           id: crypto.randomUUID(),
           kind: "faq",
           title: item.question,
           summary: item.answer ?? "",
-          source: (item.sourceIds ?? [])
-            .map((id: string) =>
-              id === "representative"
-                ? introSource
-                : assets.find((a) => a.id === id)?.title || "所选资料",
-            )
-            .join("、"),
+          source: item.sourceIds.includes("representative") ? source : source.slice(0, 590) + " · AI 生成",
           selected: Boolean(item.answer?.trim()),
         });
       }
@@ -556,7 +559,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
         const selected = !!summary && !seen.has(key) &&
           Array.from(title).length <= 100 && Array.from(summary).length <= 2000;
         if (selected) seen.add(key);
-        return { id: crypto.randomUUID(), kind: "faq", title, summary, source: file.name, selected };
+        return { id: crypto.randomUUID(), kind: "faq", title, summary, source: file.name.slice(0, 590) + " · 原文导入", selected };
       });
       setCandidates(rows);
       setNote("从文档整理出 " + rows.length + " 条问答，请核对原文后采用。" +
@@ -682,7 +685,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                         <span>{p.hasPublishedVersion ? "保留下载" : "允许下载"}</span>
                       </label>
                       <div className="d-kb-row-actions">
-                        {a.status === "failed" &&
+                        {a.status === "failed" && a.retryAction &&
                           !requiresKnowledgeSourceChange(a.processingError) && (
                             <button
                               type="button"
@@ -690,7 +693,7 @@ export function RepresentativeKnowledgeRules(p: Props) {
                               disabled={busy}
                               onClick={() => void retry(a)}
                             >
-                              重试
+                              {a.retryAction === "retry_index" ? "重试索引" : "重试"}
                             </button>
                           )}
                         <button
@@ -1203,12 +1206,12 @@ export function RepresentativeKnowledgeRules(p: Props) {
                         {statusLabels[a.status] || a.status}
                       </span>
                     </label>
-                    {a.processingError && (<>
-                      <p className="d-error">{processingErrorText(a.processingError)}</p>
-                      {a.status === "failed" && !requiresKnowledgeSourceChange(a.processingError) && (
-                        <button type="button" className="d-button d-ghost" disabled={busy} onClick={() => void retry(a)}>重试</button>
-                      )}
-                    </>)}
+                    {a.processingError && <p className="d-error">{processingErrorText(a.processingError)}</p>}
+                    {a.status === "failed" && a.retryAction && !requiresKnowledgeSourceChange(a.processingError) && (
+                      <button type="button" className="d-button d-ghost" disabled={busy} onClick={() => void retry(a)}>
+                        {a.retryAction === "retry_index" ? "重试索引" : "重试"}
+                      </button>
+                    )}
                   </div>
                 ))
               )}

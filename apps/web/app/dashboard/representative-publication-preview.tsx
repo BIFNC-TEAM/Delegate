@@ -38,14 +38,48 @@ import {
 
 type Product = OwnerBillingCatalog["products"][number];
 type Attachment = { id: string; name: string; size: number };
+type Receipt = { version: number; snapshotId: string; basis: string; historyProof: string };
 type Turn = {
   question: string;
   answer: string;
   files: Attachment[];
+  receipt?: Receipt;
   simulation?: "approve" | "handoff";
   canAdopt: boolean;
   fingerprint?:string;
 };
+
+type Exchange = Pick<Turn, "question" | "answer" | "receipt">;
+
+function historyPair(turn: Exchange) {
+  return [
+    { owner: true, text: turn.question.trim().slice(0, 1500) },
+    { owner: false, text: turn.answer.trim().slice(0, 1500) },
+  ];
+}
+
+// The server signs a rolling window. Stop at a different basis even if a
+// previous snapshot comes back, and never include local simulations.
+export function publishedPreviewRequest(version: number, turns: readonly Exchange[]) {
+  const recent: Exchange[] = [];
+  let last: Receipt | undefined;
+  for (let i = turns.length - 1; i >= 0 && recent.length < 5; i--) {
+    const turn = turns[i]!;
+    if (!turn.receipt) continue;
+    last ??= turn.receipt;
+    if (turn.receipt.version !== version || turn.receipt.basis !== last.basis ||
+        turn.receipt.snapshotId !== last.snapshotId) break;
+    recent.unshift(turn);
+  }
+  return {
+    source: { type: "published", version,
+      ...(last && recent.length ? { basis: last.basis, historyProof: last.historyProof } : {}) },
+    history: recent.flatMap(historyPair),
+  };
+}
+
+const unavailableSnapshot = "暂时无法核验正式版快照，请重新打开预览后再试。";
+
 function PreviewRequest({ kind, question, packageRequired, prompt, reviewHours }: {
   kind: "approve" | "handoff";
   question: string;
@@ -230,6 +264,10 @@ export function PublicationPreview({
   }
   async function send(value: string, humanButton = false, fromComposer = false) {
     if (active.current) return;
+    if (usePublished && (!version || !published)) {
+      setError(unavailableSnapshot);
+      return;
+    }
     const question = value.trim();
     const attached = fromComposer ? files : [];
     if (!question && !attached.length) {
@@ -244,19 +282,20 @@ export function PublicationPreview({
       ? "appointment" : requestsHumanContact(question) ? "human" : undefined);
     const rule = (!humanButton && settings?.boundaries.find(b => b.request && b.request === question))
       || settings?.boundaries.find(b => b.id === intent);
-    const action = rule?.action ?? (!settings && !usePublished
+    const action = usePublished && known && !humanButton ? undefined : rule?.action ?? (!settings && !usePublished
       ? boundaryPresets.find(p => p.id === intent)?.action : undefined);
     const unavailable = action === "handoff" && !(catalog?.representative.humanInLoop ?? draft.humanInLoop);
     const simulation = !attached.length && !unavailable && (action === "handoff" || action === "approve")
       ? action : undefined;
     const fingerprint = JSON.stringify(draft);
+    let receipt: Receipt | undefined;
     let answer = attached.length
       ? "本条消息包含 " + attached.length + " 个附件。预览不会上传或解析附件。"
       : unavailable ? "当前未开放人工接待，可以继续向对外代理提问。"
       : action === "decline" ? "抱歉，目前不提供这类服务。我可以继续帮你了解已提供的服务范围。"
       : action === "approve" ? "这件事需要本人确认。请核对申请内容，补充时间或主题后模拟提交。"
       : action === "handoff" ? "请核对需要本人处理的问题，再模拟提交人工接待申请。"
-      : known?.summary;
+      : usePublished ? undefined : known?.summary;
     if (!answer) {
       if (!usePublished && (!draft.tone.trim() || draft.tone.length > 600)) {
         setError("请先在高级设置核对语气来源和长度。草稿试聊需要可读取且不超过 600 字的语气。");
@@ -266,26 +305,34 @@ export function PublicationPreview({
       active.current = controller;
       setPending(question);
       try {
-        const source = usePublished
-          ? { type: "published", version }
-          : { type: "draft", profile: previewProfile(draft, draft.ownerName, question),
-              fileIds: settings?.files.map(f => f.id) ?? linkedIds };
-        const history = messages.filter(m => !m.files.length && !m.simulation).slice(-5).flatMap(m => [
-          { owner: true, text: m.question.slice(0, 1500) },
-          { owner: false, text: m.answer.slice(0, 1500) },
-        ]);
+        const { source, history } = usePublished
+          ? publishedPreviewRequest(version!, messages)
+          : {
+              source: { type: "draft", profile: previewProfile(draft, draft.ownerName, question),
+                fileIds: settings?.files.map(f => f.id) ?? linkedIds },
+              history: messages.filter(m => !m.files.length && !m.simulation).slice(-5).flatMap(historyPair),
+            };
         const response = await fetch("/api/dashboard/representatives/" +
           encodeURIComponent(draft.slug) + "/preview", {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ source, history, question }), signal: controller.signal,
         });
-        const data = await response.json();
+        const data = response.ok ? await response.json() : null;
         if (active.current !== controller) return;
-        if (!response.ok || typeof data.text !== "string" || !data.text.trim()) {
-          setError(response.status === 409 ? "测试版本已变化，请重新打开预览。"
+        if (!response.ok || typeof data?.text !== "string" || !data.text.trim()) {
+          setError(response.status === 409 ? (usePublished ? unavailableSnapshot : "测试版本已变化，请重新打开预览。")
             : response.status === 401 ? "请先登录创建者账号再试聊。"
+            : response.status === 403 ? "当前账号无权试聊，请核对代表的管理权限。"
             : "试聊暂时不可用，请稍后重试。");
           return;
+        }
+        if (usePublished) {
+          const { snapshotId, basis, historyProof } = data;
+          if (data.version !== version || ![snapshotId, basis, historyProof].every(v => typeof v === "string" && v.trim())) {
+            setError(unavailableSnapshot);
+            return;
+          }
+          receipt = { version: data.version, snapshotId, basis, historyProof };
         }
         answer = String(data.text).trim();
       } catch {
@@ -301,6 +348,7 @@ export function PublicationPreview({
     const canAdopt = !usePublished && !attached.length && !known && !action;
     const turn: Turn = {
       question, answer, files: attached, ...(simulation ? {simulation} : {}),
+      ...(receipt ? { receipt } : {}),
       canAdopt, ...(canAdopt ? { fingerprint } : {}),
     };
     setMessages(previous => [...previous, turn]);
@@ -330,6 +378,9 @@ export function PublicationPreview({
         <div className="d-public-message-content">
           <span className="d-public-speaker">
             {visitor ? "你" : current.name}
+            {usePublished && turn && (turn.receipt
+              ? <> · v{turn.receipt.version} · 快照 <bdi style={{ overflowWrap: "anywhere" }}>{turn.receipt.snapshotId}</bdi></>
+              : " · 本地模拟，未核验快照")}
           </span>
           <div className="d-public-bubble">
             {text}
@@ -399,7 +450,7 @@ export function PublicationPreview({
               {[false, true].map((v) => (
                 <button
                   key={String(v)}
-                  disabled={v && !published}
+                  disabled={v && (!published || !version)}
                   aria-pressed={v === usePublished}
                   className={
                     "d-button" + (v === usePublished ? " d-is-selected" : "")
@@ -419,7 +470,7 @@ export function PublicationPreview({
           </div>
           <p>
             {usePublished
-              ? "使用最近发布的配置 · 草稿修改不会出现在这里。"
+              ? "每轮试聊使用当时生效的快照。模拟操作不会调用模型。"
               : (dirty ? "包含尚未保存的修改" : "使用当前编辑内容") +
                 " · 仅测试，不保存或发布。"}
             {!published && " 尚未发布，暂不能切换已发布版本。"}

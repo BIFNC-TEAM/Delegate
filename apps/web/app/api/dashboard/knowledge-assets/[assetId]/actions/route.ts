@@ -9,6 +9,7 @@ import {
   queueKnowledgeAssetProcessing,
   resolveKnowledgeLibraryOwnerId,
   retryKnowledgeMemory,
+  retryWorkbenchKnowledgeFile,
 } from "@delegate/web-data";
 
 import { requireDashboardApiOwnerSession } from "../../../auth";
@@ -22,12 +23,19 @@ const actionSchema = z.discriminatedUnion("action", [
 type RouteContext = { params: Promise<{ assetId: string }> };
 
 export async function POST(request: Request, context: RouteContext) {
+  const filesOnly = new URL(request.url).searchParams.get("view") === "files";
   let exposeUnexpectedError = false;
   try {
     const session = await requireDashboardApiOwnerSession();
     const { assetId } = await context.params;
     const input = actionSchema.parse(await request.json());
     const { action } = input;
+    if (filesOnly) {
+      if (!session?.ownerId) throw new KnowledgeLibraryError("Authentication required.", 401);
+      if (action !== "reprocess" && action !== "retry_index") throw new KnowledgeLibraryError("请核对重试操作。", 400);
+      const { id, status } = await retryWorkbenchKnowledgeFile(session.ownerId, assetId, action);
+      return withPrivateNoStore(NextResponse.json({ asset: { id, status } }, { status: 202 }));
+    }
     if (action === "retry_index") {
       if (!session?.ownerId) throw new KnowledgeLibraryError("Authentication required.", 401);
       return withPrivateNoStore(NextResponse.json({ asset: await enqueueKnowledgeIndexRecovery(session.ownerId, assetId) }, { status: 202 }));
@@ -49,6 +57,7 @@ export async function POST(request: Request, context: RouteContext) {
     const asset = await archiveKnowledgeAsset(ownerId, assetId, action === "archive");
     return NextResponse.json({ asset });
   } catch (error) {
+    if (filesOnly) return withPrivateNoStore(knowledgeErrorResponse(error, "文件处理失败，请重新检查状态。", false));
     return knowledgeErrorResponse(error, "Failed to run knowledge action.", exposeUnexpectedError);
   }
 }

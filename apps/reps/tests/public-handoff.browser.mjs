@@ -71,7 +71,7 @@ for (const scenario of ["FAQ only", "direct handoff", "handoff after a rejected 
       if (url.origin !== "https://delegate.test") return route.abort();
       if (request.method() === "GET") {
         if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
-        if (url.pathname === path + "/chat") return route.fulfill({ json: { state: "active", humanActive: false, messages: [], usage } });
+        if (url.pathname === path + "/chat") return route.fulfill({ headers: { "X-Delegate-Draft-Scope": "chat-session" }, json: { state: "active", humanActive: false, messages: [], usage } });
         if (url.pathname === path + "/chat/events") return route.fulfill({ status: 204 });
         if (url.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
         return route.abort();
@@ -131,8 +131,10 @@ test("queries an original task without changing the active handoff", async t => 
     if (target.pathname === path + "/chat/file-tasks") return route.fulfill({ json: { session: "mock", tasks: [] } });
     if (target.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
     if (target.pathname !== path + "/chat") return route.abort();
-    if (request.method() === "GET") return route.fulfill({ json: { state: "waiting_human", humanActive: false, messages: [], usage } });
+    if (request.method() === "GET") return route.fulfill({ headers: { "X-Delegate-Draft-Scope": "chat-session" }, json: { state: "waiting_human", humanActive: false, messages: [], usage } });
     if (request.postDataJSON()?.message !== "/status original") return route.abort();
+    assert.equal(request.headers()["x-delegate-draft-scope"], "chat-session");
+    assert.equal(request.headers()["x-delegate-checkout-scope"], props.checkoutScope);
     return route.fulfill({ json: {
       status: "completed", taskControl: { outcome: "status", tasks: [{ id: "original", status: "completed" }] },
       reply: { role: "assistant", text: "原任务已完成，可下载结果。", attachments: [{ id: "original", fileName: "任务文件", url }] },
@@ -164,7 +166,7 @@ for (const scenario of ["retry", "expired", "exhausted"]) {
       if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
       if (url.pathname === path + "/chat/events") return route.fulfill({ status: 204 });
       if (url.pathname === path + "/chat" && request.method() === "GET") {
-        return route.fulfill({ json: { state: "active", humanActive: false, messages: [],
+        return route.fulfill({ headers: { "X-Delegate-Draft-Scope": "chat-session" }, json: { state: "active", humanActive: false, messages: [],
           usage: { ...usage, serviceCreditsAvailable: available } } });
       }
       if (url.pathname === path + "/chat" && request.method() === "POST" && available) {
@@ -224,7 +226,7 @@ for (const operation of ["request", "cancel_request"]) {
       const url = new URL(req.url());
       if (url.origin !== "https://delegate.test") return route.abort();
       if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
-      if (url.pathname === path + "/chat") return route.fulfill({ json: snapshot });
+      if (url.pathname === path + "/chat") return route.fulfill({ headers: { "X-Delegate-Draft-Scope": "chat-session" }, json: snapshot });
       if (url.pathname !== path + "/handoff") return route.abort();
       await delayed;
       return route.fulfill({ json: cancel
@@ -456,3 +458,63 @@ test("C018 ordinary attachment retries keep the request id after a lost receipt 
   await page.getByText(/无法核验当前会话/).waitFor();
   assert.equal(ids.length, 15, "the panel must not post an unscoped attachment after a failed history read");
 });
+
+for (const scenario of ["missing scope", "stop button", "late response after logout"]) {
+  test("C018 text and task control use the displayed conversation: " + scenario, async t => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    page.setDefaultTimeout(5000);
+    const posts = [];
+    const late = Promise.withResolvers();
+    t.after(() => late.resolve());
+    await page.route("**/*", async route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.origin !== "https://delegate.test") return route.abort();
+      if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
+      if (url.pathname === path + "/chat/file-tasks") return route.fulfill({ json: { session: "mock", tasks: [] } });
+      if (url.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
+      if (url.pathname !== path + "/chat") return route.fulfill({ status: 204 });
+      if (request.method() === "GET") return route.fulfill({
+        headers: scenario === "missing scope" ? {} : { "X-Delegate-Draft-Scope": "shown" },
+        json: { state: "active", humanActive: false, messages: [], usage: { ...usage, serviceCreditsAvailable: 30 } },
+      });
+      posts.push([request.postDataJSON().message, request.headers()["x-delegate-draft-scope"], request.headers()["x-delegate-checkout-scope"]]);
+      if (scenario === "late response after logout") {
+        await late.promise;
+        return route.fulfill({ status: 409, json: { code: "chat_scope_changed" } });
+      }
+      if (posts.length === 1) return route.fulfill({ status: 202, json: { status: "queued", runId: "original" } });
+      return route.fulfill({ status: 409, json: { code: "chat_scope_changed" } });
+    });
+    await page.goto("https://delegate.test" + path);
+    await page.addScriptTag({ content: bundle });
+    const input = page.locator("#representative-chat-input");
+    await input.fill("上一条草稿");
+    const send = page.getByRole("button", { name: "发送", exact: true });
+    if (scenario === "missing scope") {
+      await send.click();
+      await page.getByText(/无法核验当前会话/).first().waitFor();
+      assert.equal(await input.inputValue(), "上一条草稿");
+      assert.deepEqual(posts, []);
+      return;
+    }
+    const submitted = page.waitForRequest(r => r.url().endsWith("/chat") && r.method() === "POST");
+    await send.click();
+    await submitted;
+    if (scenario === "late response after logout") {
+      await page.evaluate(() => window.dispatchEvent(new Event("delegate:file-logout")));
+      const response = page.waitForResponse(r => r.url().endsWith("/chat") && r.status() === 409);
+      late.resolve();
+      await response;
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await input.inputValue(), "");
+      assert.equal(await page.getByText(/访客身份已变化/).count(), 0);
+      assert.deepEqual(posts, [["上一条草稿", "shown", props.checkoutScope]]);
+      return;
+    }
+    await page.getByRole("button", { name: "停止任务", exact: true }).click();
+    await page.getByText(/访客身份已变化/).first().waitFor();
+    assert.deepEqual(posts, [["上一条草稿", "shown", props.checkoutScope], ["/cancel original", "shown", props.checkoutScope]]);
+  });
+}

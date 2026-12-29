@@ -4,6 +4,7 @@ import { publicCheckoutScope, publicDraftScope } from "../app/reps/[slug]/public
 
 const mocks = vi.hoisted(() => ({
   acceptInboundConversationMessage: vi.fn(),
+  controlPublicAudienceTask: vi.fn(),
   checkPublicClawHubSkillSelection: vi.fn(),
   buildRepresentativeRuntimeProfile: vi.fn(),
   buildWebAudienceExternalUserId: vi.fn(),
@@ -46,6 +47,7 @@ vi.mock("@delegate/runtime", async (original) => ({
 
 vi.mock("@delegate/web-data", () => ({
   acceptInboundConversationMessage: mocks.acceptInboundConversationMessage,
+  controlPublicAudienceTask: mocks.controlPublicAudienceTask,
   checkPublicClawHubSkillSelection: mocks.checkPublicClawHubSkillSelection,
   AgentWalletReconciliationError: class AgentWalletReconciliationError extends Error {},
   buildRepresentativeRuntimeProfile: mocks.buildRepresentativeRuntimeProfile,
@@ -352,6 +354,39 @@ describe("public chat memory disclosure boundary", () => {
         }),
       }),
     );
+  });
+
+  describe("C018 chat after changing the current visitor", () => {
+    const slug = "1234567";
+    const draft = publicDraftScope(slug, "audience-1");
+    const account = publicCheckoutScope(slug, "identity-1");
+    it.each(["请介绍服务", "/cancel", "/status"])("binds %s to the displayed visitor and conversation", async message => {
+      vi.stubEnv("DATABASE_URL", "postgresql://delegate.test/delegate");
+      mocks.resolvePublicAudienceRequestPrincipal.mockResolvedValue({
+        principal: { mode: "authenticated", audienceId: "audience-1", audienceIdentityId: "identity-1" },
+        sessionState: { audienceId: "audience-1" }, revalidate: vi.fn(),
+      });
+      mocks.controlPublicAudienceTask.mockResolvedValue({ text: "已核对", outcome: "unchanged", tasks: [] });
+      const send = (actor?: string, browser?: string) => postPublicChat(new Request("http://localhost/reps/" + slug + "/chat", {
+        method: "POST", headers: { "Content-Type": "application/json",
+          ...(browser ? { "X-Delegate-Draft-Scope": browser } : {}),
+          ...(actor ? { "X-Delegate-Checkout-Scope": actor } : {}) },
+        body: JSON.stringify({ message, clientMessageId: "text-turn", memoryDisclosure: currentDisclosure }),
+      }), { params: Promise.resolve({ slug }) });
+      for (const [actor, browser] of [["anonymous", draft], [publicCheckoutScope(slug, "another"), draft],
+        [account, publicDraftScope(slug, "other")], [account, ""], ["", draft]]) {
+        const response = await send(actor, browser);
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({ code: "chat_scope_changed" });
+      }
+      expect(mocks.controlPublicAudienceTask).not.toHaveBeenCalled();
+      expect(mocks.acceptInboundConversationMessage).not.toHaveBeenCalled();
+      expect(mocks.resolveWebAudienceContact).not.toHaveBeenCalled();
+      expect(mocks.getUserAgentWalletBalance).not.toHaveBeenCalled();
+      const expected = message.startsWith("/") ? 200 : 202;
+      expect((await send(account, draft)).status).toBe(expected);
+      expect((await send()).status).toBe(expected); // Existing clients send neither marker.
+    });
   });
 
   describe("C018 attachment-only turns", () => {

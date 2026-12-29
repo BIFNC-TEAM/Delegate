@@ -210,6 +210,14 @@ export function RepresentativeChatPanel(props: {
     return () => skillRequest.current?.abort();
   }, [props.representativeSlug]);
   const draftScope = useRef("");
+  const visitorRevision = useRef(0);
+  const scopeChanged = zh ? "访客身份已变化，请刷新页面后再操作。"
+    : "Your visitor session changed. Reload the page to continue.";
+  const scopeUnavailable = zh ? "暂时无法核验当前会话，请刷新页面后再操作。"
+    : "Unable to verify this conversation. Reload the page to continue.";
+  function chatHeaders(scope: string) {
+    return { "X-Delegate-Draft-Scope": scope, "X-Delegate-Checkout-Scope": props.checkoutScope ?? "anonymous" };
+  }
   useEffect(() => {
     const remember = () => {
       if (!document.querySelector("[data-public-checkout]")) return;
@@ -235,9 +243,10 @@ export function RepresentativeChatPanel(props: {
   const failedUploadDraft = useRef<{ id: string; clear(): void } | null>(null);
   const inputEdits = useRef(0);
   const clearFileDraft = useCallback(() => {
+    visitorRevision.current++;
     failedUploadDraft.current = null;
     missingReceipts.current.clear();
-    if (attachmentPost.current) {
+    if (attachmentPost.current || (activeClientMessageIdRef.current && !activeTaskRef.current)) {
       attachmentPost.current = null;
       activeClientMessageIdRef.current = null;
       setBusy(false);
@@ -831,6 +840,7 @@ export function RepresentativeChatPanel(props: {
 
   async function submitMessage(value: string, shortcut = false) {
     const text = value.trim();
+    const revision = visitorRevision.current;
     const submittedAttachments = shortcut ? [] : [...pendingAttachments];
     const attachmentsOnly = service ? submittedAttachments.length > 0 : csvPending;
     if ((!text && !attachmentsOnly) || busy || hydrating || files.busy || requestingHandoff.current || handoffControlBusy) return;
@@ -870,11 +880,10 @@ export function RepresentativeChatPanel(props: {
       if (outcome !== "not_applicable") return;
     }
 
-    if (attachmentPost.current) return;
+    if (attachmentPost.current || revision !== visitorRevision.current) return;
     const browserScope = draftScope.current;
-    if (submittedAttachments.length && !browserScope) {
-      setError(zh ? "暂时无法核验当前会话，请刷新页面后重新选择附件。"
-        : "Unable to verify this conversation. Reload and select your attachments again.");
+    if (!browserScope) {
+      setError(scopeUnavailable);
       return;
     }
     const wireMessage = !shortcut && selectedSkill ? `$${selectedSkill} ${text || "[附件]"}` : text;
@@ -950,20 +959,17 @@ export function RepresentativeChatPanel(props: {
       });
       const response = await fetch(`/reps/${props.representativeSlug}/chat`, {
         method: "POST",
-        ...(requestBody instanceof FormData
-          ? { body: requestBody, headers: {
-              "X-Delegate-Draft-Scope": browserScope,
-              "X-Delegate-Checkout-Scope": props.checkoutScope ?? "anonymous",
-            } }
-          : {
-              headers: { "Content-Type": "application/json" },
-              body: requestBody,
-            }),
+        headers: {
+          ...chatHeaders(browserScope),
+          ...(requestBody instanceof FormData ? {} : { "Content-Type": "application/json" }),
+        },
+        body: requestBody,
       });
       const payload = (await response.json()) as PublicChatAccepted;
-      if (post && attachmentPost.current !== post) return;
+      if (revision !== visitorRevision.current || (post && attachmentPost.current !== post)) return;
       if (!response.ok) {
         rejected = response.status >= 400 && response.status < 500;
+        if (payload.code === "chat_scope_changed") throw new Error(scopeChanged);
         if (post && payload.code === "attachment_scope_changed") {
           throw new Error(zh ? "访客身份已变化，请刷新页面并重新选择附件。"
             : "Your visitor session changed. Reload and select your attachments again.");
@@ -1083,7 +1089,7 @@ export function RepresentativeChatPanel(props: {
         }
       }
     } catch (submitError) {
-      if (post && attachmentPost.current !== post) return;
+      if (revision !== visitorRevision.current || (post && attachmentPost.current !== post)) return;
       setMessages((current) => current.map((message) =>
         message.id === userMessage.id
           ? { ...message, status: "failed" }
@@ -1223,19 +1229,24 @@ export function RepresentativeChatPanel(props: {
   async function stopActiveTask() {
     const runId = activeTaskRef.current;
     if (!runId || taskControlBusy) return;
+    const revision = visitorRevision.current;
+    const browserScope = draftScope.current;
+    if (!browserScope) { setError(scopeUnavailable); return; }
     setTaskControlBusy(true);
     setError(null);
     try {
       const response = await fetch(`/reps/${props.representativeSlug}/chat`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST", headers: { ...chatHeaders(browserScope), "Content-Type": "application/json" },
         body: JSON.stringify({ message: `/cancel ${runId}` }),
       });
-      const result = await response.json() as { error?: string; reply?: { text: string }; taskControl?: { outcome: string } };
+      const result = await response.json() as { error?: string; code?: string; reply?: { text: string }; taskControl?: { outcome: string } };
+      if (revision !== visitorRevision.current) return;
+      if (result.code === "chat_scope_changed") throw new Error(scopeChanged);
       if (!response.ok) throw new Error(result.error || t.taskControlFailed);
       if (result.reply) appendAssistant({ id: `control-${Date.now()}`, role: "assistant", senderType: "system", text: result.reply.text, createdAt: new Date().toISOString(), status: "completed" });
       if (activeTaskRef.current === runId && ["cancel_requested", "unchanged"].includes(result.taskControl?.outcome ?? "")) settleActiveRun();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : t.taskControlFailed);
+      if (revision === visitorRevision.current) setError(caught instanceof Error ? caught.message : t.taskControlFailed);
     } finally { setTaskControlBusy(false); }
   }
 

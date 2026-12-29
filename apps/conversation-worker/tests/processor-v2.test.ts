@@ -9,6 +9,7 @@ import { DelegateAgentV2, readPlatformSystemPrompt, V2_SYSTEM_PROMPT, type V2Run
 import { preparePlatformSystemRelease } from "../../../packages/model-runtime/src/v2/platform-system";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "../../../packages/model-runtime/tests/faux-source-fixture";
 const mocks = vi.hoisted(() => ({ approvalAccess: vi.fn(), publicRuntime: vi.fn(), registered: vi.fn(), recall: vi.fn(), register: vi.fn(), binding: vi.fn(), run: vi.fn(), adapters: vi.fn(), complete: vi.fn(), deliver: vi.fn(), gate: vi.fn(), authorizeUsage: vi.fn(), prior: vi.fn(), stream: vi.fn(), history: vi.fn(), contextAuthorization: vi.fn(), authority: vi.fn(), safeHistory: vi.fn(), registerHistory: vi.fn(), allocate: vi.fn(), serviceBinding: vi.fn(), servicePrepare: vi.fn(), servicePublish: vi.fn(), serviceHandoff: vi.fn(), serviceRules: vi.fn(), serviceExecute: vi.fn(), serviceQuery: vi.fn() }));
+const readAttachmentPage = vi.hoisted(() => vi.fn());
 vi.mock("../src/agent-capabilities", () => ({ buildAgentCapabilities: mocks.adapters }));
 vi.mock("../src/generation-delivery", () => ({ deliverGenerationOutput: mocks.deliver }));
 vi.mock("@delegate/model-runtime/v2", async original => ({ ...await original<typeof import("@delegate/model-runtime/v2")>(),
@@ -30,7 +31,7 @@ vi.mock("@delegate/web-data", async () => ({
   readInterruptedV2Generation: vi.fn(async () => null),
   authorizeGenerationRunFreeUsage: mocks.authorizeUsage, reserveGenerationConversationWalletUsage: async () => false,
   completeInlineGenerationRun: mocks.complete, getRepresentativeRuntimeAuthoritySnapshot: mocks.authority,
-  createGenerationAttachmentReader: () => vi.fn(),
+  createGenerationAttachmentReader: () => readAttachmentPage,
   loadGenerationRecentTurns: mocks.history, loadGenerationV2Task: mocks.prior,
   projectPublicAnswerSources: (sources: unknown) => sources, readPublicExecution: () => [], updateGenerationPiProgress: async () => undefined, updateGenerationPiStream: mocks.stream,
 }));
@@ -491,13 +492,94 @@ describe("V2 worker integration", () => {
     const host = makeHost();
     Object.assign(host.setup, { id: "onboarding-test", compute: { enabled: false, capabilityModes: { read: "allow" } } });
     Object.assign(host.item, { representativeSlug: "1234567", inputAttachments: [{ id: "a", fileName: "a.txt", mimeType: "text/plain", sizeBytes: 2 }] });
-    mocks.authority.mockResolvedValue({ compute: { enabled: false, capabilityModes: { read } } });
+    mocks.authority.mockResolvedValue({ representativeVersionId: "version", compute: { enabled: false, capabilityModes: { read } } });
     mocks.adapters.mockReturnValue({});
     await processV2ConversationTurn(host as any);
     const names = mocks.run.mock.calls[0]![0].tools.map((tool: { name: string }) => tool.name);
     expect(names.includes("read_message_attachment")).toBe(read === "allow");
     expect(names).not.toContain("execute_in_sandbox");
     expect(names).not.toContain("format_reply_as_file");
+  });
+
+  describe("C018 attachment read authority", () => {
+    const authority = (read: string, representativeVersionId = "version") => ({
+      representativeVersionId, compute: { enabled: false, capabilityModes: { read } },
+    });
+    function attachmentHost(pinned = "allow") {
+      const host = makeHost();
+      Object.assign(host.setup, { id: "onboarding-test", compute: authority(pinned).compute });
+      Object.assign(host.item, { representativeSlug: "1234567",
+        inputAttachments: [{ id: "a", fileName: "a.txt", mimeType: "text/plain", sizeBytes: 2048 }] });
+      mocks.authority.mockResolvedValue(authority("allow"));
+      readAttachmentPage.mockReset().mockResolvedValue('{"status":"ok","text":"first page","nextOffset":1800}');
+      return host;
+    }
+
+    async function start(pinned = "allow") {
+      await processV2ConversationTurn(attachmentHost(pinned) as any);
+      const run = mocks.run.mock.calls[0]![0] as V2RunInput;
+      const tool = run.tools.find(t => t.name === "read_message_attachment");
+      const read = (offset = 0) => tool!.execute("read-" + offset, { attachmentId: "a", offset }, new AbortController().signal, run.context);
+      return { run, tool, read };
+    }
+
+    it("never widens a denied original snapshot after a live grant", async () => {
+      expect((await start("deny")).tool).toBeUndefined();
+    });
+
+    it.each([authority("ask"), authority("deny"), authority("allow", "new-version"), null])(
+      "refuses a lost or mismatched grant before fetching bytes (%j)", async current => {
+        const { read } = await start();
+        mocks.authority.mockResolvedValue(current);
+        await expect(read()).rejects.toMatchObject({ code: "permission_denied" });
+        expect(readAttachmentPage).not.toHaveBeenCalled();
+        expect(mocks.authority).toHaveBeenLastCalledWith("1234567", "version");
+      });
+
+    it("withholds the page if read access changes during file I/O", async () => {
+      const { read } = await start();
+      readAttachmentPage.mockImplementationOnce(async () => {
+        mocks.authority.mockResolvedValue(authority("deny"));
+        return "revoked contents";
+      });
+      await expect(read()).rejects.toMatchObject({ code: "permission_denied" });
+      expect(readAttachmentPage).toHaveBeenCalledOnce();
+    });
+
+    it("checks cached pages and refuses model dispatch and release after revocation", async () => {
+      const { read, run } = await start();
+      await expect(read()).resolves.toMatchObject({ text: expect.stringContaining("first page") });
+      mocks.authority.mockResolvedValue(authority("deny"));
+      await expect(read(1800)).rejects.toMatchObject({ code: "permission_denied" });
+      expect(readAttachmentPage).toHaveBeenCalledOnce();
+      await expect(run.authorize("model")).rejects.toMatchObject({ code: "permission_denied" });
+      await expect(run.authorize("release")).rejects.toMatchObject({ code: "permission_denied" });
+    });
+
+    it.each(["runtime release", "final lease check"])("blocks the answer and reply file on revocation after %s", async stage => {
+      const host = attachmentHost();
+      host.item.userText = "请生成可下载的 TXT 文件";
+      const onOutputCommitted = vi.fn();
+      const result = await mocks.run();
+      mocks.run.mockClear();
+      mocks.run.mockImplementationOnce(async (run: V2RunInput) => {
+        const reader = run.tools.find(t => t.name === "read_message_attachment")!;
+        await reader.execute("read", { attachmentId: "a" }, new AbortController().signal, run.context);
+        await run.authorize("release");
+        const revoke = () => { mocks.authority.mockResolvedValue(authority("deny")); };
+        if (stage === "runtime release") revoke();
+        else host.leaseGuard.confirmOwned.mockImplementationOnce(async () => {
+          revoke();
+          return undefined;
+        });
+        return { ...result, text: "private answer", calls: [{ toolName: "format_reply_as_file", status: "ok" }] };
+      });
+      await expect(processV2ConversationTurn({ ...host, onOutputCommitted } as any)).rejects.toBeInstanceOf(AgentContextAuthorizationError);
+      expect(readAttachmentPage).toHaveBeenCalledOnce();
+      expect(mocks.complete).not.toHaveBeenCalled();
+      expect(onOutputCommitted).not.toHaveBeenCalled();
+      expect(mocks.deliver).not.toHaveBeenCalled();
+    });
   });
 
   it.each(["completed", "failed", "waiting_user"])("exports only an approved final answer (%s)", async status => {

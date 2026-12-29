@@ -91,13 +91,16 @@ DATABASE_URL="${DATABASE_URL%/*}/c018_file_approval_test" DELEGATE_C018_FILE_APP
 status=0
 pnpm exec vitest run --no-file-parallelism -t C018 \
   apps/conversation-worker/tests/agent-capabilities.test.ts \
+  apps/conversation-worker/tests/processor-v2.test.ts \
   apps/web/tests/faq-suggestions-route.test.ts \
   apps/web/tests/workbench-inbox-list.test.ts \
   packages/model-runtime/tests/faq-suggestions.test.ts \
+  packages/model-runtime/tests/v2-runtime.test.ts \
   apps/web/tests/dashboard-conversation-handoff-route.test.ts \
   apps/reps/tests/plaza-recommend-route.test.ts \
   apps/reps/tests/public-original-download-route.test.ts \
   apps/reps/tests/public-handoff-request.test.ts \
+  apps/reps/tests/public-chat-memory-disclosure-security.test.ts \
   packages/web-data/tests/appointment-date.test.ts \
   packages/web-data/tests/postgres-{representative-onboarding,workbench-inbox,commerce-closure,v2-approval}.integration.test.ts \
   || status=1

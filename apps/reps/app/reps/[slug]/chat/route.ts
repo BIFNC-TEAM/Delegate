@@ -48,6 +48,7 @@ import {
 import {
   assertPublicAudienceResourceOwner,
   publicAudiencePrincipalErrorStatus,
+  type PublicAudienceRequestPrincipal,
   resolvePublicAudienceRequestPrincipal,
   setPublicAudienceSessionCookie,
 } from "../public-principal";
@@ -160,6 +161,8 @@ async function postChat(
     if (control) {
       if (attachmentFiles.length) return privateJson({ error: "Task controls do not accept attachments.", code: "task_control_attachments_not_allowed" }, 400);
       const audienceRequest = await resolvePublicAudienceRequestPrincipal({ representativeSlug: slug, cookieStore: await cookies() });
+      const changed = checkChatScope(request, slug, audienceRequest, false);
+      if (changed) return changed;
       await audienceRequest.revalidate();
       const result = await controlPublicAudienceTask({ representativeSlug: slug, audienceIdentityId: audienceRequest.principal.audienceIdentityId, audienceId: audienceRequest.principal.audienceId, ...control });
       const response = privateJson({
@@ -202,18 +205,8 @@ async function postChat(
       cookieStore: await cookies(),
     });
 
-    if (attachmentFiles.length) {
-      // Older clients sent neither marker. Once supplied, both the browser
-      // conversation and the page's signed-in (or anonymous) identity must match.
-      const draft = request.headers.get("X-Delegate-Draft-Scope");
-      const account = request.headers.get("X-Delegate-Checkout-Scope");
-      const expectedAccount = principal.mode === "authenticated"
-        ? publicCheckoutScope(slug, principal.audienceIdentityId) : "anonymous";
-      if ((draft !== null || account !== null) &&
-          (draft !== publicDraftScope(slug, sessionState.audienceId) || account !== expectedAccount)) {
-        return privateJson({ error: "访客身份已变化，请刷新页面并重新选择附件。", code: "attachment_scope_changed" }, 409);
-      }
-    }
+    const changed = checkChatScope(request, slug, { principal, sessionState }, attachmentFiles.length > 0);
+    if (changed) return changed;
 
     if (process.env.DATABASE_URL?.trim()) {
       await enforcePublicChatPrincipalAdmission({
@@ -638,6 +631,24 @@ async function resolvePublicWalletExternalUserId(input: {
     representativeSlug: input.representativeSlug,
     audienceId: input.principal.audienceId,
   });
+}
+
+// Comparison markers bind a browser draft to the page that displayed it.
+// They never replace authentication. Older clients supplied neither marker.
+function checkChatScope(
+  request: Request, slug: string,
+  { principal, sessionState }: Pick<PublicAudienceRequestPrincipal, "principal" | "sessionState">,
+  hasFiles: boolean,
+) {
+  const draft = request.headers.get("X-Delegate-Draft-Scope");
+  const account = request.headers.get("X-Delegate-Checkout-Scope");
+  if (draft === null && account === null) return null;
+  const expectedAccount = principal.mode === "authenticated"
+    ? publicCheckoutScope(slug, principal.audienceIdentityId) : "anonymous";
+  if (draft === publicDraftScope(slug, sessionState.audienceId) && account === expectedAccount) return null;
+  return privateJson(hasFiles
+    ? { error: "访客身份已变化，请刷新页面并重新选择附件。", code: "attachment_scope_changed" }
+    : { error: "访客身份已变化，请刷新页面后再操作。", code: "chat_scope_changed" }, 409);
 }
 
 function privateJson(body: unknown, status: number) {

@@ -1,20 +1,10 @@
 // Run only on a migrated disposable database. Model traffic is served by the local stub.
 import assert from "node:assert/strict";
-import { requestModelFixture, verifyInbox } from "./c018-inbox-http.mts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { spawn, type ChildProcess } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { DELEGATE_OWNER_AUTH_SESSION_COOKIE, DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE,
-  signDelegateAuthSession } from "../../packages/web-data/src/auth-session";
-import { createRepresentative, getRepresentativeSetupSnapshot, saveRepresentativeChannelDraft } from "../../packages/web-data/src/representative-setup";
-import { prisma } from "../../packages/web-data/src/prisma";
-import { publishWorkbenchRelease } from "../../packages/web-data/tests/workbench-release-fixture";
-
-import { registeredRequestVisitor } from "../../packages/web-data/tests/c008-postgres-fixture";
-import { setServiceBoundaryDraft } from "../../packages/web-data/src/service-requests";
-import { prepareInitialRequestTool, publishConfirmedInitial } from "../../packages/web-data/src/service-request-preparations";
 
 async function main() {
   const db = new URL(process.env.DATABASE_URL || "");
@@ -26,6 +16,18 @@ async function main() {
   const prompts: Prompt[] = [];
   const attachmentTest = process.argv.includes("--attachments")
     ? await (await import("./c018-attachment-http.mts")).attachmentFixture() : null;
+  // The artifact client reads its endpoint at first import. Pin the disposable
+  // store before loading any application module, including indirect imports.
+  if (attachmentTest) Object.assign(process.env, attachmentTest.env);
+  const { requestModelFixture, verifyInbox } = await import("./c018-inbox-http.mts");
+  const { DELEGATE_OWNER_AUTH_SESSION_COOKIE, DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE,
+    signDelegateAuthSession } = await import("../../packages/web-data/src/auth-session");
+  const { createRepresentative, getRepresentativeSetupSnapshot, saveRepresentativeChannelDraft } = await import("../../packages/web-data/src/representative-setup");
+  const { prisma } = await import("../../packages/web-data/src/prisma");
+  const { publishWorkbenchRelease } = await import("../../packages/web-data/tests/workbench-release-fixture");
+  const { registeredRequestVisitor } = await import("../../packages/web-data/tests/c008-postgres-fixture");
+  const { setServiceBoundaryDraft } = await import("../../packages/web-data/src/service-requests");
+  const { prepareInitialRequestTool, publishConfirmedInitial } = await import("../../packages/web-data/src/service-request-preparations");
   const plazaTest = process.argv.includes("--plaza")
     ? (await import("./c018-plaza-http.mts")).plazaFixture() : null;
   const inboxModel = process.argv.includes("--inbox") ? requestModelFixture() : null;

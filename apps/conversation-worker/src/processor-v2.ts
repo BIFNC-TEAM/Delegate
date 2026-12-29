@@ -39,6 +39,7 @@ export async function processV2ConversationTurn(input: HostInput & {
   onPlatformSystemRevisions?: (revisions: string[]) => void;
 }) {
   const { item, setup, workLease, leaseGuard } = input;
+  let attachmentRead = false;
   const hasFixedSkills = !!item.workspaceExecution?.patches?.length || hasClawHubSkillContent(setup.skillPacks ?? []) || setup.clawHubCatalogIncomplete === true;
   if (item.workspaceExecution || hasFixedSkills || item.userText.startsWith("$@")) markLocalTraceSensitive();
   const selection = parseClawHubSkillSelection(
@@ -152,8 +153,21 @@ export async function processV2ConversationTurn(input: HostInput & {
   // Use the same effective-permission check for catalog exposure and dispatch.
   // The runtime's direct definitions and discover_tools both use this filtered
   // catalog. Broker preflight and live context authorization still apply later.
+  const permitsAttachmentRead = (current: typeof authority) => !!item.representativeVersionId
+    && current?.representativeVersionId === item.representativeVersionId
+    && current.compute.capabilityModes.read === "allow";
   const canReadAttachment = visitorWeb && item.inputAttachments.length > 0
-    && setup.compute.capabilityModes.read === "allow" && authority?.compute?.capabilityModes.read === "allow";
+    && setup.compute.capabilityModes.read === "allow" && permitsAttachmentRead(authority);
+  const checkAttachmentRead = async (boundary: "runtime" | "output" = "runtime") => {
+    // Re-evaluate the pinned ceiling against current restrictions. A new
+    // release may narrow this run's access but cannot give it a new grant.
+    const current = await readAuthority().catch(() => { throw new AgentContextUnavailableError(); });
+    if (permitsAttachmentRead(current)) return;
+    // After the runtime returns, the Worker itself must recognize a terminal
+    // access denial and discard the answer without retrying the generation.
+    if (boundary === "output") throw new AgentContextAuthorizationError();
+    throw new V2Error("permission_denied");
+  };
   const replyFormat = visitorWeb ? requestedReplyFormat(item.userText) : undefined;
   const isToolAvailable = (tool: V2Tool) => {
     if (tool.name === "read_message_attachment") return canReadAttachment;
@@ -323,7 +337,17 @@ export async function processV2ConversationTurn(input: HostInput & {
       },
     }));
   }
-  if (canReadAttachment) tools.push(createV2AttachmentReader(createGenerationAttachmentReader(item.runId)));
+  if (canReadAttachment) {
+    const readPage = createGenerationAttachmentReader(item.runId);
+    tools.push(createV2AttachmentReader(async (id, offset, signal) => {
+      // Wrap the reader, including cached pages and any tool retry.
+      await checkAttachmentRead();
+      const page = await readPage(id, offset, signal);
+      await checkAttachmentRead();
+      attachmentRead = true;
+      return page;
+    }));
+  }
   if (replyFormat) tools.push(createV2ReplyFileTool());
   const manifest = buildV2RuntimeCapabilityManifest(setup, authority, tools);
   // A deliberately empty file must not fall back to the public profile.
@@ -477,6 +501,7 @@ export async function processV2ConversationTurn(input: HostInput & {
       await contextAuthorization.check(boundary);
       await leaseGuard.confirmOwned();
       if (tool && !isToolAvailable(tool)) throw new V2Error("permission_denied");
+      if (attachmentRead && (boundary === "model" || boundary === "release")) await checkAttachmentRead();
     },
     onEvent: async event => {
       await progress.onEvent(event);
@@ -537,6 +562,7 @@ export async function processV2ConversationTurn(input: HostInput & {
   const faqIntent = item.channel === "web" ? result.publicFaqLink : undefined;
   const faqAvailable = faqIntent ? await readPublicFaq() : undefined;
   await contextAuthorization.check("release");
+  if (attachmentRead) await checkAttachmentRead("output");
   // The completed message and its citation ranges must commit together before
   // the answer can be delivered. Progress events carry stages, never drafts.
   const contextNotice = result.error === "context_limit";
@@ -595,6 +621,7 @@ export async function processV2ConversationTurn(input: HostInput & {
   async function complete(text: string, countUsage: boolean, result?: V2RunResult,
     deliveryKind?: "answer" | "business_receipt" | "context_limit_notice" | "other_notice", sourceIndependentRecovery = false, includeFaqLink = false) {
     await leaseGuard.confirmOwned();
+    if (attachmentRead) await checkAttachmentRead("output");
     const completed = await completeInlineGenerationRun({ conversationId: item.conversationId, runId: item.runId, ...workLease,
       suggestedActions: [
         ...[...suggestionCodes].flatMap(suggestedActionsForError),

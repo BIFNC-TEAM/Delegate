@@ -4,15 +4,6 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer, type ServerResponse } from "node:http";
-import { processV2ConversationTurn } from "../../apps/conversation-worker/src/processor-v2";
-import { startGenerationLeaseHeartbeat } from "../../apps/conversation-worker/src/generation-lease";
-import { claimNextGenerationWorkItem, pinGenerationAgentVariant } from "../../packages/web-data/src/conversation-platform";
-import { DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE, signDelegateAuthSession } from "../../packages/web-data/src/auth-session";
-import { getRepresentativeRuntimeSetupSnapshot } from "../../packages/web-data/src/representative-setup";
-import { prisma } from "../../packages/web-data/src/prisma";
-import { readWorkspaceDraft, saveWorkspaceDraft } from "../../packages/web-data/src/workspace/editor";
-import { previewInstructions, confirmInstructions } from "../../packages/web-data/src/workspace/activation";
-import { registeredRequestVisitor } from "../../packages/web-data/tests/c008-postgres-fixture";
 
 type Input = { origin: string; secret: string; provider: string; rep: { id: string; slug: string }; ownerId: string };
 
@@ -22,6 +13,9 @@ export async function attachmentFixture() {
   assert.equal(db.pathname, "/c018_flow_http_test");
   const objects = new Map<string, Buffer>();
   const calls: string[] = [];
+  let objectReads = 0;
+  let attachmentId: string | undefined;
+  let receivedPage = false;
   const store = createServer(async (req, res) => {
     const path = new URL(req.url!, "http://127.0.0.1").pathname;
     if (!path.startsWith("/c018/conversation-inputs/")) return res.writeHead(403).end();
@@ -37,9 +31,11 @@ export async function attachmentFixture() {
     }
     const bytes = objects.get(path);
     if (!bytes) return res.writeHead(404).end();
+    objectReads++;
     res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": bytes.length }).end(bytes);
   }).listen(0, "127.0.0.1");
   await once(store, "listening");
+  store.unref();
   const env = { ARTIFACT_STORE_ENDPOINT: "http://127.0.0.1:" + (store.address() as { port: number }).port,
     ARTIFACT_STORE_BUCKET: "c018", ARTIFACT_STORE_ACCESS_KEY: "test", ARTIFACT_STORE_SECRET_KEY: "test",
     OPENVIKING_ENABLED: "false", OPENVIKING_INTERNAL_BASE_URL: "http://127.0.0.1:1" };
@@ -47,8 +43,17 @@ export async function attachmentFixture() {
     env, close: () => { store.closeAllConnections(); store.close(); },
     reply: (messages: unknown, res: ServerResponse) => {
       calls.push(JSON.stringify(messages));
-      const frames = [{ delta: { role: "assistant", content: "收到附件。希望我做什么？" }, finish_reason: null },
-        { delta: {}, finish_reason: "stop" }].map(choice => "data: " + JSON.stringify({
+      const previous = Array.isArray(messages) ? messages.at(-1) : undefined;
+      if (previous?.role === "tool" && typeof previous.content === "string") {
+        receivedPage = previous.content.includes("ABC") && previous.content.includes("nextOffset");
+      }
+      const choices = calls.length === 1
+        ? [{ delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_" + randomUUID(), type: "function",
+            function: { name: "read_message_attachment", arguments: JSON.stringify({ attachmentId }) } }] },
+          finish_reason: "tool_calls" }]
+        : [{ delta: { role: "assistant", content: "收到附件。希望我做什么？" }, finish_reason: null },
+          { delta: {}, finish_reason: "stop" }];
+      const frames = choices.map(choice => "data: " + JSON.stringify({
           id: "c018", object: "chat.completion.chunk", created: 1, model: "c018-stub", choices: [{ index: 0, ...choice }],
         }) + "\n\n");
       res.writeHead(200, { "Content-Type": "text/event-stream" }).end(frames.join("") + "data: [DONE]\n\n");
@@ -57,6 +62,15 @@ export async function attachmentFixture() {
       assert.equal(new URL(provider).hostname, "127.0.0.1");
       Object.assign(process.env, env, { DELEGATE_V2_MODEL_BASE_URL: provider, DELEGATE_V2_MODEL_ID: "c018-stub",
         DELEGATE_V2_MODEL_API_KEY: "test" });
+      const { processV2ConversationTurn } = await import("../../apps/conversation-worker/src/processor-v2");
+      const { startGenerationLeaseHeartbeat } = await import("../../apps/conversation-worker/src/generation-lease");
+      const { claimNextGenerationWorkItem, pinGenerationAgentVariant } = await import("../../packages/web-data/src/conversation-platform");
+      const { DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE, signDelegateAuthSession } = await import("../../packages/web-data/src/auth-session");
+      const { getRepresentativeRuntimeSetupSnapshot } = await import("../../packages/web-data/src/representative-setup");
+      const { prisma } = await import("../../packages/web-data/src/prisma");
+      const { readWorkspaceDraft, saveWorkspaceDraft } = await import("../../packages/web-data/src/workspace/editor");
+      const { previewInstructions, confirmInstructions } = await import("../../packages/web-data/src/workspace/activation");
+      const { registeredRequestVisitor } = await import("../../packages/web-data/tests/c008-postgres-fixture");
       const visitor = await registeredRequestVisitor(rep);
       const { conversationId } = visitor.context;
       const base = origin + "/reps/" + rep.slug;
@@ -94,6 +108,32 @@ export async function attachmentFixture() {
         console.log("CSV bypass and controls with files rejected before enqueue");
         await context.route("**/*", (route: any) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
         await context.addCookies([{ name: DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE, value, url: origin, httpOnly: true }]);
+        // The user drafted in one account, then switched accounts in a different tab.
+        const previous = await context.newPage();
+        await previous.goto(base + "?lang=zh", { timeout: 60_000 });
+        const staleInput = previous.locator("#representative-chat-input");
+        await staleInput.fill("原访客的草稿");
+        const next = await registeredRequestVisitor(rep);
+        const nextSession = signDelegateAuthSession({ actor: "audience", provider: "logto", version: 1,
+          issuedAt, expiresAt: issuedAt + 1200, issuer: "https://synthetic.invalid", subject: next.audienceId,
+          audienceId: next.audienceId, audienceIdentityId: next.audience.id }, secret);
+        await context.addCookies([{ name: DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE, value: nextSession, url: origin, httpOnly: true }]);
+        const counts = async () => Promise.all([prisma.message.count(), prisma.generationRun.count(), prisma.agentUsageCharge.count()]);
+        const baseline = await counts();
+        for (const text of ["原访客的草稿", "/cancel"]) {
+          await staleInput.fill(text);
+          const submitted = previous.waitForResponse((r: any) => r.url() === chat && r.request().method() === "POST");
+          await previous.getByRole("button", { name: "发送", exact: true }).click();
+          const response = await submitted;
+          assert.equal(response.status(), 409);
+          assert.equal((await response.json()).code, "chat_scope_changed");
+          await previous.getByText(/访客身份已变化/).first().waitFor();
+          assert.equal(await staleInput.inputValue(), text);
+          assert.deepEqual(await counts(), baseline);
+        }
+        await previous.close();
+        await context.addCookies([{ name: DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE, value, url: origin, httpOnly: true }]);
+        console.log("Account change preserved text and blocked stale chat and control submissions");
         const page = await context.newPage();
         page.setDefaultTimeout(25_000);
         const sent: { id: string; runId: string; disclosure: string; status: number }[] = [];
@@ -128,6 +168,7 @@ export async function attachmentFixture() {
         const [file] = run.inputMessage.attachments;
         assert.equal(run.inputMessage.attachments.length, 1);
         assert.ok(file && file.objectKey && file.checksum);
+        attachmentId = file.id;
         const target = { ownerId, slug: rep.slug };
         const scope = { ownerId, representativeId: rep.id, versionId: run.representativeVersionId };
         const draft = await readWorkspaceDraft(target);
@@ -158,6 +199,7 @@ export async function attachmentFixture() {
         assert.deepEqual(item.inputAttachments.map(a => a.id), [file.id]);
         const setup = await getRepresentativeRuntimeSetupSnapshot(rep.slug, run.representativeVersionId);
         assert.ok(setup);
+        assert.equal(setup.compute.capabilityModes.read, "allow");
         const workLease = { outboxId: item.outboxId, leaseAttempt: item.leaseAttempt };
         const leaseGuard = startGenerationLeaseHeartbeat(item);
         try {
@@ -165,7 +207,11 @@ export async function attachmentFixture() {
           assert.equal((await processV2ConversationTurn({ item, setup, workLease, leaseGuard,
             config: { port: 3000, pollMs: 100 } })).status, "completed");
         } finally { leaseGuard.stop(); }
-        assert.ok(calls.length && !calls.join("").includes("QUEUED_NEW_612"));
+        assert.equal(calls.length, 2, "one attachment tool round and one answer");
+        assert.ok(calls[0]!.includes(file.id), "the pinned attachment is visible to the first turn");
+        assert.equal(objectReads, 1);
+        assert.ok(receivedPage, "the real attachment reader returned the uploaded text to the model");
+        assert.ok(!calls.join("").includes("QUEUED_NEW_612"));
         assert.equal((await prisma.conversation.findUniqueOrThrow({ where: { id: conversationId } })).freeRepliesUsed, 1);
         assert.equal((await prisma.generationRun.findUniqueOrThrow({ where: { id: run.id } })).status, "COMPLETED");
         assert.equal(await claimNextGenerationWorkItem(), null);

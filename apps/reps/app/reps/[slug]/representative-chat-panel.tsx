@@ -1466,9 +1466,9 @@ export function RepresentativeChatPanel(props: {
                 : responder.kind === "waiting"
                   ? t.waitingComposerContext
                   : t.aiComposerContext}</span>
-              <a href={buildLocalizedHref(`/reps/${encodeURIComponent(props.representativeSlug)}/requests`, props.locale)} className="representative-request-history" hidden={Boolean(service)}>
+              {!service && <a href={buildLocalizedHref(`/reps/${encodeURIComponent(props.representativeSlug)}/requests`, props.locale)} className="representative-request-history">
                 {props.locale === "zh" ? "申请记录 / 手填申请" : "Requests / application form"}
-              </a>
+              </a>}
               {responder.kind === "waiting" || responder.kind === "human" ? (
                 <button
                   className="representative-handoff-control-trigger"
@@ -1640,6 +1640,9 @@ export function RepresentativeChatPanel(props: {
               <input accept={PUBLIC_CHAT_ATTACHMENT_ACCEPT} aria-label={t.addAttachments} hidden multiple onChange={selectAttachments} ref={attachmentInputRef} type="file"/>
               <button type="button" className="d-button d-public-attach-button" disabled={busy || hydrating || pendingAttachments.length >= PUBLIC_CHAT_ATTACHMENT_MAX_FILES}
                 onClick={() => attachmentInputRef.current?.click()}><Paperclip/>{t.attach}</button>
+              <a className="d-button d-ghost d-public-request-link" href={buildLocalizedHref("/reps/" + service.slug + "/requests", props.locale)}>
+                {zh ? "申请记录 / 手填申请" : "Requests / application form"}
+              </a>
               <div>
                 {canAskHuman && <button className="d-button d-ghost" type="button" disabled={busy || hydrating} onClick={requestHuman}><UserRound/>{zh?"申请人工":"Request a human"}</button>}
                 {activeTaskId && <button type="button" className="d-button" disabled={taskControlBusy || hydrating} onClick={() => void stopActiveTask()}>{taskControlBusy?t.stoppingTask:t.stopTask}</button>}
@@ -1697,7 +1700,6 @@ export function RepresentativeChatPanel(props: {
               {(accessMode !== "FREE" || totalCredits > 0) && <div>{t.purchasedServiceCreditsLabel}<strong>{t.purchasedServiceCredits(usage.serviceCreditsAvailable, totalCredits)}</strong></div>}
             </>}
             {props.hasPublicCommerce && <button className="d-button d-ghost" type="button" onClick={e=>openProfileSection("services",e.currentTarget)}>{t.openServices}</button>}
-            <a className="d-button d-ghost" href={buildLocalizedHref("/reps/"+service.slug+"/requests",props.locale)}>{zh?"申请记录 / 手填申请":"Requests / application form"}</a>
           </div>
           <PublishedStatus zh={zh}/>
         </aside> : <><button

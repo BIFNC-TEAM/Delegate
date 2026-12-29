@@ -313,12 +313,6 @@
   #visitor-service .d-public-header nav {
     margin-right: 0;
   }
-  #visitor-service .d-public-compose-actions {
-    flex-wrap: wrap;
-  }
-  #visitor-service .d-public-compose-actions > div {
-    flex-wrap: wrap;
-  }
 }
 #visitor-service .d-public-header {
   display: flex;
@@ -628,8 +622,9 @@
 }
 #visitor-service .d-public-compose-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 10px;
   margin-top: 10px;
 }
@@ -637,8 +632,14 @@
   font-size: 11px;
   color: var(--d-muted);
 }
+#visitor-service .d-public-compose-actions .d-public-request-link {
+  margin-inline-start: auto;
+  padding-inline: 12px;
+}
 #visitor-service .d-public-compose-actions > div {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 9px;
 }
@@ -775,9 +776,7 @@
   #visitor-service .d-public-attachment-list {
     grid-template-columns: 1fr;
   }
-  #visitor-service .d-public-compose .d-public-compose-actions {
-    justify-content: space-between;
-  }
+
   #visitor-service .d-public-file-meta > strong {
     font-size: 11px;
   }
@@ -1079,9 +1078,6 @@
   }
   #visitor-service .d-public-compose-actions > span {
     display: none;
-  }
-  #visitor-service .d-public-compose-actions {
-    justify-content: flex-end;
   }
   #visitor-service .d-public-offer-list {
     grid-template-columns: 1fr;

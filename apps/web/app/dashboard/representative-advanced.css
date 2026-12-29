@@ -136,7 +136,7 @@
   font-size: 11px;
 }
 .representative-workbench .d-memory-actions .d-ghost {
-  padding-left: 0;
+  padding-inline: 12px;
 }
 .representative-workbench .d-memory-impact {
   color: var(--d-warn);
@@ -167,8 +167,9 @@
 .representative-workbench .d-exec-save-state.pending {
   color: var(--d-warn);
 }
-.representative-workbench dialog.d-workbench-dialog.d-execution-drawer {
-  width: min(620px, calc(100vw - 32px));
+.representative-workbench dialog.d-workbench-dialog.d-execution-drawer[open] {
+  width: min(640px, calc(100vw - 32px));
+  max-height: min(88dvh, 760px);
 }
 .representative-workbench .d-execution-drawer .d-modal-head {
   flex-shrink: 0;
@@ -184,6 +185,63 @@
 .representative-workbench .d-execution-drawer .d-modal-footer {
   flex-shrink: 0;
   background: var(--d-panel);
+}
+.representative-workbench .d-exec-setting-section .d-grid2 { align-items: start; }
+.representative-workbench .d-exec-setting-section .d-field { align-content: start; }
+.representative-workbench .d-exec-setting-section .d-label { font-size: 12px; font-weight: 650; }
+.representative-workbench .d-exec-setting-section .d-field .d-help { margin: 0; }
+.representative-workbench :is(.d-exec-notes, .d-memory-manager details) {
+  margin-top: 12px;
+  color: var(--d-muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+.representative-workbench :is(.d-exec-notes, .d-memory-manager details) summary {
+  cursor: pointer;
+  color: var(--d-accent);
+}
+.representative-workbench .d-memory-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  padding: 11px 14px;
+  line-height: 1.65;
+  color: var(--d-accent);
+  background: var(--d-soft);
+  border-radius: 8px;
+}
+.representative-workbench .d-memory-hint svg { flex: none; margin-top: 2px; }
+.representative-workbench .d-memory-manager .d-memory-list > div {
+  display: grid;
+  grid-template-columns: 33% 1fr;
+  padding: 0;
+  gap: 0;
+  border: 0;
+  border-bottom: 1px solid var(--d-line);
+}
+.representative-workbench .d-memory-manager :is(dt,dd,th,td) {
+  padding: 11px 8px;
+  text-align: left;
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.representative-workbench .d-memory-manager .d-memory-list dd { text-align: start; }
+.representative-workbench .d-memory-manager :is(dt,th) {
+  background: var(--d-bg);
+  color: var(--d-muted);
+  font-weight: 500;
+  font-size: 11px;
+}
+.representative-workbench .d-memory-manager table { width: 100%; border-collapse: collapse; margin: 4px 0 12px; }
+.representative-workbench .d-memory-manager :is(th,td) { border-bottom: 1px solid var(--d-line); }
+.representative-workbench .d-memory-manager th:first-child { width: 21%; }
+.representative-workbench .d-memory-manager th:nth-child(2) { width: 39%; }
+@media (max-width: 550px) {
+  .representative-workbench .d-memory-manager th:first-child { width: 26%; }
+  .representative-workbench .d-memory-manager :is(th,td) { padding: 8px 4px; }
+  .representative-workbench .d-execution-drawer .d-grid2 { grid-template-columns: minmax(0, 1fr); }
 }
 .representative-workbench .d-exec-intro {
   color: var(--d-muted);

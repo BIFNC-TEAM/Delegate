@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { Clock3, FolderLock, Wifi, FileClock } from "lucide-react";
+import { Clock3, FolderLock, Wifi, FileClock, FolderOpen, ShieldCheck, Info } from "lucide-react";
 import type { RepresentativeSetupSnapshot } from "./dashboard-representative-setup";
 import { WorkbenchDialog } from "./workbench-dialog";
 import { WorkbenchPanelHeading, DraftStatus } from "./representative-workbench";
@@ -36,7 +36,7 @@ function Choice<K extends string>({
 }) {
   return (
     <label className="d-field">
-      {label}
+      <span className="d-label">{label}</span>
       <select value={value} onChange={(e) => change(e.target.value as K)}>
         {(Object.keys(options) as K[]).map((k) => (
           <option key={k} value={k}>
@@ -44,6 +44,8 @@ function Choice<K extends string>({
           </option>
         ))}
       </select>
+      {label === ops.process && <span className="d-help">长期运行的后台进程</span>}
+      {label === ops.mcp && <span className="d-help">已接入的工具（MCP）</span>}
     </label>
   );
 }
@@ -99,8 +101,8 @@ function Editor({ task, apply, close }: { task: Task; apply: (t: Task) => void; 
     >
       <p className="d-exec-intro">默认值已填好，只需调整与你的服务有关的项目。</p>
       <section className="d-exec-setting-section">
-        <h3>操作权限</h3>
-        <p className="d-help">控制技术操作是否需要审批。业务决定请在「知识与规则 → 服务边界」中设置。</p>
+        <h3><ShieldCheck size={16} />操作权限</h3>
+        <p className="d-help">控制技术操作是否需要审批。见面、折扣等业务决定请在“知识与规则 → 服务边界”中设置。</p>
         <div className="d-grid2">
           {(Object.keys(ops) as (keyof typeof ops)[]).map((k) => (
             <Choice
@@ -113,15 +115,8 @@ function Editor({ task, apply, close }: { task: Task; apply: (t: Task) => void; 
           ))}
         </div>
       </section>
-      <div className="d-exec-constraints">
-        <div>
-          <p>网页对话仅支持受限 Python 单次计算，需选择完整临时环境。暂不支持通用命令和持续任务。</p>
-          <p>读取需审批时，附件只能随计算任务一并审批。结果文件的写入权限也会单独核对。</p>
-          <p>浏览网页需允许联网。外部工具仅能调用已绑定且通过安全分类的操作。</p>
-        </div>
-      </div>
       <section className="d-exec-setting-section">
-        <h3>文件与网络</h3>
+        <h3><FolderOpen size={16} />文件与网络</h3>
         <div className="d-grid2">
           <Choice
             label="任务联网范围"
@@ -150,19 +145,21 @@ function Editor({ task, apply, close }: { task: Task; apply: (t: Task) => void; 
           </label>
         )}
         <div className="d-exec-constraints">
+          <Info size={14} />
           <div>
-            {t.networkMode === "no_network" && <p>浏览权限不会自动开启网络访问。</p>}
+            {t.networkMode === "no_network" && <p>任务环境未联网，浏览权限不会自动开启网络访问。</p>}
             {t.networkMode === "allowlist" && <p>指定域名仅约束外部工具流量。</p>}
             {t.filesystemMode === "read_only_workspace" && <p>写入权限不会扩大只读工作区的访问范围。</p>}
-            <p>文件范围仅针对任务环境，不包含你的个人电脑。</p>
+            {t.networkMode === "full" && <p>任务环境允许联网，仍需满足操作权限。</p>}
           </div>
         </div>
+        <p className="d-help">文件范围仅针对任务环境，“完整临时环境”不包含你的个人电脑。</p>
       </section>
       <section className="d-exec-setting-section">
-        <h3>运行限制</h3>
+        <h3><Clock3 size={16} />运行限制</h3>
         <div className="d-grid2">
           <label className="d-field">
-            单次任务时长（分钟）
+            <span className="d-label">单次任务时长（分钟）</span>
             <input
               type="number"
               min={5}
@@ -173,7 +170,7 @@ function Editor({ task, apply, close }: { task: Task; apply: (t: Task) => void; 
             5～240 分钟
           </label>
           <label className="d-field">
-            生成文件保留时间（天）
+            <span className="d-label">生成文件保留时间（天）</span>
             <input
               type="number"
               min={1}
@@ -185,6 +182,12 @@ function Editor({ task, apply, close }: { task: Task; apply: (t: Task) => void; 
           </label>
         </div>
       </section>
+      <details className="d-exec-notes">
+        <summary>查看当前环境的执行限制</summary>
+        <p>网页对话仅支持受限 Python 单次计算，需选择完整临时环境。暂不支持通用命令和持续任务。</p>
+        <p>读取需审批时，附件只能随计算任务一并审批。结果文件的写入权限也会单独核对。</p>
+        <p>浏览网页需允许联网。外部工具仅能调用已绑定且通过安全分类的操作。</p>
+      </details>
       <p className="d-exec-editor-footnote">操作权限与访问范围需同时满足，实际执行仍受平台限制。</p>
     </WorkbenchDialog>
   );

@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { CalendarClock } from "lucide-react";
+import { CalendarClock, Info } from "lucide-react";
 import {
   loadMemorySettings,
   updateMemorySettings,
@@ -266,28 +266,33 @@ export function WorkbenchMemory({
             </button>
           }
         >
-          <h3>{live.representative.displayName} · 当前生效规则</h3>
-          <Summary rule={active} />
-          <h3>记忆使用范围</h3>
-          <dl className="d-memory-list">
-            <div>
-              <dt>联系人偏好</dt>
-              <dd>{live.basic.contactMemoryEnabled ? "在当前联系人与代理的授权范围内使用" : "未开启"}</dd>
-            </div>
-            <div>
-              <dt>服务经验</dt>
-              <dd>{live.basic.representativeExperienceEnabled ? "仅使用去标识化经验" : "未开启"}</dd>
-            </div>
-            {Object.entries(live.channels).map(([name, c]) => (
-              <div key={name}>
-                <dt>{name}</dt>
-                <dd>
-                  召回{c.recallEnabled ? "开启" : "关闭"} · 提取{c.extractEnabled ? "开启" : "关闭"}
-                </dd>
-              </div>
-            ))}
-          </dl>
-          <p className="d-help">关闭短期记忆不会删除聊天记录。跨渠道延续仍需用户授权，不会自动合并身份。</p>
+          <div className="d-memory-manager">
+            <p className="d-memory-hint"><Info size={16} />以下为「{live.representative.displayName}」当前生效的规则。条目示例不含真实联系人或对话数据。</p>
+            <Summary rule={active} />
+            <h3>记忆条目示例</h3>
+            <table>
+              <thead><tr><th>类型</th><th>内容示例</th><th>使用范围</th></tr></thead>
+              <tbody>
+                <tr><td>联系人偏好</td><td>偏好简短的书面说明</td><td>当前联系人与对外代理的授权范围</td></tr>
+                <tr><td>服务经验</td><td>先了解目标，再整理可选方案</td><td>去标识化的服务经验</td></tr>
+              </tbody>
+            </table>
+            <p className="d-help">短期记忆只用于本次对话，关闭它并不删除聊天记录。长期记忆关闭后停止新的提取和召回，已有记忆仍按保留规则处理。</p>
+            <p className="d-help">跨渠道延续需要用户授权，不会自动合并不同渠道的身份。</p>
+            <details>
+              <summary>查看当前记忆使用范围</summary>
+              <dl className="d-memory-list">
+                <div><dt>联系人偏好</dt><dd>{live.basic.contactMemoryEnabled ? "已开启" : "未开启"}</dd></div>
+                <div><dt>服务经验</dt><dd>{live.basic.representativeExperienceEnabled ? "已开启" : "未开启"}</dd></div>
+                {Object.entries(live.channels).map(([name, c]) => (
+                  <div key={name}>
+                    <dt>{name === "web" ? "网页" : name === "matrix" ? "Matrix" : name === "telegram" ? "Telegram" : name}</dt>
+                    <dd>召回{c.recallEnabled ? "开启" : "关闭"} · 提取{c.extractEnabled ? "开启" : "关闭"}</dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
+          </div>
         </WorkbenchDialog>
       )}
       {modal === "edit" && edit && (

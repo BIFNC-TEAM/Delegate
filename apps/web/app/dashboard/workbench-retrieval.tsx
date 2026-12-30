@@ -45,16 +45,34 @@ function RetrievalStatus({slug, zh, expectedVersion, onPending}: {
   const [attempt, reload] = useState(0);
   const submitting = useRef(false);
   useEffect(() => {
-    const controller = new AbortController();
+    let current: AbortController | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let retries = 0;
+    // Indexing can outlast a minute. Only follow the active read while
+    // this detail is expanded and the page is visible.
+    let watching = true;
+    function pause() {
+      clearTimeout(timer);
+      timer = undefined;
+      current?.abort();
+      current = undefined;
+    }
+    function resume() {
+      if (watching && !document.hidden && !current && timer === undefined) void load();
+    }
+    function visibility() {
+      if (document.hidden) pause();
+      else resume();
+    }
     async function load() {
+      const controller = new AbortController();
+      current = controller;
       try {
         const response = await fetch(url, {cache: "no-store", signal: controller.signal});
         if (!response.ok) throw new Error();
         const value: State = await response.json();
         if (controller.signal.aborted) return;
         if (expectedVersion !== undefined && value.version !== expectedVersion) {
+          watching = false;
           onPending(false);
           setConfirm(false);
           setState(undefined);
@@ -64,13 +82,30 @@ function RetrievalStatus({slug, zh, expectedVersion, onPending}: {
         setState(value);
         onPending(value.canSync && value.status === "disabled");
         setError("");
-        if (value.busy && retries++ < 15) timer = setTimeout(load, 4000);
+        watching = value.busy === true;
+        if (watching) timer = setTimeout(() => {
+          timer = undefined;
+          resume();
+        }, 4000);
       } catch {
-        if (!controller.signal.aborted) setError(zh ? "暂时无法核对当前版本的检索状态。" : "Could not check retrieval for the active release.");
+        if (controller.signal.aborted) return;
+        watching = false;
+        setError(zh ? "暂时无法核对当前版本的检索状态。" : "Could not check retrieval for the active release.");
+      } finally {
+        if (current === controller) current = undefined;
       }
     }
-    void load();
-    return () => { controller.abort(); clearTimeout(timer); };
+    document.addEventListener("visibilitychange", visibility);
+    window.addEventListener("pagehide", pause);
+    window.addEventListener("pageshow", resume);
+    resume();
+    return () => {
+      watching = false;
+      document.removeEventListener("visibilitychange", visibility);
+      window.removeEventListener("pagehide", pause);
+      window.removeEventListener("pageshow", resume);
+      pause();
+    };
   }, [attempt, url, zh, expectedVersion, onPending]);
   async function sync() {
     if (submitting.current || !state?.canSync) return;

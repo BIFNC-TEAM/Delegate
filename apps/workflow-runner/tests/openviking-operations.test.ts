@@ -38,6 +38,12 @@ describe("workflow-runner OpenViking maintenance", () => {
         failed: 0,
         pending: 0,
       },
+      publicKnowledgeCleanup: {
+        processed: 0,
+        cleaned: 0,
+        failed: 0,
+        pending: 0,
+      },
       failedLaneCodes: ["openviking_sync_tick_failed"],
     });
   });

@@ -3171,6 +3171,55 @@ function resolveRecallTitle(content: string, uri: string) {
   return sanitizePublicSafeText(fileName || "Knowledge source", 160) || "Knowledge source";
 }
 
+export type PublicKnowledgeRevocationCleanupSummary = {
+  processed: number;
+  cleaned: number;
+  failed: number;
+  pending: number;
+};
+
+const PUBLIC_KNOWLEDGE_REVOCATION_LEASE_MS = 60_000;
+
+export async function runPublicKnowledgeRevocationCleanupTick(options?: {
+  limit?: number;
+  now?: Date;
+}): Promise<PublicKnowledgeRevocationCleanupSummary> {
+  const now = options?.now ?? new Date();
+  const rows = await prisma.publicKnowledgeRevocation.findMany({
+    where: { cleanedAt: null, availableAt: { lte: now }, OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: now } }] },
+    orderBy: [{ availableAt: "asc" }, { revokedAt: "asc" }],
+    take: Math.max(1, Math.min(options?.limit ?? 12, 100)),
+    include: { resource: { select: { publishedVersionId: true, resourceKey: true, representativeId: true, projections: { where: { provider: "openviking" }, select: { remoteUri: true } }, representative: { select: { slug: true, openvikingAgentId: true } } } } },
+  });
+  const summary: PublicKnowledgeRevocationCleanupSummary = { processed: 0, cleaned: 0, failed: 0, pending: 0 };
+  for (const row of rows) {
+    const leaseToken = randomUUID();
+    const claimed = await prisma.publicKnowledgeRevocation.updateMany({ where: { publishedVersionId: row.publishedVersionId, resourceKey: row.resourceKey, cleanedAt: null, availableAt: { lte: now }, OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: now } }] }, data: { leaseToken, leaseExpiresAt: new Date(now.getTime() + PUBLIC_KNOWLEDGE_REVOCATION_LEASE_MS), attemptCount: { increment: 1 } } });
+    if (!claimed.count) continue;
+    summary.processed += 1;
+    const owned = { publishedVersionId: row.publishedVersionId, resourceKey: row.resourceKey, leaseToken };
+    const root = buildRepresentativeVersionResourceRootUri(row.resource.representative.slug, row.publishedVersionId);
+    const expectedUri = `${root}${row.resourceKey}`;
+    const remoteUri = row.resource.projections.map(projection => projection.remoteUri).find(uri => uri === expectedUri);
+    try {
+      if (remoteUri) await buildRepresentativeClient(row.resource.representative).remove(remoteUri, false);
+      const updated = await prisma.publicKnowledgeRevocation.updateMany({ where: owned, data: { cleanedAt: now, leaseToken: null, leaseExpiresAt: null } });
+      if (updated.count) summary.cleaned += 1;
+    } catch (error) {
+      if (error instanceof OpenVikingRequestError && error.status === 404) {
+        await prisma.publicKnowledgeRevocation.updateMany({ where: owned, data: { cleanedAt: now, leaseToken: null, leaseExpiresAt: null } });
+        summary.cleaned += 1;
+      } else {
+        const delay = Math.min(5 * 60_000, 5_000 * 2 ** Math.min(row.attemptCount + 1, 6));
+        await prisma.publicKnowledgeRevocation.updateMany({ where: owned, data: { availableAt: new Date(now.getTime() + delay), leaseToken: null, leaseExpiresAt: null } });
+        summary.failed += 1;
+        summary.pending += 1;
+      }
+    }
+  }
+  return summary;
+}
+
 /** @deprecated Legacy OpenVikingMemoryRecord recovery worker for cleanup only. */
 export async function runOpenVikingMemoryDeletionRecoveryTick(options?: {
   limit?: number;

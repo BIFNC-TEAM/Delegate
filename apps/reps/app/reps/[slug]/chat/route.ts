@@ -67,6 +67,8 @@ export async function GET(
       cookieStore: await cookies(),
     });
     const { principal, sessionState } = audienceRequest;
+    const changed = checkChatScope(request, slug, audienceRequest, false);
+    if (changed) return changed;
     let history = { state: "new", humanActive: false, freeRepliesUsed: 0, messages: [] as Array<unknown> };
     try {
       history = await getPublicConversationHistory({

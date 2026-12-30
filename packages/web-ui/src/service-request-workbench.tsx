@@ -183,8 +183,10 @@ function hasRequestReceipt(body: Record<string, unknown>, value: Record<string, 
   }
 }
 
-async function read(url: string, body?: Record<string, unknown>, signal?: AbortSignal) {
-  const response = await fetch(url, { method: body ? "POST" : "GET", credentials: "same-origin", cache: "no-store", ...(signal ? { signal } : {}), headers: body ? { "Content-Type": "application/json" } : {}, ...(body ? { body: JSON.stringify(body) } : {}) });
+type RequestFetch = (url: string, init: RequestInit) => Promise<Response>;
+
+async function read(url: string, body?: Record<string, unknown>, signal?: AbortSignal, requestFetch: RequestFetch = fetch) {
+  const response = await requestFetch(url, { method: body ? "POST" : "GET", credentials: "same-origin", cache: "no-store", ...(signal ? { signal } : {}), headers: body ? { "Content-Type": "application/json" } : {}, ...(body ? { body: JSON.stringify(body) } : {}) });
   const value = await response.json().catch(() => null);
   if (!response.ok) throw Object.assign(new Error(value?.error ?? "request_failed"), { status: response.status });
   // A malformed 2xx may follow a committed write. Keep the key and ask the user to check its status.
@@ -194,24 +196,24 @@ async function read(url: string, body?: Record<string, unknown>, signal?: AbortS
   return value;
 }
 
-export async function readRequestSnapshot(endpoint: string, signal?: AbortSignal): Promise<Snapshot> {
-  const result = await read(endpoint, undefined, signal);
+export async function readRequestSnapshot(endpoint: string, signal?: AbortSignal, requestFetch?: RequestFetch): Promise<Snapshot> {
+  const result = await read(endpoint, undefined, signal, requestFetch);
   if (!Array.isArray(result.preparations) || !Array.isArray(result.requests?.items)) {
     throw new Error("request_workflow_unavailable");
   }
   return result;
 }
 
-export async function postRequestOperation(endpoint: string, body: Record<string, unknown>, keys: Map<string, string>) {
+export async function postRequestOperation(endpoint: string, body: Record<string, unknown>, keys: Map<string, string>, requestFetch?: RequestFetch) {
   const keyed = ["form", "preview", "clarify"].includes(String(body.operation));
-  const result = await read(endpoint, keyed ? { ...body, key: requestOperationKey(keys, body) } : body);
+  const result = await read(endpoint, keyed ? { ...body, key: requestOperationKey(keys, body) } : body, undefined, requestFetch);
   acknowledgeOperationKeys(keys, body);
   return result;
 }
 
 type ReplyRenderer = { renderReply?: ((message: Message) => ReactNode) | undefined };
 
-export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memoryDisclosure, locale = "zh", renderReply }: ReplyRenderer & { slug: string; role: "visitor" | "owner"; endpoint: string; backHref: string; memoryDisclosure?: string; locale?: Locale }) {
+export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memoryDisclosure, locale = "zh", renderReply, requestFetch }: ReplyRenderer & { requestFetch?: RequestFetch; slug: string; role: "visitor" | "owner"; endpoint: string; backHref: string; memoryDisclosure?: string; locale?: Locale }) {
   const t = copy[locale];
   const [snapshot, setSnapshot] = useState<Snapshot>(empty);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -238,27 +240,34 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   const reload = useCallback(async (source: "manual" | "background" = "background", signal?: AbortSignal) => {
     const generation = ++epoch.current;
     try {
-      const result = await readRequestSnapshot(endpoint, signal);
+      const result = await readRequestSnapshot(endpoint, signal, requestFetch);
       let cursor = result.requests.nextCursor;
       const seen = new Set<string>();
       for (let page = 1; page < loadedPages.current && cursor; page++) {
         if (seen.has(cursor)) throw new Error("invalid_cursor");
         seen.add(cursor);
-        const next = await readRequestSnapshot(`${endpoint}?${new URLSearchParams({ cursor })}`, signal);
+        const next = await readRequestSnapshot(`${endpoint}?${new URLSearchParams({ cursor })}`, signal, requestFetch);
         result.requests.items.push(...next.requests.items);
         cursor = next.requests.nextCursor;
       }
       result.requests.nextCursor = cursor ?? null;
       if (selectedId.current) {
-        const detail = await readRequestSnapshot(`${endpoint}?${new URLSearchParams({ id: selectedId.current })}`, signal);
-        const merged = new Map(result.requests.items.map(row => [row.id, row]));
-        detail.requests.items.forEach(row => merged.set(row.id, row));
-        result.requests.items = [...merged.values()];
+        try {
+          const detail = await readRequestSnapshot(`${endpoint}?${new URLSearchParams({ id: selectedId.current })}`, signal, requestFetch);
+          const merged = new Map(result.requests.items.map(row => [row.id, row]));
+          detail.requests.items.forEach(row => merged.set(row.id, row));
+          result.requests.items = [...merged.values()];
+        } catch (error) {
+          if (generation !== epoch.current) return;
+          if ((error as { status?: number }).status !== 404) throw error;
+          selectedId.current = null;
+          setSelected(null);
+        }
       }
       if (generation !== epoch.current) return;
       setSnapshot(result); setLogin(false); setLoaded(true);
       if (role === "visitor") {
-        const history = await read(`/reps/${encodeURIComponent(slug)}/chat`, undefined, signal);
+        const history = await read(`/reps/${encodeURIComponent(slug)}/chat`, undefined, signal, requestFetch);
         if (generation !== epoch.current) return;
         if (!Array.isArray(history?.messages)) throw new Error("invalid_response");
         setMessages(history.messages);
@@ -269,9 +278,12 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
       const e = cause as Error & { status?: number };
       if (e.status === 401 || e.status === 403) { setSnapshot(empty); setMessages([]); setLogin(e.status === 401); }
       const failure = requestWorkflowErrorMessage(cause, locale, t.unavailable);
-      setErrors(previous => requestErrorsAfterRefresh(previous, source, failure)); setLoaded(true);
+      setErrors(previous => requestErrorsAfterRefresh(previous, source, failure));
+      // First load must establish the visitor before accepting any draft.
+      // A later transient failure must leave that visitor's input intact.
+      if (role === "owner") setLoaded(true);
     }
-  }, [endpoint, role, slug, locale, t.unavailable]);
+  }, [endpoint, role, slug, locale, t.unavailable, requestFetch]);
   useEffect(() => {
     const controller = new AbortController();
     if (!busyRef.current) void reload("background", controller.signal);
@@ -289,7 +301,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
         preparations: previous.preparations.map(p => p.id === body.id && p.revision === body.revision
           ? { ...p, checkingConfirmation: true } : p),
       }));
-      const result = await postRequestOperation(endpoint, body, operationKeys.current);
+      const result = await postRequestOperation(endpoint, body, operationKeys.current, requestFetch);
       const requestId = current?.id;
       if (body.operation === "confirm" && result.status === "draft") {
         setNotice({ requestId, text: t.submitting, confirmationId: String(body.id) });
@@ -309,7 +321,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     const text = chatText.trim();
     if (!chatSubmission.current || chatSubmission.current.text !== text) chatSubmission.current = { text, id: key() };
     try {
-      const response = await read(endpoint, { operation: "intake", text, key: chatSubmission.current.id });
+      const response = await read(endpoint, { operation: "intake", text, key: chatSubmission.current.id }, undefined, requestFetch);
       setChatText(""); chatSubmission.current = null;
       setNotice({ requestId: current?.id, intakeMessageId: response.messageId, text: response.heldForOperator ? t.intakeHeld : t.intakeReceived });
       await reload();
@@ -379,7 +391,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     </div>
     {error && <div role="alert" className="sr-feedback sr-error">{error}{login && <a href={loginHref}>{t.signIn}</a>}</div>}
     {notice && <div role="status" className="sr-feedback">{notice}</div>}
-    {!loaded && <p role="status">{t.loading}</p>}
+    {!loaded && !error && <p role="status">{t.loading}</p>}
     <div className="sr-grid" data-view={tab} hidden={login || !loaded}>
       {role === "visitor" && <section className="sr-main" role="tabpanel" id={`${viewId}-conversation-panel`}
         aria-labelledby={`${viewId}-conversation-tab`} hidden={tab !== "conversation"} tabIndex={0}>

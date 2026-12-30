@@ -14,6 +14,7 @@ function isHandoffRequest(method, pathname, payload) {
   return method === "POST" && pathname === path + "/handoff" && payload.action === "request"
     && /^[a-f0-9-]{36}$/i.test(payload.requestId) && Object.keys(payload).length === 2;
 }
+const workflowHeaders = { "X-Delegate-Checkout-Scope": "page-visitor", "X-Delegate-Draft-Scope": "chat-session" };
 const question = "怎么预约咨询？";
 const usage = {
   accessMode: "TRIAL_THEN_CREDITS", freeRepliesUsed: 4, freeRepliesRemaining: 0,
@@ -41,7 +42,10 @@ before(async () => {
       contents: `
         import { createRoot } from "react-dom/client";
         import { RepresentativeChatPanel } from "./app/reps/[slug]/representative-chat-panel";
-        createRoot(document.getElementById("root")).render(<RepresentativeChatPanel {...${JSON.stringify(props)}}
+        import { VisitorRequests } from "./app/reps/[slug]/requests/visitor-requests";
+        createRoot(document.getElementById("root")).render(location.pathname.endsWith("/requests")
+          ? <VisitorRequests slug="${slug}" endpoint="${path}/request-workflow" backHref="${path}" locale="zh" />
+          : <RepresentativeChatPanel {...${JSON.stringify(props)}}
           {...(window.guest ? { audienceAuthenticated: false, checkoutScope: null } : {})}/>);
       `,
       resolveDir: fileURLToPath(new URL("../", import.meta.url)), loader: "tsx",
@@ -73,7 +77,7 @@ for (const scenario of ["FAQ only", "direct handoff", "handoff after a rejected 
         if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
         if (url.pathname === path + "/chat") return route.fulfill({ headers: { "X-Delegate-Draft-Scope": "chat-session" }, json: { state: "active", humanActive: false, messages: [], usage } });
         if (url.pathname === path + "/chat/events") return route.fulfill({ status: 204 });
-        if (url.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
+        if (url.pathname === path + "/request-workflow") return route.fulfill({ headers: workflowHeaders, json: { preparations: [], requests: { items: [] } } });
         return route.abort();
       }
       // Chat text alone never authorizes a handoff. The fixture grants one
@@ -138,7 +142,7 @@ test("a disabled CSV stays local while a separate FAQ sends only the question", 
       session: "current", tasks: [], ...(url.searchParams.get("upload") === "1" ? { upload: "disabled" } : {}),
     } });
     if (url.pathname === path + "/chat/events") return route.fulfill({ status: 204 });
-    if (url.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
+    if (url.pathname === path + "/request-workflow") return route.fulfill({ headers: workflowHeaders, json: { preparations: [], requests: { items: [] } } });
     return route.abort();
   });
   await page.goto("https://delegate.test" + path);
@@ -177,7 +181,7 @@ test("queries an original task without changing the active handoff", async t => 
     if (target.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
     if (target.pathname === path + "/chat/events") return route.fulfill({ status: 204 });
     if (target.pathname === path + "/chat/file-tasks") return route.fulfill({ json: { session: "mock", tasks: [] } });
-    if (target.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
+    if (target.pathname === path + "/request-workflow") return route.fulfill({ headers: workflowHeaders, json: { preparations: [], requests: { items: [] } } });
     if (target.pathname !== path + "/chat") return route.abort();
     if (request.method() === "GET") return route.fulfill({ headers: { "X-Delegate-Draft-Scope": "chat-session" }, json: { state: "waiting_human", humanActive: false, messages: [], usage } });
     if (request.postDataJSON()?.message !== "/status original") return route.abort();
@@ -353,7 +357,7 @@ test("C018 ordinary attachment retries keep the request id after a lost receipt 
     if (target.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
     if (target.pathname === path + "/chat/events") return route.fulfill({ status: 204 });
     if (target.pathname === path + "/chat/file-tasks") return route.fulfill({ json: { session: "mock", tasks: [] } });
-    if (target.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
+    if (target.pathname === path + "/request-workflow") return route.fulfill({ headers: workflowHeaders, json: { preparations: [], requests: { items: [] } } });
     if (target.pathname !== path + "/chat") return route.abort();
     if (request.method() === "GET") return route.fulfill({ headers: { "X-Delegate-Draft-Scope": scope },
       json: { state: "new", humanActive: false, messages: [], usage } });
@@ -545,7 +549,7 @@ for (const scenario of ["missing scope", "stop button", "late response after log
       if (url.origin !== "https://delegate.test") return route.abort();
       if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
       if (url.pathname === path + "/chat/file-tasks") return route.fulfill({ json: { session: "mock", tasks: [] } });
-      if (url.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
+      if (url.pathname === path + "/request-workflow") return route.fulfill({ headers: workflowHeaders, json: { preparations: [], requests: { items: [] } } });
       if (url.pathname !== path + "/chat") return route.fulfill({ status: 204 });
       if (request.method() === "GET") return route.fulfill({
         headers: scenario === "missing scope" ? {} : { "X-Delegate-Draft-Scope": "shown" },
@@ -606,7 +610,7 @@ async function mountLiveTranscript(t) {
     if (url.origin !== "https://delegate.test") return route.abort();
     if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
     if (url.pathname === path + "/chat/file-tasks") return route.fulfill({ json: { session: "mock", tasks: [] } });
-    if (url.pathname === path + "/request-workflow") return route.fulfill({ json: { preparations: [], requests: { items: [] } } });
+    if (url.pathname === path + "/request-workflow") return route.fulfill({ headers: workflowHeaders, json: { preparations: [], requests: { items: [] } } });
     if (url.pathname !== path + "/chat") return route.abort();
     if (request.method() === "GET") return route.fulfill({ headers: { "X-Delegate-Draft-Scope": "shown" }, json: initial });
     await (++sends === 1 ? receipt : nextReceipt).promise;
@@ -714,8 +718,8 @@ test("C018 chat keeps an unverified confirmation locked until a complete workflo
         posts.push(request.postDataJSON());
         return route.fulfill({ json: {} });
       }
-      if (posts.length && !recovered) return route.fulfill({ json: { requests: { items: [] } } });
-      return route.fulfill({ json: { preparations: [draft], requests: { items: [] } } });
+      if (posts.length && !recovered) return route.fulfill({ headers: workflowHeaders, json: { requests: { items: [] } } });
+      return route.fulfill({ headers: workflowHeaders, json: { preparations: [draft], requests: { items: [] } } });
     }
     return route.abort();
   });
@@ -733,4 +737,92 @@ test("C018 chat keeps an unverified confirmation locked until a complete workflo
   recovered = true;
   await confirm.waitFor();
   assert.deepEqual(posts, [{ operation: "confirm", id: draft.id, revision: draft.revision, text: "确认发送" }]);
+});
+
+for (const scenario of ["initial read", "poll", "write", "401", "logout"]) {
+  test(`C018 chat discards the old request after visitor change during ${scenario}`, async t => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    page.setDefaultTimeout(6500);
+    let switched = scenario === "initial read";
+    const writes = [];
+    const draft = content => ({ id: "draft", revision: 2, status: "draft", mode: "initial", parentId: null,
+      payload: { items: [{ itemId: "one", content, options: [] }] } });
+    const other = { "X-Delegate-Checkout-Scope": "another-visitor", "X-Delegate-Draft-Scope": "another-session" };
+    await page.route("**/*", route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.origin !== "https://delegate.test") return route.abort();
+      if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
+      if (url.pathname === path + "/chat") return route.fulfill({
+        headers: workflowHeaders, json: { state: "active", humanActive: false, messages: [], usage },
+      });
+      if (url.pathname === path + "/chat/file-tasks") return route.fulfill({ json: { session: "current", tasks: [] } });
+      if (url.pathname === path + "/chat/events") return route.fulfill({ status: 204 });
+      if (url.pathname !== path + "/request-workflow") return route.abort();
+      if (request.method() === "POST") {
+        const headers = request.headers();
+        writes.push([headers["x-delegate-checkout-scope"], headers["x-delegate-draft-scope"]]);
+        return route.fulfill({ status: 403, json: { error: "visitor_session_changed" } });
+      }
+      if (switched && scenario === "401") return route.fulfill({ status: 401, json: { error: "authentication_required" } });
+      // Even a stale 200 for a new account must never be installed in this tab.
+      return route.fulfill({ headers: switched ? other : workflowHeaders,
+        json: { preparations: [draft(switched ? "另一位访客的申请" : "原访客的申请")], requests: { items: [] } } });
+    });
+    await page.goto("https://delegate.test" + path);
+    await page.addScriptTag({ content: bundle });
+    if (scenario === "initial read") {
+      await page.getByText("当前账号无权继续这条申请。", { exact: true }).waitFor();
+      assert.equal(await page.getByText("另一位访客的申请", { exact: true }).count(), 0);
+      return;
+    }
+    await page.getByText("原访客的申请", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "修改草稿" }).click();
+    const edit = page.locator(".representative-request-prompt textarea");
+    await edit.fill("未提交的个人信息");
+    switched = true;
+    if (scenario === "write") await page.locator(".representative-request-prompt .sr-primary").click();
+    if (scenario === "logout") await page.evaluate(() => window.dispatchEvent(new Event("delegate:file-logout")));
+    await edit.waitFor({ state: "detached" });
+    if (scenario === "401" || scenario === "logout") await page.getByRole("link", { name: /重新登录后继续/ }).waitFor();
+    assert.equal(await page.getByText(/另一位访客的申请|原访客的申请/).count(), 0);
+    assert.equal(await page.getByRole("button", { name: "确认并发送申请" }).count(), 0);
+    const input = page.locator("#representative-chat-input");
+    await input.fill("确认发送");
+    await input.press("Enter");
+    assert.equal(await input.inputValue(), "确认发送");
+    assert.deepEqual(writes, scenario === "write" ? [["page-visitor", "chat-session"]] : []);
+  });
+}
+
+test("visitor request form stays closed until the first verified workflow and keeps input on a transient failure", async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5000);
+  let unavailable = true;
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== "https://delegate.test") return route.abort();
+    if (url.pathname === path + "/requests") return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
+    if (url.pathname === path + "/chat") return route.fulfill({ json: { messages: [] } });
+    if (url.pathname !== path + "/request-workflow") return route.abort();
+    return unavailable ? route.fulfill({ status: 503, json: { error: "request_workflow_unavailable" } })
+      : route.fulfill({ headers: { "X-Delegate-Checkout-Scope": "page-visitor", "X-Delegate-Draft-Scope": "chat-session" },
+        json: { preparations: [], requests: { items: [] } } });
+  });
+  await page.goto("https://delegate.test" + path + "/requests");
+  await page.addScriptTag({ content: bundle });
+  await page.getByRole("alert").waitFor();
+  const text = page.locator("#sr-chat");
+  assert.equal(await text.count(), 0);
+  unavailable = false;
+  const refresh = page.getByRole("button", { name: "刷新状态" });
+  await refresh.click();
+  await text.fill("只属于访客 A 的文字");
+  await page.getByRole("alert").waitFor({ state: "detached" });
+  unavailable = true;
+  await refresh.click();
+  await page.getByRole("alert").waitFor();
+  assert.equal(await text.inputValue(), "只属于访客 A 的文字");
 });

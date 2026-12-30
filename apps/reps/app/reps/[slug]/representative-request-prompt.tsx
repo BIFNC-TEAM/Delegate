@@ -1,10 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { ChevronDown, ChevronUp, MessageCircleQuestion, ClipboardList } from "lucide-react";
 import { PreparationEditor, RequestDetail, requestOptionLabel, requestConversationDisplay, preparationStatusLabel, type Preparation, type RequestRow, type Perform } from "@delegate/web-ui/service-request-controls";
 import { postRequestOperation, readRequestSnapshot } from "@delegate/web-ui/service-request-workbench";
 import "./representative-request-prompt.css";
+import { fileSessionExit } from "./file-session-link";
+import { createVisitorRequestFetch } from "./visitor-request-fetch";
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
 import { requestConfirmationLabel, routeRequestTextConfirmation } from "./request-text-confirmation";
 import { requestWorkflowErrorMessage } from "@delegate/web-ui/service-request-errors";
@@ -129,10 +131,11 @@ export function acknowledgeRequestPrompt(snapshot: Snapshot, body: Record<string
 /** The existing chat owns the conversation; this component only supplies its
  * pending, explicitly bound interactions above that chat's input composer. */
 export function RepresentativeRequestPrompt({
-  slug, authenticated, refreshKey, apiRef, locale = "zh", revealIfCovered,
+  slug, authenticated, checkoutScope, refreshKey, apiRef, locale = "zh", revealIfCovered,
 }: {
   slug: string;
   authenticated: boolean;
+  checkoutScope: string | null;
   refreshKey: string;
   apiRef?: Ref<RequestPromptApi>;
   locale?: Locale;
@@ -144,35 +147,61 @@ export function RepresentativeRequestPrompt({
   const [collapsedVersions, setCollapsedVersions] = useState(new Set<string>());
   const [expandedVersion, setExpandedVersion] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [loginRequired, setLoginRequired] = useState(false);
+  const [message, setError] = useState("");
+  const [scopeFailure, setScopeFailure] = useState<401 | 403>();
+  const error = scopeFailure === 403 ? t.forbidden : message;
+  const loginRequired = scopeFailure === 401;
   const busyRef = useRef(false);
   const editingDraft = useRef(false);
   const [editingMode, setEditingMode] = useState(false);
   const onEditingChange = useCallback((editing: boolean) => { editingDraft.current = editing; setEditingMode(editing); }, []);
   const requestKeys = useRef(new Map<string, string>());
   const loadEpoch = useRef(0);
-  const scopeKey = `${slug}:${authenticated}`;
+  const scopeKey = JSON.stringify([slug, authenticated, checkoutScope]);
   const activeScope = useRef<string | null>(scopeKey);
   const scopeEpoch = useRef(0);
   const readyScope = useRef<string | null>(null);
+  const clearScope = useCallback((status?: 401 | 403) => {
+    ++scopeEpoch.current; ++loadEpoch.current;
+    readyScope.current = null; editingDraft.current = false; busyRef.current = false;
+    // A late write for the previous account must not acknowledge the next account's keys.
+    requestKeys.current = new Map();
+    setSnapshot(empty); setSelected(null); setExpandedVersion(null); setCollapsedVersions(new Set());
+    setEditingMode(false); setBusy(false); setError(""); setScopeFailure(status);
+  }, []);
   // Invalidate before exposing the new imperative API or painting old controls.
   useLayoutEffect(() => {
     if (activeScope.current !== scopeKey) {
       activeScope.current = scopeKey;
-      ++scopeEpoch.current; ++loadEpoch.current;
-      readyScope.current = null; editingDraft.current = false; busyRef.current = false;
-      // A late write for the previous account must not acknowledge the next account's keys.
-      requestKeys.current = new Map();
-      setSnapshot(empty); setSelected(null); setExpandedVersion(null); setCollapsedVersions(new Set());
-      setBusy(false); setError(""); setLoginRequired(false);
+      clearScope();
     }
     return () => {
       activeScope.current = null;
       ++scopeEpoch.current; ++loadEpoch.current;
       readyScope.current = null;
     };
-  }, [scopeKey]);
+  }, [scopeKey, clearScope]);
+  // A stale chat page must stay closed even if the next poll could authenticate
+  // as another visitor. Only a new page/account may establish a new binding.
+  const expireScope = useCallback((status: 401 | 403 = 403) => {
+    if (activeScope.current !== scopeKey) return;
+    activeScope.current = null;
+    clearScope(status);
+  }, [scopeKey, clearScope]);
+  const requestFetch = useMemo(() => createVisitorRequestFetch({
+    account: checkoutScope, onChange: expireScope,
+  }), [checkoutScope, expireScope]);
+  useEffect(() => {
+    if (!authenticated) return;
+    const logout = () => expireScope(401);
+    const storage = (event: StorageEvent) => { if (event.key === fileSessionExit) logout(); };
+    window.addEventListener(fileSessionExit, logout);
+    window.addEventListener("storage", storage);
+    return () => {
+      window.removeEventListener(fileSessionExit, logout);
+      window.removeEventListener("storage", storage);
+    };
+  }, [authenticated, expireScope]);
   const panel = useRef<HTMLElement>(null);
   const endpoint = `/reps/${encodeURIComponent(slug)}/request-workflow`;
   const load = useCallback(async (signal?: AbortSignal) => {
@@ -189,7 +218,7 @@ export function RepresentativeRequestPrompt({
       do {
         const params = new URLSearchParams({ box: "received", status: "pending" });
         if (cursor) params.set("cursor", cursor);
-        const data = await readRequestSnapshot(`${endpoint}?${params}`, signal);
+        const data = await readRequestSnapshot(`${endpoint}?${params}`, signal, requestFetch);
         if (!current()) return;
         first ??= data;
         items.push(...data.requests.items);
@@ -200,20 +229,19 @@ export function RepresentativeRequestPrompt({
       if (!first) return;
       if (!current()) return;
       readyScope.current = scopeKey;
-      setLoginRequired(false); setSnapshot({ ...first, requests: { items } });
+      setSnapshot({ ...first, requests: { items } });
       setError(current => [t.loadError, t.savedRefreshFailed].includes(current) ? "" : current);
     } catch (cause) {
       if (!current()) return;
       readyScope.current = null;
       const status = (cause as { status?: number })?.status;
       if (status === 401 || status === 403) {
-        setSnapshot(empty); setLoginRequired(status === 401);
-        if (status === 403) setError(t.forbidden);
+        expireScope(status);
         return;
       }
       throw cause;
     }
-  }, [endpoint, scopeKey, t]);
+  }, [endpoint, scopeKey, t, requestFetch, expireScope]);
   useEffect(() => {
     if (!authenticated) { readyScope.current = null; setSnapshot(empty); return; }
     const controller = new AbortController();
@@ -276,7 +304,7 @@ export function RepresentativeRequestPrompt({
       setSnapshot(pending);
     }
     try {
-      const result = await postRequestOperation(endpoint, body, requestKeys.current);
+      const result = await postRequestOperation(endpoint, body, requestKeys.current, requestFetch);
       if (!current()) return null;
       const acknowledged = acknowledgeRequestPrompt(pending, body, result);
       setSnapshot(acknowledged);
@@ -297,8 +325,10 @@ export function RepresentativeRequestPrompt({
     } catch (cause) {
       if (!current()) return null;
       const status = (cause as { status?: number })?.status;
-      if (status === 401 || status === 403) { readyScope.current = null; setSnapshot(empty); }
-      if (status === 401) setLoginRequired(true);
+      if (status === 401 || (status === 403 && !(cause instanceof Error && cause.message === "request_not_permitted"))) {
+        expireScope(status);
+        return null;
+      }
       setError(requestWorkflowErrorMessage(cause, locale, t.unknownError));
       if (target) setExpandedVersion(target.versionKey);
       await load().catch(() => undefined);
@@ -314,6 +344,7 @@ export function RepresentativeRequestPrompt({
     targets.filter(item => item.preparation?.status === "draft").map(item => item.versionKey),
   ]);
   useImperativeHandle(apiRef, () => ({ confirmationKey, confirmText: async (text, hasAttachments, expectedKey) => {
+    if (activeScope.current !== scopeKey) return "blocked";
     if (expectedKey !== confirmationKey() || (target && (revealIfCovered || !open))) {
       // The file panel hides this prompt without unmounting it. A hidden
       // revision must be shown for review before it can be confirmed.

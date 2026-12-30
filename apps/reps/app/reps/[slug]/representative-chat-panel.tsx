@@ -1877,7 +1877,8 @@ export function RepresentativeChatPanel(props: {
             apiRef={requestPromptRef}
             revealIfCovered={files.open ? files.toggle : undefined}
             locale={props.locale}
-            key={`${props.representativeSlug}:${Boolean(props.audienceAuthenticated)}`}
+            key={JSON.stringify([props.representativeSlug, props.audienceAuthenticated, props.checkoutScope])}
+            checkoutScope={props.checkoutScope ?? null}
             slug={props.representativeSlug}
             authenticated={Boolean(props.audienceAuthenticated && !props.serviceAccountMissing)}
             refreshKey={`${messages.at(-1)?.id ?? ""}:${busy}`}

@@ -179,3 +179,29 @@ it("only distinguishes a timeout from the visitor summary step, not an uncertain
   expect(unavailable.status).toBe(503);
   expect(await unavailable.json()).toEqual({ error: "request_workflow_unavailable" });
 });
+
+it("C018 binds polls and writes to both the account and the browser that loaded the application", async () => {
+  const url = "http://local/reps/test/request-workflow";
+  const ctx = { params: Promise.resolve({ slug: "test" }) };
+  const snapshot = await GET(new Request(url), ctx);
+  const account = snapshot.headers.get("X-Delegate-Checkout-Scope");
+  const draft = snapshot.headers.get("X-Delegate-Draft-Scope");
+  expect(account).toMatch(/^[a-f0-9]{64}$/);
+  expect(draft).toMatch(/^[a-f0-9]{64}$/);
+  const headers = { "X-Delegate-Checkout-Scope": account!, "X-Delegate-Draft-Scope": draft! };
+  const submit = () => POST(new Request(url, {
+    method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ operation: "intake", text: "visitor A", key: "intake-a" }),
+  }), ctx);
+  expect((await GET(new Request(url, { headers }), ctx)).status).toBe(200);
+  expect((await GET(new Request(url, { headers: { "X-Delegate-Draft-Scope": draft! } }), ctx)).status).toBe(403);
+  m.read.mockClear();
+  for (const [audienceId, audienceIdentityId] of [["web-id", "visitor-b"], ["browser-b", "visitor"]]) {
+    m.principal.mockResolvedValue({ principal: { mode: "authenticated", audienceId, audienceIdentityId }, revalidate: async () => undefined });
+    expect((await GET(new Request(url + "?id=selected", { headers }), ctx)).status).toBe(403);
+    expect((await submit()).status).toBe(403);
+  }
+  expect(m.read).not.toHaveBeenCalled();
+  expect(m.prepare).not.toHaveBeenCalled();
+  expect(m.execute).not.toHaveBeenCalled();
+});

@@ -62,15 +62,20 @@ export async function verifyInbox({ web, reps, rep, ownerLogin, secret, model }:
   const { chromium } = await import(process.env.HANDOFF_PLAYWRIGHT_MODULE || "playwright");
   const browser = await chromium.launch({ headless: true, executablePath: process.env.HANDOFF_CHROMIUM_PATH });
   try {
-    async function visit(id: string) {
+    async function visit(id: string, pausePolling = false) {
       const context = await browser.newContext({ locale: "zh-CN" });
       await context.route("**/*", (route: { request(): { url(): string }; continue(): Promise<void>; abort(): Promise<void> }) => new URL(route.request().url()).origin === reps ? route.continue() : route.abort());
       await context.addCookies([{ name: DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE, value: session(one, id), url: reps, httpOnly: true }]);
       const page = await context.newPage();
       page.setDefaultTimeout(15_000);
+      // Model a background tab without freezing React or browser network events.
+      if (pausePolling) await page.addInitScript(() => {
+        Object.defineProperty(document, "visibilityState", { get: () => "hidden" });
+      });
       const result = await page.goto(visitorPage + "/requests?lang=zh", { timeout: 60_000, waitUntil: "domcontentloaded" });
       assert.equal(result?.status(), 200);
       await page.getByRole("tab", { name: /申请记录/ }).waitFor();
+      if (pausePolling) await page.locator("#sr-chat").waitFor();
       return page;
     }
     const a = await visit(one.audienceId);
@@ -103,6 +108,59 @@ export async function verifyInbox({ web, reps, rep, ownerLogin, secret, model }:
     await owner({ ...preview, key: randomUUID() }, 409);
     await a.getByRole("tab", { name: /申请记录/ }).click();
     await a.getByRole("button", { name: new RegExp(question) }).first().waitFor();
+    // A different tab changes the signed-in account while A has a selected
+    // request and unsent text. Exercise a manual refresh and a write before
+    // the next poll. All HTTP calls are real.
+    for (const method of ["GET", "POST"]) {
+      const page = await visit(one.audienceId, true);
+      const records = page.getByRole("tab", { name: /申请记录/ });
+      await records.click();
+      const selected = page.waitForResponse(workflow + "?id=" + q.id);
+      await page.locator(".sr-request-list button").filter({ hasText: question }).click();
+      const detailResponse = await selected;
+      assert.equal(detailResponse.status(), 200);
+      const account = detailResponse.headers()["x-delegate-checkout-scope"];
+      const draft = detailResponse.headers()["x-delegate-draft-scope"];
+      assert(account && draft, "selection must read a scoped workflow snapshot");
+      await page.getByRole("tab", { name: "与代表对话" }).click();
+      const privateText = "只属于原访客的未发送申请" + randomUUID();
+      await page.locator("#sr-chat").fill(privateText);
+      await page.context().addCookies([{ name: DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE, value: session(stranger), url: reps, httpOnly: true }]);
+      const stale = page.waitForResponse((r: { url(): string; request(): { method(): string } }) =>
+        r.url() === workflow && r.request().method() === method);
+      const recovered = page.waitForResponse((r: { url(): string; status(): number; request(): { method(): string } }) =>
+        r.url() === workflow && r.request().method() === "GET" && r.status() === 200);
+      await page.getByRole("button", { name: method === "GET" ? "刷新状态" : "让代表准备申请", exact: true }).click();
+      const rejected = await stale;
+      assert.equal(rejected.status(), 403);
+      assert.equal(rejected.request().headers()["x-delegate-checkout-scope"], account);
+      assert.equal(rejected.request().headers()["x-delegate-draft-scope"], draft);
+      if (method === "POST") assert.equal(rejected.request().postDataJSON().text, privateText);
+      const freshRead = await recovered;
+      assert.notEqual(freshRead.headers()["x-delegate-checkout-scope"], account);
+      assert.equal((await freshRead.json()).conversationId, stranger.context.conversationId);
+      console.log("Visitor switch rejected stale", method, "and loaded the new visitor");
+      await page.locator("#sr-chat").waitFor();
+      assert.equal(await page.locator("#sr-chat").inputValue(), "");
+      assert(!((await page.locator(".sr-workbench").innerText()).includes(question)));
+      await records.click();
+      await page.getByText("还没有正式提交的申请。", { exact: true }).waitFor();
+      assert.equal(await page.locator(".sr-request-list button").count(), 0);
+      // Remounting aborts obsolete reads. Check the refusal body on a separate
+      // request instead of waiting for Chromium to finish an aborted response.
+      const staleHeaders = {
+        cookie: other, "X-Delegate-Checkout-Scope": account, "X-Delegate-Draft-Scope": draft,
+      };
+      const staleSelection = await fetch(workflow + "?id=" + q.id, { headers: staleHeaders, signal: AbortSignal.timeout(15_000) });
+      assert.equal(staleSelection.status, 403);
+      assert.equal((await staleSelection.json()).error, "request_scope_changed");
+      const staleHistory = await fetch(visitorPage + "/chat", { headers: staleHeaders, signal: AbortSignal.timeout(15_000) });
+      assert.equal(staleHistory.status, 409);
+      assert.equal((await staleHistory.json()).code, "chat_scope_changed");
+      assert.equal(await prisma.message.count({ where: { text: privateText } }), 0);
+      await page.context().close();
+    }
+    console.log("Visitor switch cleared the selected request and unsent text on both refresh and submit");
     const b = await visit(webId);
     const fresh = await api(workflow, second, 200);
     assert.equal(fresh.conversationId, null);

@@ -1,7 +1,7 @@
 --- a/openviking/storage/queuefs/semantic_processor.py
 +++ b/openviking/storage/queuefs/semantic_processor.py
 @@ -270,6 +270,10 @@
- 
+
      async def _enqueue_parent_refresh(self, msg: SemanticMsg, uri: str) -> None:
          if msg.context_type not in {"resource", "skill"}:
 +            return
@@ -12,9 +12,9 @@
          parent = VikingURI(uri).parent
          if parent is None:
 @@ -1084,6 +1088,14 @@
- 
+
          config = get_openviking_config()
- 
+
 +        from openviking.delegate_knowledge_semantics import compact_summary, scoped_directory
 +        if file_name.endswith(".md") and scoped_directory(
 +            active_ctx.account_id, active_ctx.user.user_id, file_path.rsplit("/", 1)[0]
@@ -45,5 +45,5 @@
 +                            dir_uri, file_summaries, children_abstracts
 +                        )
                  overview, abstract = self._processor._normalize_overview_generation(overview)
- 
+
              if self._closed:

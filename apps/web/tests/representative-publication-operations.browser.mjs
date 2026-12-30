@@ -112,10 +112,10 @@ for (const terminal of ["succeeded", "failed"]) {
       return route.abort();
     });
     await page.goto("https://dashboard.test/");
-    // Accelerate only the two refresh intervals, keeping browser requests and React effects real.
+    // Accelerate the refresh intervals, keeping browser requests and React effects real.
     await page.evaluate(() => {
       const schedule = window.setTimeout.bind(window);
-      window.setTimeout = (fn, delay, ...args) => schedule(fn, delay === 4000 || delay === 6000 ? delay / 100 : delay, ...args);
+      window.setTimeout = (fn, delay, ...args) => schedule(fn, [500, 2000, 4000, 6000].includes(delay) ? delay / 100 : delay, ...args);
     });
     await page.addScriptTag({ content: script });
     await page.getByText("已发布资料的检索状态").click();

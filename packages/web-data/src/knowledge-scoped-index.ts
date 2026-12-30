@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { OpenVikingClient, OpenVikingRequestError } from "@delegate/openviking";
 import type { KnowledgeIndexScope, Prisma } from "@prisma/client";
 
-import { knowledgeIngestionContext, KnowledgeProcessingPending } from "./knowledge-ingestion-context";
+import { knowledgeIngestionContext, KnowledgeProcessingPending, lockKnowledgeAssetRows } from "./knowledge-ingestion-context";
 import { getKnowledgeMemoryDiagnostics } from "./knowledge-diagnostics";
 import { prisma } from "./prisma";
 
@@ -110,20 +110,21 @@ export async function reconcileKnowledgeIndexScopes(input: ScopedIndexInput): Pr
     await Promise.all(pending.map((scope) => reconcileScope(input, scope)));
 
     // Re-read durable, fenced receipts in this tick, even on the last poll.
-    // A worker must not dispatch twice, or wait another 10/30 s after success.
+    // Do not dispatch twice or wait another polling interval after success.
     checkOnly = Boolean(knowledgeIngestionContext.getStore()) || Date.now() >= deadline;
     if (!checkOnly) await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
   }
 }
 
 async function reconcileScope(input: ScopedIndexInput, scope: KnowledgeIndexScope): Promise<void> {
+  if (!["pending", "checking", "legacy_checking"].includes(scope.status)) return;
   const leaseToken = randomUUID();
   const now = new Date();
   const acquired = await prisma.knowledgeIndexScope.updateMany({
     where: {
       id: scope.id,
       dispatchId: scope.dispatchId,
-      status: { in: ["pending", "checking", "legacy_checking"] },
+      status: scope.status, providerTaskId: scope.providerTaskId,
       availableAt: { lte: now },
       OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: now } }],
       asset: { processingVersion: scope.version, checksum: scope.checksum, archivedAt: null },
@@ -131,7 +132,6 @@ async function reconcileScope(input: ScopedIndexInput, scope: KnowledgeIndexScop
     data: {
       leaseToken,
       leaseExpiresAt: new Date(now.getTime() + 60_000),
-      status: scope.status === "legacy_checking" ? "legacy_checking" : "checking",
     },
   });
   if (!acquired.count) return;
@@ -148,17 +148,21 @@ async function reconcileScope(input: ScopedIndexInput, scope: KnowledgeIndexScop
       ? await input.client.verifyLegacyKnowledgeIndex({
         taskId: scope.providerTaskId!, targetUri: scope.targetUri, contentHash: scope.contentHash,
       })
-      : await getOrSubmitIndex(input, scope);
-    if (receipt.target_uri !== scope.targetUri || receipt.content_sha256 !== scope.contentHash) return;
+      : await getOrSubmitIndex(input, scope, leaseToken);
+    if (!receipt || receipt.target_uri !== scope.targetUri || receipt.content_sha256 !== scope.contentHash
+      || (scope.providerTaskId && scope.providerTaskId !== receipt.task_id)) return;
 
-    if (receipt.index_verified) {
-      await prisma.$transaction(async (tx) => {
-        if (!await hasCurrentKnowledgeBinding(scope, tx)) return;
+    await prisma.$transaction(async tx => {
+      await lockKnowledgeAssetRows(tx, input.ownerId, [scope.assetId]);
+      if (!await hasCurrentKnowledgeBinding(scope, tx)) return;
+      const current = {
+        ...owned, leaseExpiresAt: { gt: new Date() }, providerTaskId: scope.providerTaskId,
+        targetUri: scope.targetUri, contentHash: scope.contentHash, bindingKey: scope.bindingKey,
+        asset: { ownerId: input.ownerId, processingVersion: scope.version, checksum: scope.checksum, archivedAt: null },
+      };
+      if (receipt.index_verified && receipt.status === "completed") {
         const completed = await tx.knowledgeIndexScope.updateMany({
-          where: {
-            ...owned,
-            asset: { processingVersion: scope.version, checksum: scope.checksum, archivedAt: null },
-          },
+          where: current,
           data: { status: "succeeded", providerTaskId: receipt.task_id, failure: null },
         });
         if (!completed.count || legacy) return;
@@ -169,41 +173,57 @@ async function reconcileScope(input: ScopedIndexInput, scope: KnowledgeIndexScop
           }],
           skipDuplicates: true,
         });
-      });
-    } else if (receipt.status === "failed" || receipt.status === "cancelled") {
-      await prisma.knowledgeIndexScope.updateMany({
-        where: owned,
-        data: legacy
-          ? { status: "pending", retryOfTaskId: receipt.task_id, providerTaskId: null }
-          : { status: "failed", providerTaskId: receipt.task_id, failure: "Provider 已结束该范围的索引任务。" },
-      });
-    } else {
-      await prisma.knowledgeIndexScope.updateMany({
-        where: owned,
-        data: { providerTaskId: receipt.task_id },
-      });
-    }
+      } else if (receipt.status === "failed" || receipt.status === "cancelled") {
+        await tx.knowledgeIndexScope.updateMany({
+          where: current,
+          data: legacy
+            ? { status: "pending", retryOfTaskId: receipt.task_id, providerTaskId: null }
+            : { status: "failed", providerTaskId: receipt.task_id, failure: "Provider 已结束该范围的索引任务。" },
+        });
+      } else {
+        await tx.knowledgeIndexScope.updateMany({
+          where: current,
+          data: { status: legacy ? "legacy_checking" : "checking", providerTaskId: receipt.task_id },
+        });
+      }
+    });
   } catch {
     // A timeout or dropped response does not establish whether the provider
     // accepted the request. The next pass uses the same dispatch ID.
   } finally {
     await prisma.knowledgeIndexScope.updateMany({
       where: owned,
-      data: { leaseToken: null, leaseExpiresAt: null, availableAt: new Date(Date.now() + 1_000) },
+      data: { leaseToken: null, leaseExpiresAt: null, availableAt: new Date(Date.now() + 250) },
     });
   }
 }
 
-async function getOrSubmitIndex(input: ScopedIndexInput, scope: KnowledgeIndexScope) {
+async function getOrSubmitIndex(input: ScopedIndexInput, scope: KnowledgeIndexScope, leaseToken: string) {
   try {
     return await input.client.getKnowledgeIndex(scope.dispatchId);
   } catch (error) {
     if (!(error instanceof OpenVikingRequestError) || error.status !== 404) throw error;
   }
+  // Once the provider may have accepted an index, only query that dispatch.
+  if (scope.status !== "pending" || scope.providerTaskId) return;
   const upload = await input.client.tempUpload({
     filename: input.filename, content: input.content, uploadMode: "shared",
   });
   if (!upload.temp_file_id) throw new Error("OpenViking did not return a shared upload ID.");
+  const declared = await prisma.$transaction(async tx => {
+    await lockKnowledgeAssetRows(tx, input.ownerId, [scope.assetId]);
+    if (!await hasCurrentKnowledgeBinding(scope, tx)) return false;
+    const result = await tx.knowledgeIndexScope.updateMany({
+      where: {
+        id: scope.id, dispatchId: scope.dispatchId, targetUri: scope.targetUri,
+        providerTaskId: null, status: "pending", leaseToken, leaseExpiresAt: { gt: new Date() },
+        asset: { ownerId: input.ownerId, processingVersion: scope.version, checksum: scope.checksum, archivedAt: null },
+      },
+      data: { status: "checking" },
+    });
+    return result.count === 1;
+  });
+  if (!declared) return;
   return input.client.submitKnowledgeIndex({
     dispatchId: scope.dispatchId,
     tempFileId: upload.temp_file_id,

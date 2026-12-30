@@ -1,3 +1,4 @@
+import { knowledgePollDelay } from "./knowledge-poll-delay";
 import type { RepresentativeOperationsSnapshot } from "@delegate/web-data";
 
 export type PublicationError = { code?: string; message: string };
@@ -29,7 +30,8 @@ export function createPublicationReader(
   let request: AbortController | undefined;
   let watching = false;
   // Preserve the delay if a forced read fails while polling is paused for publication.
-  let delay = interval;
+  let reads = 0;
+  let delay = knowledgePollDelay(reads, interval);
 
   function cancel() {
     clearTimeout(timer);
@@ -58,8 +60,13 @@ export function createPublicationReader(
       const next: RepresentativeOperationsSnapshot = await response.json();
       if (request !== current) return;
       if (next?.representative?.slug !== slug || !Array.isArray(next.readiness)) throw new Error();
-      delay = interval;
-      if (!needsPublicationRefresh(next)) watching = false;
+      if (!needsPublicationRefresh(next)) {
+        watching = false;
+        reads = 0;
+      } else {
+        reads++;
+      }
+      delay = knowledgePollDelay(reads, interval);
       onSnapshot(next);
       onFailure(false);
     } catch {
@@ -76,7 +83,10 @@ export function createPublicationReader(
 
   function watch() {
     watching = true;
-    const resume = () => schedule();
+    const resume = () => {
+      if (delay !== retryInterval) delay = knowledgePollDelay(reads = 0, interval);
+      schedule();
+    };
     const visibility = () => document.hidden ? cancel() : resume();
     document.addEventListener("visibilitychange", visibility);
     window.addEventListener("pagehide", cancel);

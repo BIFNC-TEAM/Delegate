@@ -1,5 +1,6 @@
 "use client";
 
+import { knowledgePollDelay } from "./knowledge-poll-delay";
 import { useEffect, useRef, useState } from "react";
 import type { Locale } from "@delegate/web-ui";
 import { Modal } from "./representative-knowledge-rules";
@@ -50,6 +51,7 @@ function RetrievalStatus({slug, zh, expectedVersion, onPending}: {
     // Indexing can outlast a minute. Only follow the active read while
     // this detail is expanded and the page is visible.
     let watching = true;
+    let reads = 0;
     function pause() {
       clearTimeout(timer);
       timer = undefined;
@@ -86,7 +88,7 @@ function RetrievalStatus({slug, zh, expectedVersion, onPending}: {
         if (watching) timer = setTimeout(() => {
           timer = undefined;
           resume();
-        }, 4000);
+        }, knowledgePollDelay(reads++, 4000));
       } catch {
         if (controller.signal.aborted) return;
         watching = false;

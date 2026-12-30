@@ -10,7 +10,8 @@ import { KnowledgeProcessingPending } from "../src/knowledge-ingestion-context";
 const enabled = process.env.KNOWLEDGE_LOCAL_PG_TEST === "1";
 if (enabled) {
   const target = new URL(process.env.DATABASE_URL!);
-  if (!["localhost", "127.0.0.1"].includes(target.hostname) || target.port !== "15432") throw new Error("Local test database required");
+  const isolated = target.hostname === "127.0.0.1" && Number(target.port) >= 32768 && target.pathname === "/c011_scoped_test";
+  if (!isolated && (!["localhost", "127.0.0.1"].includes(target.hostname) || target.port !== "15432")) throw new Error("Local test database required");
 }
 const ids: string[] = [];
 afterAll(async () => {
@@ -39,6 +40,7 @@ describe.skipIf(!enabled)("local durable knowledge processing", () => {
   const asset = await fixture(); mocks.index.mockRejectedValueOnce(new KnowledgeProcessingPending("still working")).mockResolvedValue(done());
   await enqueueKnowledgeIngestion(asset.ownerId, asset.id); await runKnowledgeIngestionTick(asset.id);
   const job = await prisma.knowledgeIngestionJob.findUniqueOrThrow({ where: { assetId: asset.id } });
+  expect(job.availableAt.getTime() - Date.now()).toBeLessThan(600);
   expect(job.status).toBe("pending"); expect(job.checkpoint).toMatchObject({ extracted: "yes" });
   await prisma.knowledgeIngestionJob.update({ where: { assetId: asset.id }, data: { availableAt: new Date(0) } });
   await runKnowledgeIngestionTick(asset.id);

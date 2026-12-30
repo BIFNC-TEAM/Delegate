@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { OpenVikingRequestError } from "@delegate/openviking";
 
+import { lockKnowledgeAssetRows } from "./knowledge-ingestion-context";
 import { hasCurrentKnowledgeBinding } from "./knowledge-scoped-index";
 import { getKnowledgeMemoryDiagnostics } from "./knowledge-diagnostics";
 import { buildKnowledgeClient } from "./knowledge-vector";
 import { KnowledgeLibraryError } from "./knowledge-library";
 import { prisma } from "./prisma";
 
-const pollingStates = ["pending", "checking", "needs_verification"];
+let preferPending = true;
 const memoryTimeout = "记忆关联执行超时。";
 
 export async function getKnowledgeTaskDetails(ownerId: string | null | undefined, assetId: string) {
@@ -99,45 +100,76 @@ export async function retryKnowledgeMemory(
 export async function runKnowledgeMemoryTick(): Promise<void> {
   const now = new Date();
   const available = {
-    status: { in: pollingStates },
     availableAt: { lte: now },
     OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: now } }],
   };
-  const attempt = await prisma.knowledgeMemoryAttempt.findFirst({
-    where: available,
-    orderBy: { availableAt: "asc" },
+  // Share the worker between new dispatches and due verification work. Within
+  // each queue the oldest due time wins, even under continuous arrivals.
+  const next = (pending: boolean) => prisma.knowledgeMemoryAttempt.findFirst({
+    where: { ...available, status: pending ? "pending" : { in: ["checking", "needs_verification"] } },
+    orderBy: [{ availableAt: "asc" }, { id: "asc" }],
     include: { indexScope: { include: { asset: true } } },
   });
+  const pendingFirst = preferPending;
+  const attempt = await next(pendingFirst) ?? await next(!pendingFirst);
   if (!attempt) return;
+  preferPending = attempt.status !== "pending";
 
+  // A pending row left leased by an older worker may already have issued a
+  // POST. Only a pristine row can authorize its first submission.
+  const fresh = attempt.status === "pending" && !attempt.providerTaskId &&
+    !attempt.leaseToken && !attempt.leaseExpiresAt && !attempt.failure &&
+    attempt.availableAt <= attempt.createdAt;
   const leaseToken = randomUUID();
   const claimed = await prisma.knowledgeMemoryAttempt.updateMany({
-    where: { id: attempt.id, ...available },
+    where: {
+      ...available, id: attempt.id, dispatchId: attempt.dispatchId, status: attempt.status,
+      providerTaskId: attempt.providerTaskId, leaseToken: attempt.leaseToken, updatedAt: attempt.updatedAt,
+    },
     data: { leaseToken, leaseExpiresAt: new Date(now.getTime() + 60_000) },
   });
   if (!claimed.count) return;
 
-  const owned = { id: attempt.id, leaseToken };
+  const owned = { id: attempt.id, dispatchId: attempt.dispatchId, leaseToken };
   const scope = attempt.indexScope;
-  const currentAttempt = {
-    ...owned,
-    indexScope: { asset: { processingVersion: scope.version, checksum: scope.checksum, archivedAt: null } },
+  const current = {
+    ...owned, providerTaskId: attempt.providerTaskId,
+    indexScope: {
+      id: scope.id, status: "succeeded", bindingKey: scope.bindingKey, scopeKey: scope.scopeKey,
+      dispatchId: scope.dispatchId, targetUri: scope.targetUri, providerTaskId: scope.providerTaskId,
+      asset: { ownerId: scope.asset.ownerId, processingVersion: scope.version, checksum: scope.checksum, archivedAt: null },
+    },
   };
+  const save = (data: import("@prisma/client").Prisma.KnowledgeMemoryAttemptUpdateManyMutationInput) =>
+    prisma.$transaction(async tx => {
+      await lockKnowledgeAssetRows(tx, scope.asset.ownerId, [scope.assetId]);
+      const bound = await hasCurrentKnowledgeBinding(scope, tx);
+      const updated = bound && await tx.knowledgeMemoryAttempt.updateMany({
+        where: { ...current, leaseExpiresAt: { gt: new Date() } },
+        data,
+      });
+      if (updated && updated.count) return true;
+      await tx.knowledgeMemoryAttempt.updateMany({
+        where: { ...owned, leaseExpiresAt: { gt: new Date() } }, data: { status: "obsolete" },
+      });
+      return false;
+    });
+  let uncertain = true;
   try {
-    if (
-      scope.asset.archivedAt || scope.asset.processingVersion !== scope.version
-      || scope.asset.checksum !== scope.checksum || !await hasCurrentKnowledgeBinding(scope)
-    ) {
+    if (scope.asset.archivedAt || scope.asset.processingVersion !== scope.version ||
+        scope.asset.checksum !== scope.checksum || !await hasCurrentKnowledgeBinding(scope)) {
       await prisma.knowledgeMemoryAttempt.updateMany({ where: owned, data: { status: "obsolete" } });
       return;
     }
-
     const client = buildKnowledgeClient(scope.asset.ownerId, { scoped: true, timeoutMs: 10_000 });
     let receipt;
     try {
       receipt = await client.getKnowledgeMemory(attempt.dispatchId);
     } catch (error) {
-      if (!(error instanceof OpenVikingRequestError) || error.status !== 404) throw error;
+      if (!fresh || !(error instanceof OpenVikingRequestError) || error.status !== 404) throw error;
+      // Persist the intent before crossing the network. From this point a
+      // crash, timeout or 404 is ambiguous and may only trigger a GET.
+      if (!await save({ status: "checking" })) return;
       receipt = await client.submitKnowledgeMemory({
         dispatchId: attempt.dispatchId,
         indexDispatchId: scope.dispatchId,
@@ -145,33 +177,33 @@ export async function runKnowledgeMemoryTick(): Promise<void> {
         detailedLogs: attempt.detailedLogs,
       });
     }
-    if (receipt.target_uri !== scope.targetUri) return;
-    const terminal = ["completed", "cancelled", "failed"].includes(receipt.status);
-    const retrySafe = terminal && receipt.retry_safe;
+    if (receipt.target_uri !== scope.targetUri || (attempt.providerTaskId && receipt.task_id !== attempt.providerTaskId)) {
+      throw new Error("Mismatched memory receipt");
+    }
+    const failed = receipt.status === "cancelled" || receipt.status === "failed";
+    const terminal = receipt.status === "completed" || failed;
+    const verified = receipt.status === "completed" && receipt.association_verified;
+    const retrySafe = failed && !receipt.association_verified && receipt.retry_safe;
     const timedOut = receipt.timed_out || attempt.failure === memoryTimeout;
-    await prisma.knowledgeMemoryAttempt.updateMany({
-      where: currentAttempt,
-      data: {
-        status: receipt.association_verified ? "succeeded" : retrySafe ? "failed"
-          : terminal || timedOut ? "needs_verification" : "checking",
-        providerTaskId: receipt.task_id,
-        archiveUri: receipt.archive_uri,
-        retrySafe,
-        ...(attempt.detailedLogs && receipt.diagnostic ? { diagnostic: receipt.diagnostic } : {}),
-        failure: timedOut ? memoryTimeout
-          : retrySafe ? "记忆关联失败，原执行已结束。"
-            : terminal && !receipt.association_verified ? "记忆任务已结束，关联结果待核对。" : null,
-      },
+    uncertain = terminal || timedOut;
+    await save({
+      status: verified ? "succeeded" : retrySafe ? "failed" : uncertain ? "needs_verification" : "checking",
+      providerTaskId: receipt.task_id,
+      archiveUri: receipt.archive_uri,
+      retrySafe,
+      ...(attempt.detailedLogs && receipt.diagnostic ? { diagnostic: receipt.diagnostic } : {}),
+      failure: timedOut ? memoryTimeout
+        : retrySafe ? "记忆关联失败，原执行已结束。"
+          : terminal && !verified ? "记忆任务已结束，关联结果待核对。" : null,
     });
   } catch {
-    await prisma.knowledgeMemoryAttempt.updateMany({
-      where: currentAttempt,
-      data: { status: "needs_verification", failure: attempt.failure ?? "暂时无法核对原记忆任务，后台将继续查询。" },
-    });
+    await save({ status: "needs_verification", failure: attempt.failure ?? "暂时无法核对原记忆任务，后台将继续查询。" });
   } finally {
+    const age = Date.now() - attempt.createdAt.getTime();
+    const delay = age < 30_000 ? 5_000 : age < 120_000 ? 15_000 : uncertain ? 300_000 : 60_000;
     await prisma.knowledgeMemoryAttempt.updateMany({
       where: owned,
-      data: { leaseToken: null, leaseExpiresAt: null, availableAt: new Date(Date.now() + 5_000) },
+      data: { leaseToken: null, leaseExpiresAt: null, availableAt: new Date(Date.now() + delay) },
     });
   }
 }

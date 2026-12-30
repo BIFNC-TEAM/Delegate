@@ -34,6 +34,16 @@ afterEach(() => {
 });
 
 describe("representative publication status", () => {
+  it("limits fast checks to a short visible window before backing off", async () => {
+    read.mockImplementation(async () => Response.json(snapshot("preparing")));
+    const stop = createPublicationReader("first", commit, failed).watch();
+    await advance(4_000);
+    expect(read).toHaveBeenCalledTimes(8);
+    await advance(60_000);
+    expect(read.mock.calls.length).toBeLessThanOrEqual(22);
+    stop();
+  });
+
   it("retires only knowledge_not_ready when the latest read no longer reports blockers", () => {
     const waiting = { code: "knowledge_not_ready", message: "Not ready" };
     const realFailure = { code: "publication_invalid", message: waiting.message };
@@ -59,7 +69,7 @@ describe("representative publication status", () => {
     await advance(1);
     expect(commit.mock.calls[0]?.[0].publicIndex?.status).toBe("preparing");
     expect(failed).toHaveBeenLastCalledWith(false);
-    await advance(6_000);
+    await advance(500);
     expect(commit.mock.calls[1]?.[0].publicIndex?.status).toBe("ready");
     await advance(60_000);
     expect(read.mock.calls.map(([, options]) => options?.method)).toEqual(["GET", "GET", "GET"]);
@@ -110,7 +120,7 @@ describe("representative publication status", () => {
       read.mockResolvedValueOnce(Response.json(ready));
     }
     const stop = createPublicationReader("first", commit, failed).watch();
-    await advance(6_000);
+    await advance(500);
     expect(commit.mock.calls[0]?.[0].publicIndex).toMatchObject({ status: "ready", expected: 6, projected: 6 });
     expect(commit.mock.calls[0]?.[0].versions[0]?.syncStatus).toBe("running");
     page.hidden = true;
@@ -119,7 +129,7 @@ describe("representative publication status", () => {
     expect(read).toHaveBeenCalledOnce();
     page.hidden = false;
     page.dispatchEvent(new Event("visibilitychange"));
-    await advance(6_000);
+    await advance(500);
     expect(commit.mock.calls[1]?.[0].versions[0]?.syncStatus).toBe(terminal);
     await advance(60_000);
     expect(read.mock.calls.map(([, options]) => options?.method)).toEqual(["GET", "GET"]);
@@ -135,7 +145,7 @@ describe("representative publication status", () => {
       .mockResolvedValueOnce(Response.json(updates[2]));
     const reader = createPublicationReader("first", commit, failed);
     const stop = reader.watch();
-    await advance(5_999);
+    await advance(499);
     expect(read).not.toHaveBeenCalled();
     await advance(1);
     expect(commit.mock.calls[0]?.[0].readiness.filter(x => x.complete)).toHaveLength(6);
@@ -146,9 +156,9 @@ describe("representative publication status", () => {
     stop();
     // The explicit publication response supplies the next preparing snapshot.
     const close = reader.watch();
-    await advance(6_000);
+    await advance(500);
     expect(commit.mock.calls[1]?.[0].publicIndex?.projected).toBe(4);
-    await advance(6_000);
+    await advance(500);
     expect(commit.mock.calls[2]?.[0].publicIndex?.projected).toBe(5);
     await advance(60_000);
     expect(read).toHaveBeenCalledTimes(3);
@@ -161,13 +171,13 @@ describe("representative publication status", () => {
     const json = vi.spyOn(old, "json").mockReturnValue(new Promise(resolve => { resolveBody = resolve; }));
     read.mockResolvedValueOnce(old).mockResolvedValueOnce(Response.json(snapshot("ready", false, "second")));
     const stopFirst = createPublicationReader("first", commit, failed).watch();
-    await advance(6_000);
+    await advance(500);
     expect(json).toHaveBeenCalledOnce();
     stopFirst();
     await advance(18_000);
     expect(read).toHaveBeenCalledOnce();
     const stopSecond = createPublicationReader("second", commit, failed).watch();
-    await advance(6_000);
+    await advance(500);
     expect(read.mock.calls[1]?.[0]).toBe("/api/dashboard/representatives/second/versions");
     resolveBody(snapshot("preparing"));
     await advance(30_000);
@@ -182,7 +192,7 @@ describe("representative publication status", () => {
       .mockResolvedValueOnce(Response.json(snapshot("failed")));
     const reader = createPublicationReader("first", commit, failed);
     const stop = reader.watch();
-    await advance(6_000);
+    await advance(500);
     expect(commit).not.toHaveBeenCalled();
     expect(failed).toHaveBeenLastCalledWith(true);
     await reader.refresh();
@@ -219,7 +229,7 @@ describe("representative publication status", () => {
     expect(read).not.toHaveBeenCalled();
     page.hidden = false;
     page.dispatchEvent(new Event("visibilitychange"));
-    await advance(6_000);
+    await advance(500);
     page.hidden = true;
     page.dispatchEvent(new Event("visibilitychange"));
     expect(read.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
@@ -228,7 +238,7 @@ describe("representative publication status", () => {
     expect(commit).not.toHaveBeenCalled();
     page.hidden = false;
     page.dispatchEvent(new Event("visibilitychange"));
-    await advance(6_000);
+    await advance(500);
     const manual = reader.refresh();
     expect(read.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
     await advance(24_000);
@@ -236,7 +246,7 @@ describe("representative publication status", () => {
     finish[2]!(Response.json(snapshot("preparing")));
     await manual;
     finish[1]!(Response.json(snapshot("ready")));
-    await advance(6_000);
+    await advance(500);
     expect(commit).toHaveBeenCalledOnce();
     expect(commit.mock.calls[0]?.[0].publicIndex?.status).toBe("preparing");
     stop();

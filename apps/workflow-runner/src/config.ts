@@ -94,6 +94,7 @@ export function resolveWorkflowRunnerConfig(
         1_000,
         60_000,
       ),
+      syncPollMs: readBoundedInteger(env, "OPENVIKING_SYNC_POLL_MS", 500, 200, 60_000),
       syncBatchSize: readBoundedInteger(
         env,
         "OPENVIKING_SYNC_BATCH_SIZE",

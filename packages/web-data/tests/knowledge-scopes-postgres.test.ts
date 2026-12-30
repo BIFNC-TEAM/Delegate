@@ -527,6 +527,71 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
     }
   });
 
+  it("only submits fresh memory attempts, backs off unknown work and checks late receipts", async () => {
+    vi.stubEnv("OPENVIKING_INTERNAL_BASE_URL", "http://provider.invalid");
+    const owner = await prisma.owner.create({ data: { displayName: "Synthetic memory queue" } });
+    const asset = await prisma.knowledgeAsset.create({ data: {
+      ownerId: owner.id, title: "Dispatch evidence", kind: "TEXT", processingVersion: 1, checksum: "v1",
+    } });
+    try {
+      const scope = await prisma.knowledgeIndexScope.create({ data: {
+        assetId: asset.id, version: 1, checksum: "v1", scopeKey: "workspace", bindingKey: "",
+        targetUri: "viking://resources/delegate/workspaces/fixture/knowledge/document.md",
+        contentHash: "synthetic", dispatchId: randomUUID(), status: "succeeded",
+      } });
+      const base = { indexScopeId: scope.id, reason: "Synthetic memory", detailedLogs: false };
+      const old = await prisma.knowledgeMemoryAttempt.create({ data: {
+        ...base, attempt: 1, dispatchId: randomUUID(), leaseToken: "old-worker", leaseExpiresAt: new Date(0),
+        createdAt: new Date(0), availableAt: new Date(0),
+      } });
+      const fresh = await prisma.knowledgeMemoryAttempt.create({ data: {
+        ...base, attempt: 2, dispatchId: randomUUID(),
+      } });
+      const task = randomUUID();
+      const submissions: string[] = [];
+      let mode = "missing";
+      let declared = false;
+      vi.stubGlobal("fetch", vi.fn(async (url: URL | string, options?: RequestInit) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/knowledge-memory")) {
+          const dispatchId = JSON.parse(String(options?.body)).dispatch_id;
+          submissions.push(dispatchId);
+          const row = await prisma.knowledgeMemoryAttempt.findUniqueOrThrow({ where: { dispatchId } });
+          declared = row.status === "checking" && Boolean(row.leaseToken);
+          throw new Error("Lost POST result");
+        }
+        if (mode === "missing") return new Response(null, { status: 404 });
+        return Response.json({ status: "ok", result: {
+          target_uri: scope.targetUri, task_id: mode === "wrong-task" ? randomUUID() : task,
+          status: "completed", stage: null, archive_uri: null,
+          association_verified: mode !== "unverified", retry_safe: false,
+        } });
+      }));
+      await runKnowledgeMemoryTick();
+      await runKnowledgeMemoryTick();
+      expect(submissions).toEqual([fresh.dispatchId]);
+      expect(declared).toBe(true);
+      const previous = await prisma.knowledgeMemoryAttempt.findUniqueOrThrow({ where: { id: old.id } });
+      expect(previous.status).toBe("needs_verification");
+      expect(previous.availableAt.getTime() - Date.now()).toBeGreaterThan(60_000);
+      const poll = async (state: string) => {
+        mode = state;
+        await prisma.knowledgeMemoryAttempt.update({ where: { id: fresh.id }, data: { availableAt: new Date(0) } });
+        await runKnowledgeMemoryTick();
+        return prisma.knowledgeMemoryAttempt.findUniqueOrThrow({ where: { id: fresh.id } });
+      };
+      expect((await poll("missing")).status).toBe("needs_verification");
+      expect(await poll("unverified")).toMatchObject({ providerTaskId: task, status: "needs_verification", retrySafe: false });
+      expect((await poll("missing")).providerTaskId).toBe(task);
+      expect(await poll("wrong-task")).toMatchObject({ providerTaskId: task, status: "needs_verification" });
+      expect((await poll("verified")).status).toBe("succeeded");
+      expect(submissions).toEqual([fresh.dispatchId]);
+    } finally {
+      await prisma.knowledgeAsset.delete({ where: { id: asset.id } });
+      await prisma.owner.delete({ where: { id: owner.id } });
+    }
+  });
+
   it("keeps the confirmed memory timeout during subsequent inconclusive polls", async () => {
     vi.stubEnv("OPENVIKING_INTERNAL_BASE_URL", "http://provider.invalid");
     const owner = await prisma.owner.create({ data: { displayName: "Synthetic timeout evidence workspace" } });

@@ -23,16 +23,17 @@ const defaultDependencies: OpenVikingOperationsDependencies = {
 
 export async function runOpenVikingOperationsTick(
   config: {
+    lane?: "sync" | "memoryDeletion";
     syncBatchSize: number;
     memoryDeletionBatchSize: number;
   },
   dependencies: OpenVikingOperationsDependencies = defaultDependencies,
 ): Promise<OpenVikingOperationsTickResult> {
   const [sync, memoryDeletion] = await Promise.allSettled([
-    dependencies.runSyncJobsTick({
+    config.lane === "memoryDeletion" ? null : dependencies.runSyncJobsTick({
       limit: config.syncBatchSize,
     }),
-    dependencies.runMemoryDeletionTick({
+    config.lane === "sync" ? null : dependencies.runMemoryDeletionTick({
       limit: config.memoryDeletionBatchSize,
     }),
   ]);

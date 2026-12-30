@@ -1,4 +1,5 @@
 "use client";
+import { knowledgePollDelay } from "./knowledge-poll-delay";
 import { processingErrorText } from "./knowledge-processing-error";
 import {uploadKnowledgeFile} from "./knowledge-file-upload";
 
@@ -402,7 +403,8 @@ function KnowledgeImportDialog({ activeSlug, locale, representatives, onClose, o
     if (!signal || signal.aborted) return;
     let transientFailures = 0;
     for (let attempt = 0; attempt < PROCESSING_POLL_ATTEMPTS; attempt += 1) {
-      await waitFor(PROCESSING_POLL_INTERVAL_MS);
+      await waitFor(transientFailures || document.hidden
+        ? PROCESSING_POLL_INTERVAL_MS : knowledgePollDelay(attempt, PROCESSING_POLL_INTERVAL_MS));
       if (signal.aborted) return;
       try {
         const response = await knowledgeFetch(activeSlug, `/api/dashboard/knowledge-assets/${assetId}?progress=true`, { cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });

@@ -9,7 +9,10 @@ export function currentPublicationError(error: PublicationError | null, next: Re
 export function needsPublicationRefresh(snapshot: RepresentativeOperationsSnapshot | null, unverified = false) {
   return Boolean(snapshot && !snapshot.representative.id.startsWith("demo-") && (
     unverified || snapshot.knowledgeBlockers?.some(item => item.reason === "processing") ||
-    snapshot.publicIndex?.status === "preparing"
+    snapshot.publicIndex?.status === "preparing" ||
+    // All public projections can be readable before the active sync job settles.
+    snapshot.versions.some(({ active, syncStatus }) => active &&
+      (syncStatus === "queued" || syncStatus === "running" || syncStatus === "pending"))
   ));
 }
 

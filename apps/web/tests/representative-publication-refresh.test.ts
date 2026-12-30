@@ -66,7 +66,7 @@ describe("representative publication status", () => {
     stop();
   });
 
-  it("only schedules processing files or a preparing public index", () => {
+  it("schedules processing files or a preparing public index without a version", () => {
     expect(needsPublicationRefresh(null)).toBe(false);
     expect(needsPublicationRefresh(snapshot("empty", true))).toBe(true);
     expect(needsPublicationRefresh(snapshot("preparing"))).toBe(true);
@@ -81,6 +81,49 @@ describe("representative publication status", () => {
       blocked.knowledgeBlockers = [{ title: "File", reason, version: 1 }];
       expect(needsPublicationRefresh(blocked)).toBe(false);
     }
+  });
+
+  it("only follows known in-progress sync states on the active version", () => {
+    const ready: RepresentativeOperationsSnapshot = snapshot("ready");
+    const current = { id: "v4", versionNumber: 4, publishedAt: "", active: true };
+    const previous = { id: "v3", versionNumber: 3, publishedAt: "", active: false, syncStatus: "running" };
+    for (const syncStatus of ["queued", "running", "pending"]) {
+      ready.versions = [previous, { ...current, syncStatus }];
+      expect(needsPublicationRefresh(ready)).toBe(true);
+    }
+    ready.versions = [previous, current];
+    expect(needsPublicationRefresh(ready)).toBe(false);
+    for (const syncStatus of ["succeeded", "failed", "unknown"]) {
+      ready.versions = [previous, { ...current, syncStatus }];
+      expect(needsPublicationRefresh(ready)).toBe(false);
+    }
+    ready.representative.id = "demo-preview";
+    ready.versions = [{ ...current, syncStatus: "running" }];
+    expect(needsPublicationRefresh(ready)).toBe(false);
+  });
+
+  it.each(["succeeded", "failed"])("keeps the ready index visible until the sync is %s", async terminal => {
+    for (const syncStatus of ["running", terminal]) {
+      const ready: RepresentativeOperationsSnapshot = snapshot("ready");
+      ready.publicIndex = { status: "ready", expected: 6, projected: 6, missing: [] };
+      ready.versions = [{ id: "v4", versionNumber: 4, publishedAt: "", active: true, syncStatus }];
+      read.mockResolvedValueOnce(Response.json(ready));
+    }
+    const stop = createPublicationReader("first", commit, failed).watch();
+    await advance(6_000);
+    expect(commit.mock.calls[0]?.[0].publicIndex).toMatchObject({ status: "ready", expected: 6, projected: 6 });
+    expect(commit.mock.calls[0]?.[0].versions[0]?.syncStatus).toBe("running");
+    page.hidden = true;
+    page.dispatchEvent(new Event("visibilitychange"));
+    await advance(60_000);
+    expect(read).toHaveBeenCalledOnce();
+    page.hidden = false;
+    page.dispatchEvent(new Event("visibilitychange"));
+    await advance(6_000);
+    expect(commit.mock.calls[1]?.[0].versions[0]?.syncStatus).toBe(terminal);
+    await advance(60_000);
+    expect(read.mock.calls.map(([, options]) => options?.method)).toEqual(["GET", "GET"]);
+    stop();
   });
 
   it("moves from 5/6 to 6/6, tracks index counts and stops after the terminal result", async () => {

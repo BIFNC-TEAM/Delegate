@@ -18,14 +18,21 @@ function summaryBusinessInput(value: unknown): unknown {
   if (!value || typeof value !== "object") return value;
   return Object.fromEntries(Object.entries(value).filter(([key]) => !["ruleIds", "kind"].includes(key)).map(([key, item]) => [key, ["content", "summary"].includes(key) && typeof item === "string" ? serviceRequestBusinessText(item) : summaryBusinessInput(item)]));
 }
+export class ServiceRequestSummaryTimeoutError extends Error {
+  constructor() { super("request_summary_timeout"); }
+}
+
 /** A failed or incomplete model result is never silently published as an application. */
 export async function summarizeServiceRequest(input: { chain: unknown; question: string; reply: unknown }) {
   const env = resolveModelRuntimeEnv(resolveV2ModelEnv());
   const providers = resolveProviderAttemptOrder(env);
   if (env.state !== "ready" || !providers.length) throw new Error("request_summary_unavailable");
-  for (const provider of providers.slice(0, 2)) {
+  const attempts = providers.slice(0, 2);
+  let timeouts = 0;
+  for (const provider of attempts) {
     try {
       const result = await callProvider(provider, { ...env, maxOutputTokens: 4096 }, {
+        disableThinking: true,
         instructions: `把授权申请链和访客本次真实回答整理为按轮次展示的申请草稿。
 输出JSON，字段为turns和summary。turns每项含speaker和text；speaker只能为visitor或owner，text不带Q:/A:、姓名或“我:”前缀；宿主保存为Q/A，前端按查看者替换显示称谓。按实际时间顺序从访客原始申请开始，访客/owner交替，最后一项为访客当前重新提出的完整申请。owner说的话用owner，访客说的话用visitor，不能交换归属。
 最后一项必须写清对象及当前申请条件，不能仅写“同意”或“访客回复同意”。当访客接受owner新条件时，用新条件重新表达申请，旧条件留在最初轮次。示例：访客申请商品b优惠9折；owner说“最高95折”；访客同意。输出三轮text依次为“访客申请商品b优惠9折”“最高95折”“访客重新申请商品b优惠95折”。保留原始数字与单位，不擅自把95折改成9.5折或95%。
@@ -45,7 +52,11 @@ summary是当前最后一条申请的简短业务摘要。turns和summary保留�
         continue;
       }
       return serviceRequestSummaryFromTurns(parsed.data);
-    } catch (error) { console.warn("request_summary_attempt_failed", provider, error instanceof Error ? error.name : "unknown"); }
+    } catch (error) {
+      if (error instanceof Error && error.name === "TimeoutError") timeouts++;
+      console.warn("request_summary_attempt_failed", provider, error instanceof Error ? error.name : "unknown");
+    }
   }
+  if (timeouts === attempts.length) throw new ServiceRequestSummaryTimeoutError();
   throw new Error("request_summary_unavailable");
 }

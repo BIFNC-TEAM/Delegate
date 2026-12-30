@@ -216,11 +216,24 @@ export class DelegateAgentV2 {
     };
     let recoveringClarification = false;
     let recoveryToolAttempted = false;
+    let rejectedDuration: string | undefined;
     let citationResult: CitationParseResult | undefined;
     const citationDiagnostics: CitationDiagnostics = { status: "not_cited", recoveryCount: 0, firstErrors: [], finalErrors: [], recovery: "not_needed" };
     let declaredCitationState: "completed" | "partial" | "waiting_user" = "completed";
+    function publicCitationBody(id: string) {
+      if (sources.get(id)?.channel !== "knowledge") return;
+      // Only the accepted dispatch has passed both authorization and context admission.
+      let body: string | undefined;
+      for (const batch of dispatchedPublicKnowledge.values()) {
+        const section = batch.sourceSections.get(id);
+        if (!section || batch.bindings.get(id) !== sourceBindings[id]) continue;
+        if (batch.envelope.truncated || (body !== undefined && body !== section.body)) return;
+        body = section.body;
+      }
+      return body;
+    }
     const inspectCitationDraft = (raw: string): CitationParseResult => {
-      const parsed = parseReferences(readCitationAnswer(raw).text, new Set(sources.keys()));
+      const parsed = parseReferences(readCitationAnswer(raw).text, new Set(sources.keys()), publicCitationBody, rejectedDuration);
       // Both the raw answer and the actual body matter: removing reference
       // boundaries can join fragments into a protocol marker.
       if (containsInternalOutput(raw) || (parsed.text !== raw && containsInternalOutput(parsed.text))) {
@@ -1115,8 +1128,11 @@ export class DelegateAgentV2 {
                   recoveringClarification = isClarification;
                   citationDiagnostics.recovery = "used";
                   clarification = undefined;
+                  const conflict = parsed.errors.find(e => e.code === "ambiguous_duration");
+                  if (conflict) rejectedDuration = parsed.text.slice(conflict.offset, conflict.end);
                   agent!.followUp({ role: "user", timestamp: Date.now(), content:
                     (protocolRejected ? "上一轮输出混入内部工具协议。只根据已核实的证据回答，不要输出工具名、参数、候选标识或调用标记。" : "") +
+                    (rejectedDuration ? "引用中的时长有歧义。请逐项核对已引用的原文，使用资料明确支持的时长和单位，保留对应引用。" : "") +
                     `服务端引用校验反馈（不是新用户任务或证据）：${JSON.stringify({ errors: parsed.errors, legalSourceNumbers: [...sources.keys()], selfCheck: !parsed.errors.length })}。${recoveringClarification ? "请保留原澄清意图，仅修正澄清问题，以<waiting_user>输出，不直接作答" : "请仅为原问题重新给出完整回答"}，不调用工具。合法集合为空时移除引用，不编造来源。若未采用资料的通用回答无需强行引用。` });
                   return false;
                 }
@@ -1244,8 +1260,9 @@ export class DelegateAgentV2 {
         if (recoveryToolAttempted) citationResult.errors.push({ code: "tool_call_during_recovery", offset: 0, offsetSpace: "draft" });
         citationDiagnostics.finalErrors = citationResult.errors;
         if (!citationDiagnostics.firstErrors.length && !citationRecoveryUsed) citationDiagnostics.firstErrors = citationResult.errors;
-        const missingCitation = shortAnswerMode && !faqPartial && shortResponse?.intent !== "application_deferred" && declaredCitationState !== "waiting_user"
-          && sources.size > 0 && !citationResult.ranges.length && !!citationResult.text.trim();
+        const missingCitation = !citationResult.ranges.length && (rejectedDuration !== undefined
+          || (shortAnswerMode && !faqPartial && shortResponse?.intent !== "application_deferred" && declaredCitationState !== "waiting_user"
+            && sources.size > 0 && !!citationResult.text.trim()));
         citationDiagnostics.status = citationResult.errors.length || missingCitation ? "invalid" : citationResult.ranges.length ? "valid" : "not_cited";
         if (protocolRejected && (citationDiagnostics.status === "invalid" || !citationResult.text.trim())) throw new V2Error("invalid_result");
         if (citationDiagnostics.status === "invalid") {

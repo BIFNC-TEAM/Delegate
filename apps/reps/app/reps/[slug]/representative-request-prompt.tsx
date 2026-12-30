@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { ChevronDown, ChevronUp, MessageCircleQuestion, ClipboardList } from "lucide-react";
-import { PreparationEditor, RequestDetail, requestOptionLabel, requestConversationDisplay, requestOperationKey, acknowledgeOperationKeys, type Preparation, type RequestRow, type Perform } from "@delegate/web-ui/service-request-controls";
+import { PreparationEditor, RequestDetail, requestOptionLabel, requestConversationDisplay, preparationStatusLabel, type Preparation, type RequestRow, type Perform } from "@delegate/web-ui/service-request-controls";
+import { postRequestOperation, readRequestSnapshot } from "@delegate/web-ui/service-request-workbench";
 import "./representative-request-prompt.css";
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
 import { requestConfirmationLabel, routeRequestTextConfirmation } from "./request-text-confirmation";
@@ -90,10 +91,10 @@ export function requestPromptTargets(snapshot: Snapshot, locale: Locale = "zh"):
   const preparingParents = new Set(preparations.map(p => p.parentId));
   return [
     ...preparations.map(preparation => {
-      const waiting = preparation.confirmationPending || preparation.payload.awaitingAgent && preparation.clarificationState !== "failed";
+      const waiting = preparation.checkingConfirmation || preparation.confirmationPending || preparation.payload.awaitingAgent && preparation.clarificationState !== "failed";
       const failed = preparation.publicationState === "failed";
       return { key: `preparation:${preparation.id}`, versionKey: `preparation:${preparation.id}:${preparation.revision}:${preparation.status}:${Boolean(waiting)}:${failed}:${preparation.clarificationState ?? ""}`,
-        label: preparation.clarificationState === "failed" ? t.answerFailed : preparation.clarificationState === "held" ? t.answerHeld : failed ? t.submitFailed : preparation.confirmationPending ? t.submitting : preparation.payload.awaitingAgent ? t.answerReceived : preparation.status === "clarifying" ? t.moreDetails : t.reviewDraft,
+        label: preparation.checkingConfirmation ? preparationStatusLabel(preparation, locale) : preparation.clarificationState === "failed" ? t.answerFailed : preparation.clarificationState === "held" ? t.answerHeld : failed ? t.submitFailed : preparation.confirmationPending ? t.submitting : preparation.payload.awaitingAgent ? t.answerReceived : preparation.status === "clarifying" ? t.moreDetails : t.reviewDraft,
         compact: Boolean(waiting || failed), preparation };
     }),
     ...snapshot.requests.items.filter(r => r.direction === "owner_to_visitor" && r.status === "pending" && !preparingParents.has(r.id))
@@ -161,7 +162,8 @@ export function RepresentativeRequestPrompt({
       activeScope.current = scopeKey;
       ++scopeEpoch.current; ++loadEpoch.current;
       readyScope.current = null; editingDraft.current = false; busyRef.current = false;
-      requestKeys.current.clear();
+      // A late write for the previous account must not acknowledge the next account's keys.
+      requestKeys.current = new Map();
       setSnapshot(empty); setSelected(null); setExpandedVersion(null); setCollapsedVersions(new Set());
       setBusy(false); setError(""); setLoginRequired(false);
     }
@@ -187,16 +189,8 @@ export function RepresentativeRequestPrompt({
       do {
         const params = new URLSearchParams({ box: "received", status: "pending" });
         if (cursor) params.set("cursor", cursor);
-        const response = await fetch(`${endpoint}?${params}`, { credentials: "same-origin", cache: "no-store", ...(signal ? { signal } : {}) });
-        const data = await response.json();
+        const data = await readRequestSnapshot(`${endpoint}?${params}`, signal);
         if (!current()) return;
-        if (response.status === 401 || response.status === 403) {
-          readyScope.current = null;
-          setSnapshot(empty); setLoginRequired(response.status === 401);
-          if (response.status === 403) setError(t.forbidden);
-          return;
-        }
-        if (!response.ok) throw new Error(data.error ?? "request_workflow_unavailable");
         first ??= data;
         items.push(...data.requests.items);
         cursor = data.requests.nextCursor ?? null;
@@ -211,6 +205,12 @@ export function RepresentativeRequestPrompt({
     } catch (cause) {
       if (!current()) return;
       readyScope.current = null;
+      const status = (cause as { status?: number })?.status;
+      if (status === 401 || status === 403) {
+        setSnapshot(empty); setLoginRequired(status === 401);
+        if (status === 403) setError(t.forbidden);
+        return;
+      }
       throw cause;
     }
   }, [endpoint, scopeKey, t]);
@@ -220,7 +220,7 @@ export function RepresentativeRequestPrompt({
     const refresh = () => {
       if (busyRef.current || document.visibilityState !== "visible") return;
       void load(controller.signal).catch(() => {
-        if (!controller.signal.aborted) setError(t.loadError);
+        if (!controller.signal.aborted) setError(previous => previous || t.loadError);
       });
     };
     refresh();
@@ -266,19 +266,19 @@ export function RepresentativeRequestPrompt({
     const current = () => contextEpoch === scopeEpoch.current && activeScope.current === scopeKey;
     busyRef.current = true; setBusy(true); setError("");
     ++loadEpoch.current; // Do not accept an older in-flight poll after this write.
-    const key = requestOperationKey(requestKeys.current, body);
+    // A lost confirmation receipt must not leave the original draft actionable.
+    const pending = body.operation === "confirm" ? {
+      ...snapshot, preparations: snapshot.preparations.map(p => p.id === body.id && p.revision === body.revision
+        ? { ...p, checkingConfirmation: true } : p),
+    } : snapshot;
+    if (pending !== snapshot) {
+      readyScope.current = null;
+      setSnapshot(pending);
+    }
     try {
-      const response = await fetch(endpoint, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(["preview", "clarify", "form"].includes(String(body.operation)) ? { ...body, key } : body) });
-      const result = await response.json();
+      const result = await postRequestOperation(endpoint, body, requestKeys.current);
       if (!current()) return null;
-      if (!response.ok) {
-        if ([401, 403].includes(response.status)) { readyScope.current = null; setSnapshot(empty); }
-        if (response.status === 401) setLoginRequired(true);
-        throw new Error(result.error ?? "request_workflow_unavailable");
-      }
-      acknowledgeOperationKeys(requestKeys.current, body);
-      const acknowledged = acknowledgeRequestPrompt(snapshot, body, result);
+      const acknowledged = acknowledgeRequestPrompt(pending, body, result);
       setSnapshot(acknowledged);
       if (["clarify", "retry_clarification", "preview", "confirm", "select", "cancel"].includes(String(body.operation))) {
         // A visitor who just requested a preview needs to review the new draft now.
@@ -296,6 +296,9 @@ export function RepresentativeRequestPrompt({
       return current() ? result : null;
     } catch (cause) {
       if (!current()) return null;
+      const status = (cause as { status?: number })?.status;
+      if (status === 401 || status === 403) { readyScope.current = null; setSnapshot(empty); }
+      if (status === 401) setLoginRequired(true);
       setError(requestWorkflowErrorMessage(cause, locale, t.unknownError));
       if (target) setExpandedVersion(target.versionKey);
       await load().catch(() => undefined);
@@ -380,6 +383,7 @@ export function RequestPromptCard({ target, busy, perform, onEditingChange, loca
   if (target.request) return <RequestDetail compact row={target.request} canAct={target.request.status === "pending"} role="visitor" busy={busy} perform={perform} rows={[]} select={() => undefined} locale={locale} embedded />;
   const p = target.preparation;
   if (!["draft", "clarifying"].includes(p.status)) return <p>{t.handled}</p>;
+  if (p.checkingConfirmation) return <PreparationEditor preparation={p} busy={busy} perform={perform} locale={locale} embedded />;
   if (p.publicationState === "failed") return <div className="representative-request-preview"><p role="alert" className="representative-request-error">{t.failedNotice}</p><p className="representative-request-body">{p.payload.items.map(i => requestConversationDisplay(i.content, "visitor", p)).join("\n")}</p><div className="sr-actions"><button type="button" className="sr-primary" disabled={busy} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: p.payload.items.map(item => ({ content: item.content, options: item.options.map(({ id, label }) => ({ id, label })) })) })}>{t.reviewAgain}</button><button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelDraft}</button></div></div>;
   if (p.confirmationPending) return <p role="status">{t.pendingNotice}</p>;
   if (p.status === "clarifying" || editing) return <PreparationEditor

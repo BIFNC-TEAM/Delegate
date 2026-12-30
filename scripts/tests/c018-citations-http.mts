@@ -278,11 +278,14 @@ async function checkCard(origin: string, path: string, login: string, rangeId: s
     await context.route("**/*", (route: any) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     await context.addCookies([{ name: DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE, value: login, url: origin, httpOnly: true }]);
     const page = await context.newPage();
-    await page.goto(origin + path + "?lang=zh", { timeout: 60_000 });
-    await page.locator('[data-citation-range="' + rangeId + '"]').first().click();
-    const card = page.getByRole("dialog", { name: "引用来源" });
-    const link = card.getByRole("link", { name: "下载原件" });
-    assert.equal(await link.getAttribute("href"), source.downloadUrl);
-    assert.ok((await card.innerText()).includes("[来源 " + source.number + "] " + source.title));
+    for (const entry of [path, path + "/requests"]) {
+      await page.goto(origin + entry + "?lang=zh", { timeout: 60_000 });
+      await page.locator('[data-citation-range="' + rangeId + '"]').first().click();
+      const card = page.getByRole("dialog", { name: "引用来源" });
+      const link = card.getByRole("link", { name: /下载原件|登录后下载/ });
+      assert.equal(await link.innerText(), "下载原件", entry);
+      assert.equal(await link.getAttribute("href"), source.downloadUrl);
+      assert.ok((await card.innerText()).includes("[来源 " + source.number + "] " + source.title));
+    }
   } finally { await browser.close(); }
 }

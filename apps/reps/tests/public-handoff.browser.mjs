@@ -258,6 +258,29 @@ for (const scenario of ["retry", "expired", "exhausted"]) {
   });
 }
 
+test("C018 a handoff receipt cannot invent a balance after history fails", async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(4000);
+  await page.route("**/*", route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== "https://delegate.test") return route.abort();
+    if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
+    if (url.pathname === path + "/chat") return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    if (url.pathname === path + "/handoff") return route.fulfill({ json: { status: "waiting_human", handoffId: "A" } });
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto("https://delegate.test" + path);
+  await page.addScriptTag({ content: bundle });
+  await page.locator("#representative-history-error").waitFor();
+  await page.getByRole("button", { name: "申请人工", exact: true }).click();
+  await page.getByText("等待真人接入", { exact: true }).waitFor();
+  const balance = await page.locator(".d-public-balance").textContent();
+  assert.doesNotMatch(balance, /4\/4|0\/0/);
+  assert.match(balance, /额度暂不可用/);
+});
+
 for (const operation of ["request", "cancel_request"]) {
   test("stream wins over a late " + operation + " receipt", async t => {
     const page = await browser.newPage();
@@ -305,6 +328,7 @@ for (const operation of ["request", "cancel_request"]) {
     await page.waitForFunction(() => !document.querySelector("button.representative-handoff-control-trigger:disabled")
       && ![...document.querySelectorAll("button:disabled")].some(b => b.textContent.includes("申请人工")));
     assert.equal(await expected.isVisible(), true);
+    if (!cancel) assert.equal(await page.getByText("免费试用已结束", { exact: true }).isVisible(), true);
   });
 }
 
@@ -666,3 +690,47 @@ for (const statusOnly of [false, true]) {
     }
   });
 }
+
+test("C018 chat keeps an unverified confirmation locked until a complete workflow read", async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(6000);
+  const draft = { id: "draft", revision: 2, status: "draft", mode: "initial", parentId: null,
+    payload: { items: [{ itemId: "one", content: "申请预约", options: [] }] } };
+  const posts = [];
+  let recovered = false;
+  await page.route("**/*", route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== "https://delegate.test") return route.abort();
+    if (url.pathname === path) return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
+    if (url.pathname === path + "/chat" && request.method() === "GET") return route.fulfill({
+      headers: { "X-Delegate-Draft-Scope": "chat-session" }, json: { state: "active", humanActive: false, messages: [], usage },
+    });
+    if (url.pathname === path + "/chat/file-tasks") return route.fulfill({ json: { session: "current", tasks: [] } });
+    if (url.pathname === path + "/chat/events") return route.fulfill({ status: 204 });
+    if (url.pathname === path + "/request-workflow") {
+      if (request.method() === "POST") {
+        posts.push(request.postDataJSON());
+        return route.fulfill({ json: {} });
+      }
+      if (posts.length && !recovered) return route.fulfill({ json: { requests: { items: [] } } });
+      return route.fulfill({ json: { preparations: [draft], requests: { items: [] } } });
+    }
+    return route.abort();
+  });
+  await page.goto("https://delegate.test" + path);
+  await page.addScriptTag({ content: bundle });
+  const confirm = page.getByRole("button", { name: "确认并发送申请", exact: true });
+  await confirm.waitFor();
+  const input = page.locator("#representative-chat-input");
+  await input.fill("确认发送");
+  await input.press("Enter");
+  await page.getByText(/正在核对提交状态/).first().waitFor();
+  await page.getByText(/请先刷新查看申请状态/).first().waitFor();
+  assert.equal(await input.inputValue(), "确认发送");
+  assert.equal(await confirm.count(), 0);
+  recovered = true;
+  await confirm.waitFor();
+  assert.deepEqual(posts, [{ operation: "confirm", id: draft.id, revision: draft.revision, text: "确认发送" }]);
+});

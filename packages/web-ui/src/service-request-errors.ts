@@ -85,6 +85,10 @@ const messages: Readonly<Record<string, Record<Locale, string>>> = {
     zh: "操作过于频繁，请稍后再试。",
     en: "Too many requests. Wait a moment before trying again.",
   },
+  request_summary_timeout: {
+    zh: "生成补充草稿超时，回复未发送。请核对已填写的回复，再重新生成草稿。",
+    en: "Preparing your follow-up draft timed out. Your reply was not sent. Review your reply and try again.",
+  },
   request_workflow_unavailable: {
     zh: "服务暂时不可用，请先刷新查看申请状态，再决定是否重试。",
     en: "The service is temporarily unavailable. Refresh to check the request status before trying again.",
@@ -94,4 +98,12 @@ const messages: Readonly<Record<string, Record<Locale, string>>> = {
 export function requestWorkflowErrorMessage(error: unknown, locale: Locale, fallback: string): string {
   const code = error instanceof Error ? error.message : error;
   return typeof code === "string" && Object.hasOwn(messages, code) ? messages[code]![locale] : fallback;
+}
+
+export function requestErrorsAfterRefresh(
+  previous: { operation: string; refresh: string },
+  source: "manual" | "background",
+  refresh = "",
+) {
+  return { operation: source === "manual" && !refresh ? "" : previous.operation, refresh };
 }

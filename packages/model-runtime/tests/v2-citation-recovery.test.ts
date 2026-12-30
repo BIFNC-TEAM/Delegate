@@ -29,6 +29,81 @@ function input(responses: Responses, extra: Partial<V2RunInput> = {}): V2RunInpu
 }
 const answer = '<reference source="1">**结论😀**</reference>';
 
+describe("cited duration consistency", () => {
+  const original = "第二部结束后讨论 12 分钟";
+  const duration = (time: string) => `| 环节 | 说明 |\n| --- | --- |\n| 映后 | <reference source="1">第二部结束后讨论 ${time} 分钟，所有环节均计入总时长</reference> |`;
+  const bad = duration("12 120");
+  const lookup = () => vi.fn(async () => knowledgeItem("guide", original));
+  const dispatch = { reviewBatch: retainKnowledgeIds, expose: prepareExposure() };
+
+  it("shares the existing citation repair, revalidates the answer and never calls an extra tool", async () => {
+    const execute = lookup();
+    const result = await new DelegateAgentV2().run(input([call(), fauxAssistantMessage(bad), context => {
+      expect(context.tools ?? []).toHaveLength(0);
+      const feedback = JSON.stringify(context.messages.at(-1));
+      expect(feedback).toContain("ambiguous_duration");
+      expect(feedback).not.toContain(original);
+      return fauxAssistantMessage(duration("12"));
+    }], { tools: [{ ...tool, execute }], publicKnowledgeDispatch: dispatch }));
+    expect(execute).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ modelCalls: 3, toolCalls: 1, status: "completed", citationStatus: "valid",
+      citationDiagnostics: { recoveryCount: 1, firstErrors: [{ code: "ambiguous_duration", offsetSpace: "body" }], finalErrors: [] } });
+    expect(result.text).toContain(original);
+    expect(result.text).not.toContain("12 120");
+    expect(result.citationRanges?.map(r => result.text.slice(r.start, r.end))).toEqual([original + "，所有环节均计入总时长"]);
+    expect(JSON.stringify(result.citationDiagnostics)).not.toContain(original);
+  });
+
+  it.each([bad, "第二部结束后讨论 12 120 分钟",
+    '第二部结束后讨论 12 120 分钟。<reference source="1">所有环节均计入总时长。</reference>',
+    '<reference source="8">讨论 12 分钟</reference>'])(
+    "fails without billable output on a second invalid draft (%s)", async retry => {
+      const result = await new DelegateAgentV2().run(input([call(), fauxAssistantMessage(bad), fauxAssistantMessage(retry),
+        fauxAssistantMessage("must not run")], { tools: [{ ...tool, execute: lookup() }], publicKnowledgeDispatch: dispatch }));
+      expect(result).toMatchObject({ modelCalls: 3, toolCalls: 1, text: CITATION_FAILURE_TEXT, failureNoticeOnly: true,
+        citationStatus: "invalid", citationRanges: [], sources: [], citationDiagnostics: { recoveryCount: 1 } });
+      expect(JSON.stringify(result.events)).not.toContain("12 120");
+    });
+
+  it("does not add a turn when the budget is exhausted", async () => {
+    const result = await new DelegateAgentV2().run(input([call(), fauxAssistantMessage(bad)], {
+      tools: [{ ...tool, execute: lookup() }], publicKnowledgeDispatch: dispatch, budget: { modelTurns: 2 },
+    }));
+    expect(result).toMatchObject({ modelCalls: 2, text: CITATION_FAILURE_TEXT, failureNoticeOnly: true,
+      citationDiagnostics: { recoveryCount: 0, recovery: "budget_exhausted" } });
+  });
+
+  it("does not stack duration repair onto a previous citation self-check", async () => {
+    const result = await new DelegateAgentV2().run(input([call(), fauxAssistantMessage("未标注出处"), fauxAssistantMessage(bad),
+      fauxAssistantMessage(duration("12"))], { tools: [{ ...tool, execute: lookup() }], publicKnowledgeDispatch: dispatch }));
+    expect(result).toMatchObject({ modelCalls: 3, toolCalls: 1, text: CITATION_FAILURE_TEXT, failureNoticeOnly: true,
+      citationDiagnostics: { recoveryCount: 1, finalErrors: [{ code: "ambiguous_duration" }] } });
+  });
+
+  it("does not infer the only valid duration from a truncated passage", async () => {
+    const body = original + "。\n" + "背景介绍。".repeat(200) + "\n合计为 12,120 分钟。";
+    const result = await new DelegateAgentV2().run(input([call(), context => {
+      const payload = JSON.stringify(context.messages.at(-1));
+      expect(payload).toContain(original);
+      expect(payload).not.toContain("12,120");
+      return fauxAssistantMessage(bad);
+    }], { tools: [{ ...tool, execute: async () => knowledgeItem("guide", body) }],
+      publicKnowledgeDispatch: dispatch, budget: { toolOutputBytes: 600 } }));
+    expect(result).toMatchObject({ modelCalls: 2, citationStatus: "valid", citationDiagnostics: { recoveryCount: 0 } });
+  });
+
+  it("does not use the wrong source in a multi-document turn", async () => {
+    const execute = async () => knowledgeItem("grouped", "第二部结束后讨论 12,120 分钟");
+    const second = { ...tool, name: "grouped", execute };
+    const run = await new DelegateAgentV2().run(input([call(), call("grouped"), fauxAssistantMessage(bad)], {
+      citationSourceNumber: async source => source.title === "grouped" ? "1" : "2",
+      tools: [{ ...tool, execute: lookup() }, second], publicKnowledgeDispatch: dispatch,
+    }));
+    expect(run).toMatchObject({ modelCalls: 3, sourceBindings: { "1": "grouped", "2": "guide" },
+      citationStatus: "valid", citationDiagnostics: { recoveryCount: 0 } });
+  });
+});
+
 // Scripted provider decisions: mechanism evidence, not real-model/HTTP tests.
 describe("inline Web citations", () => {
   it("instructs the model to cite the answer in place and state each conclusion once", async () => {
@@ -41,6 +116,9 @@ describe("inline Web citations", () => {
     const systemPrompt = stream.mock.calls[1]?.[1].systemPrompt;
     expect(systemPrompt).toContain("直接在正文原位置用 reference 标签包住该句");
     expect(systemPrompt).toContain("同一条结论只写一次");
+    expect(systemPrompt).toContain("先扣除例外组");
+    expect(systemPrompt).toContain("组数乘每组数量再相加");
+    expect(systemPrompt).toContain("并行步骤不要重复累加");
     expect(systemPrompt).toContain("标签内的文字就是用户看到的正文");
     expect(systemPrompt).toContain('<reference source="1">办理需要两天。</reference>');
     expect(systemPrompt).toContain('- **时长**：<reference source="1">两天</reference>');

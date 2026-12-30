@@ -17,7 +17,9 @@ export function needsPublicationRefresh(snapshot: RepresentativeOperationsSnapsh
   ));
 }
 
-const interval = 6_000;
+// Readiness changes are user-visible. Keep the steady wait bounded so a
+// successful provider receipt cannot sit behind a long polling interval.
+const interval = 1_000;
 const retryInterval = 20_000;
 
 /** One shared read slot. Explicit refresh supersedes both a timer and an in-flight read. */

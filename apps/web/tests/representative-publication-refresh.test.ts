@@ -40,7 +40,7 @@ describe("representative publication status", () => {
     await advance(4_000);
     expect(read).toHaveBeenCalledTimes(8);
     await advance(60_000);
-    expect(read.mock.calls.length).toBeLessThanOrEqual(22);
+    expect(read.mock.calls.length).toBeLessThanOrEqual(70);
     stop();
   });
 

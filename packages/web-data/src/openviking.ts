@@ -3202,6 +3202,9 @@ export async function runPublicKnowledgeRevocationCleanupTick(options?: {
     const expectedUri = `${root}${row.resourceKey}`;
     const remoteUri = row.resource.projections.map(projection => projection.remoteUri).find(uri => uri === expectedUri);
     try {
+      if (row.resource.projections.length && !remoteUri) {
+        throw new Error("Published revocation projection URI is outside its pinned version root.");
+      }
       if (remoteUri) await buildRepresentativeClient(row.resource.representative).remove(remoteUri, false);
       const updated = await prisma.publicKnowledgeRevocation.updateMany({ where: owned, data: { cleanedAt: now, leaseToken: null, leaseExpiresAt: null } });
       if (updated.count) summary.cleaned += 1;

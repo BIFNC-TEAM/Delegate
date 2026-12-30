@@ -10,8 +10,8 @@ const pageSource = readFileSync(
 
 describe("public representative conversation entry", () => {
   it("moves directly from the utility bar into the conversation workspace", () => {
-    const topbarIndex = pageSource.indexOf('className="marketing-topbar representative-topbar"');
-    const workspaceIndex = pageSource.indexOf('className="representative-profile-workspace"');
+    const topbarIndex = pageSource.indexOf('className={visitor ? "d-public-header" : "marketing-topbar representative-topbar"}');
+    const workspaceIndex = pageSource.indexOf('className={visitor ? "d-public-workspace" : "representative-profile-workspace"}');
     const chatIndex = pageSource.indexOf("<RepresentativeChatPanel");
 
     expect(topbarIndex).toBeGreaterThan(-1);

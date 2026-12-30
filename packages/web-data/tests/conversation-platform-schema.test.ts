@@ -31,7 +31,7 @@ const matrixReconnectPreservationMigration = readFileSync(
     ),
   ),
   "utf8",
-);
+).replace(/\r\n/g, "\n");
 const matrixLifecycleRevisionMigration = readFileSync(
   fileURLToPath(
     new URL(

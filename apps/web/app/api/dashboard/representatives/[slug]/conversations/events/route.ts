@@ -1,6 +1,6 @@
 import { listConversationInboxSnapshot } from "@delegate/web-data";
 
-import { requireDashboardRepresentativeAccess } from "../../../../auth";
+import { requireDashboardInboxAccess, dashboardAuthErrorResponse } from "../../../../auth";
 
 export const dynamic = "force-dynamic";
 
@@ -9,7 +9,9 @@ export async function GET(
   { params }: { params: Promise<{ slug: string }> },
 ) {
   const { slug } = await params;
-  const session = await requireDashboardRepresentativeAccess(slug);
+  let session;
+  try { session = await requireDashboardInboxAccess(slug); }
+  catch (error) { return dashboardAuthErrorResponse(error) ?? new Response(null, { status: 503 }); }
   const operatorId = session?.ownerId || "local-owner";
   const encoder = new TextEncoder();
 

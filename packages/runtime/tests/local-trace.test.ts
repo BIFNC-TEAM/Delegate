@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,6 +6,35 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { localTraceEvent, localTraceEventLazy, sanitizeLocalTrace, withLocalTrace } from "../src/local-trace";
 const dirs: string[] = [];
 function directory() { const dir = mkdtempSync(join(tmpdir(), "local-trace-")); dirs.push(dir); return dir; }
+
+// Windows chmod cannot create a private directory. Exercise the supported
+// pre-restricted directory and check the ACL inherited by every trace.
+function traceAcl(dir: string, setup: boolean) {
+  const script = `
+    $ErrorActionPreference = "Stop"
+    $dir = $env:TRACE_TEST_DIR
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $system = "S-1-5-18"
+    if ($env:TRACE_TEST_SETUP -eq "1") {
+      icacls.exe $dir /inheritance:r /grant:r ("*" + $user + ":(OI)(CI)F") ("*" + $system + ":(OI)(CI)F") | Out-Null
+      if ($LASTEXITCODE) { throw "Could not secure trace fixture" }
+    }
+    $paths = @($dir) + @(Get-ChildItem -LiteralPath $dir -Force | ForEach-Object { $_.FullName })
+    foreach ($path in $paths) {
+      $acl = (Get-Item -LiteralPath $path -Force).GetAccessControl()
+      $allowed = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+        Where-Object { $_.AccessControlType -eq 'Allow' } |
+        ForEach-Object { $_.IdentityReference.Value })
+      if ($user -notin $allowed -or ($allowed | Where-Object { $_ -notin @($user, $system) })) {
+        throw "Unexpected trace permissions"
+      }
+    }
+  `;
+  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    env: { ...process.env, TRACE_TEST_DIR: dir, TRACE_TEST_SETUP: setup ? "1" : "0" },
+    windowsHide: true, timeout: 10000,
+  });
+}
 afterEach(() => { vi.unstubAllEnvs(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 describe("explicit local complete tracing", () => {
   it.each(["disabled", "no-context", "relative-directory", "initialization-failure"])("skips response construction with %s", async mode => {
@@ -57,14 +87,16 @@ describe("explicit local complete tracing", () => {
   });
   it("keeps per-request order, parallel isolation, terminal failures and restricted permissions", async () => {
     const dir = directory(); vi.stubEnv("DELEGATE_LOCAL_TRACE_DIR", dir); vi.stubEnv("DELEGATE_LOCAL_TRACE_ENABLED", "1");
+    if (process.platform === "win32") traceAcl(dir, true);
     await Promise.allSettled(["a", "b"].map(runId => withLocalTrace("worker", { runId }, async () => {
       localTraceEvent("model.input", { runId, full: "input" }); await Promise.resolve(); localTraceEvent("tool.result", { runId, full: "output" });
       if (runId === "b") throw Object.assign(new Error("failed"), { code: "test_failure" }); return { runId };
     })));
-    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    if (process.platform === "win32") traceAcl(dir, false);
+    else expect(statSync(dir).mode & 0o777).toBe(0o700);
     const files = readdirSync(dir); expect(files).toHaveLength(2);
     for (const file of files) {
-      expect(statSync(join(dir, file)).mode & 0o777).toBe(0o600);
+      if (process.platform !== "win32") expect(statSync(join(dir, file)).mode & 0o777).toBe(0o600);
       const rows = readFileSync(join(dir, file), "utf8").trim().split("\n").map(line => JSON.parse(line));
       expect(rows.map(row => row.sequence)).toEqual([1, 2, 3, 4]);
       expect(new Set(rows.map(row => row.coordinates.runId)).size).toBe(1);

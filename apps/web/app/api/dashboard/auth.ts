@@ -58,6 +58,14 @@ export async function requireDashboardRepresentativeAccessActor(
   return resolveDashboardSessionActor(session);
 }
 
+export async function requireDashboardInboxAccess(slug: string) {
+  const session = await requireDashboardRepresentativeAccess(slug);
+  if (!session?.ownerId && process.env.DATABASE_URL?.trim()) {
+    throw new RepresentativeAccessError("请先登录查看会话。", 401);
+  }
+  return session;
+}
+
 export async function requireDashboardBillingAccess() {
   const session = await requireDashboardApiOwnerSession();
   const ownerId = session?.ownerId?.trim();

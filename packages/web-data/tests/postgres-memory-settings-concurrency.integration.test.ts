@@ -98,8 +98,8 @@ describePostgres("representative memory settings PostgreSQL concurrency", () => 
     })).toEqual({
       revision: 1,
       shortTermMemoryEnabled: true,
-      // The system derives this capability from long-term and contact memory,
-      // independent of the legacy Owner preference sent in the request.
+      // This derived capability still requires the visitor's independently
+      // verified sharing grant and the exact message identity before use.
       contactMemoryCrossChannelEnabled: true,
     });
     expect(await prisma.eventAudit.count({

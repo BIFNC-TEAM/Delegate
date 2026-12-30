@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
+import { isCsv } from "../../csv-file";
 
 import {
   DELEGATE_AUDIENCE_AUTH_SESSION_COOKIE,
@@ -142,7 +143,7 @@ async function parseInput(request: Request, session: string) {
     !file.name.trim() ||
     file.name.length > 180 ||
     /[\\/\u0000-\u001f\u007f]/u.test(file.name) ||
-    (!/\.csv$/i.test(file.name) && file.type.toLowerCase() !== "text/csv") ||
+    !isCsv(file) ||
     typeof requestId !== "string" ||
     !/^[a-zA-Z0-9:_-]{1,128}$/.test(requestId) ||
     typeof text !== "string" ||

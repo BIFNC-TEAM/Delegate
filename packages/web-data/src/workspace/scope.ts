@@ -1,6 +1,6 @@
 import type { Prisma, Representative } from "@prisma/client";
 import { z } from "zod";
-import { assertOwnerCanManageSkills, RepresentativeAccessError } from "../owner-access";
+import { assertOwnerCanApproveCompute, assertOwnerCanManageSkills, RepresentativeAccessError } from "../owner-access";
 
 type Identity = Pick<Representative, "id" | "ownerId">;
 
@@ -43,12 +43,20 @@ export async function lockManagedWorkspace(tx: Prisma.TransactionClient, ownerId
 
 // Creation has no representative row to lock yet. Protect both the Owner's
 // organization and the matching grant until all dependent writes commit.
-export async function lockWorkspaceManager(tx: Prisma.TransactionClient, ownerId: string) {
-  const [owner] = await tx.$queryRaw<{ id: string; displayName: string; organizationId: string | null }[]>`
-    SELECT id, "displayName", "organizationId" FROM "Owner" WHERE id = ${ownerId} FOR SHARE
+export function lockWorkspaceManager(tx: Prisma.TransactionClient, ownerId: string) {
+  return lockOwnerGrant(tx, ownerId, assertOwnerCanManageSkills);
+}
+
+export function lockComputeApprover(tx: Prisma.TransactionClient, ownerId: string) {
+  return lockOwnerGrant(tx, ownerId, assertOwnerCanApproveCompute);
+}
+
+async function lockOwnerGrant(tx: Prisma.TransactionClient, ownerId: string, check: typeof assertOwnerCanManageSkills) {
+  const [owner] = await tx.$queryRaw<{ id: string; displayName: string; accountDisplayName: string | null; organizationId: string | null }[]>`
+    SELECT id, "displayName", "accountDisplayName", "organizationId" FROM "Owner" WHERE id = ${ownerId} FOR SHARE
   `;
   if (!owner) throw new RepresentativeAccessError("Authentication required.", 401);
-  await assertOwnerCanManageSkills(ownerId, async id => {
+  await check(ownerId, async id => {
     const [member] = owner.organizationId === null ? [] : await tx.$queryRaw<{
       organizationId: string; canApproveCompute: boolean; canManageBilling: boolean; canManagePolicies: boolean;
     }[]>`

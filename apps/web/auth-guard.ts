@@ -1,16 +1,16 @@
+export const DASHBOARD_APP_SESSION_COOKIE_NAME = "delegate_dashboard_session_v2";
 export const DASHBOARD_AUTH_COOKIE_NAME = "delegate_owner_auth_session";
 export const DASHBOARD_LEGACY_AUTH_COOKIE_NAME = "delegate_auth_session";
 
 export function shouldRequireCreatorDashboardAuth(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
-  if (env.NODE_ENV === "production") {
-    return true;
-  }
-  if (env.DELEGATE_DASHBOARD_AUTH_MODE === "optional") {
-    return false;
-  }
-  return env.DELEGATE_DASHBOARD_AUTH_MODE === "required";
+  // Anonymous demo access must never select an Owner from a connected database.
+  return (
+    env.NODE_ENV === "production" ||
+    Boolean(env.DATABASE_URL?.trim()) ||
+    env.DELEGATE_DASHBOARD_AUTH_MODE === "required"
+  );
 }
 
 export function isCreatorDashboardPath(pathname: string): boolean {

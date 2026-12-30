@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   GenerationRunStatus,
   MessageDeliveryStatus,
@@ -6,6 +7,7 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  message: { findFirst: vi.fn() },
   generationRun: { findFirst: vi.fn() },
   conversation: { findFirst: vi.fn() },
   checkPreviewContext: vi.fn(),
@@ -17,6 +19,7 @@ vi.mock("../src/agent-context-authorization", () => ({ assertAgentContextForExec
 vi.mock("../src/prisma", () => ({
   prisma: {
     generationRun: mocks.generationRun,
+    message: mocks.message,
     $queryRaw: mocks.queryRaw,
     conversation: mocks.conversation,
   },
@@ -25,6 +28,7 @@ vi.mock("../src/prisma", () => ({
 import {
   getPublicConversationHistory,
   getPublicGenerationRunSnapshot,
+  getPublicReplyFile,
   isSourceIndependentDeliveryAuthorized,
   resolvePublicWebAnswerSourceDisclosure,
   shouldFailOpenMemoryUseForSourceIndependentResponse,
@@ -53,6 +57,52 @@ describe("public Web answer source disclosure", () => {
       expect(message).not.toHaveProperty("citationRanges");
       expect(JSON.stringify(message)).not.toContain("private-marker");
     }
+  });
+
+  it.each(["Original answer", '<｜｜DSML｜｜ invoke name="read_authorized_knowledge">private-marker'])(
+    "shows the same corrected answer without stale evidence in live and restored messages (%s)", async text => {
+      const after = "委托人已核实新规则";
+      const old = { text, inboxFeedback: [{ after }],
+        citations: [{ title: "private-marker", memoryUseItem: { id: "item", useRun: { generationRunId: "run-1" } } }],
+        attachments: [{ id: "file", fileName: "private-marker" }] };
+      const notice = { kind: "correction", before: text, after, note: "规则已更新", sequence: 1,
+        createdAt: new Date(), message: historyMessageFixture(old) };
+      mocks.generationRun.findFirst.mockResolvedValue(generationRunFixture({ outputMessage: outputMessageFixture(old) }));
+      mocks.conversation.findFirst.mockResolvedValue({ state: "WAITING_USER", freeRepliesUsed: 1, assignments: [], episodes: [],
+        messages: [historyMessageFixture({ id: "notice", text: "委托人修正了一条回复。",
+          senderType: MessageSenderType.SYSTEM, feedbackNotice: notice }), historyMessageFixture(old)] });
+      const snapshot = await getPublicGenerationRunSnapshot(publicRunInput);
+      const history = await getPublicConversationHistory(publicRunInput);
+      for (const message of [snapshot?.message, history.messages[0]]) {
+        expect(message).toMatchObject({ text: after, corrected: true, citations: [], attachments: [], sources: [] });
+        expect(message).not.toHaveProperty("displayAck");
+        expect(message).not.toHaveProperty("sourceDisclosure");
+      }
+      expect(history.messages[1]).toMatchObject({ correctionNotice: {
+        before: text === "Original answer" ? text : "本次未能生成有效回答，请重试。", after, note: notice.note,
+      } });
+      expect(JSON.stringify([snapshot, history])).not.toContain("private-marker");
+    },
+  );
+
+  it("does not recover a quarantined historical tool response via its existing text download", async () => {
+    for (const text of ['<｜｜DSML｜｜ invoke name="read_authorized_knowledge">private-marker', "普通交付结果"]) {
+      mocks.message.findFirst.mockResolvedValue({ text, attachments: [
+        { fileName: "result.md", checksum: createHash("sha256").update(text).digest("hex") },
+      ] });
+      expect(await getPublicReplyFile(publicRunInput)).toEqual(
+        text === "普通交付结果" ? { text, fileName: "result.md" } : null,
+      );
+    }
+  });
+
+  it("does not revert to the original reply after the corrected message expires", async () => {
+    const old = { text: "expired-original", retentionExpiresAt: new Date(0), inboxFeedback: [{ after: "expired-correction" }] };
+    mocks.generationRun.findFirst.mockResolvedValue(generationRunFixture({ outputMessage: outputMessageFixture(old) }));
+    mocks.conversation.findFirst.mockResolvedValue({ state: "WAITING_USER", freeRepliesUsed: 1, assignments: [], episodes: [],
+      messages: [historyMessageFixture(old)] });
+    expect(await getPublicGenerationRunSnapshot(publicRunInput)).not.toHaveProperty("message");
+    expect((await getPublicConversationHistory(publicRunInput)).messages).toEqual([]);
   });
 
   it("projects only the current lease progress and removes it on completion", async () => {

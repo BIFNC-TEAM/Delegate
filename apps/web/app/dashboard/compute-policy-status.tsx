@@ -1,19 +1,22 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { RepresentativeComputePolicyView } from "@delegate/web-data";
 import type { Locale } from "@delegate/web-ui";
+import { Modal } from "./representative-knowledge-rules";
 
 type Compute = NonNullable<RepresentativeComputePolicyView["runtimeCeiling"]>;
-type Props = { representativeSlug: string; locale: Locale; savedRevision: string; draft?: Compute | undefined };
+type Props = { representativeSlug: string; locale: Locale; savedRevision: string; draft?: Compute | undefined; compact?: boolean };
 
-export function ComputePolicyStatus({ representativeSlug, locale, savedRevision, draft }: Props) {
+export function ComputePolicyStatus({ representativeSlug, locale, savedRevision, draft, compact = false }: Props) {
   const [result, setResult] = useState<{ key: string; view: RepresentativeComputePolicyView } | null>(null);
   const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [stopping, setStopping] = useState(false);
-  const [stopError, setStopError] = useState(false);
+  const submitting = useRef(false);
+  const [confirmation, confirm] = useState<{ key: string; stopRunning: boolean }>();
+  const [notice, setNotice] = useState<{ slug: string; failure: boolean }>();
   const requestKey = JSON.stringify([representativeSlug, savedRevision, revision]);
   useEffect(() => {
     const controller = new AbortController();
@@ -31,34 +34,66 @@ export function ComputePolicyStatus({ representativeSlug, locale, savedRevision,
   const live = result?.key === requestKey ? result.view : null;
   const zh = locale === "zh";
   async function disable() {
-    if (!live?.publishedVersion || live.authoritySequence === undefined) return;
-    if (!window.confirm(zh ? "立即停用计算？已有任务也将受限。再次开启需要正式发布。" :
-      "Disable compute for new and existing tasks? Re-enabling requires publication.")) return;
+    if (!live?.publishedVersion || live.authoritySequence === undefined || submitting.current || confirmation?.key !== requestKey) return;
+    submitting.current = true;
     setStopping(true);
-    setStopError(false);
+    setNotice(undefined);
     try {
       const response = await fetch(`/api/dashboard/representatives/${encodeURIComponent(representativeSlug)}/compute/policy-view`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(15000),
         body: JSON.stringify({ action: "disable", versionId: live.publishedVersion.id,
+          ...(confirmation.stopRunning ? { stopRunning: true } : {}),
           authoritySequence: live.authoritySequence, operationId: crypto.randomUUID() }),
       });
-      if (!response.ok) setStopError(true);
-    } catch { setStopError(true); }
-    finally { setStopping(false); setRevision(value => value + 1); }
+      const receipt = await response.json();
+      if (!response.ok || receipt?.enabled !== false || receipt.versionId !== live.publishedVersion.id
+        || (confirmation.stopRunning && receipt.stopRunning !== true)) throw new Error("Missing disable receipt");
+      if (confirmation.stopRunning) setNotice({ slug: representativeSlug, failure: false });
+    } catch { setNotice({ slug: representativeSlug, failure: true }); }
+    finally { submitting.current = false; confirm(undefined); setStopping(false); setRevision(value => value + 1); }
   }
-  return <div className="field-stack field-span-full">
+  const unavailable = error || live?.state === "unavailable";
+  return <div className={compact ? "d-row" : "field-stack field-span-full"}>
+    {compact && live?.runtimeCeiling && <span className="d-help">{live.runtimeCeiling.enabled
+      ? (zh ? "线上计算已开启" : "Live compute enabled")
+      : (zh ? "线上计算已停用" : "Live compute disabled")}</span>}
+    {compact && unavailable && <span className="d-help">{zh ? "暂时无法读取线上计算设置" : "Live policy unavailable"}</span>}
     {live?.runtimeCeiling?.enabled && <div>
-      <button className="button-secondary" type="button" disabled={loading || stopping} onClick={disable}>
+      <button className={compact ? "d-button" : "button-secondary"} type="button" disabled={loading || stopping || !live.publishedVersion || live.authoritySequence === undefined}
+        onClick={() => confirm({ key: requestKey, stopRunning: false })}>
         {zh ? "立即停用计算" : "Disable compute now"}
       </button>
     </div>}
-    {stopError && <p role="alert">{zh ? "未收到停用确认，请核对生效策略。" : "No confirmation. Check the effective policy."}</p>}
-    <ComputePolicySummary view={result?.key === requestKey ? result.view : null} locale={locale} draft={draft} error={error} loading={loading || Boolean(result && result.key !== requestKey)} />
-    <div><button className="button-secondary" type="button" disabled={loading} onClick={() => setRevision(value => value + 1)}>
+    {live?.publishedVersion && confirmation?.key === requestKey &&
+      <Modal title={zh ? "确认停用计算" : "Disable compute?"} busy={stopping}
+        onClose={() => confirm(undefined)}
+        footer={<>
+          <button type="button" className="d-button" disabled={stopping} onClick={() => confirm(undefined)}>{zh ? "取消" : "Cancel"}</button>
+          <button type="button" className="d-button d-primary" disabled={stopping} onClick={() => void disable()}>
+            {zh ? "确认停用" : "Disable compute"}
+          </button>
+        </>}>
+        <p>v{live.publishedVersion.number} · {zh
+          ? "停用后，尚未派发的网页审批任务将取消。已派发的任务可继续执行和交付。重新启用需要正式发布。"
+          : "Undispatched web approval tasks will be canceled. Dispatched tasks can still finish and deliver. Re-enabling requires publication."}</p>
+        <label className="d-check-row">
+          <input type="checkbox" disabled={stopping} checked={confirmation.stopRunning}
+            onChange={e => confirm({ ...confirmation, stopRunning: e.target.checked })} />
+          {zh ? "同时请求停止该代表已派发或待交付的网页审批任务" : "Also request a stop for this representative’s dispatched web approvals and pending deliveries"}
+        </label>
+        {confirmation.stopRunning && <p className="d-help">{zh
+          ? "将阻止尚未发送的结果。已派发的操作可能仍会完成，已发消息会保留。"
+          : "Unsent results will be withheld. Dispatched actions may still finish. Sent messages will be retained."}</p>}
+      </Modal>}
+    {notice?.slug === representativeSlug && (notice.failure
+      ? <p role="alert">{zh ? "未收到停用确认，请核对生效策略和任务状态。" : "No confirmation. Check the policy and task status."}</p>
+      : <p role="status">{zh ? "已请求停止相关任务，请核对执行回执。" : "Stop requested. Check the execution receipts."}</p>)}
+    {!compact && <ComputePolicySummary view={live} locale={locale} draft={draft} error={error} loading={loading || Boolean(result && result.key !== requestKey)} />}
+    {(!compact || unavailable) && <div><button className={compact ? "d-button" : "button-secondary"} type="button" disabled={loading} onClick={() => setRevision(value => value + 1)}>
       {locale === "zh" ? "刷新生效策略" : "Refresh policy"}
-    </button> <a className="button-secondary" href={`/dashboard?view=approvals&rep=${encodeURIComponent(representativeSlug)}`}>
+    </button> {!compact && <a className="button-secondary" href={`/dashboard?view=approvals&rep=${encodeURIComponent(representativeSlug)}`}>
       {locale === "zh" ? "查看审批原因" : "View approval reasons"}
-    </a></div>
+    </a>}</div>}
   </div>;
 }
 

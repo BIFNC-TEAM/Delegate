@@ -16,7 +16,7 @@ import {
 type ProfileResource = {
   id: string;
   title: string;
-  kind: "material" | "deliverable";
+  kind: "material" | "deliverable" | "original";
   href: string | null;
 };
 
@@ -43,6 +43,7 @@ type BindingState =
     };
 
 export function RepresentativeProfileInspector(props: {
+  visitor?: boolean;
   audienceAuthenticated: boolean;
   bindingManagement?: ReactNode;
   commerceManagement?: ReactNode;
@@ -168,8 +169,8 @@ export function RepresentativeProfileInspector(props: {
 
   return (
     <section className="representative-profile-inspector" aria-label={t.profileLabel}>
-      <section className="representative-inspector-card representative-inspector-profile-card">
-        <header className="representative-inspector-card-heading">
+      {(!props.visitor || props.resources.length > 0) && <section className="representative-inspector-card representative-inspector-profile-card">
+        {!props.visitor && <><header className="representative-inspector-card-heading">
           <strong>{t.representativeInfoLabel}</strong>
         </header>
         <div className="representative-inspector-summary">
@@ -185,14 +186,19 @@ export function RepresentativeProfileInspector(props: {
         <div className="representative-inspector-profile-copy">
           <p>{props.tagline}</p>
         </div>
+        </>}
         {props.resources.length > 0 ? (
           <div className="representative-inspector-resources">
             <strong>{t.publicResourcesLabel}</strong>
             <div className="representative-profile-resources">
-              {props.resources.slice(0, 3).map((resource) => resource.href ? (
-                <a href={resource.href} key={resource.id}>
+              {(props.visitor ? props.resources : props.resources.slice(0, 3)).map((resource) => resource.href ? (
+                <a href={resource.kind === "original" && !props.audienceAuthenticated ? props.loginHref : resource.href} key={resource.id}>
                   <span>{resource.title}</span>
-                  <small>{resource.kind === "material" ? t.materialLabel : t.deliverableLabel}</small>
+                  <small>{resource.kind === "original"
+                    ? props.audienceAuthenticated
+                      ? (props.locale === "zh" ? "下载原件" : "Download original")
+                      : (props.locale === "zh" ? "登录后下载" : "Sign in to download")
+                    : resource.kind === "material" ? t.materialLabel : t.deliverableLabel}</small>
                 </a>
               ) : (
                 <span className="is-unavailable" key={resource.id}>
@@ -203,7 +209,7 @@ export function RepresentativeProfileInspector(props: {
             </div>
           </div>
         ) : null}
-      </section>
+      </section>}
 
       <section className="representative-inspector-card representative-inspector-details-card">
         <details className="representative-inspector-section" id="profile-channels">

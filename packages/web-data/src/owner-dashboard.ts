@@ -8,7 +8,7 @@ import {
 } from "@prisma/client";
 
 import { prisma } from "./prisma";
-import { resolveHandoffRequestInTransaction } from "./handoff-entitlements";
+import { HandoffStateConflictError, resolveHandoffRequestInTransaction } from "./handoff-entitlements";
 
 export type DashboardOverviewSnapshot = {
   representative: {
@@ -505,6 +505,18 @@ export async function setHandoffRequestStatus(params: {
     }
 
     const updated = await prisma.$transaction(async (tx) => {
+      let status = handoff.status;
+      const direct = handoff.reason === "web_direct" && !!handoff.conversationId && !!handoff.episodeId;
+      if (direct) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${handoff.conversationId}))`;
+        const current = await tx.handoffRequest.findUniqueOrThrow({
+          where: { id: handoff.id }, select: { status: true },
+        });
+        status = current.status;
+        if (status === HandoffStatus.ACCEPTED) {
+          throw new HandoffStateConflictError("已接管此会话，请先将会话交还给代表。");
+        }
+      }
       if (params.status === "declined" || params.status === "closed") {
         await resolveHandoffRequestInTransaction({
           handoffRequestId: handoff.id,
@@ -513,16 +525,35 @@ export async function setHandoffRequestStatus(params: {
             : HandoffStatus.CLOSED,
           reason: `owner_dashboard_${params.status}`,
         }, tx);
+        // A retry of an old rejection must not reopen a later request or
+        // interrupt an operator who already took over this conversation.
+        if (direct && handoff.conversationId && handoff.episodeId) {
+          const released = await tx.conversation.updateMany({
+            where: {
+              id: handoff.conversationId, activeEpisodeId: handoff.episodeId,
+              representativeId: handoff.representativeId, contactId: handoff.contactId,
+              state: "NEEDS_HUMAN", assignedOperatorId: null,
+              handoffRequests: { none: { status: { in: ["OPEN", "REVIEWING", "ACCEPTED"] } } },
+            },
+            data: { state: "ACTIVE" },
+          });
+          if (released.count) {
+            await tx.conversationEpisode.updateMany({
+              where: { id: handoff.episodeId, conversationId: handoff.conversationId, status: "NEEDS_HUMAN", endedAt: null },
+              data: { status: "ACTIVE" },
+            });
+          }
+        }
       } else if (params.status === "reviewing") {
-        if (handoff.status === HandoffStatus.OPEN) {
+        if (status === HandoffStatus.OPEN) {
           await tx.handoffRequest.update({
-            where: { id: handoff.id },
+            where: { id: handoff.id, status: HandoffStatus.OPEN },
             data: { status: HandoffStatus.REVIEWING },
           });
-        } else if (handoff.status !== HandoffStatus.REVIEWING) {
+        } else if (status !== HandoffStatus.REVIEWING) {
           throw new Error("Only an open handoff can move to reviewing.");
         }
-      } else if (handoff.status !== HandoffStatus.OPEN) {
+      } else if (status !== HandoffStatus.OPEN) {
         throw new Error("A handoff cannot be reopened after review or resolution.");
       }
 

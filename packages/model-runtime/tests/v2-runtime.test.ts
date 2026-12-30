@@ -1,6 +1,7 @@
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, Type } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import { DelegateAgentV2, createServiceRequestTools, V2Error, V2RecoverableToolError, createV2Capabilities, createV2ConversationHistory, V2_SYSTEM_PROMPT, type V2RunInput, type V2Tool } from "../src/v2";
+import { KNOWLEDGE_ANSWER_INSTRUCTIONS } from "../src/v2/prompt";
 import { toolExecutionRequestSchema } from "../../compute-protocol/src";
 import { emptyV2Usage } from "../src/v2/types";
 
@@ -357,6 +358,50 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     await discover!.execute("search", { query: "退款" }, signal, context);
     expect(search).toHaveBeenCalledExactlyOnceWith({ query: "退款", context, signal });
     expect(readPassage?.name).toBe("read_authorized_knowledge");
+    expect(readPassage?.description).toMatch(/candidate_unavailable.*another authorized candidate/);
+  });
+
+  it.each([true, false])("only adds knowledge instructions after an authorized passage is visible (found=%s)", async found => {
+    const candidate = { candidateId: "warranty", title: "保修手册", memoryUseItemId: "ledger-item" };
+    const query = "整机保修期";
+    const text = "整机保修2年。";
+    const tools = await createV2Capabilities({ publicKnowledge: {
+      search: async () => ({ status: "completed", text: "候选", knowledgeCandidates: [candidate] }),
+      read: async () => found ? {
+        status: "found", text,
+        sources: [{ id: candidate.memoryUseItemId, title: candidate.title, channel: "knowledge" }],
+        sourceContents: [{ sourceId: candidate.memoryUseItemId, text }],
+      } : { status: "not_found", text: "no_relevant_passage" },
+    } }, input([]).context, new AbortController().signal);
+    const prompts: boolean[] = [];
+    const result = await new DelegateAgentV2().run(input([
+      call("retrieve_authorized_knowledge", { query }),
+      ctx => {
+        prompts.push(ctx.systemPrompt!.includes(KNOWLEDGE_ANSWER_INSTRUCTIONS));
+        return call("read_authorized_knowledge", { query, candidateId: candidate.candidateId });
+      },
+      ctx => {
+        prompts.push(ctx.systemPrompt!.includes(KNOWLEDGE_ANSWER_INSTRUCTIONS));
+        return fauxAssistantMessage(found ? '<reference source="1">整机保修2年。</reference>' : "暂时无法核实。");
+      },
+    ], { userText: query, tools, citationSourceNumber: async () => "1",
+      publicKnowledgeDispatch: { reviewBatch: async ids => ids, expose: async ({ itemIds, prepare }) => prepare(itemIds) } }));
+    expect(result.calls.map(c => c.sourceIds.length)).toEqual([0, found ? 1 : 0]);
+    expect(prompts).toEqual([false, found]);
+    expect(result.status).toBe("completed");
+  });
+
+  it.each(["retrieve_authorized_knowledge", "retrieve_recent_cited_knowledge"])("uses visible sources from %s", async name => {
+    const lookup = tool(name, async () => ({ status: "found", text: "整机保修2年。",
+      sources: [{ id: "item", title: "保修手册", channel: "knowledge" }],
+      sourceContents: [{ sourceId: "item", text: "整机保修2年。" }] }));
+    let prompt = "";
+    const result = await new DelegateAgentV2().run(input([call(name), ctx => {
+      prompt = ctx.systemPrompt!;
+      return fauxAssistantMessage('<reference source="1">整机保修2年。</reference>');
+    }], { tools: [lookup], citationSourceNumber: async () => "1" }));
+    expect(result.status).toBe("completed");
+    expect(prompt.includes(KNOWLEDGE_ANSWER_INSTRUCTIONS)).toBe(true);
   });
 
   it.each(["first dispatch", "replay"] as const)("withholds revoked candidate metadata on %s without injecting candidates", async revocation => {
@@ -375,7 +420,11 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
       expect(payload.text).not.toContain(candidate.memoryUseItemId);
       if (revocation === "first dispatch") expect(payload.text).not.toContain(candidate.title);
       else expect(payload.text).toContain(candidate.heading);
-      return call("continue_observation");
+      if (revocation === "first dispatch") return call("continue_observation");
+      return fauxAssistantMessage([
+        { type: "text", text: "Checking " + candidate.heading },
+        fauxToolCall("continue_observation", { query: candidate.title }),
+      ], { stopReason: "toolUse" });
     }, context => {
       expect(parseDiscovery(context)).toMatchObject({ status: "not_found", sources: [] });
       expect(JSON.stringify(context.messages)).not.toContain(candidate.title);
@@ -394,6 +443,37 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     expect(reviewBatch).toHaveBeenCalledTimes(2);
     expect(result.status).toBe("completed");
     expect(result.sources).toEqual([]);
+  });
+
+  it("removes earlier headings and echoed validation errors after a second search of the same revoked file", async () => {
+    const first = "Special warranty duration";
+    const second = "Eligibility period";
+    const candidate = { candidateId: "opaque-handle", title: 'Warranty "terms".pdf', memoryUseItemId: "ledger-item" };
+    const discovery = tool("retrieve_authorized_knowledge", async (_id, args) => ({
+      text: "placeholder", status: "completed", knowledgeCandidates: [{ ...candidate, heading: args.query === "warranty" ? first : second }],
+    }));
+    const lookup = tool("continue_observation");
+    let shipments = 0;
+    const result = await new DelegateAgentV2().run(input([
+      call(discovery.name, { query: "warranty" }),
+      call(discovery.name, { query: "more" }),
+      fauxAssistantMessage([
+        { type: "text", text: "Reviewing " + first },
+        fauxToolCall(lookup.name, { query: [candidate.title] }),
+      ], { stopReason: "toolUse" }),
+      context => {
+        const afterSearch = JSON.stringify(context.messages.slice(2));
+        expect(afterSearch).not.toContain("Warranty");
+        expect(afterSearch).not.toContain(first);
+        expect(afterSearch).not.toContain(second);
+        expect(context.messages.at(-1)).toMatchObject({ role: "toolResult", isError: true });
+        return fauxAssistantMessage("当前无法核实。");
+      },
+    ], { tools: [discovery, lookup], publicKnowledgeDispatch: {
+      reviewBatch: async ids => ids,
+      expose: async ({ itemIds, prepare }) => prepare(++shipments < 3 ? itemIds : []),
+    } }));
+    expect(result.status).toBe("completed");
   });
 
   it("never automatically retries a write or repeats its identical intent", async () => {
@@ -422,6 +502,152 @@ describe("V2 PI native execution mechanisms (scripted model)", () => {
     expect(result.artifacts[0]?.fileName).toBe("temp-summary.csv");
     expect(tools.find(t => t.name === "execute_in_sandbox")?.description).toContain("Complete stdout");
   });
+  it("C018 binds a late sandbox response to its attempted action and leaves the expired turn unknown", async () => {
+    const prior = await new DelegateAgentV2().run(input([call("request_clarification", { question: "计算哪个文件？" })]));
+    expect(prior.session).toBeDefined();
+    let respond!: () => void;
+    const delayed = new Promise<void>(resolve => { respond = resolve; });
+    const execute = vi.fn().mockImplementation(async () => {
+      await delayed;
+      return { status: "failed", text: "PRIVATE_STDERR", confirmedCommandTimeout: true, artifacts: [] };
+    });
+    const tools = await createV2Capabilities({ sandbox: { execute } }, input([]).context, new AbortController().signal);
+    const args = { language: "python", code: "slow", attachmentIds: [], expectedOutputs: [] };
+    const result = await new DelegateAgentV2().run(input([
+      fauxAssistantMessage([fauxToolCall("execute_in_sandbox", args),
+        fauxToolCall("execute_in_sandbox", { ...args, code: "replay" })], { stopReason: "toolUse" }),
+      call("execute_in_sandbox", args),
+    ], { tools, session: prior.session!, budget: { toolTimeoutMs: 20 } }));
+    const snapshot = JSON.stringify(result);
+    respond();
+    await delayed;
+    expect(result).toMatchObject({ status: "partial", error: "unknown_effect", modelCalls: 1 });
+    expect(result.text).toContain("尚未确认");
+    expect(result.session).toBeUndefined();
+    expect(execute).toHaveBeenCalledOnce();
+    expect(execute.mock.calls[0]![0].context.logicalAction).toEqual({ version: 1, ordinal: 2 });
+    expect(result.calls[0]).toMatchObject({ requestId: "request", category: "sandbox", toolName: "execute_in_sandbox",
+      status: "timeout", error: "timeout", attempts: 1, logicalActionOrdinal: 2 });
+    expect(result.calls.slice(1).every(call => call.attempts === 0 && !("logicalActionOrdinal" in call))).toBe(true);
+    expect(JSON.stringify(result)).toBe(snapshot);
+    expect(snapshot).not.toContain("PRIVATE_STDERR");
+  });
+
+  it("C018 does not bind an adapter error that merely says timeout to a late receipt", async () => {
+    const execute = vi.fn().mockRejectedValue(new V2Error("timeout"));
+    const tools = await createV2Capabilities({ sandbox: { execute } }, input([]).context, new AbortController().signal);
+    const result = await new DelegateAgentV2().run(input([
+      call("execute_in_sandbox", { language: "python", code: "print(123)", attachmentIds: [], expectedOutputs: [] }),
+    ], { tools }));
+    expect(result.error).toBe("unknown_effect");
+    expect(result.calls[0]).toMatchObject({ status: "timeout", error: "timeout" });
+    expect(result.calls[0]).not.toHaveProperty("logicalActionOrdinal");
+  });
+
+  it("C018 gives the model a confirmed sandbox timeout and blocks further tools in this turn", async () => {
+    const execute = vi.fn().mockResolvedValue({
+      status: "failed", text: "PRIVATE_STDERR", confirmedCommandTimeout: true, artifacts: [],
+    });
+    const tools = await createV2Capabilities({ sandbox: { execute } }, input([]).context, new AbortController().signal);
+    const args = { language: "python", code: "long calculation", attachmentIds: [], expectedOutputs: [] };
+    const observed: string[] = [];
+    const result = await new DelegateAgentV2().run(input([
+      fauxAssistantMessage([fauxToolCall("execute_in_sandbox", args), fauxToolCall("execute_in_sandbox", { ...args, code: "second" })], { stopReason: "toolUse" }),
+      ctx => {
+        observed.push(JSON.stringify(ctx.messages.filter(m => m.role === "toolResult")), JSON.stringify(ctx.tools ?? []));
+        return fauxAssistantMessage("计算已确认超时，没有生成文件。");
+      },
+    ], { tools }));
+    expect(execute).toHaveBeenCalledOnce();
+    expect(observed[0]).toContain("isolated_python_command_timeout");
+    expect(observed[0]).toContain("超时");
+    expect(observed[0]).not.toContain("PRIVATE_STDERR");
+    expect(observed[1]).toBe("[]");
+    expect(result.calls[0]).toMatchObject({ status: "timeout", error: "isolated_python_command_timeout" });
+    expect(result.calls[0]).not.toHaveProperty("logicalActionOrdinal");
+    expect(result.status).toBe("partial");
+    expect(result.error).not.toBe("unknown_effect");
+    expect(result.text).toContain("超时");
+    expect(result.failureNoticeOnly).toBe(true);
+  });
+  it.each([false, true])("C018 a confirmed timeout cannot reopen a paused task (citations=%s)", async citations => {
+    const execute = vi.fn().mockResolvedValue({ status: "failed", text: "timeout", confirmedCommandTimeout: true, artifacts: [] });
+    const saveSession = vi.fn();
+    const tools = await createV2Capabilities({ sandbox: { execute } }, input([]).context, new AbortController().signal);
+    const result = await new DelegateAgentV2().run(input([
+      call("execute_in_sandbox", { language: "python", code: "slow", attachmentIds: [], expectedOutputs: [] }),
+      fauxAssistantMessage("<waiting_user>调整参数后再试吗？"),
+    ], { tools, saveSession, ...(citations ? { citationSourceNumber: async () => "1" } : {}) }));
+    expect(result.status).toBe("partial");
+    expect(result.text).toContain("超时");
+    expect(result.text).not.toContain("再试");
+    expect(result.failureNoticeOnly).toBe(true);
+    expect(result.session).toBeUndefined();
+    expect(saveSession).not.toHaveBeenCalled();
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])("C018 recognizes a timeout-only explanation without matching model prose (citations=%s)", async citations => {
+    const execute = vi.fn().mockResolvedValue({ status: "failed", text: "timeout", confirmedCommandTimeout: true, artifacts: [] });
+    const tools = await createV2Capabilities({ sandbox: { execute } }, input([]).context, new AbortController().signal);
+    const result = await new DelegateAgentV2().run(input([
+      call("execute_in_sandbox", { language: "python", code: "slow", attachmentIds: [], expectedOutputs: [] }),
+      fauxAssistantMessage("<partial>The command exceeded its deadline. No output is available."),
+    ], { tools, ...(citations ? { citationSourceNumber: async () => "1" } : {}) }));
+    expect(result).toMatchObject({ status: "partial", failureNoticeOnly: true, sources: [], artifacts: [], modelCalls: 2 });
+    expect(result.calls).toMatchObject([{ status: "timeout", attempts: 1 }]);
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])("C018 distinguishes a timeout notice from a delivered cited partial (cited=%s)", async cited => {
+    const execute = vi.fn().mockResolvedValue({ status: "failed", text: "timeout", confirmedCommandTimeout: true, artifacts: [] });
+    const tools = await createV2Capabilities({ sandbox: { execute } }, input([]).context, new AbortController().signal);
+    const lookup = tool("retrieve_authorized_knowledge", async () => ({ status: "found", text: "保修 2 年。",
+      sources: [{ id: "item", title: "保修手册", channel: "knowledge" }],
+      sourceContents: [{ sourceId: "item", text: "保修 2 年。" }] }));
+    const result = await new DelegateAgentV2().run(input([
+      call(lookup.name),
+      call("execute_in_sandbox", { language: "python", code: "slow", attachmentIds: [], expectedOutputs: [] }),
+      fauxAssistantMessage(cited ? '<partial><reference source="1">保修 2 年。</reference>计算超时。' : "<partial>计算超时。"),
+      ...(!cited ? [fauxAssistantMessage("<partial>计算超时。")] : []), // Citation self-check.
+    ], { tools: [lookup, ...tools], citationSourceNumber: async () => "1" }));
+    expect(result.status).toBe("partial");
+    expect(result.sources).toHaveLength(cited ? 1 : 0);
+    expect(result.failureNoticeOnly).toBe(cited ? undefined : true);
+  });
+
+  it.each(["control", "web", "mcp"] as const)("C018 does not count an uncited %s input read before a timeout", async category => {
+    const execute = vi.fn().mockResolvedValue({ status: "failed", text: "timeout", confirmedCommandTimeout: true, artifacts: [] });
+    const tools = await createV2Capabilities({ sandbox: { execute } }, input([]).context, new AbortController().signal);
+    const read = { ...tool("load_input", async () => ({ text: "x,y" })), category };
+    const result = await new DelegateAgentV2().run(input([
+      call(read.name),
+      call("execute_in_sandbox", { language: "python", code: "slow", attachmentIds: [], expectedOutputs: [] }),
+      fauxAssistantMessage("<partial>没有得到计算结果。"),
+    ], { tools: [read, ...tools] }));
+    expect(result.calls).toMatchObject([{ status: "ok" }, { status: "timeout" }]);
+    expect(result).toMatchObject({ status: "partial", failureNoticeOnly: true, sources: [], artifacts: [] });
+  });
+
+  it.each(["calculation", "receipt", "file"])("C018 preserves a confirmed %s when a later command times out", async kind => {
+    const execute = vi.fn().mockResolvedValue({ status: "failed", text: "timeout", confirmedCommandTimeout: true, artifacts: [] });
+    const tools = await createV2Capabilities({ sandbox: { execute } }, input([]).context, new AbortController().signal);
+    const first = kind === "receipt"
+      ? { ...tool("save_request", async () => ({ text: "draft 123" }), "write"), category: "control" as const }
+      : { ...tool("first_compute", async () => ({ text: "23", artifacts: kind === "file"
+        ? [{ id: "csv", fileName: "first.csv", mimeType: "text/csv", sizeBytes: 2 }] : [] }), "write"), category: "sandbox" as const };
+    const result = await new DelegateAgentV2().run(input([
+      call(first.name),
+      call("execute_in_sandbox", { language: "python", code: "slow", attachmentIds: [], expectedOutputs: [] }),
+      fauxAssistantMessage(kind === "receipt" ? "<partial>草稿 123 已保存。后续计算已超时。" : "<partial>平均值是 23，后续计算已超时。"),
+    ], { tools: [first, ...tools] }));
+    expect(result.status).toBe("partial");
+    expect(result.failureNoticeOnly).toBeUndefined();
+    expect(result.calls).toMatchObject([{ status: "ok" }, { status: "timeout" }]);
+    expect(result.artifacts).toHaveLength(kind === "file" ? 1 : 0);
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
   it("does not label a host-confirmed preflight failure as an unknown submitted write", async () => {
     const execute = vi.fn(async () => ({ status: "unavailable", text: "Execution preflight unavailable; no script was submitted.",
       recovery: { kind: "not_dispatched" as const, reason: "code_execution_preflight_unavailable" }, artifacts: [] }));

@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 const walletSource = readFileSync(
   new URL("../app/dashboard/dashboard-wallet.tsx", import.meta.url),
   "utf8",
-);
+).replace(/\r\n/g, "\n");
 const payoutProfileSource = readFileSync(
   new URL("../app/dashboard/dashboard-payout-profile.tsx", import.meta.url),
   "utf8",
@@ -25,7 +25,7 @@ const designSource = readFileSync(
 const walletCssSource = readFileSync(
   new URL("../app/dashboard/dashboard-v2.css", import.meta.url),
   "utf8",
-);
+).replace(/\r\n/g, "\n");
 
 describe("Dashboard Wallet & Billing", () => {
   it("is a functional workspace module rather than a framework-data placeholder", () => {
@@ -38,12 +38,13 @@ describe("Dashboard Wallet & Billing", () => {
     expect(frameworkSource).not.toContain("¥1,240");
     expect(frameworkSource).not.toContain("¥572");
     expect(frameworkSource).toContain("概览暂不加载资金数据");
-    expect(frameworkSource).toContain("示例金额冒充真实余额");
+    expect(frameworkSource).not.toContain("示例金额冒充真实余额");
     expect(dashboardUiDataSource).not.toContain("¥8,420");
     expect(dashboardUiDataSource).not.toContain("¥2,860");
     expect(dashboardUiDataSource).not.toContain("¥1,240");
     expect(dashboardUiDataSource).not.toContain("User recharge");
-    expect(dashboardUiDataSource).toContain("购买服务包");
+    expect(dashboardUiDataSource).not.toContain("购买服务包");
+    expect(walletSource).toContain("服务包收款（兼容事件）");
   });
 
   it("keeps business transactions, settlements, and immutable ledger entries separate", () => {

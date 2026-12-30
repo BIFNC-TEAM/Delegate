@@ -32,6 +32,25 @@ describe("creator dashboard auth guard", () => {
     ).toBe(true);
   });
 
+  it.each([undefined, "optional", "required"])(
+    "requires login with a database even in development (mode %s)",
+    (mode) => {
+      expect(shouldRequireCreatorDashboardAuth({
+        NODE_ENV: "development",
+        DATABASE_URL: "postgresql://localhost/dashboard_test",
+        DELEGATE_DASHBOARD_AUTH_MODE: mode,
+      })).toBe(true);
+    },
+  );
+
+  it("preserves the optional local demo without a database", () => {
+    expect(shouldRequireCreatorDashboardAuth({
+      NODE_ENV: "development",
+      DATABASE_URL: "  ",
+      DELEGATE_DASHBOARD_AUTH_MODE: "optional",
+    })).toBe(false);
+  });
+
   it("matches dashboard pages and dashboard APIs only", () => {
     expect(isCreatorDashboardPath("/dashboard")).toBe(true);
     expect(isCreatorDashboardPath("/dashboard/settings")).toBe(true);

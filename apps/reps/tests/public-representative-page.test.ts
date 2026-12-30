@@ -278,7 +278,8 @@ describe("public representative visitor-first page", () => {
     expect(chatSource).not.toContain("representative-chat-tier-grid");
     expect(chatSource).not.toContain('className="representative-chat-citations"');
     expect(chatSource).toContain("representative-chat-starters");
-    expect(pageSource).toContain("faqQuestions={representative.knowledgePack.faq.map((item) => item.title)}");
+    expect(pageSource).toContain("featuredQuestions(representative.knowledgePack.faq, representative.knowledgeSettings.featuredFaqIds)");
+    expect(pageSource).toContain(": representative.knowledgePack.faq.map((item) => item.title)");
   });
 
   it("supports bounded public-chat attachments through multipart submission", () => {

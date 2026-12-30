@@ -1,8 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
-import { PreparationEditor, RequestDetail, requestOptionLabel, requestConversationDisplay, requestOperationKey, acknowledgeOperationKeys, type Preparation, type RequestRow, type Perform } from "@delegate/web-ui/service-request-controls";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
+import { ChevronDown, ChevronUp, MessageCircleQuestion, ClipboardList } from "lucide-react";
+import { PreparationEditor, RequestDetail, requestOptionLabel, requestConversationDisplay, preparationStatusLabel, type Preparation, type RequestRow, type Perform } from "@delegate/web-ui/service-request-controls";
+import { postRequestOperation, readRequestSnapshot } from "@delegate/web-ui/service-request-workbench";
 import "./representative-request-prompt.css";
+import { fileSessionExit } from "./file-session-link";
+import { createVisitorRequestFetch } from "./visitor-request-fetch";
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
 import { requestConfirmationLabel, routeRequestTextConfirmation } from "./request-text-confirmation";
 import { requestWorkflowErrorMessage } from "@delegate/web-ui/service-request-errors";
@@ -10,14 +14,14 @@ import { requestWorkflowErrorMessage } from "@delegate/web-ui/service-request-er
 const copy = {
   zh: {
     itemCount: (count: number) => ` · ${count} 项`,
-    answerFailed: "答案已保存，整理未完成",
-    answerHeld: "答案已保存，当前人工接待",
+    answerFailed: "整理未完成",
+    answerHeld: "当前由人工接待",
     submitFailed: "上次提交未完成",
     submitting: "已确认，正在提交申请",
-    answerReceived: "补充信息已提交，等待代表整理",
+    answerReceived: "补充信息已提交",
     moreDetails: "代表需要你补充信息",
     reviewDraft: "申请草稿待确认",
-    ownerQuestion: "owner需要你补充信息",
+    ownerQuestion: "创建者需要你补充信息",
     forbidden: "当前账号无权继续这条申请。",
     loadError: "申请交互暂时无法加载，正在重试。",
     savedRefreshFailed: "操作已保存，暂时无法刷新最新状态，请稍后重试刷新。",
@@ -28,11 +32,11 @@ const copy = {
     chooseItem: "请选择要处理的事项",
     signIn: "重新登录后继续 →",
     handled: "此项已处理，请查看对话中的最新结果。",
-    failedNotice: "这份草稿此前已确认，但尚未提交成功。已提交的其他申请不受影响。",
+    failedNotice: "请重新检查草稿后再发送。其他已提交的申请不受影响。",
     reviewAgain: "重新检查草稿",
     cancelDraft: "取消此草稿",
     pendingNotice: "已确认，正在提交申请。提交结果会显示在对话中。",
-    previewHint: "请检查下面的草稿，确认后才会正式发送给 owner。",
+    previewHint: "确认后将发送给创建者。",
     replyOptions: "对方可选的回复",
     editDraft: "修改草稿",
     submittingButton: "已确认，正在提交申请…",
@@ -89,10 +93,10 @@ export function requestPromptTargets(snapshot: Snapshot, locale: Locale = "zh"):
   const preparingParents = new Set(preparations.map(p => p.parentId));
   return [
     ...preparations.map(preparation => {
-      const waiting = preparation.confirmationPending || preparation.payload.awaitingAgent && preparation.clarificationState !== "failed";
+      const waiting = preparation.checkingConfirmation || preparation.confirmationPending || preparation.payload.awaitingAgent && preparation.clarificationState !== "failed";
       const failed = preparation.publicationState === "failed";
       return { key: `preparation:${preparation.id}`, versionKey: `preparation:${preparation.id}:${preparation.revision}:${preparation.status}:${Boolean(waiting)}:${failed}:${preparation.clarificationState ?? ""}`,
-        label: preparation.clarificationState === "failed" ? t.answerFailed : preparation.clarificationState === "held" ? t.answerHeld : failed ? t.submitFailed : preparation.confirmationPending ? t.submitting : preparation.payload.awaitingAgent ? t.answerReceived : preparation.status === "clarifying" ? t.moreDetails : t.reviewDraft,
+        label: preparation.checkingConfirmation ? preparationStatusLabel(preparation, locale) : preparation.clarificationState === "failed" ? t.answerFailed : preparation.clarificationState === "held" ? t.answerHeld : failed ? t.submitFailed : preparation.confirmationPending ? t.submitting : preparation.payload.awaitingAgent ? t.answerReceived : preparation.status === "clarifying" ? t.moreDetails : t.reviewDraft,
         compact: Boolean(waiting || failed), preparation };
     }),
     ...snapshot.requests.items.filter(r => r.direction === "owner_to_visitor" && r.status === "pending" && !preparingParents.has(r.id))
@@ -127,10 +131,11 @@ export function acknowledgeRequestPrompt(snapshot: Snapshot, body: Record<string
 /** The existing chat owns the conversation; this component only supplies its
  * pending, explicitly bound interactions above that chat's input composer. */
 export function RepresentativeRequestPrompt({
-  slug, authenticated, refreshKey, apiRef, locale = "zh", revealIfCovered,
+  slug, authenticated, checkoutScope, refreshKey, apiRef, locale = "zh", revealIfCovered,
 }: {
   slug: string;
   authenticated: boolean;
+  checkoutScope: string | null;
   refreshKey: string;
   apiRef?: Ref<RequestPromptApi>;
   locale?: Locale;
@@ -142,33 +147,61 @@ export function RepresentativeRequestPrompt({
   const [collapsedVersions, setCollapsedVersions] = useState(new Set<string>());
   const [expandedVersion, setExpandedVersion] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [loginRequired, setLoginRequired] = useState(false);
+  const [message, setError] = useState("");
+  const [scopeFailure, setScopeFailure] = useState<401 | 403>();
+  const error = scopeFailure === 403 ? t.forbidden : message;
+  const loginRequired = scopeFailure === 401;
   const busyRef = useRef(false);
   const editingDraft = useRef(false);
-  const onEditingChange = useCallback((editing: boolean) => { editingDraft.current = editing; }, []);
+  const [editingMode, setEditingMode] = useState(false);
+  const onEditingChange = useCallback((editing: boolean) => { editingDraft.current = editing; setEditingMode(editing); }, []);
   const requestKeys = useRef(new Map<string, string>());
   const loadEpoch = useRef(0);
-  const scopeKey = `${slug}:${authenticated}`;
+  const scopeKey = JSON.stringify([slug, authenticated, checkoutScope]);
   const activeScope = useRef<string | null>(scopeKey);
   const scopeEpoch = useRef(0);
   const readyScope = useRef<string | null>(null);
+  const clearScope = useCallback((status?: 401 | 403) => {
+    ++scopeEpoch.current; ++loadEpoch.current;
+    readyScope.current = null; editingDraft.current = false; busyRef.current = false;
+    // A late write for the previous account must not acknowledge the next account's keys.
+    requestKeys.current = new Map();
+    setSnapshot(empty); setSelected(null); setExpandedVersion(null); setCollapsedVersions(new Set());
+    setEditingMode(false); setBusy(false); setError(""); setScopeFailure(status);
+  }, []);
   // Invalidate before exposing the new imperative API or painting old controls.
   useLayoutEffect(() => {
     if (activeScope.current !== scopeKey) {
       activeScope.current = scopeKey;
-      ++scopeEpoch.current; ++loadEpoch.current;
-      readyScope.current = null; editingDraft.current = false; busyRef.current = false;
-      requestKeys.current.clear();
-      setSnapshot(empty); setSelected(null); setExpandedVersion(null); setCollapsedVersions(new Set());
-      setBusy(false); setError(""); setLoginRequired(false);
+      clearScope();
     }
     return () => {
       activeScope.current = null;
       ++scopeEpoch.current; ++loadEpoch.current;
       readyScope.current = null;
     };
-  }, [scopeKey]);
+  }, [scopeKey, clearScope]);
+  // A stale chat page must stay closed even if the next poll could authenticate
+  // as another visitor. Only a new page/account may establish a new binding.
+  const expireScope = useCallback((status: 401 | 403 = 403) => {
+    if (activeScope.current !== scopeKey) return;
+    activeScope.current = null;
+    clearScope(status);
+  }, [scopeKey, clearScope]);
+  const requestFetch = useMemo(() => createVisitorRequestFetch({
+    account: checkoutScope, onChange: expireScope,
+  }), [checkoutScope, expireScope]);
+  useEffect(() => {
+    if (!authenticated) return;
+    const logout = () => expireScope(401);
+    const storage = (event: StorageEvent) => { if (event.key === fileSessionExit) logout(); };
+    window.addEventListener(fileSessionExit, logout);
+    window.addEventListener("storage", storage);
+    return () => {
+      window.removeEventListener(fileSessionExit, logout);
+      window.removeEventListener("storage", storage);
+    };
+  }, [authenticated, expireScope]);
   const panel = useRef<HTMLElement>(null);
   const endpoint = `/reps/${encodeURIComponent(slug)}/request-workflow`;
   const load = useCallback(async (signal?: AbortSignal) => {
@@ -185,16 +218,8 @@ export function RepresentativeRequestPrompt({
       do {
         const params = new URLSearchParams({ box: "received", status: "pending" });
         if (cursor) params.set("cursor", cursor);
-        const response = await fetch(`${endpoint}?${params}`, { credentials: "same-origin", cache: "no-store", ...(signal ? { signal } : {}) });
-        const data = await response.json();
+        const data = await readRequestSnapshot(`${endpoint}?${params}`, signal, requestFetch);
         if (!current()) return;
-        if (response.status === 401 || response.status === 403) {
-          readyScope.current = null;
-          setSnapshot(empty); setLoginRequired(response.status === 401);
-          if (response.status === 403) setError(t.forbidden);
-          return;
-        }
-        if (!response.ok) throw new Error(data.error ?? "request_workflow_unavailable");
         first ??= data;
         items.push(...data.requests.items);
         cursor = data.requests.nextCursor ?? null;
@@ -204,21 +229,26 @@ export function RepresentativeRequestPrompt({
       if (!first) return;
       if (!current()) return;
       readyScope.current = scopeKey;
-      setLoginRequired(false); setSnapshot({ ...first, requests: { items } });
+      setSnapshot({ ...first, requests: { items } });
       setError(current => [t.loadError, t.savedRefreshFailed].includes(current) ? "" : current);
     } catch (cause) {
       if (!current()) return;
       readyScope.current = null;
+      const status = (cause as { status?: number })?.status;
+      if (status === 401 || status === 403) {
+        expireScope(status);
+        return;
+      }
       throw cause;
     }
-  }, [endpoint, scopeKey, t]);
+  }, [endpoint, scopeKey, t, requestFetch, expireScope]);
   useEffect(() => {
     if (!authenticated) { readyScope.current = null; setSnapshot(empty); return; }
     const controller = new AbortController();
     const refresh = () => {
       if (busyRef.current || document.visibilityState !== "visible") return;
       void load(controller.signal).catch(() => {
-        if (!controller.signal.aborted) setError(t.loadError);
+        if (!controller.signal.aborted) setError(previous => previous || t.loadError);
       });
     };
     refresh();
@@ -236,6 +266,26 @@ export function RepresentativeRequestPrompt({
     // Do not interrupt someone typing an unrelated message.
     if (active instanceof HTMLTextAreaElement && active.value) return;
     panel.current?.focus({ preventScroll: true });
+    if (window.matchMedia("(max-width: 760px), (max-height: 600px)").matches) {
+      panel.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [focusKey]);
+
+  // Keep the floating card inside the chat when the composer grows.
+  useEffect(() => {
+    const card = panel.current;
+    const dock = card?.parentElement;
+    const chat = dock?.closest(".d-public-chat");
+    if (!card || !dock || !chat || !focusKey) return;
+    const fit = () => {
+      const room = dock.getBoundingClientRect().top - chat.getBoundingClientRect().top - 22;
+      card.style.setProperty("--request-room", Math.max(150, room) + "px");
+    };
+    const observer = new ResizeObserver(fit);
+    observer.observe(dock);
+    observer.observe(chat);
+    fit();
+    return () => observer.disconnect();
   }, [focusKey]);
 
   const perform: Perform = async body => {
@@ -244,22 +294,26 @@ export function RepresentativeRequestPrompt({
     const current = () => contextEpoch === scopeEpoch.current && activeScope.current === scopeKey;
     busyRef.current = true; setBusy(true); setError("");
     ++loadEpoch.current; // Do not accept an older in-flight poll after this write.
-    const key = requestOperationKey(requestKeys.current, body);
+    // A lost confirmation receipt must not leave the original draft actionable.
+    const pending = body.operation === "confirm" ? {
+      ...snapshot, preparations: snapshot.preparations.map(p => p.id === body.id && p.revision === body.revision
+        ? { ...p, checkingConfirmation: true } : p),
+    } : snapshot;
+    if (pending !== snapshot) {
+      readyScope.current = null;
+      setSnapshot(pending);
+    }
     try {
-      const response = await fetch(endpoint, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(["preview", "clarify", "form"].includes(String(body.operation)) ? { ...body, key } : body) });
-      const result = await response.json();
+      const result = await postRequestOperation(endpoint, body, requestKeys.current, requestFetch);
       if (!current()) return null;
-      if (!response.ok) {
-        if ([401, 403].includes(response.status)) { readyScope.current = null; setSnapshot(empty); }
-        if (response.status === 401) setLoginRequired(true);
-        throw new Error(result.error ?? "request_workflow_unavailable");
-      }
-      acknowledgeOperationKeys(requestKeys.current, body);
-      const acknowledged = acknowledgeRequestPrompt(snapshot, body, result);
+      const acknowledged = acknowledgeRequestPrompt(pending, body, result);
       setSnapshot(acknowledged);
       if (["clarify", "retry_clarification", "preview", "confirm", "select", "cancel"].includes(String(body.operation))) {
-        setExpandedVersion(null);
+        // A visitor who just requested a preview needs to review the new draft now.
+        const preview = body.operation === "preview" && result.status === "draft"
+          ? requestPromptTargets(acknowledged, locale).find(t => t.preparation?.id === result.id)
+          : undefined;
+        setExpandedVersion(preview?.versionKey ?? null);
         // Also keep an older unrelated draft from popping up as this one ends.
         setCollapsedVersions(current => new Set([...current, ...targets.map(t => t.versionKey), ...requestPromptTargets(acknowledged, locale).map(t => t.versionKey)]));
       }
@@ -270,6 +324,11 @@ export function RepresentativeRequestPrompt({
       return current() ? result : null;
     } catch (cause) {
       if (!current()) return null;
+      const status = (cause as { status?: number })?.status;
+      if (status === 401 || (status === 403 && !(cause instanceof Error && cause.message === "request_not_permitted"))) {
+        expireScope(status);
+        return null;
+      }
       setError(requestWorkflowErrorMessage(cause, locale, t.unknownError));
       if (target) setExpandedVersion(target.versionKey);
       await load().catch(() => undefined);
@@ -285,6 +344,7 @@ export function RepresentativeRequestPrompt({
     targets.filter(item => item.preparation?.status === "draft").map(item => item.versionKey),
   ]);
   useImperativeHandle(apiRef, () => ({ confirmationKey, confirmText: async (text, hasAttachments, expectedKey) => {
+    if (activeScope.current !== scopeKey) return "blocked";
     if (expectedKey !== confirmationKey() || (target && (revealIfCovered || !open))) {
       // The file panel hides this prompt without unmounting it. A hidden
       // revision must be shown for review before it can be confirmed.
@@ -310,14 +370,38 @@ export function RepresentativeRequestPrompt({
   if (!target && !error && !loginRequired) return null;
   const returnTo = buildLocalizedHref(`/reps/${encodeURIComponent(slug)}`, locale);
   const loginHref = buildLocalizedHref(`/reps/${encodeURIComponent(slug)}/auth/login?returnTo=${encodeURIComponent(returnTo)}`, locale);
+  const index = targets.findIndex(item => item.key === target?.key);
+  const showPicker = targets.length > 1 || Boolean(selected && selected !== target?.key && target);
+  const Icon = target?.request || target?.preparation?.status === "clarifying" ? MessageCircleQuestion : ClipboardList;
   return <>
-    {!open && target && <div className="representative-request-compact"><button className="representative-request-resume" type="button" onClick={() => setExpandedVersion(target.versionKey)}>{target.label}{targets.length > 1 ? t.itemCount(targets.length) : ""}</button>{error && <p role="alert" className="representative-request-error">{error}</p>}</div>}
+    {!open && target && <div className="representative-request-compact"><button className="representative-request-resume" type="button" onClick={() => setExpandedVersion(target.versionKey)}><Icon size={16}/>{target.label}{targets.length > 1 ? t.itemCount(targets.length) : ""}<ChevronUp size={15}/></button>{error && <p role="alert" className="representative-request-error">{error}</p>}</div>}
     <section hidden={!open && Boolean(target)} ref={panel} tabIndex={-1} className="representative-request-prompt" role="region" aria-labelledby="representative-request-prompt-title">
     <header className="representative-request-prompt-header">
-      <strong id="representative-request-prompt-title">{target?.label ?? t.panelTitle}</strong>
-      {target && <button type="button" disabled={busy} onClick={() => { setExpandedVersion(null); setCollapsedVersions(current => new Set([...current, target.versionKey])); }}>{t.collapse}</button>}
+      <span className="request-mark"><Icon size={17}/></span>
+      <strong className="request-title" id="representative-request-prompt-title">{editingMode ? t.editDraft : target?.label ?? t.panelTitle}</strong>
+      {target?.request && <time dateTime={target.request.createdAt}>
+        {new Date(target.request.createdAt).toLocaleString(locale === "zh" ? "zh-CN" : "en-US",
+          {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"})}
+      </time>}
+      {showPicker && <label className="representative-request-target">
+        <span aria-hidden="true">{index + 1} / {targets.length} <ChevronDown size={14}/></span>
+        <select aria-label={t.pendingItems} title={t.pendingItems}
+          value={targets.some(t => t.key === selected) ? selected! : ""} disabled={busy}
+          onChange={e => {
+            setSelected(e.target.value);
+            setExpandedVersion(targets.find(t => t.key === e.target.value)?.versionKey ?? null);
+          }}>
+          <option value="" disabled>{t.chooseItem}</option>
+          {targets.map((t, i) => <option key={t.key} value={t.key}>
+            {i + 1}. {t.label} · {(t.preparation?.payload.question ?? t.preparation?.payload.items[0]?.content ?? t.request?.content ?? "").slice(0, 50)}
+          </option>)}
+        </select>
+      </label>}
+      {target && <button className="request-collapse" type="button" disabled={busy}
+        onClick={() => { setExpandedVersion(null); setCollapsedVersions(current => new Set([...current, target.versionKey])); }}>
+        {t.collapse}<ChevronDown size={14}/>
+      </button>}
     </header>
-    {(targets.length > 1 || Boolean(selected && selected !== target?.key)) && <label className="representative-request-target">{t.pendingItems}<select value={targets.some(t => t.key === selected) ? selected! : ""} disabled={busy} onChange={e => { setSelected(e.target.value); setExpandedVersion(targets.find(t => t.key === e.target.value)?.versionKey ?? null); }}><option value="" disabled>{t.chooseItem}</option>{targets.map((t, i) => <option key={t.key} value={t.key}>{i + 1}. {t.label} · {(t.preparation?.payload.question ?? t.preparation?.payload.items[0]?.content ?? t.request?.content ?? "").slice(0, 50)}</option>)}</select></label>}
     {error && <p role="alert" className="representative-request-error">{error}</p>}
     {loginRequired ? <a href={loginHref}>{t.signIn}</a> : target && <RequestPromptCard key={`${target.key}:${target.preparation?.status ?? "question"}`} target={target} busy={busy} perform={perform} onEditingChange={onEditingChange} locale={locale} />}
   </section></>;
@@ -327,12 +411,15 @@ export function RequestPromptCard({ target, busy, perform, onEditingChange, loca
   const t = copy[locale];
   const [editing, setEditing] = useState(false);
   useEffect(() => () => onEditingChange?.(false), [onEditingChange]);
-  if (target.request) return <RequestDetail row={target.request} canAct={target.request.status === "pending"} role="visitor" busy={busy} perform={perform} rows={[]} select={() => undefined} locale={locale} embedded />;
+  if (target.request) return <RequestDetail compact row={target.request} canAct={target.request.status === "pending"} role="visitor" busy={busy} perform={perform} rows={[]} select={() => undefined} locale={locale} embedded />;
   const p = target.preparation;
   if (!["draft", "clarifying"].includes(p.status)) return <p>{t.handled}</p>;
-  if (p.publicationState === "failed") return <div><p role="alert">{t.failedNotice}</p><p>{p.payload.items.map(i => requestConversationDisplay(i.content, "visitor", p)).join("\n")}</p><div className="sr-actions"><button type="button" disabled={busy} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: p.payload.items.map(item => ({ content: item.content, options: item.options.map(({ id, label }) => ({ id, label })) })) })}>{t.reviewAgain}</button><button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelDraft}</button></div></div>;
+  if (p.checkingConfirmation) return <PreparationEditor preparation={p} busy={busy} perform={perform} locale={locale} embedded />;
+  if (p.publicationState === "failed") return <div className="representative-request-preview"><p role="alert" className="representative-request-error">{t.failedNotice}</p><p className="representative-request-body">{p.payload.items.map(i => requestConversationDisplay(i.content, "visitor", p)).join("\n")}</p><div className="sr-actions"><button type="button" className="sr-primary" disabled={busy} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: p.payload.items.map(item => ({ content: item.content, options: item.options.map(({ id, label }) => ({ id, label })) })) })}>{t.reviewAgain}</button><button type="button" disabled={busy} onClick={() => void perform({ operation: "cancel", id: p.id, revision: p.revision })}>{t.cancelDraft}</button></div></div>;
   if (p.confirmationPending) return <p role="status">{t.pendingNotice}</p>;
-  if (p.status === "clarifying" || editing) return <PreparationEditor key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={async body => { const result = await perform(body); if (result && body.operation === "edit") { setEditing(false); onEditingChange?.(false); } return result; }} locale={locale} embedded />;
+  if (p.status === "clarifying" || editing) return <PreparationEditor
+    onBack={editing ? () => { setEditing(false); onEditingChange?.(false); } : undefined}
+    key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={async body => { const result = await perform(body); if (result && body.operation === "edit") { setEditing(false); onEditingChange?.(false); } return result; }} locale={locale} embedded />;
   return <div className="representative-request-preview">
     <p className="representative-request-hint">{t.previewHint}</p>
     {p.payload.items.map(item => <div key={item.itemId}><p className="representative-request-body">{requestConversationDisplay(item.content, "visitor", p)}</p><span className="representative-request-hint">{t.replyOptions}</span><ul>{item.options.map(o => <li key={o.id}>{requestOptionLabel(o, locale)}</li>)}</ul></div>)}

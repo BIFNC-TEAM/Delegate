@@ -1484,6 +1484,7 @@ describe("governed memory recall fence", () => {
       "问题：世界上面积最大的大洲是什么？",
       "答案：亚洲是世界上面积最大的大洲。",
       "世界地理课程价格以公开说明为准。",
+      "舟桥台灯寄修指南。",
     ].join("\n");
     const safeTextHash = createHash("sha256").update(safeText).digest("hex");
     const episode = buildEpisode();
@@ -1548,6 +1549,15 @@ describe("governed memory recall fence", () => {
       "published knowledge about 世界上 面积 最大 大洲",
     );
     expect(publicSearch?.query).not.toContain(rawQueryText);
+    const before = clientMocks.search.mock.calls.length;
+    await recallRepresentativeContext({
+      representativeSlug, conversationId:"conversation-1", contactId, sourceChannel:"web",
+      generationRunId:"generation-run-1", queryText:"舟桥台灯寄修流程 私密访客词",
+    });
+    const next = clientMocks.search.mock.calls.slice(before).find(([request]) =>
+      String((request as {targetUri?:string}).targetUri).includes("/versions/"))?.[0] as {query?:string} | undefined;
+    expect(next?.query).toContain("寄修");
+    expect(next?.query).not.toContain("私密");
     expect(governedSearches).not.toHaveLength(0);
     for (const searchInput of governedSearches) {
       expect(searchInput.query).toBe(

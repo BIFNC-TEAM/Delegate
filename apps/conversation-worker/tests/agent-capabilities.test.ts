@@ -359,6 +359,55 @@ describe("governed V2 host capabilities", () => {
     expect(mocks.executeTool).toHaveBeenCalledOnce(); expect(mocks.publicArtifactDownload).not.toHaveBeenCalled();
   });
 
+  it("C018 sends the original ordinal and discards a direct receipt arriving after abort", async () => {
+    const controller = new AbortController();
+    const expired = new Error("worker wait expired");
+    const logicalAction = { version: 1 as const, ordinal: 2 };
+    const compute = { enabled: true, baseImage: "synthetic", capabilityModes: { exec: "allow", write: "allow" } };
+    mocks.getSetup.mockResolvedValue({ ...await mocks.getSetup(), compute });
+    mocks.createSession.mockResolvedValue({ session: { id: "sandbox-session" } });
+    mocks.executeTool.mockImplementationOnce(async () => {
+      controller.abort(expired);
+      return { outcome: "failed", session: { failureReason: "isolated_python_command_timeout" },
+        execution: { id: "late", capability: "exec", requestedCommand: "isolated_python", status: "failed",
+          exitCode: 124, transportOutcome: "response_received", semanticOutcome: "failed", finishedAt: "2026-10-20T01:00:00Z" },
+        artifacts: [{ kind: "stderr", summary: "PRIVATE_STDERR" }] };
+    });
+    const onPendingApproval = vi.fn();
+    const adapter = (await capabilitiesFixture({ onPendingApproval })).sandbox!;
+    await expect(adapter.execute({
+      language: "python", code: "print(123)", attachmentIds: [], expectedOutputs: [], timeoutMs: 1000,
+      context: { ...toolContext, logicalAction }, signal: controller.signal,
+    })).rejects.toBe(expired);
+    expect(mocks.executeTool).toHaveBeenCalledExactlyOnceWith("sandbox-session", expect.objectContaining({
+      logicalAction, capability: "exec", generationWorkLease: { outboxId: "outbox-pi", leaseAttempt: 1 },
+    }));
+    expect(onPendingApproval).not.toHaveBeenCalled();
+    expect(mocks.registerToolResult).not.toHaveBeenCalled();
+    expect(mocks.publicArtifactDownload).not.toHaveBeenCalled();
+  });
+
+  it.each(["confirmed", "missing-finish", "lost", "cancelled", "exit-124", "file"])(
+    "C018 only exposes a confirmed command timeout to V2 (%s)", async state => {
+      const execute = await sandboxFixture("synthetic");
+      mocks.executeTool.mockResolvedValueOnce({ outcome: "failed", session: {
+        failureReason: state === "exit-124" ? "isolated_python_program_failed" : "isolated_python_command_timeout",
+      }, execution: { id: "timeout", capability: "exec", requestedCommand: "isolated_python",
+        status: state === "cancelled" ? "canceled" : "failed", exitCode: 124, semanticOutcome: "failed",
+        transportOutcome: state === "lost" ? "outcome_unknown" : "response_received",
+        finishedAt: state === "missing-finish" ? null : "2026-10-20T01:00:00Z" },
+        artifacts: [{ kind: state === "file" ? "file" : "stderr", summary: "PRIVATE_STDERR" }] });
+      const result = await execute(["result.txt"]);
+      if (state === "confirmed") {
+        expect(result).toMatchObject({ status: "failed", confirmedCommandTimeout: true, artifacts: [] });
+        expect(result.text).toContain("超时");
+        expect(result).not.toHaveProperty("recovery");
+      } else expect(result).not.toHaveProperty("confirmedCommandTimeout");
+      expect(JSON.stringify(result)).not.toContain("PRIVATE_STDERR");
+      expect(mocks.executeTool).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each(["confirmed", "missing-finish", "unknown-transport", "unknown-semantics", "zero-exit", "published-file"])("only permits isolated program correction with a conclusive receipt: %s", async state => {
     const execute = await sandboxFixture("synthetic");
     mocks.executeTool.mockResolvedValueOnce({ outcome: "failed", session: { failureReason: "isolated_python_program_failed" },
@@ -451,6 +500,60 @@ describe("governed V2 host capabilities", () => {
       .toBe("print('ok')\nprint('done')");
   });
 
+
+  describe("C018 browser and MCP approval scope at the worker boundary", () => {
+    it.each([
+      ["browser", true], ["mcp", true], ["browser", false], ["mcp", false],
+    ] as const)("binds %s ASK to the original action when waiting is enabled=%s", async (capability, v2Approval) => {
+      const capabilityModes = {
+        browser: capability === "browser" ? "ask" : "deny",
+        mcp: capability === "mcp" ? "ask" : "deny",
+      };
+      const compute = { enabled: true, baseImage: "synthetic", capabilityModes };
+      mocks.getSetup.mockResolvedValue({ ...await mocks.getSetup(), compute });
+      mocks.getAuthority.mockResolvedValue({ compute, mcpBindings: [{
+        id: "binding", slug: "catalog", serverUrl: "https://example.invalid/mcp",
+        transportKind: "streamable_http", allowedToolNames: ["lookup"], approvalRequired: false,
+        estimatedTokensPerCall: 1, toolDefinitions: [{ exactToolName: "lookup", inputSchema: {}, toolSchemaHash: "a".repeat(64) }],
+      }] });
+      mocks.capabilityPolicy.mockReturnValue({ effect: { mutation: "none" }, idempotency: "naturally_idempotent" });
+      mocks.createSession.mockResolvedValue({ session: { id: "session" } });
+      mocks.executeTool.mockResolvedValue(v2Approval
+        ? { outcome: "pending_approval", approvalRequest: { id: "pending-" + capability } }
+        : { outcome: "blocked" });
+      const onPendingApproval = vi.fn();
+      const adapters = await capabilitiesFixture({ v2Approval, onPendingApproval });
+      const logicalAction = { version: 1 as const, ordinal: 2 };
+      const context = { ...toolContext, logicalAction };
+      const signal = new AbortController().signal;
+      if (capability === "mcp") await adapters.mcp!.listTools({ context, signal });
+      expect(mocks.executeTool).not.toHaveBeenCalled();
+      expect(onPendingApproval).not.toHaveBeenCalled();
+      const result = capability === "browser"
+        ? await adapters.sandbox!.browse!({ url: "https://example.invalid/item", context, signal })
+        : await adapters.mcp!.callTool({
+            server: "catalog", tool: "lookup", arguments: { id: "item" }, idempotencyKey: "lookup", context, signal,
+          });
+      expect(mocks.executeTool).toHaveBeenCalledOnce();
+      const request = mocks.executeTool.mock.calls[0]![1];
+      expect(request).toMatchObject({
+        capability, logicalAction, generationWorkLease: { outboxId: "outbox-pi", leaseAttempt: 1 },
+        ...(capability === "browser" ? { url: "https://example.invalid/item" }
+          : { bindingId: "binding", toolName: "lookup", toolArguments: { id: "item" } }),
+      });
+      if (v2Approval) {
+        expect(request.v2Approval).toBe("required");
+        expect(result.status).toBe("pending_approval");
+        expect(onPendingApproval).toHaveBeenCalledExactlyOnceWith("pending-" + capability);
+      } else {
+        expect(request.rejectApprovalWait).toBe(true);
+        expect(request.v2Approval).toBeUndefined();
+        expect(result.status).toBe("denied");
+        expect(onPendingApproval).not.toHaveBeenCalled();
+      }
+      expect(mocks.publicArtifactDownload).not.toHaveBeenCalled();
+    });
+  });
 
   it.each(["completed", "pending_approval", "unclassified"])("tags search evidence from host policy only: %s", async state => {
     mocks.claimGeneration.mockResolvedValueOnce(generationItem({ audienceIdentityId: "audience-pi" }));

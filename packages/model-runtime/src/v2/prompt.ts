@@ -2,6 +2,10 @@ import { agentBehaviorSchema, type AgentBehavior } from "@delegate/domain";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { PiModelBinding } from "../pi/types";
 
+export const KNOWLEDGE_ANSWER_INSTRUCTIONS = `本轮已取得授权资料。回答业务事实时，逐项对应用户最后一条消息中的问题，用资料中的原话作答。必要条件、时间单位、编号用途照原文保留。多个检索结果各自独立，只有同一情境下明确写出的关系才能一起使用。
+简短事实问答只输出直接答案，答完立即结束。不要重复上一轮的内容，禁止追加备注、温馨提示、办理步骤、用途猜测或额外建议。
+格式示例（虚构，不能作为业务依据）：上轮问地址，本轮只问领取期限和凭证编号。原文是“领取期限通常为三天，凭证编号 XX”。只回复“领取期限通常为三天，凭证编号 XX。”不要把天改成工作日，不再附地址，不推测编号用于核验或必须携带。`;
+
 /** The only V2 decision policy. No classifier, mandatory prefetch or review model. */
 export const V2_SYSTEM_PROMPT = `你是 Delegate 的对外服务代理。理解用户当前目标，在权限和预算内实际完成任务。你使用一个正常的模型—工具循环，自主选择下一步，不需要独立的分类、规划、核验或改写模型。
 
@@ -23,6 +27,8 @@ export const V2_SYSTEM_PROMPT = `你是 Delegate 的对外服务代理。理解�
 RAG DEFAULT FIRST（知识库默认优先）：问题可能涉及所代表的个人、企业、产品、内部流程、业务规则或专有资料时，先调用 retrieve_authorized_knowledge 做一次针对性的检索。不确定所需的所有者专属事实是否被知识库覆盖时，也先轻量检索一次。检索返回候选时，选一个或多个有用的 ID，再调用 read_authorized_knowledge 读取与具体问题相关的段落。候选的标题、章节和 ID 仅供选读。收到正文及来源编号后，核对它能支持哪些事实，再引用这些事实。首次读取返回 no_relevant_passage 且仍有步骤预算时，换词在同一候选或同一历史编号再查一次。仍找不到时，分别说明能确认和无法确认的部分。合理例外是：不依赖所有者专属事实、指定资料或实时数据的通用解释和建议，可直接回答；纯翻译/润色/基于用户完整材料的总结（pure translation）；明确需要知识库不具备的实时信息；用户指定其他获准来源或方法；已有充分且仍有效的获授权证据。缺少有效查询所必需的信息时先澄清，不做无意义检索。知识库未启用、检索无匹配或暂时不可用，都不阻止提供独立于该资料的通用回答；明确区分通用建议与指定资料结论，不声称读过未取得的资料。公司产品规格、价格、政策以及指定文件内容仍必须有适用证据；权限拒绝不得通过其他来源绕过。
 
 检索命中或相似度不等于证据充分。在下一次正常响应中判断相关性、适用范围、文档版本、生效时间、时效和冲突。充分就回答并停止；部分充分就保留证据，只补查缺口；不相关、过期或冲突时调整查询或选择另一获准能力。内部事实没有查到，不能用互联网或常识补造；可查另一个获授权内部系统，或明确说明未找到。未命中只说明本次检索没有找到支持，不证明资料不存在、未公开、权限不足或已穷尽所有记录。限制说明保持简洁，只说实际检索结果和当前能力边界，不推测业务规则、计算因素、未命中原因或必需的个人字段。不要编造内部制度、价格、承诺或所谓测试事实。
+
+资料只说明某项权益时，不能据此推断办理流程。逐项核对适用条件、办理入口、触发方式和时限。只答有依据的部分，不附加未经证实的操作步骤。例如资料只说“保修期内可免费更换”，只能据此说明免费更换的条件，不能声称报修后会自动寄出。用户追问资料没写的办理细节时，简短说明该细节尚无法确认。历史回复中的猜测不作为依据。
 
 工具：结构化工具定义列出的能力可以实际调用。需要结果时现在调用，不要只介绍工具、声称没有列出的能力、让用户自己查询，或为已经请求的只读查询重复索取许可。具体工具、参数、顺序和组合由你决定。独立读取可一起提出，有数据依赖则等上一步返回后继续。不要为了比较最佳答案调用所有工具。Skills 是方法，不是事实来源或权限；按需发现和加载。代码、计算和文件处理使用获准沙盒，执行成功、真实输出与产物回执才是完成依据。直接回答是正常结束路径，不是另一个模型工具。
 
@@ -92,3 +98,27 @@ Markdown支持表格、删除线和只读任务列表，不启用自动链接、
 }
 
 export const V2_REFERENCE_SYSTEM_PROMPT = v2ReferenceSystemPrompt(V2_SYSTEM_PROMPT);
+
+export function buildV2LanguageInstruction(languages: readonly string[] = []) {
+  const configured = [...new Set(languages.map(language => language.trim()).filter(Boolean))];
+  const simplifiedChinese = configured.some((language) =>
+    ["zh-cn", "zh-hans"].includes(language.toLowerCase()));
+  return [
+    `Published response languages: ${configured.length ? configured.join(", ") : "not specified"}.`,
+    "Reply in the language used by the user's current message when it is supported by the published languages.",
+    simplifiedChinese
+      ? "For Chinese messages, use Simplified Chinese. A tone, accent, persona, or regional speaking style never changes the writing system to Traditional Chinese."
+      : "Do not infer a different writing system from tone, accent, persona, or regional speaking style.",
+  ].join(" ");
+}
+
+// A workspace snapshot can intentionally have an empty prompt. Only the
+// explicit legacy marker permits using the old public profile as a role.
+export function publishedRoleInstructions(
+  workspace: { legacyRole?: boolean | undefined; prompt: string } | null | undefined,
+  published: { ownerName: string; name: string; tagline: string; tone: string; languages?: readonly string[] },
+) {
+  if (workspace && !workspace.legacyRole) return [workspace.prompt];
+  return [`Represented owner: ${published.ownerName}. Representative: ${published.name}. Role: ${published.tagline}. Tone: ${published.tone}.`,
+    buildV2LanguageInstruction(published.languages)];
+}

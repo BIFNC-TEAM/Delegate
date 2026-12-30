@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
+import { acquireRepresentativeKnowledgePackLock } from "../knowledge-pack-lock";
 import { RepresentativeAccessError } from "../owner-access";
 import { prisma } from "../prisma";
 import { renderAgentsPrompt } from "./agents-merge";
 import { planAgents } from "./candidate";
 import { agentsFormSchema } from "./agents-form";
-import { generateAgentsMd } from "./agents";
+import { generateAgentsMd, updateAgentsForm } from "./agents";
 import { lockManagedWorkspace, workspaceSelection } from "./scope";
 
 type Target = { ownerId: string; slug: string };
@@ -20,6 +21,11 @@ const saveRequest = z.discriminatedUnion("scope", [
   ownerBody.extend({ ...meta, scope: z.literal("owner") }),
   localBody.extend({ ...meta, scope: z.literal("representative") }),
 ]);
+const toneRequest = z.strictObject({
+  value: z.string().trim().min(1).max(600).refine(value => !value.includes("\0")),
+  expectedRevision: z.string().min(1),
+  operationId: meta.operationId,
+});
 const receipt = z.strictObject({ revisionId: z.string().min(1) });
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -138,24 +144,88 @@ export function readWorkspaceDraft(target: Target) {
   });
 }
 
+async function lockDraftEdit(tx: Tx, target: Target, toneOnly: boolean) {
+  const rep = await lockEditor(tx, target);
+  if (toneOnly && !rep.id.startsWith("onboarding-")) throw new WorkspaceEditorError("WORKSPACE_INVALID");
+  // One short lock covers first writes to the shared file and operation keys across all siblings.
+  const lock = "workspace:edit:" + rep.ownerId;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lock}, 0))`;
+  return rep;
+}
+
+type LocalHead = Awaited<ReturnType<typeof localHead>>;
+
+async function toneState(tx: Tx, rep: Rep, local: LocalHead) {
+  // Keep the editor's source rules. Only explicitly selected parents are read.
+  const { basis, merged } = await planAgents({ mode: "personal", owner: "latest" }, null,
+    { ...draftSources(tx, rep), local: async () => local });
+  await acquireRepresentativeKnowledgePackLock(tx, rep.id, { required: true });
+  const state = await tx.representative.findUniqueOrThrow({
+    where: { id: rep.id, ownerId: rep.ownerId },
+    select: {
+      workspaceSequence: true, workspaceAuthoritySequence: true, publicationSequence: true,
+      knowledgePack: { select: { id: true, revision: true } },
+      activeVersion: { select: { id: true, representativeId: true, status: true,
+        workspaceVersion: { select: { ownerId: true, representativeId: true, currentId: true, basisId: true, confirmation: true } },
+      } },
+    },
+  });
+  const active = state.activeVersion;
+  const live = rep.lifecycleState === "PUBLISHED" && active?.status === "PUBLISHED"
+    && active.representativeId === rep.id && active.workspaceVersion?.ownerId === rep.ownerId
+    && active.workspaceVersion.representativeId === rep.id;
+  // A missing local file must not materialize a new instruction from profile
+  // columns. An unmappable or inactive base has no resolved tone source.
+  const value = local.sequence > 0 ? merged.values?.tone ?? null : null;
+  const source = value ? merged.sources.find(entry => entry.key === "tone")?.scope ?? null : null;
+  const revision = digest(["workspace-tone", rep.ownerId, rep.id, rep.lifecycleState, rep.activeVersionId,
+    local.id, local.selection, basis.owner?.id ?? null, state]);
+  return { value: source ? value : null, source, editable: source !== null, revision, live };
+}
+
+export function readWorkspaceTone(target: Target) {
+  return prisma.$transaction(async tx => {
+    const rep = await lockDraftEdit(tx, target, true);
+    return toneState(tx, rep, await localHead(tx, rep));
+  });
+}
+
+async function toneEdit(tx: Tx, rep: Rep, local: LocalHead, request: z.infer<typeof toneRequest>) {
+  const current = await toneState(tx, rep, local);
+  if (current.revision !== request.expectedRevision) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
+  if (!current.editable) throw new WorkspaceEditorError("WORKSPACE_INVALID");
+  try {
+    return { scope: "representative" as const, expectedRevision: local.id, selection: local.selection,
+      text: updateAgentsForm(local.text, { tone: request.value }) };
+  } catch {
+    throw new WorkspaceEditorError("WORKSPACE_INVALID");
+  }
+}
+
 export async function saveWorkspaceDraft(target: Target, payload: unknown) {
   const parsed = saveRequest.safeParse(payload);
   if (!parsed.success) throw new WorkspaceEditorError("WORKSPACE_INVALID");
-  const input = parsed.data;
+  return persistDraft(target, parsed.data);
+}
+
+export async function saveWorkspaceTone(target: Target, payload: unknown) {
+  const parsed = toneRequest.safeParse(payload);
+  if (!parsed.success) throw new WorkspaceEditorError("WORKSPACE_INVALID");
+  return persistDraft(target, parsed.data);
+}
+
+function persistDraft(target: Target, request: z.infer<typeof saveRequest> | z.infer<typeof toneRequest>) {
   return prisma.$transaction(async tx => {
-    const rep = await lockEditor(tx, target);
-    const { ownerId } = rep;
-    // One short lock covers first writes to the shared file and operation keys across all siblings.
-    const lock = "workspace:edit:" + ownerId;
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lock}, 0))`;
-    const key = { ownerId, operationId: input.operationId };
-    const requestDigest = digest([rep.id, input]);
+    const rep = await lockDraftEdit(tx, target, !("scope" in request));
+    const key = { ownerId: rep.ownerId, operationId: request.operationId };
+    const requestDigest = digest("scope" in request ? [rep.id, request] : ["workspace-tone", rep.id, request]);
     const previous = await tx.workspaceReceipt.findUnique({ where: { ownerId_operationId: key } });
     if (previous) {
       if (previous.requestDigest !== requestDigest) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
       return receipt.parse(previous.result);
     }
     const local = await localHead(tx, rep);
+    const input = "scope" in request ? request : await toneEdit(tx, rep, local, request);
     const current = input.scope === "owner" ? await head(tx, rep, "owner") : local;
     if ((current?.id ?? null) !== input.expectedRevision) throw new WorkspaceEditorError("WORKSPACE_CONFLICT");
     const content = input.scope === "owner" ? { text: input.text } : { text: input.text, selection: input.selection };

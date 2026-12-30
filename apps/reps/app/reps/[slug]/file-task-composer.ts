@@ -20,15 +20,13 @@ export type FileTask = {
   current: boolean;
 };
 
+export { isCsv } from "./csv-file";
+
 export function resolveVisibleFileTask(tasks: FileTask[], selected: string) {
   return tasks.find(t => t.id === selected)
     ?? tasks.find(t => t.current && t.status === "waiting_user")
     ?? tasks.find(t => t.current)
     ?? tasks[0];
-}
-
-export function isCsv(file: Pick<File, "name" | "type">) {
-  return /\.csv$/i.test(file.name) || file.type.toLowerCase() === "text/csv";
 }
 
 export type UploadAvailability = Awaited<ReturnType<typeof import("@delegate/web-data").getFileUploadAvailability>>;

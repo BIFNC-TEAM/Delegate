@@ -1,6 +1,8 @@
+import type { ApprovalRequest, Prisma } from "@prisma/client";
 import { finalizeComputeApprovalConversation } from "@delegate/web-data";
 
 import { processNextApprovedExecution } from "./executions";
+import { recoverInterruptedExecution } from "./interrupted-execution";
 import { prisma } from "./prisma";
 
 let processing = false;
@@ -59,45 +61,40 @@ export async function recoverInterruptedApprovedExecutions() {
       id: true,
       sessionId: true,
       executionLeaseToken: true,
+      transportOutcome: true,
     },
     take: 20,
   });
   for (const execution of stale) {
-    const failed = await prisma.toolExecution.updateMany({
-      where: {
-        id: execution.id,
-        status: "RUNNING",
-        executionLeaseToken: execution.executionLeaseToken,
-      },
-      data: {
-        status: "FAILED",
-        finishedAt: now,
-        executionLeaseToken: null,
-      },
-    });
-    if (failed.count === 1 && execution.sessionId) {
-      await prisma.computeSession.updateMany({
-        where: { id: execution.sessionId },
-        data: {
-          status: "IDLE",
-          failureReason: "approved_execution_result_unknown",
-          lastHeartbeatAt: now,
-        },
-      });
-    }
+    await recoverInterruptedExecution(execution, now, execution.sessionId);
   }
 }
 
+// Apply the batch limit after matching the exact receipt. Waiting on a
+// provider or reconciliation must never starve the next deliverable result.
+export function reconcilableApprovals(tx: Prisma.TransactionClient = prisma) {
+  return tx.$queryRaw<Pick<ApprovalRequest, "id" | "status" | "toolExecutionId">[]>`
+    SELECT a.id, a.status, a."toolExecutionId"
+    FROM "ApprovalRequest" a
+    JOIN "GenerationRun" g ON g.id = a."generationRunId"
+    LEFT JOIN "ToolExecution" e ON e.id = a."toolExecutionId"
+    WHERE g.status = 'WAITING_APPROVAL'
+      AND a.id = COALESCE(g."contextSnapshot" #>> '{piApprovalContinuation,approvalId}',
+                          g."contextSnapshot" #>> '{v2ComputeApproval,approvalId}', a.id)
+      AND (a.status IN ('REJECTED', 'EXPIRED') OR (
+        a.status = 'APPROVED' AND e.status IN ('SUCCEEDED', 'FAILED', 'CANCELED')
+        AND NOT (
+          COALESCE(g."errorCode", '') IN ('v2_stop_requested', 'v2_episode_closed', 'v2_receipt_unknown', 'v2_delivery_revoked')
+          AND (COALESCE(e."transportOutcome", '') = 'outcome_unknown' OR COALESCE(e."semanticOutcome", '') = 'unknown')
+        )
+      ))
+    ORDER BY a."resolvedAt", a.id
+    LIMIT 20
+  `;
+}
+
 export async function reconcileApprovalConversationResults() {
-  const approvals = await prisma.approvalRequest.findMany({
-    where: {
-      status: { in: ["APPROVED", "REJECTED", "EXPIRED"] },
-      generationRunId: { not: null },
-      generationRun: { status: "WAITING_APPROVAL" },
-    },
-    orderBy: { resolvedAt: "asc" },
-    take: 20,
-  });
+  const approvals = await reconcilableApprovals();
 
   for (const approval of approvals) {
     if (approval.status === "REJECTED" || approval.status === "EXPIRED") {

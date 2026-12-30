@@ -22,7 +22,12 @@ import {
 import { buildPublicAudienceLoginHref } from "./public-auth";
 import type { PublicSuggestedAction } from "@delegate/web-data";
 import { PublicChatText } from "./public-chat-text";
+import { ArrowUp, FileText, MessagesSquare, Paperclip, UserRound, X } from "lucide-react";
+import { GuideQuestions, Portrait, PublishedStatus, ServiceHeader, ServiceOffers, type VisitorService } from "./visitor-service";
+import { saveCheckoutDraft, takeCheckoutDraft } from "./public-checkout-draft";
+import { createAttachmentRetry } from "./public-chat-attachment-retry";
 import { RepresentativeRequestPrompt, type RequestPromptApi } from "./representative-request-prompt";
+import { requestsHumanContact } from "@delegate/domain/representative-knowledge-settings";
 import { isRequestConfirmationText } from "./request-text-confirmation";
 import type { PublicCitationRange } from "@delegate/web-data";
 import {
@@ -52,6 +57,8 @@ function readPublicSuggestedActions(message: { suggestedActions?: PublicSuggeste
 type Citation = PublicSourceCitation & { uri?: string };
 type ChatAttachment = { id: string; fileName: string; mimeType?: string; sizeBytes?: number; url?: string };
 type ChatMessage = {
+  corrected?: boolean;
+  correctionNotice?: {sequence:number;before:string;after:string;note:string};
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -79,6 +86,7 @@ type PublicChatUsage = PublicChatResponse["usage"] & {
   unlimitedFreeAccess: boolean;
 };
 type PublicChatHistory = {
+  handoffId?: string;
   state: string;
   humanActive: boolean;
   messages: Array<ChatMessage & { senderType: string; createdAt: string }>;
@@ -111,6 +119,7 @@ type PublicChatAccepted = {
   status: "queued" | "waiting_human" | "completed";
   runId?: string;
   heldForOperator?: boolean;
+  taskControl?: { outcome: string };
   reply?: PublicChatResponse["reply"];
   tier?: PublicChatResponse["tier"];
   usage?: PublicChatUsage;
@@ -118,6 +127,7 @@ type PublicChatAccepted = {
   code?: string;
   governedMemoryDisclosure?: GovernedMemoryDisclosure;
 };
+type AttachmentPost = { accept?: () => void; acknowledge?: () => void; confirmedWhileHashing: Set<string> };
 
 type PublicSkillChoice = { slug: string; name: string; version: string; choice: string };
 type PublicSkillCatalog = { skills: PublicSkillChoice[]; state: "complete" | "partial"; nextOffset: number | null; snapshotKey: string | null };
@@ -152,11 +162,15 @@ const PROFILE_RAIL_FOCUSABLE_SELECTOR = [
 export function RepresentativeChatPanel(props: {
   representativeSlug: string;
   audienceAuthenticated?: boolean;
+  serviceAccountMissing?: boolean;
+  checkoutScope?: string | null;
   representativeName: string;
   ownerName: string;
   humanInLoop: boolean;
   accessMode: RepresentativeAccessMode;
+  service?: VisitorService;
   faqQuestions: string[];
+  featuredFaqPersistent?: boolean;
   hasPublicCommerce: boolean;
   hasServicePackages: boolean;
   locale: "zh" | "en";
@@ -167,6 +181,8 @@ export function RepresentativeChatPanel(props: {
   serviceCreditPurchaseEnabled: boolean;
   profilePanel?: ReactNode;
 }) {
+  const service = props.service;
+  const zh = props.locale === "zh";
   const t = props.locale === "zh" ? zhCopy : enCopy;
   const [governedMemoryDisclosure, setGovernedMemoryDisclosure] = useState(
     props.governedMemoryDisclosure,
@@ -181,6 +197,7 @@ export function RepresentativeChatPanel(props: {
   const activeTaskRef = useRef<string | null>(null);
   const activeRunTimeoutRef = useRef<number | null>(null);
   const activeClientMessageIdRef = useRef<string | null>(null);
+  const pendingSubmission = useRef<ChatMessage | null>(null);
   const acknowledgedDisplayKeysRef = useRef(new Set<string>());
   const displayAckRetryTimersRef = useRef(new Set<number>());
   const displayAckMountedRef = useRef(false);
@@ -217,8 +234,49 @@ export function RepresentativeChatPanel(props: {
     setSkillCatalogError(false);
     return () => skillRequest.current?.abort();
   }, [props.representativeSlug]);
+  const draftScope = useRef("");
+  const visitorRevision = useRef(0);
+  const scopeChanged = zh ? "访客身份已变化，请刷新页面后再操作。"
+    : "Your visitor session changed. Reload the page to continue.";
+  const scopeUnavailable = zh ? "暂时无法核验当前会话，请刷新页面后再操作。"
+    : "Unable to verify this conversation. Reload the page to continue.";
+  function chatHeaders(scope: string) {
+    return { "X-Delegate-Draft-Scope": scope, "X-Delegate-Checkout-Scope": props.checkoutScope ?? "anonymous" };
+  }
+  useEffect(() => {
+    const remember = () => {
+      if (!document.querySelector("[data-public-checkout]")) return;
+      try {
+        saveCheckoutDraft(window.sessionStorage, props.representativeSlug, draftScope.current, input);
+      } catch {
+        // The browser may have disabled session storage.
+      }
+    };
+    window.addEventListener("pagehide", remember);
+    return () => window.removeEventListener("pagehide", remember);
+  }, [input, props.representativeSlug]);
+  const [loginNotice, setLoginNotice] = useState(0);
+  useEffect(() => {
+    if (!loginNotice) return;
+    const timer = window.setTimeout(() => setLoginNotice(0), 7000);
+    return () => window.clearTimeout(timer);
+  }, [loginNotice]);
   const [pendingAttachments, setPendingAttachments] = useState<File[]>([]);
+  const [reserveAttachmentMessage] = useState(createAttachmentRetry);
+  const attachmentPost = useRef<AttachmentPost | null>(null);
+  const missingReceipts = useRef(new Map<string, () => void>());
+  const failedUploadDraft = useRef<{ id: string; clear(): void } | null>(null);
+  const inputEdits = useRef(0);
   const clearFileDraft = useCallback(() => {
+    visitorRevision.current++;
+    failedUploadDraft.current = null;
+    missingReceipts.current.clear();
+    if (attachmentPost.current || pendingSubmission.current) {
+      pendingSubmission.current = null;
+      attachmentPost.current = null;
+      activeClientMessageIdRef.current = null;
+      setBusy(false);
+    }
     setPendingAttachments([]);
     setInput("");
   }, []);
@@ -264,9 +322,14 @@ export function RepresentativeChatPanel(props: {
   const [hydrating, setHydrating] = useState(true);
   const [historyUnavailable, setHistoryUnavailable] = useState(false);
   const [handoffControlBusy, setHandoffControlBusy] = useState(false);
-  const [handoffConfirmation, setHandoffConfirmation] = useState<
-    "cancel_request" | "end_human_service" | null
-  >(null);
+  const handoffRequestId = useRef<string | null>(null);
+  const requestingHandoff = useRef(false);
+  const historyEvents = useRef(0);
+  const [activeHandoffId, setActiveHandoffId] = useState<string | undefined>();
+  const [handoffConfirmation, setHandoffConfirmation] = useState<{
+    action: "cancel_request" | "end_human_service";
+    handoffId: string | undefined;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [copyFailedMessageId, setCopyFailedMessageId] = useState<string | null>(null);
@@ -279,6 +342,7 @@ export function RepresentativeChatPanel(props: {
   )].slice(0, 3);
 
   useEffect(() => {
+    if (service) return;
     const compactViewport = window.matchMedia(PROFILE_RAIL_COMPACT_QUERY);
     const applyViewportMode = (compact: boolean) => {
       const storageKey = `delegate:representative-profile-rail:${props.representativeSlug}:${compact ? "compact" : "wide"}`;
@@ -310,7 +374,7 @@ export function RepresentativeChatPanel(props: {
     applyViewportMode(compactViewport.matches);
     compactViewport.addEventListener("change", handleViewportChange);
     return () => compactViewport.removeEventListener("change", handleViewportChange);
-  }, [props.initialProfileSection, props.representativeSlug]);
+  }, [props.initialProfileSection, props.representativeSlug, service]);
 
   useEffect(() => {
     const openProfileRail = (event: Event) => {
@@ -406,16 +470,26 @@ export function RepresentativeChatPanel(props: {
 
   useEffect(() => {
     const controller = new AbortController();
+    draftScope.current = "";
     fetch(`/reps/${props.representativeSlug}/chat`, { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error("history_unavailable");
         const payload: unknown = await response.json();
         if (!isRestoredChatHistory(payload)) throw new Error("invalid_history");
         if (controller.signal.aborted) return;
+        draftScope.current = response.headers.get("X-Delegate-Draft-Scope") ?? "";
+        try {
+          const draft = takeCheckoutDraft(window.sessionStorage, props.representativeSlug, draftScope.current);
+          if (draft) setInput(current => current || draft);
+        } catch {
+          // Conversation history remains usable even without browser storage.
+        }
         if (payload.messages.length) {
           setMessages(payload.messages.map((message) => ({
             id: message.id,
             role: message.role,
+            ...(message.corrected ? {corrected:true} : {}),
+            ...(message.correctionNotice ? {correctionNotice:message.correctionNotice} : {}),
             text: message.text,
             createdAt: message.createdAt,
             senderType: message.senderType,
@@ -441,7 +515,9 @@ export function RepresentativeChatPanel(props: {
           setMessages([{
             id: "welcome",
             role: "assistant",
-            text: t.welcome(props.representativeName, governedContextEnabled),
+            text: service ? (zh ? "你好，我是" + service.name + "。有什么想了解的，或者需要我帮你做的？直接说就好。"
+              : "Hello, I’m " + service.name + ". What would you like to know or do?")
+              : t.welcome(props.representativeName, governedContextEnabled),
             createdAt: new Date().toISOString(),
             senderType: "representative",
             status: "completed",
@@ -451,6 +527,7 @@ export function RepresentativeChatPanel(props: {
         }
         setConversationState(payload.state);
         setHumanActive(payload.humanActive);
+        setActiveHandoffId(payload.handoffId);
         acceptUsage(payload.usage);
         setHistoryUnavailable(false);
       })
@@ -473,10 +550,13 @@ export function RepresentativeChatPanel(props: {
       try {
         const payload: unknown = JSON.parse((event as MessageEvent<string>).data);
         if (!isRestoredChatHistory(payload)) return;
-        if (payload.messages.length) {
-          setMessages(payload.messages.map((message) => ({
+        const history = payload.messages;
+        if (history.length) {
+          setMessages(history.map((message) => ({
             id: message.id,
             role: message.role,
+            ...(message.corrected ? {corrected:true} : {}),
+            ...(message.correctionNotice ? {correctionNotice:message.correctionNotice} : {}),
             text: message.text,
             createdAt: message.createdAt,
             senderType: message.senderType,
@@ -498,22 +578,53 @@ export function RepresentativeChatPanel(props: {
                 }
               : {}),
           })));
+        } else {
+          // Only the exact local send can precede persistence. A task ID may
+          // still refer to an earlier turn awaiting approval.
+          const pending = pendingSubmission.current;
+          setMessages(current => current.filter(message =>
+            message === pending || (payload.state === "new" && message.id === "welcome"),
+          ));
         }
+        historyEvents.current++;
         setConversationState(payload.state);
         setHumanActive(payload.humanActive);
+        setActiveHandoffId(payload.handoffId);
         acceptUsage(payload.usage);
         setHistoryUnavailable(false);
-        if (payload.humanActive || payload.state === "human_active") {
+        if (!attachmentPost.current && (payload.humanActive || payload.state === "human_active" || payload.state === "needs_human" || payload.state === "waiting_human")) {
           settleActiveRun();
         }
         const activeClientMessageId = activeClientMessageIdRef.current;
+        // A transport error can precede the server's confirmation. Retire any
+        // matching key, but only the latest failed send still owns its draft.
+        for (const message of history) {
+          const id = message.generationInputClientMessageId;
+          if (!id || !["sent", "completed"].includes(message.status || "")) continue;
+          const post = attachmentPost.current;
+          if (post && !post.acknowledge) {
+            // Keep the old id available until a reselected file has been
+            // fingerprinted. The event may already have settled this retry.
+            post.confirmedWhileHashing.add(id);
+            continue;
+          }
+          const acknowledge = missingReceipts.current.get(id);
+          if (!acknowledge) continue;
+          acknowledge();
+          missingReceipts.current.delete(id);
+          if (failedUploadDraft.current?.id === id) {
+            failedUploadDraft.current.clear();
+            failedUploadDraft.current = null;
+          }
+        }
         if (
           activeClientMessageId
-          && payload.messages.some((message) =>
+          && history.some((message) =>
             message.generationInputClientMessageId === activeClientMessageId
             && ["sent", "completed"].includes(message.status || ""),
           )
         ) {
+          attachmentPost.current?.accept?.();
           settleActiveRun();
         }
       } catch {
@@ -527,6 +638,8 @@ export function RepresentativeChatPanel(props: {
     displayAckMountedRef.current = true;
     return () => {
       displayAckMountedRef.current = false;
+      // A file digest can finish after navigation or an account switch.
+      attachmentPost.current = null;
       activeRunSourceRef.current?.close();
       if (activeRunTimeoutRef.current !== null) {
         window.clearTimeout(activeRunTimeoutRef.current);
@@ -675,7 +788,7 @@ export function RepresentativeChatPanel(props: {
   }
 
   function sendFaqQuestion(question: string) {
-    void submitMessage(question);
+    void submitMessage(question, true);
   }
 
   async function handleCopyMessage(message: ChatMessage) {
@@ -736,6 +849,11 @@ export function RepresentativeChatPanel(props: {
 
   function revealProfileRail(opener: HTMLElement) {
     profileRailOpenerRef.current = opener;
+    if (service) {
+      document.querySelector<HTMLDetailsElement>(".d-public-about-details")?.setAttribute("open", "");
+      document.querySelector(".d-public-about-details")?.scrollIntoView({ block: "nearest" });
+      return;
+    }
     setProfileRailVisibility(true);
   }
 
@@ -774,13 +892,24 @@ export function RepresentativeChatPanel(props: {
     void submitMessage(input);
   }
 
-  async function submitMessage(value: string) {
+  async function submitMessage(value: string, shortcut = false) {
     const text = value.trim();
-    if ((!text && !csvPending) || busy || hydrating || files.busy) return;
-    if (csvBlocked) return;
-    const confirming = props.audienceAuthenticated && isRequestConfirmationText(text);
+    const revision = visitorRevision.current;
+    const submittedAttachments = shortcut ? [] : [...pendingAttachments];
+    const attachmentsOnly = service ? submittedAttachments.length > 0 : csvPending;
+    if ((!text && !attachmentsOnly) || busy || hydrating || files.busy || requestingHandoff.current || handoffControlBusy) return;
+    if (service && text.length > 2000) {
+      setError(zh ? "单条消息不能超过 2000 字。" : "Use at most 2,000 characters.");
+      return;
+    }
+    if (service && (!props.audienceAuthenticated || props.serviceAccountMissing) && !humanActive && requestsHumanContact(text)) {
+      setLoginNotice(n => n + 1);
+      return;
+    }
+    if (!shortcut && csvBlocked) return;
+    const confirming = !shortcut && props.audienceAuthenticated && !props.serviceAccountMissing && isRequestConfirmationText(text);
     const expectedKey = confirming ? requestPromptRef.current?.confirmationKey() : undefined;
-    if (props.audienceAuthenticated) {
+    if (!shortcut && props.audienceAuthenticated) {
       const outcome = files.compose(text, pendingAttachments);
       const fileResult = typeof outcome === "string" ? outcome : await outcome;
       if (fileResult !== "chat") {
@@ -801,10 +930,54 @@ export function RepresentativeChatPanel(props: {
       if (outcome === "submitted") { setInput(current => current.trim() === text ? "" : current); return; }
       if (outcome !== "not_applicable") return;
     }
-    const submittedAttachments = [...pendingAttachments];
+
+    if (attachmentPost.current || revision !== visitorRevision.current) return;
+    const browserScope = draftScope.current;
+    if (!browserScope) {
+      setError(scopeUnavailable);
+      return;
+    }
+    const wireMessage = !shortcut && selectedSkill ? `$${selectedSkill} ${text || "[附件]"}` : text;
+    const post: AttachmentPost | null = submittedAttachments.length ? { confirmedWhileHashing: new Set() } : null;
+    const inputAtSubmit = inputEdits.current;
+    if (!shortcut) failedUploadDraft.current = null;
+    let clientMessageId = createClientMessageId();
+    if (!shortcut) setInput(current => current.trim() === text ? "" : current);
+    setBusy(true);
+    setError(null);
+    if (post) {
+      // CSV and file-task answers were routed above. Keep this upload's id
+      // until either the POST or the matching conversation event accepts it.
+      attachmentPost.current = post;
+      const key = await reserveAttachmentMessage({
+        slug: props.representativeSlug, draftScope: browserScope,
+        accountScope: props.checkoutScope ?? null, message: wireMessage, files: submittedAttachments,
+      }, clientMessageId);
+      if (attachmentPost.current !== post) return;
+      clientMessageId = key.id;
+      post.acknowledge = key.acknowledge;
+      post.accept = () => {
+        if (attachmentPost.current !== post) return;
+        attachmentPost.current = null;
+        missingReceipts.current.delete(key.id);
+        key.acknowledge();
+        setPendingAttachments(current => current === pendingAttachments ? [] : current);
+        setSelectedSkill(current => current === selectedSkill ? "" : current);
+      };
+      for (const id of post.confirmedWhileHashing) {
+        if (id === key.id) continue;
+        missingReceipts.current.get(id)?.();
+        missingReceipts.current.delete(id);
+      }
+      if (post.confirmedWhileHashing.has(key.id)) {
+        post.accept();
+        setBusy(false);
+        return;
+      }
+    }
     keepChatPinnedRef.current = true;
     const userMessage = {
-      id: createClientMessageId(),
+      id: clientMessageId,
       role: "user" as const,
       text,
       status: "accepted",
@@ -821,15 +994,14 @@ export function RepresentativeChatPanel(props: {
           }
         : {}),
     };
-    setMessages((current) => [...current, userMessage]);
-    setInput("");
+    setMessages(current => [...current.filter(m => m.id !== userMessage.id), userMessage]);
+    pendingSubmission.current = userMessage;
     activeClientMessageIdRef.current = userMessage.id;
-    setBusy(true);
     setStreamingReply("");
-    setError(null);
+    let rejected = false;
     try {
       const requestBody = buildPublicChatRequestBody({
-        message: selectedSkill ? `$${selectedSkill} ${text}` : text,
+        message: wireMessage,
         clientMessageId: userMessage.id,
         memoryDisclosure: {
           policyRevision: governedMemoryDisclosure.policyRevision,
@@ -839,16 +1011,22 @@ export function RepresentativeChatPanel(props: {
       });
       const response = await fetch(`/reps/${props.representativeSlug}/chat`, {
         method: "POST",
-        ...(requestBody instanceof FormData
-          ? { body: requestBody }
-          : {
-              headers: { "Content-Type": "application/json" },
-              body: requestBody,
-            }),
+        headers: {
+          ...chatHeaders(browserScope),
+          ...(requestBody instanceof FormData ? {} : { "Content-Type": "application/json" }),
+        },
+        body: requestBody,
       });
       const payload = (await response.json()) as PublicChatAccepted;
+      if (revision !== visitorRevision.current || (post && attachmentPost.current !== post)) return;
       if (!response.ok) {
-        if (payload.code === "skill_selection_unavailable") {
+        rejected = response.status >= 400 && response.status < 500;
+        if (payload.code === "chat_scope_changed") throw new Error(scopeChanged);
+        if (post && payload.code === "attachment_scope_changed") {
+          throw new Error(zh ? "访客身份已变化，请刷新页面并重新选择附件。"
+            : "Your visitor session changed. Reload and select your attachments again.");
+        }
+        if (!shortcut && payload.code === "skill_selection_unavailable") {
           setMessages(current => removeRejectedPublicChatOptimisticMessage(current, userMessage.id));
           setInput(currentDraft => restoreRejectedPublicChatDraft({ currentDraft, submittedText: text }));
           setSelectedSkill("");
@@ -872,7 +1050,7 @@ export function RepresentativeChatPanel(props: {
             current,
             userMessage.id,
           ));
-          setInput((currentDraft) => restoreRejectedPublicChatDraft({
+          if (!shortcut) setInput((currentDraft) => restoreRejectedPublicChatDraft({
             currentDraft,
             submittedText: text,
           }));
@@ -895,7 +1073,7 @@ export function RepresentativeChatPanel(props: {
             current,
             userMessage.id,
           ));
-          setInput((currentDraft) => restoreRejectedPublicChatDraft({
+          if (!shortcut) setInput((currentDraft) => restoreRejectedPublicChatDraft({
             currentDraft,
             submittedText: text,
           }));
@@ -915,15 +1093,22 @@ export function RepresentativeChatPanel(props: {
         }
         throw new Error(payload.error || t.errorGeneric);
       }
-      setSelectedSkill("");
-      setPendingAttachments([]);
-      if (attachmentInputRef.current) attachmentInputRef.current.value = "";
+      if (!payload.reply && !payload.heldForOperator && payload.status !== "waiting_human" && !payload.runId) {
+        throw new Error(t.errorGeneric);
+      }
+      if (post) post.accept?.();
+      else if (!shortcut) {
+        setSelectedSkill("");
+        setPendingAttachments([]);
+        if (attachmentInputRef.current) attachmentInputRef.current.value = "";
+      }
       if (payload.usage) acceptUsage(payload.usage);
       if (payload.reply) {
         appendAssistant({
           id: `assistant-${Date.now()}`,
           role: "assistant",
           text: payload.reply.text,
+          ...(payload.reply.attachments?.length ? { attachments: payload.reply.attachments } : {}),
           senderType: "representative",
           createdAt: new Date().toISOString(),
           status: "completed",
@@ -933,7 +1118,7 @@ export function RepresentativeChatPanel(props: {
         });
         setBusy(false);
         activeClientMessageIdRef.current = null;
-        setConversationState("active");
+        if (!payload.taskControl) setConversationState("active");
       } else if (payload.heldForOperator || payload.status === "waiting_human") {
         // The acceptance response proves that AI generation was held, but it
         // cannot distinguish an existing human assignment from a new queue
@@ -954,18 +1139,43 @@ export function RepresentativeChatPanel(props: {
         if (activeClientMessageIdRef.current === userMessage.id) {
           subscribeToRun(payload.runId);
         }
-      } else {
-        throw new Error(t.errorGeneric);
       }
     } catch (submitError) {
+      if (revision !== visitorRevision.current || (post && attachmentPost.current !== post)) return;
       setMessages((current) => current.map((message) =>
         message.id === userMessage.id
           ? { ...message, status: "failed" }
           : message));
-      setError(submitError instanceof Error ? submitError.message : t.errorGeneric);
+      if (!shortcut) setInput(draft => draft || value);
+      const reason = service && submitError instanceof TypeError
+        ? (zh ? "尚未收到发送回执，请检查网络后重试。" : "No delivery confirmation. Check your connection and try again.")
+        : submitError instanceof Error ? submitError.message : t.errorGeneric;
+      setError(reason);
+      if (post?.acknowledge && !rejected) {
+        missingReceipts.current.set(userMessage.id, post.acknowledge);
+        failedUploadDraft.current = {
+          id: userMessage.id,
+          clear() {
+            setPendingAttachments(current => current.filter(file => !submittedAttachments.includes(file)));
+            if (inputEdits.current === inputAtSubmit) setInput(current => current === value ? "" : current);
+            setSelectedSkill(current => current === selectedSkill ? "" : current);
+            setError(current => current === reason ? null : current);
+          },
+        };
+      }
       activeClientMessageIdRef.current = null;
       setBusy(false);
+    } finally {
+      if (pendingSubmission.current === userMessage) pendingSubmission.current = null;
+      if (post && attachmentPost.current === post) attachmentPost.current = null;
     }
+  }
+
+  function removeAttachment(index: number) {
+    files.clearNotice();
+    setError(null);
+    setPendingAttachments(current => current.filter((_, itemIndex) => itemIndex !== index));
+    inputRef.current?.focus({ preventScroll: true });
   }
 
   function selectAttachments(event: React.ChangeEvent<HTMLInputElement>) {
@@ -1002,9 +1212,33 @@ export function RepresentativeChatPanel(props: {
     setError(null);
   }
 
+  function handoffHeaders() {
+    return { "Content-Type": "application/json",
+      ...(props.checkoutScope ? { "X-Delegate-Checkout-Scope": props.checkoutScope } : {}) };
+  }
+
+  // A delayed mutation response may describe an older request than the stream.
+  // Only a racing event needs a fresh read. Never overwrite a newer stream event.
+  async function refreshRacingHandoff(before: number) {
+    const revision = historyEvents.current;
+    if (before === revision) return false;
+    const response = await fetch(`/reps/${props.representativeSlug}/chat`, { cache: "no-store" });
+    if (!response.ok) throw new Error(t.handoffControlFailed);
+    const latest: unknown = await response.json();
+    if (historyEvents.current === revision) {
+      if (!isRestoredChatHistory(latest)) throw new Error(t.handoffControlFailed);
+      setConversationState(latest.state);
+      setHumanActive(latest.humanActive);
+      setActiveHandoffId(latest.handoffId);
+      acceptUsage(latest.usage);
+      setHistoryUnavailable(false);
+    }
+    return true;
+  }
+
   async function confirmHandoffControl() {
-    const action = handoffConfirmation;
-    if (!action || handoffControlBusy) return;
+    if (!handoffConfirmation || handoffControlBusy) return;
+    const before = historyEvents.current;
     setHandoffControlBusy(true);
     setError(null);
     try {
@@ -1012,18 +1246,27 @@ export function RepresentativeChatPanel(props: {
         `/reps/${props.representativeSlug}/handoff`,
         {
           method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action }),
+          headers: handoffHeaders(),
+          body: JSON.stringify(handoffConfirmation),
         },
       );
       const payload = (await response.json().catch(() => ({}))) as {
         conversationState?: string;
         message?: { id: string; text: string; createdAt: string };
         error?: string;
+        code?: string;
       };
+      if (payload.code === "handoff_request_changed" || payload.code === "audience_changed") {
+        setHandoffConfirmation(null);
+        throw new Error(zh ? "人工接待状态已变化，请刷新后重新确认。" : "Human service has changed. Refresh and confirm again.");
+      }
       if (!response.ok) {
         throw new Error(payload.error || t.handoffControlFailed);
       }
+      handoffRequestId.current = null;
+      setHandoffConfirmation(null);
+      if (await refreshRacingHandoff(before)) return;
+      setActiveHandoffId(undefined);
       setHumanActive(false);
       setConversationState(payload.conversationState || "active");
       settleActiveRun();
@@ -1041,7 +1284,6 @@ export function RepresentativeChatPanel(props: {
           status: "completed",
         });
       }
-      setHandoffConfirmation(null);
     } catch (caught) {
       setError(
         caught instanceof Error ? caught.message : t.handoffControlFailed,
@@ -1054,19 +1296,24 @@ export function RepresentativeChatPanel(props: {
   async function stopActiveTask() {
     const runId = activeTaskRef.current;
     if (!runId || taskControlBusy) return;
+    const revision = visitorRevision.current;
+    const browserScope = draftScope.current;
+    if (!browserScope) { setError(scopeUnavailable); return; }
     setTaskControlBusy(true);
     setError(null);
     try {
       const response = await fetch(`/reps/${props.representativeSlug}/chat`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST", headers: { ...chatHeaders(browserScope), "Content-Type": "application/json" },
         body: JSON.stringify({ message: `/cancel ${runId}` }),
       });
-      const result = await response.json() as { error?: string; reply?: { text: string }; taskControl?: { outcome: string } };
+      const result = await response.json() as { error?: string; code?: string; reply?: { text: string }; taskControl?: { outcome: string } };
+      if (revision !== visitorRevision.current) return;
+      if (result.code === "chat_scope_changed") throw new Error(scopeChanged);
       if (!response.ok) throw new Error(result.error || t.taskControlFailed);
       if (result.reply) appendAssistant({ id: `control-${Date.now()}`, role: "assistant", senderType: "system", text: result.reply.text, createdAt: new Date().toISOString(), status: "completed" });
       if (activeTaskRef.current === runId && ["cancel_requested", "unchanged"].includes(result.taskControl?.outcome ?? "")) settleActiveRun();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : t.taskControlFailed);
+      if (revision === visitorRevision.current) setError(caught instanceof Error ? caught.message : t.taskControlFailed);
     } finally { setTaskControlBusy(false); }
   }
 
@@ -1114,6 +1361,7 @@ export function RepresentativeChatPanel(props: {
           message?: {
             id: string;
             text: string;
+            corrected?: boolean;
             status: string;
             createdAt?: string;
             citations: Citation[];
@@ -1147,6 +1395,7 @@ export function RepresentativeChatPanel(props: {
             id: snapshot.message.id,
             role: "assistant",
             text: snapshot.message.text,
+            ...(snapshot.message.corrected ? { corrected: true } : {}),
             senderType: "representative",
             createdAt: snapshot.message.createdAt || new Date().toISOString(),
             status: snapshot.message.status,
@@ -1165,6 +1414,10 @@ export function RepresentativeChatPanel(props: {
           setConversationState("active");
           if (snapshot.status === "completed") { activeTaskRef.current = null; setActiveTaskId(null); }
           finish();
+        } else if (snapshot.status === "waiting_human") {
+          // The run stream ends at handoff; the conversation stream owns the
+          // live queue/assignment state and may already have a newer update.
+          settleActiveRun();
         } else if (["failed", "canceled"].includes(snapshot.status)) {
           activeTaskRef.current = null;
           setActiveTaskId(null);
@@ -1194,6 +1447,8 @@ export function RepresentativeChatPanel(props: {
     }
     activeClientMessageIdRef.current = null;
     setStreamingReply("");
+    setStreamingPhase(null);
+    setProgress(undefined);
     setBusy(false);
   }
 
@@ -1245,11 +1500,13 @@ export function RepresentativeChatPanel(props: {
   const serviceContentVisible = serviceAttentionRequired || showServices;
   const supportsPaidContinuation = accessMode !== "FREE" && (
     accessMode === "CREDITS_ONLY"
+    || Boolean(service)
     || props.hasServicePackages
     || usage.serviceCreditsAvailable > 0
   );
+  const awaitingHuman = humanActive || ["human_active", "needs_human", "waiting_human"].includes(conversationState);
   const continuationBlocked =
-    supportsPaidContinuation
+    !awaitingHuman && supportsPaidContinuation
     && serviceContentVisible
     && usage.serviceCreditsAvailable === 0;
   const serviceCreditsPending =
@@ -1257,7 +1514,7 @@ export function RepresentativeChatPanel(props: {
   const servicePurchaseRequired =
     continuationBlocked && usage.serviceCreditsReserved === 0;
   const lastFreeReply =
-    accessMode === "TRIAL_THEN_CREDITS"
+    !awaitingHuman && accessMode === "TRIAL_THEN_CREDITS"
     && usage.freeRepliesRemaining === 1
     && usage.serviceCreditsAvailable === 0
     && props.serviceCreditPurchaseEnabled;
@@ -1292,10 +1549,92 @@ export function RepresentativeChatPanel(props: {
       : responder.kind === "error"
         ? t.failedReplyDetail
         : null;
+  async function requestHuman() {
+    if (!props.audienceAuthenticated || props.serviceAccountMissing) {
+      setLoginNotice(n => n + 1);
+      return;
+    }
+    if (busy || hydrating || awaitingHuman || handoffControlBusy || requestingHandoff.current) return;
+    requestingHandoff.current = true;
+    const before = historyEvents.current;
+    setHandoffControlBusy(true);
+    setError(null);
+    try {
+      // Retry a lost response with the same id. Do not send the chat draft or attachments.
+      const requestId = handoffRequestId.current ??= crypto.randomUUID();
+      const response = await fetch(`/reps/${props.representativeSlug}/handoff`, {
+        method: "POST", headers: handoffHeaders(),
+        body: JSON.stringify({ action: "request", requestId }),
+      });
+      const result = await response.json() as { status?: string; code?: string; handoffId?: string };
+      if (!response.ok) {
+        if (response.status < 500 && response.status !== 429) handoffRequestId.current = null;
+        if (response.status === 401) {
+          setError(zh ? "请重新登录后申请人工接待。" : "Sign in again to request a human.");
+        } else if (result.code === "audience_changed") {
+          setError(zh ? "登录账号已变化，请刷新页面后再申请。" : "Your account has changed. Reload before requesting human service.");
+        } else if (result.code === "handoff_entitlement_required") {
+          setError(zh ? "当前没有可用的人工权益，可能已用完或已过期。请查看含人工接待的套餐。"
+            : "No human support visits are available. Check your remaining visits and expiry date.");
+        } else if (result.code === "active_request_exists") {
+          setError(zh ? "你已有人工申请，请回到原会话查看。" : "Check the existing request in your original conversation.");
+        } else if (result.code === "handoff_disabled" || result.code === "representative_unavailable") {
+          setError(zh ? "当前暂不接受人工申请。" : "Human support is currently unavailable.");
+        } else if (result.code === "handoff_request_closed") {
+          setError(zh ? "上一次人工申请已结束。如仍有需要，请重新申请。" : "Your last request has ended. You can start a new one.");
+        } else if (response.status === 429) {
+          setError(zh ? "申请过于频繁，请稍后重试。" : "Too many requests. Try again later.");
+        } else throw new Error("unconfirmed");
+        return;
+      }
+      if (result.status !== "waiting_human" && result.status !== "human_active") throw new Error("unconfirmed");
+      handoffRequestId.current = null;
+      if (await refreshRacingHandoff(before)) return;
+      setActiveHandoffId(result.handoffId);
+      if (result.status === "human_active") setHumanActive(true);
+      setConversationState(result.status);
+    } catch {
+      setError(zh ? "未能确认人工申请，请重试或刷新查看接待状态。" : "Could not confirm your request. Retry or refresh to check its status.");
+    } finally {
+      requestingHandoff.current = false;
+      setHandoffControlBusy(false);
+    }
+  }
+  const canAskHuman = service?.handoff && !["human", "waiting"].includes(responder.kind);
+  const skillAction = !humanActive && !servicePurchaseRequired ? (
+    <button className={service ? "d-button d-ghost" : "button-secondary"} disabled={busy || hydrating || files.busy}
+      aria-expanded={skillPickerOpen} aria-controls={skillPickerOpen ? "representative-chat-skill-picker" : undefined}
+      onClick={() => {
+        setSkillPickerOpen(!skillPickerOpen);
+        if (!skillPickerOpen) void loadSkillCatalog();
+      }} type="button">
+      {selectedSkill ? skillCatalog.skills.find(skill => skill.choice === selectedSkill)?.name ?? skillLabel.button : skillLabel.button}
+    </button>
+  ) : null;
+  const quickQuestions = faqQuestions.length > 0 && service ? (
+    <section className="d-public-faq" aria-label={zh ? "常见问题" : "FAQ"}>
+      <h2><MessagesSquare/>{zh ? "常见问题" : "FAQ"}</h2>
+      <div className="d-public-prompts">{faqQuestions.map((q, i) =>
+        <button type="button" className="d-button" key={q} title={q} disabled={busy || hydrating} onClick={() => sendFaqQuestion(q)}>
+          <span aria-hidden="true" className="d-public-faq-number">{i+1}</span><span>{q}</span>
+        </button>)}</div>
+    </section>
+  ) : null;
   return (
-    <section className="representative-conversation-shell" id="chat">
-      <div className={`representative-chat-first-grid${profileRailOpen ? " is-profile-open" : " is-profile-collapsed"}${profileRailReady ? "" : " is-profile-pending"}`}>
-        <div className={messages.length <= 1 ? "representative-chat-surface is-empty" : "representative-chat-surface"}>
+    <section className={service ? "d-public-layout" : "representative-conversation-shell"} id="chat">
+      {loginNotice > 0 && (!props.audienceAuthenticated || props.serviceAccountMissing) && (
+        <div className="d-login-notice" role="status">
+          <UserRound size={18} />
+          <span>{props.serviceAccountMissing
+            ? (zh ? "当前账号未关联有效身份，请重新登录后再申请。" : "No verified account is linked. Sign in again to request help.")
+            : zh ? "申请人工服务前，请先登录 Delegate。登录后请重新申请。" : "Please sign in to Delegate, then request a human again."}</span>
+          <a href={buildPublicAudienceLoginHref(props.representativeSlug, props.locale)}>{zh ? "去登录" : "Sign in"}</a>
+          <button type="button" aria-label={zh ? "关闭提示" : "Dismiss"} onClick={() => setLoginNotice(0)}>×</button>
+        </div>
+      )}
+      <div className={service ? "d-public-column" : `representative-chat-first-grid${profileRailOpen ? " is-profile-open" : " is-profile-collapsed"}${profileRailReady ? "" : " is-profile-pending"}`}>
+        <div className={service ? "d-public-chat" : messages.length <= 1 ? "representative-chat-surface is-empty" : "representative-chat-surface"}>
+          {service ? <ServiceHeader service={service} status={responder.label}/> :
           <header aria-label={t.sessionLabel} className="representative-conversation-heading representative-chat-header">
             <div className="representative-chat-identity">
               <span aria-hidden="true" className="representative-chat-identity-avatar">
@@ -1329,10 +1668,10 @@ export function RepresentativeChatPanel(props: {
                 <ProfilePanelIcon />
               </button>
             </div>
-          </header>
+          </header>}
           <div
             ref={chatLogRef}
-            className="representative-chat-log"
+            className={service ? "d-public-transcript" : "representative-chat-log"}
             role="log"
             aria-label={props.locale === "zh" ? "对话记录" : "Conversation history"}
             aria-relevant="additions"
@@ -1368,7 +1707,8 @@ export function RepresentativeChatPanel(props: {
                       <time dateTime={message.createdAt} title={displayDateTime}>{displayTime}</time>
                     </header>
                     <p>{displayText}</p>
-                  {message.attachments?.length ? (
+                    {message.correctionNotice && <details><summary>{props.locale==="zh"?"查看修正详情":"View correction"}</summary><p>{props.locale==="zh"?"修正前":"Before"} · {message.correctionNotice.before}</p><p>{props.locale==="zh"?"修正后":"After"} · {message.correctionNotice.after}</p>{message.correctionNotice.note && <p>{message.correctionNotice.note}</p>}</details>}
+                    {message.attachments?.length ? (
                       <div className="representative-chat-artifacts">
                         <strong>{t.artifactsLabel}</strong>
                         {message.attachments.map((attachment) => (
@@ -1390,8 +1730,9 @@ export function RepresentativeChatPanel(props: {
               }
 
               return (
-                <article className={`representative-chat-message representative-chat-message-${message.role}${isOperator ? " is-operator" : ""}`} key={message.id}>
-                  <div
+                <article className={service ? "d-public-message" + (message.role === "user" ? " is-visitor" : "") : `representative-chat-message representative-chat-message-${message.role}${isOperator ? " is-operator" : ""}`} key={message.id}>
+                  {service ? (message.role === "user" ? <span className="d-public-avatar is-visitor" aria-hidden="true">{zh?"访":"V"}</span> :
+                    isOperator ? <span className="d-public-avatar" aria-hidden="true"><UserRound/></span> : <Portrait service={service}/>) : <div
                     aria-label={message.role === "user" ? t.visitorAvatarLabel : isOperator ? t.humanAvatarLabel(senderName) : t.aiAvatarLabel(senderName)}
                     className={`representative-message-avatar${message.role === "user" ? " is-visitor" : isOperator ? " is-operator" : " is-ai"}`}
                     role="img"
@@ -1400,13 +1741,15 @@ export function RepresentativeChatPanel(props: {
                     {!isOperator && message.role === "assistant" ? (
                       <b aria-label={t.aiAvatarBadgeLabel}>AI</b>
                     ) : null}
-                  </div>
-                  <div className="representative-message-content">
-                    <div className="representative-message-bubble">
+                  </div>}
+                  <div className={service ? "d-public-message-content" : "representative-message-content"}>
+                    {service && <span className="d-public-speaker">{senderName}{isOperator ? (zh ? " · 人工" : " · Human") : ""}</span>}
+                    <div className={service ? "d-public-bubble" : "representative-message-bubble"}>
+                      {message.corrected && <small>{props.locale==="zh"?"委托人已纠正":"Corrected by owner"}</small>}
                       {message.publicKnowledgeIncomplete ? (
                         <small className="representative-answer-source-disclosure">{t.publicKnowledgeIncomplete}</small>
                       ) : null}
-                      <PublicChatText text={message.text} ranges={message.citationRanges} messageId={message.id} representativeSlug={props.representativeSlug} locale={props.locale} />
+                      {(!service || (message.text && !(message.text === "[附件]" && message.attachments?.length))) && <PublicChatText text={message.text} authenticated={Boolean(props.audienceAuthenticated)} ranges={message.citationRanges} messageId={message.id} representativeSlug={props.representativeSlug} locale={props.locale} />}
                   {message.role === "assistant" && !isOperator ? <>{message.citationRanges === undefined ? <PublicAnswerSources sources={message.sources} citations={message.citations} locale={props.locale} /> : null}<PublicExecution calls={message.execution} locale={props.locale} /></> : null}
                   {message.role === "assistant"
                     && !message.sources?.length && !message.citations?.length
@@ -1424,7 +1767,9 @@ export function RepresentativeChatPanel(props: {
                           : t.generalModelSourceDisclosure}
                     </small>
                   ) : null}
-                  {message.role === "assistant" && !props.audienceAuthenticated && message.suggestedActions?.some(action => action.type === "login") ? (
+                  {message.role === "assistant" && message.suggestedActions?.some(action => action.type === "login") ? props.audienceAuthenticated ? (
+                    <small>{zh ? "登录不会自动提交申请。请以当前账号的申请状态为准。" : "Signing in does not submit requests. Check your current request status."}</small>
+                  ) : (
                     <a href={buildPublicAudienceLoginHref(props.representativeSlug, props.locale)}>
                       {props.locale === "zh" ? "登录后继续" : "Log in to continue"}
                     </a>
@@ -1434,7 +1779,15 @@ export function RepresentativeChatPanel(props: {
                       {props.locale === "zh" ? "查看常见问题" : "View frequently asked questions"}
                     </a>
                   ) : null}
-                  {message.attachments?.length ? (
+                  {service && message.role === "user" && message.attachments?.length ? (
+                    <div className="d-public-message-files" aria-label={zh ? "消息附件" : "Attachments"}>
+                      {message.attachments.map(file => <div className="d-public-file" key={file.id}>
+                        <span className="d-public-file-icon"><FileText/></span>
+                        <div className="d-public-file-meta"><strong title={file.fileName}>{file.fileName}</strong><span>{formatAttachmentBytes(file.sizeBytes)}</span></div>
+                        {file.url && <a href={file.url}>{t.downloadArtifact}</a>}
+                      </div>)}
+                    </div>
+                  ) : message.attachments?.length ? (
                     <div className="representative-chat-artifacts">
                       <strong>{t.artifactsLabel}</strong>
                       {message.attachments.map((attachment) => (
@@ -1452,7 +1805,8 @@ export function RepresentativeChatPanel(props: {
                     </div>
                   ) : null}
                     </div>
-                    <footer className="representative-message-actions">
+                    {service && message.id === "welcome" && messages.length === 1 && <GuideQuestions service={service} faq={faqQuestions} send={sendFaqQuestion} disabled={busy || hydrating}/>}
+                    {(!service || (message.id !== "welcome" && message.text && message.text !== "[附件]")) && <footer className="representative-message-actions">
                       {visibleStatus ? <span className="representative-message-status">{visibleStatus}</span> : null}
                       <span className="representative-message-actions-tools">
                         <time className="representative-message-time" dateTime={message.createdAt} title={displayDateTime}>{displayTime}</time>
@@ -1473,19 +1827,21 @@ export function RepresentativeChatPanel(props: {
                           </span>
                         </button>
                       </span>
-                    </footer>
+                    </footer>}
                   </div>
                 </article>
               );
             })}
             {busy && responder.kind === "ai" ? (
-              <article className="representative-chat-message representative-chat-message-assistant is-pending">
+              <article className={service ? "d-public-message" : "representative-chat-message representative-chat-message-assistant is-pending"}>
+                {service ? <Portrait service={service}/> :
                 <div aria-label={t.aiAvatarLabel(props.representativeName)} className="representative-message-avatar is-ai" role="img">
                   <span aria-hidden="true">{getAvatarInitials(props.representativeName)}</span>
                   <b aria-label={t.aiAvatarBadgeLabel}>AI</b>
-                </div>
-                <div className="representative-message-content">
-                  <div className="representative-message-bubble">
+                </div>}
+                <div className={service ? "d-public-message-content" : "representative-message-content"}>
+                  {service && <span className="d-public-speaker">{service.name}</span>}
+                  <div className={service ? "d-public-bubble" : "representative-message-bubble"}>
                     <PublicChatText
                       text={streamingReply || ""}
                     />
@@ -1499,7 +1855,7 @@ export function RepresentativeChatPanel(props: {
             ) : null}
           </div>
 
-          {messages.length === 1 && messages[0]?.id === "welcome" && faqQuestions.length > 0 ? (
+          {!service && (props.featuredFaqPersistent || (messages.length === 1 && messages[0]?.id === "welcome")) && faqQuestions.length > 0 ? (
             <div className="representative-chat-starters" aria-label={t.faqSuggestionsLabel}>
               <span>{t.faqSuggestionsLabel}</span>
               <div>{faqQuestions.map((question) => (
@@ -1521,13 +1877,15 @@ export function RepresentativeChatPanel(props: {
             apiRef={requestPromptRef}
             revealIfCovered={files.open ? files.toggle : undefined}
             locale={props.locale}
-            key={`${props.representativeSlug}:${Boolean(props.audienceAuthenticated)}`}
+            key={JSON.stringify([props.representativeSlug, props.audienceAuthenticated, props.checkoutScope])}
+            checkoutScope={props.checkoutScope ?? null}
             slug={props.representativeSlug}
-            authenticated={Boolean(props.audienceAuthenticated)}
+            authenticated={Boolean(props.audienceAuthenticated && !props.serviceAccountMissing)}
             refreshKey={`${messages.at(-1)?.id ?? ""}:${busy}`}
           />
-          <form className="representative-chat-form representative-chat-composer" onSubmit={handleSubmit}>
-            <header className="representative-chat-composer-header">
+          <form className={service ? "d-public-compose d-public-form" : "representative-chat-form representative-chat-composer"} onSubmit={handleSubmit}>
+            {quickQuestions}
+            {(!service || props.audienceAuthenticated || responder.kind === "human" || responder.kind === "waiting") && <header className="representative-chat-composer-header">
               <span className="representative-chat-composer-recipient">{responder.kind === "human"
                 ? t.humanComposerContext
                 : responder.kind === "waiting"
@@ -1543,18 +1901,17 @@ export function RepresentativeChatPanel(props: {
                 {props.locale === "zh" ? "文件任务" : "File tasks"}
                 {fileQuestions > 0 && (props.locale === "zh" ? ` · ${fileQuestions} 项待答` : ` · ${fileQuestions} waiting`)}
               </button>}
-              <a href={buildLocalizedHref(`/reps/${encodeURIComponent(props.representativeSlug)}/requests`, props.locale)} className="representative-request-history">
+              <a href={buildLocalizedHref(`/reps/${encodeURIComponent(props.representativeSlug)}/requests`, props.locale)} className="representative-request-history" hidden={Boolean(service)}>
                 {props.locale === "zh" ? "申请记录 / 手填申请" : "Requests / application form"}
               </a>
               {responder.kind === "waiting" || responder.kind === "human" ? (
                 <button
                   className="representative-handoff-control-trigger"
                   disabled={handoffControlBusy || hydrating}
-                  onClick={() => setHandoffConfirmation(
-                    responder.kind === "human"
-                      ? "end_human_service"
-                      : "cancel_request",
-                  )}
+                  onClick={() => setHandoffConfirmation({
+                    action: responder.kind === "human" ? "end_human_service" : "cancel_request",
+                    handoffId: activeHandoffId,
+                  })}
                   type="button"
                 >
                   {responder.kind === "human"
@@ -1562,7 +1919,7 @@ export function RepresentativeChatPanel(props: {
                     : t.cancelHandoffRequest}
                 </button>
               ) : null}
-            </header>
+            </header>}
             {handoffConfirmation ? (
               <div
                 aria-labelledby="representative-handoff-confirmation-title"
@@ -1571,11 +1928,11 @@ export function RepresentativeChatPanel(props: {
               >
                 <div>
                   <strong id="representative-handoff-confirmation-title">
-                    {handoffConfirmation === "cancel_request"
+                    {handoffConfirmation.action === "cancel_request"
                       ? t.cancelHandoffTitle
                       : t.endHumanServiceTitle}
                   </strong>
-                  <p>{handoffConfirmation === "cancel_request"
+                  <p>{handoffConfirmation.action === "cancel_request"
                     ? t.cancelHandoffDetail
                     : t.endHumanServiceDetail}</p>
                 </div>
@@ -1596,20 +1953,31 @@ export function RepresentativeChatPanel(props: {
                   >
                     {handoffControlBusy
                       ? t.updatingHumanService
-                      : handoffConfirmation === "cancel_request"
+                      : handoffConfirmation.action === "cancel_request"
                         ? t.confirmCancelHandoff
                         : t.confirmEndHumanService}
                   </button>
                 </div>
               </div>
             ) : null}
-            <div className="representative-chat-composer-body">
+            {service && pendingAttachments.length > 0 && <section className="d-public-attachments">
+              <div className="d-public-attachments-heading"><Paperclip/>{zh?"待发送附件":"Attachments"}<span>{pendingAttachments.length}</span></div>
+              <div className="d-public-attachment-list">{pendingAttachments.map((file,i) => <div key={i} className="d-public-file">
+                <span className="d-public-file-icon"><FileText/></span>
+                <div className="d-public-file-meta"><strong title={file.name}>{file.name}</strong>
+                  <span>{formatAttachmentBytes(file.size)} · {busy ? (zh?"发送中":"Sending") : (zh?"待发送":"Ready")}</span></div>
+                <button type="button" className="d-button" disabled={busy || hydrating || files.busy} aria-label={t.removeAttachment(file.name)}
+                  onClick={() => removeAttachment(i)}><X/></button>
+              </div>)}</div>
+            </section>}
+            {service && <label htmlFor="representative-chat-input" className="d-public-question-label">{zh ? "向对外代理提问" : "Ask a question"}</label>}
+            <div className={service ? undefined : "representative-chat-composer-body"}>
               <textarea
                 aria-describedby={composerDescription}
                 aria-label={t.inputLabel}
-                className="dashboard-textarea representative-chat-textarea"
+                className={service ? undefined : "dashboard-textarea representative-chat-textarea"} maxLength={service ? 2000 : undefined}
                 id="representative-chat-input"
-                onChange={(event) => setInput(event.target.value)}
+                onChange={(event) => { inputEdits.current++; setInput(event.target.value); }}
                 onKeyDown={(event) => {
                   if (
                     event.key !== "Enter"
@@ -1621,9 +1989,9 @@ export function RepresentativeChatPanel(props: {
                   event.preventDefault();
                   event.currentTarget.form?.requestSubmit();
                 }}
-                placeholder={t.placeholder}
+                placeholder={service ? (zh ? "说说你的问题，或希望完成什么…" : "Ask a question or describe your task…") : t.placeholder}
                 ref={inputRef}
-                rows={3}
+                rows={service ? 2 : 3}
                 value={input}
               />
             </div>
@@ -1651,7 +2019,7 @@ export function RepresentativeChatPanel(props: {
                 ) : null}
               </div>
             ) : null}
-            {pendingAttachments.length ? (
+            {!service && pendingAttachments.length ? (
               <div className="representative-chat-pending-attachments" aria-label={t.selectedAttachments}>
                 {pendingAttachments.map((file, index) => (
                   <div key={`${file.name}-${file.size}-${index}`}>
@@ -1660,12 +2028,7 @@ export function RepresentativeChatPanel(props: {
                     <button
                       aria-label={t.removeAttachment(file.name)}
                       disabled={busy || hydrating || files.busy}
-                      onClick={() => {
-                        files.clearNotice();
-                        setError(null);
-                        setPendingAttachments((current) => current.filter((_, itemIndex) => itemIndex !== index));
-                        inputRef.current?.focus({ preventScroll: true });
-                      }}
+                      onClick={() => removeAttachment(index)}
                       type="button"
                     >
                       ×
@@ -1699,7 +2062,9 @@ export function RepresentativeChatPanel(props: {
                   <p>
                     {props.serviceCreditPurchaseEnabled
                       ? t.serviceGateDetail
-                      : props.humanInLoop
+                      : service && props.hasServicePackages
+                        ? (zh ? "套餐暂时无法支付，请稍后再试。" : "Checkout is temporarily unavailable. Try again later.")
+                        : props.humanInLoop
                         ? t.serviceGateHandoffDetail
                         : t.commerceUnavailableDetail(false)}
                   </p>
@@ -1712,7 +2077,7 @@ export function RepresentativeChatPanel(props: {
                   >
                     {t.openRecharge}
                   </button>
-                ) : props.humanInLoop ? (
+                ) : props.humanInLoop && (!service || !props.hasServicePackages) ? (
                   <button
                     className="button-secondary"
                     onClick={(event) => revealProfileRail(event.currentTarget)}
@@ -1730,18 +2095,22 @@ export function RepresentativeChatPanel(props: {
                 </button>
               </div>
             ) : null}
-            <footer className="dashboard-form-footer representative-chat-composer-actions">
+            {service ? <div className="d-public-compose-actions">
+              <input accept={PUBLIC_CHAT_ATTACHMENT_ACCEPT} aria-label={t.addAttachments} aria-describedby={attachmentDescription} hidden multiple onChange={selectAttachments} ref={attachmentInputRef} type="file"/>
+              <button type="button" className="d-button d-public-attach-button" aria-describedby={attachmentDescription} disabled={busy || hydrating || files.busy || pendingAttachments.length >= PUBLIC_CHAT_ATTACHMENT_MAX_FILES}
+                onClick={() => attachmentInputRef.current?.click()}><Paperclip/>{t.attach}</button>
+              <div>
+                {canAskHuman && <button className="d-button d-ghost" type="button" disabled={busy || hydrating || handoffControlBusy} onClick={requestHuman}><UserRound/>{zh?"申请人工":"Request a human"}</button>}
+                {activeTaskId && <button type="button" className="d-button" disabled={taskControlBusy || hydrating} onClick={() => void stopActiveTask()}>{taskControlBusy?t.stoppingTask:t.stopTask}</button>}
+                {skillAction}
+                <button type="submit" className="d-button d-primary" aria-describedby={attachmentDescription}
+                  disabled={busy || hydrating || files.busy || csvBlocked || (!input.trim() && !pendingAttachments.length)}>
+                  {sendLabel}<ArrowUp/>
+                </button>
+              </div>
+            </div> : <footer className="dashboard-form-footer representative-chat-composer-actions">
               <div className="button-row">
-                {!humanActive && !servicePurchaseRequired ? (
-                  <button className="button-secondary" disabled={busy || hydrating}
-                    aria-expanded={skillPickerOpen} aria-controls={skillPickerOpen ? "representative-chat-skill-picker" : undefined}
-                    onClick={() => {
-                      setSkillPickerOpen(!skillPickerOpen);
-                      if (!skillPickerOpen) void loadSkillCatalog();
-                    }} type="button">
-                    {selectedSkill ? skillCatalog.skills.find(skill => skill.choice === selectedSkill)?.name ?? skillLabel.button : skillLabel.button}
-                  </button>
-                ) : null}
+                {skillAction}
                 <input
                   accept={PUBLIC_CHAT_ATTACHMENT_ACCEPT}
                   aria-label={t.addAttachments}
@@ -1779,14 +2148,25 @@ export function RepresentativeChatPanel(props: {
                   </button>
                 ) : null}
               </div>
-            </footer>
+            </footer>}
           </form>
           </div>
           {historyUnavailable ? <p id="representative-history-error" className="feedback-error" role="alert">{t.connectionInterruptedDetail}</p> : null}
           {error && !serviceGateCoversError ? <p id="representative-chat-error" className="feedback-error" role="alert">{error}</p> : null}
         </div>
 
-        <button
+        {service ? <aside className="d-public-services" aria-label={zh?"服务套餐":"Service plans"}>
+          <ServiceOffers service={service} paid={accessMode !== "FREE"}>{props.profilePanel}</ServiceOffers>
+          <div className="d-public-balance">
+            {allowanceKnown ? <>
+              <div>{accessPresentation.label}<strong>{accessPresentation.value}</strong></div>
+              {(accessMode !== "FREE" || totalCredits > 0) && <div>{t.purchasedServiceCreditsLabel}<strong>{t.purchasedServiceCredits(usage.serviceCreditsAvailable, totalCredits)}</strong></div>}
+            </> : <div role="status">{allowancePresentation}</div>}
+            {props.hasPublicCommerce && <button className="d-button d-ghost" type="button" onClick={e=>openProfileSection("services",e.currentTarget)}>{t.openServices}</button>}
+            <a className="d-button d-ghost" href={buildLocalizedHref("/reps/"+service.slug+"/requests",props.locale)}>{zh?"申请记录 / 手填申请":"Requests / application form"}</a>
+          </div>
+          <PublishedStatus zh={zh}/>
+        </aside> : <><button
           aria-label={t.closeProfilePanel}
           className={`representative-profile-rail-backdrop${profileRailOpen ? " is-open" : ""}`}
           onClick={() => setProfileRailVisibility(false)}
@@ -1853,7 +2233,7 @@ export function RepresentativeChatPanel(props: {
             </div>
           </details>
           {props.profilePanel}
-        </aside>
+        </aside></>}
       </div>
     </section>
   );

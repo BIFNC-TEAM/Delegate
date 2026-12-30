@@ -16,6 +16,7 @@
     "@delegate/runtime": "workspace:*",
     "@delegate/web-data": "workspace:*",
     "@delegate/web-ui": "workspace:*",
+    "lucide-react": "1.17.0",
     "next": "^16.2.11",
     "qrcode.react": "^4.2.0",
     "react": "^19.2.0",

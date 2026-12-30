@@ -6,6 +6,8 @@ import { getRepresentativeRuntimeSetupSnapshot } from "@delegate/web-data";
 import { digest, fixture, nextRun } from "./citation-postgres-fixture";
 import { acceptInboundConversationMessage } from "../src/conversation-platform";
 import { prisma } from "../src/prisma";
+import { loadSafeCitationHistory } from "../src/citation-history";
+import { createAgentContextAuthorization, revalidateAgentContextDeliveryInTransaction } from "../src/agent-context-authorization";
 import { readPublishedKnowledgeByProjectionInTransaction } from "../src/openviking";
 import { resolveConversationWorkerConfig } from "../../../apps/conversation-worker/src/config";
 import { startGenerationLeaseHeartbeat, type GenerationItem } from "../../../apps/conversation-worker/src/generation-lease";
@@ -36,7 +38,7 @@ type Envelope = {
 type Candidate = { candidateId: string; title: string; heading?: string };
 type ToolCall = { name: string; args: Record<string, string> };
 
-async function publishFixture() {
+async function publishFixture(secondTitle: string) {
   const base = await fixture();
   const body = `[定制商品未发货退款](#refund)\n${filler}\n## 定制商品退款\n${refund}\n- ${condition}`;
   expect(body.indexOf(refund)).toBeGreaterThan(4_000);
@@ -53,7 +55,7 @@ async function publishFixture() {
       where: { id: base.assetId }, data: { title: "定制商品退款规则", extractedText: body, checksum: digest(body) },
     }),
     prisma.knowledgeAsset.create({
-      data: { ownerId: rep.ownerId, kind: "TEXT", status: "READY", visibility: "PUBLIC_MATERIAL", title: "Return payment method", extractedText: `${filler}\n${refundMethod}`, checksum: digest(`${filler}\n${refundMethod}`),
+      data: { ownerId: rep.ownerId, kind: "TEXT", status: "READY", visibility: "PUBLIC_MATERIAL", title: secondTitle, extractedText: `${filler}\n${refundMethod}`, checksum: digest(`${filler}\n${refundMethod}`),
         representativeLinks: { create: { representativeId: rep.id, enabled: true, reviewStatus: "APPROVED" } },
       },
     }),
@@ -113,9 +115,17 @@ const suite = describe.skipIf(!enabled);
 suite("published passages through the Worker and model HTTP transport", () => {
   afterAll(() => prisma.$disconnect());
 
-  it.each(["two_sources_and_old_number", "no_passage", "withdrawn_candidate", "OWNER_ONLY", "ORGANIZATION_SHARED", "candidate_only"] as const)("%s", async scenario => {
-    const publication = await publishFixture();
-    const withdrawn = scenario === "withdrawn_candidate" || scenario === "OWNER_ONLY" || scenario === "ORGANIZATION_SHARED";
+  it.each([
+    "two_sources_and_old_number", "no_passage", "withdrawn_candidate", "withdrawn_use_other",
+    "title_delivery", "title_replaced", "title_revoked_at_reply", "same_title", "overlap_title",
+    "OWNER_ONLY", "ORGANIZATION_SHARED", "candidate_only",
+  ] as const)("%s", async scenario => {
+    const sameTitle = scenario === "same_title";
+    const secondTitle = sameTitle ? "定制商品退款规则" : scenario === "overlap_title" ? "定制商品退款方式" : "Return payment method";
+    const publication = await publishFixture(secondTitle);
+    const useOther = scenario === "withdrawn_use_other" || scenario === "overlap_title";
+    const titleOnly = scenario === "title_delivery" || scenario === "title_revoked_at_reply";
+    const withdrawn = useOther || scenario === "withdrawn_candidate" || scenario === "OWNER_ONLY" || scenario === "ORGANIZATION_SHARED";
     const inputs: ModelMessage[][] = [];
     let searchCalls = 0;
     let historicalNumber: string | undefined;
@@ -156,17 +166,24 @@ suite("published passages through the Worker and model HTTP transport", () => {
           offered = JSON.parse(envelopes[0]!.text).candidates;
           if (scenario === "OWNER_ONLY" || scenario === "ORGANIZATION_SHARED") {
             await prisma.knowledgeAsset.update({ where: { id: publication.assetId }, data: { visibility: scenario } });
-          } else if (scenario === "withdrawn_candidate") {
+          } else if (useOther || scenario === "withdrawn_candidate" || scenario === "title_revoked_at_reply") {
             await prisma.knowledgeAssetRepresentative.updateMany({ where: { assetId: publication.assetId, representativeId: publication.repId }, data: { enabled: false } });
           }
-          if (scenario !== "candidate_only") {
+          if (sameTitle) {
+            call = { name: "read_authorized_knowledge", args: { candidateId: offered[1]!.candidateId, query: "unopened custom accessories reimbursement payment method" } };
+          } else if (scenario === "title_replaced") content = `《${offered[0]!.title}》规定退款需 7 天。`;
+          else if (titleOnly) content = `<partial>尚不能核实《${offered[0]!.title}》的条款。</partial>`;
+          else if (scenario !== "candidate_only") {
             call = { name: "read_authorized_knowledge", args: { candidateId: offered[0]!.candidateId,
-              query: scenario === "two_sources_and_old_number" ? "定制商品尚未发货退款时适用条件" : "insurance liability exclusions" } };
+              query: scenario === "two_sources_and_old_number" ? "定制商品尚未发货退款时适用条件" : useOther ? `${offered[0]!.title} 的退款条件` : "insurance liability exclusions" } };
           }
         } else if (step === 2 && scenario === "no_passage") {
           call = { name: "read_authorized_knowledge", args: { candidateId: offered[0]!.candidateId, query: "国际保险理赔范围" } };
-        } else if (step === 2 && scenario === "two_sources_and_old_number") {
+        } else if (step === 2 && (useOther || scenario === "two_sources_and_old_number")) {
           call = { name: "read_authorized_knowledge", args: { candidateId: offered[1]!.candidateId, query: "unopened custom accessories reimbursement payment method" } };
+        } else if (useOther || sameTitle) {
+          const remaining = envelopes.find(envelope => envelope.text.includes(refundMethod))?.sources[0];
+          if (remaining) content = `<reference source="${remaining.id}">《${secondTitle}》说明未拆封的定制配件可按原支付方式退款。</reference>`;
         } else if (scenario === "two_sources_and_old_number") {
           const main = envelopes.find(envelope => envelope.text.includes(condition))?.sources[0];
           const secondary = envelopes.find(envelope => envelope.text.includes(refundMethod))?.sources[0];
@@ -193,16 +210,34 @@ suite("published passages through the Worker and model HTTP transport", () => {
     vi.stubEnv("DELEGATE_V2_MODEL_ID", "synthetic-r014-model");
     vi.stubEnv("DELEGATE_V2_MODEL_API_KEY", "fixture-only");
     try {
-      const first = await runWorker(publication, publication.runId, publication.messageId, publication.outboxId, question);
+      const run = () => runWorker(publication, publication.runId, publication.messageId, publication.outboxId, question);
+      if (scenario === "title_revoked_at_reply") {
+        await expect(run()).rejects.toThrow("agent_context_authorization_failed");
+        expect(serverError).toEqual([]);
+        expect(responseIndex).toBe(2);
+        const stored = await prisma.generationRun.findUniqueOrThrow({ where: { id: publication.runId } });
+        expect(stored.outputMessageId).toBeNull();
+        return;
+      }
+      const first = await run();
       expect(serverError).toEqual([]);
       expect(searchCalls).toBe(1);
       const toolEnvelopes = (messages: ModelMessage[]) => messages.filter(message => message.role === "tool")
         .map(message => JSON.parse(String(message.content)) as Envelope);
+      // A file name can be disclosed by discovery, never by the standing prompt.
+      expect(JSON.stringify(inputs[0])).not.toContain("定制商品退款规则");
+      expect(JSON.stringify(inputs[0])).not.toContain(secondTitle);
+      for (const messages of inputs) {
+        const system = JSON.stringify(messages.filter(message => message.role === "system"));
+        for (const asset of publication.projections) expect(system).not.toContain(asset.knowledgeAssetId!);
+        expect(system).not.toContain("定制商品退款规则");
+        expect(system).not.toContain(secondTitle);
+      }
       const discovery = toolEnvelopes(inputs[1]!)[0]!;
       expect(discovery.sources).toEqual([]);
       expect(JSON.parse(discovery.text).candidates).toEqual([
         { candidateId: expect.any(String), title: "定制商品退款规则", heading: "定制商品退款" },
-        { candidateId: expect.any(String), title: "Return payment method" },
+        { candidateId: expect.any(String), title: secondTitle },
       ]);
       expect(JSON.stringify(inputs)).not.toContain(remoteOnly);
       expect(JSON.stringify(inputs)).not.toContain(workingCopyOnly);
@@ -210,6 +245,71 @@ suite("published passages through the Worker and model HTTP transport", () => {
       expect(discovery.text).not.toContain("viking://");
       const finalTools = toolEnvelopes(inputs.at(-1)!);
       const injected = first.run.memoryUseRun?.items.filter(item => item.injectedAt);
+      const canDeliver = () => prisma.$transaction(tx => revalidateAgentContextDeliveryInTransaction(tx, {
+        runId: publication.runId, conversationId: publication.conversationId, outputMessageId: first.run.outputMessage!.id,
+      }));
+      if (sameTitle) {
+        expect(first.result.status).toBe("completed");
+        expect(first.run.outputMessage?.text).toContain(secondTitle);
+        expect(injected?.map(item => item.publicKnowledgeProjectionId)).toEqual([publication.projections[1]!.id]);
+        for (const index of [0, 1]) {
+          await prisma.knowledgeAssetRepresentative.updateMany({
+            where: { assetId: publication.projections[index]!.knowledgeAssetId!, representativeId: publication.repId }, data: { enabled: false },
+          });
+          expect(await canDeliver()).toBe(index === 0);
+        }
+        return;
+      }
+      if (scenario === "title_replaced" || scenario === "title_delivery") {
+        const replaced = scenario === "title_replaced";
+        const expected = replaced ? "暂时无法核实这项具体服务政策" : "定制商品退款规则";
+        expect(first.run.outputMessage?.text).toContain(expected);
+        expect(injected).toHaveLength(0);
+        expect(await prisma.episodeCitationSource.count({ where: { episodeId: publication.episodeId } })).toBe(0);
+        expect(await canDeliver()).toBe(true);
+        await prisma.conversationEpisode.update({ where: { id: publication.episodeId }, data: { status: "ACTIVE" } });
+        await wait(2);
+        const queued = await nextRun(publication);
+        await createAgentContextAuthorization(queued.input);
+        const previous = async () => (await loadSafeCitationHistory({ ...queued.input, byteBudget: 20_000 })).messages.at(-1)?.text;
+        // The original answer stays intact. Subsequent model calls must
+        // retrieve a file name again instead of inheriting a detached label.
+        expect(await previous()).toContain(replaced ? expected : "尚不能核实");
+        expect(await previous()).not.toContain("定制商品退款规则");
+        for (const index of [1, 0]) {
+          await prisma.knowledgeAssetRepresentative.updateMany({
+            where: { assetId: publication.projections[index]!.knowledgeAssetId!, representativeId: publication.repId }, data: { enabled: false },
+          });
+          expect(await canDeliver()).toBe(replaced || index === 1);
+          const projected = await previous();
+          if (replaced) expect(projected).toContain(expected);
+          else {
+            expect(projected).not.toContain("定制商品退款规则");
+            expect(projected).toContain("尚不能核实");
+          }
+        }
+        return;
+      }
+      if (withdrawn) {
+        expect(inputs.length).toBeGreaterThan(2);
+        for (const messages of inputs.slice(2)) {
+          expect(JSON.stringify(messages)).not.toContain("定制商品退款规则");
+          expect(JSON.parse(toolEnvelopes(messages)[0]!.text).candidates).toEqual([offered[1]]);
+          expect(JSON.stringify(messages)).not.toContain(condition);
+        }
+      }
+      if (useOther) {
+        expect(first.result.status).toBe("completed");
+        expect(first.run.outputMessage?.text).toContain("按原支付方式退款");
+        expect(first.run.outputMessage?.text).toContain(secondTitle);
+        expect(first.run.outputMessage?.text).not.toContain("定制商品退款规则");
+        expect(finalTools[1]?.text).toContain("candidate_unavailable");
+        expect(finalTools[2]?.text).toContain(refundMethod);
+        expect(injected?.map(item => item.publicKnowledgeProjectionId)).toEqual([publication.projections[1]!.id]);
+        expect(injected?.[0]?.citedAt).toBeInstanceOf(Date);
+        expect(await prisma.episodeCitationSource.count({ where: { episodeId: publication.episodeId } })).toBe(1);
+        return;
+      }
       if (scenario !== "two_sources_and_old_number") {
         expect(first.result.status).toBe("partial");
         expect(injected).toHaveLength(0);

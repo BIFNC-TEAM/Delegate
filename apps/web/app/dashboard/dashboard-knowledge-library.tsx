@@ -1,4 +1,6 @@
 "use client";
+import { processingErrorText } from "./knowledge-processing-error";
+import {uploadKnowledgeFile} from "./knowledge-file-upload";
 
 import { KNOWLEDGE_FILE_BYTES, KNOWLEDGE_TEXT_CHARACTERS, requiresKnowledgeSourceChange } from "@delegate/domain/knowledge-limits";
 
@@ -43,14 +45,6 @@ type UploadQueueItem = {
   assetId?: string;
   replacement?: boolean;
   message?: string;
-};
-type FileUploadResponse = {
-  asset: KnowledgeAssetRecord;
-  upload: {
-    outcome: "created" | "replaced" | "skipped_duplicate";
-    conflictType?: "exact" | "same_name";
-    conflictAssetId?: string;
-  };
 };
 
 const MAX_BATCH_FILES = 20;
@@ -587,7 +581,7 @@ function KnowledgeImportDialog({ activeSlug, locale, representatives, onClose, o
             <div className="knowledge-upload-overall"><i style={{ width: `${queueProgress}%` }} /></div>
             <div className="knowledge-upload-list">{queue.map((item) => <article className={`is-${item.status}`} key={item.id}>
               <span className="knowledge-upload-file-icon">{fileMark(uploadFileKind(item.file.name))}</span>
-              <div className="knowledge-upload-item-main"><header><strong title={item.obsidianImport?.sourcePath ?? item.file.name}>{item.displayName ?? item.file.name}</strong><span>{uploadStatusLabel(item.status, zh)}</span></header><small role={item.status === "failed" ? "alert" : undefined}>{formatBytes(item.file.size)}{item.message ? ` · ${item.message}` : ""}</small><div className="knowledge-upload-progress"><i style={{ width: `${item.progress}%` }} /></div></div>
+              <div className="knowledge-upload-item-main"><header><strong title={item.obsidianImport?.sourcePath ?? item.file.name}>{item.displayName ?? item.file.name}</strong><span>{uploadStatusLabel(item.status, zh)}</span></header><small role={item.status === "failed" ? "alert" : undefined}>{formatBytes(item.file.size)}{item.message ? ` · ${processingErrorText(item.message, zh)}` : ""}</small><div className="knowledge-upload-progress"><i style={{ width: `${item.progress}%` }} /></div></div>
               <div className="knowledge-upload-actions">
                 {item.previewText !== undefined ? <button type="button" disabled={preparing} aria-label={zh ? `预览 ${item.file.name}` : `Preview ${item.file.name}`} aria-haspopup="dialog" onClick={() => setPreviewingId(item.id)}>{zh ? "预览" : "Preview"}</button> : null}
                 {item.status === "failed" && !requiresKnowledgeSourceChange(item.message) ? <button disabled={submitting || preparing} aria-label={[(item.assetId ? zh ? "重新处理" : "Reprocess" : zh ? "重传" : "Retry"), item.file.name].join(" · ")} onClick={() => void runWithRetry(item)} type="button">↻ {item.assetId ? (zh ? "重新处理" : "Reprocess") : (zh ? "重传" : "Retry")}</button> : null}
@@ -648,7 +642,7 @@ function KnowledgeDetailDrawer({ activeSlug, asset, canManageKnowledgeTasks, loc
     <header><div className={`knowledge-detail-icon is-${asset.kind}`}>{fileMark(asset.kind)}</div><div><span>{kindLabel(asset.kind)} · {asset.originalFileName ?? (asset.kind === "url" ? "URL" : (zh ? "手工文本" : "Manual text"))}</span><h2>{asset.title} · v{asset.processingVersion}</h2><StatusBadge status={asset.status} zh={zh} /></div><button aria-label={zh ? "关闭" : "Close"} onClick={onClose} type="button">×</button></header>
     <nav>{(["overview", "content", "access", "logs"] as const).map((item) => <button className={tab === item ? "is-active" : undefined} key={item} onClick={() => setTab(item)} type="button">{item === "overview" ? (zh ? "概览" : "Overview") : item === "content" ? (zh ? "提取正文" : "Extracted text") : item === "access" ? (zh ? "权限与代表" : "Access & reps") : (zh ? "处理日志" : "Processing logs")}{item === "logs" ? <span>{asset.processingLogs.length}</span> : null}</button>)}</nav>
     <div className="knowledge-detail-body">
-      {tab === "overview" ? <><section className="knowledge-summary-card"><span>{zh ? "自动摘要" : "Generated summary"}</span><p>{asset.summary ?? (zh ? "处理完成后会在这里生成摘要。" : "A summary will appear after processing.")}</p></section>{asset.processingError ? <div className="knowledge-processing-error"><strong>{zh ? "处理失败" : "Processing failed"}</strong><p>{asset.processingError}</p>{!asset.extractedText && !requiresKnowledgeSourceChange(asset.processingError) ? <button onClick={() => void onAction(asset.id, "reprocess")} type="button">↻ {zh ? "重新处理" : "Reprocess"}</button> : null}{asset.kind === "url" && asset.status === "failed" ? <button onClick={onBrowserCapture} type="button">{zh ? "浏览器采集" : "Capture in browser"} ↗</button> : null}</div> : null}<DetailFacts asset={asset} locale={locale} /><section className="knowledge-tag-section"><div><span>{zh ? "手工标签" : "Manual tags"}</span>{asset.tags.length ? asset.tags.map((tag) => <em key={tag}>{tag}</em>) : <small>{zh ? "暂无" : "None"}</small>}</div><div><span>{zh ? "自动标签" : "Generated tags"}</span>{asset.autoTags.length ? asset.autoTags.map((tag) => <em className="is-auto" key={tag}>✦ {tag}</em>) : <small>{zh ? "暂无" : "None"}</small>}</div></section><section className="knowledge-linked-summary"><div><span>{zh ? "正在使用这条知识" : "Representatives using this"}</span><strong>{asset.representativeLinks.filter((link) => link.enabled).length}</strong></div><RepresentativeStack links={asset.representativeLinks} zh={zh} /><button onClick={() => setTab("access")} type="button">{zh ? "管理权限" : "Manage access"} →</button></section></> : null}
+      {tab === "overview" ? <><section className="knowledge-summary-card"><span>{zh ? "自动摘要" : "Generated summary"}</span><p>{asset.summary ?? (zh ? "处理完成后会在这里生成摘要。" : "A summary will appear after processing.")}</p></section>{asset.processingError ? <div className="knowledge-processing-error"><strong>{zh ? "处理失败" : "Processing failed"}</strong><p>{processingErrorText(asset.processingError, zh)}</p>{!asset.extractedText && !requiresKnowledgeSourceChange(asset.processingError) ? <button onClick={() => void onAction(asset.id, "reprocess")} type="button">↻ {zh ? "重新处理" : "Reprocess"}</button> : null}{asset.kind === "url" && asset.status === "failed" ? <button onClick={onBrowserCapture} type="button">{zh ? "浏览器采集" : "Capture in browser"} ↗</button> : null}</div> : null}<DetailFacts asset={asset} locale={locale} /><section className="knowledge-tag-section"><div><span>{zh ? "手工标签" : "Manual tags"}</span>{asset.tags.length ? asset.tags.map((tag) => <em key={tag}>{tag}</em>) : <small>{zh ? "暂无" : "None"}</small>}</div><div><span>{zh ? "自动标签" : "Generated tags"}</span>{asset.autoTags.length ? asset.autoTags.map((tag) => <em className="is-auto" key={tag}>✦ {tag}</em>) : <small>{zh ? "暂无" : "None"}</small>}</div></section><section className="knowledge-linked-summary"><div><span>{zh ? "正在使用这条知识" : "Representatives using this"}</span><strong>{asset.representativeLinks.filter((link) => link.enabled).length}</strong></div><RepresentativeStack links={asset.representativeLinks} zh={zh} /><button onClick={() => setTab("access")} type="button">{zh ? "管理权限" : "Manage access"} →</button></section></> : null}
       {canManageKnowledgeTasks && tab === "overview" ? (
         <KnowledgeTaskPanel key={asset.id} activeSlug={activeSlug} asset={asset} zh={zh} onUpdated={onUpdated} />
       ) : null}
@@ -838,35 +832,6 @@ function conflictPolicyDescription(policy: UploadConflictPolicy, zh: boolean) {
   if (policy === "replace_existing") return zh ? "覆盖同内容或同名知识；保留已有标题、标签和权限，并重建向量索引。" : "Replaces identical or same-name sources, retains existing title, tags, and access, then rebuilds the index.";
   if (policy === "keep_both") return zh ? "即使内容或名称相同，也创建带序号的新知识。" : "Always creates a numbered copy, even when content or names match.";
   return zh ? "完全相同的内容不重复存储；同名但内容不同会保留为新副本。" : "Identical content is not stored twice; same-name files with different content become copies.";
-}
-function uploadKnowledgeFile(activeSlug: string, form: FormData, onProgress: (progress: number) => void): Promise<FileUploadResponse> {
-  return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    request.open("POST", "/api/dashboard/knowledge-assets");
-    request.setRequestHeader("X-Delegate-Representative", activeSlug);
-    request.upload.addEventListener("progress", (event) => {
-      if (!event.lengthComputable) return;
-      onProgress(Math.max(1, Math.min(78, Math.round((event.loaded / event.total) * 78))));
-    });
-    request.addEventListener("load", () => {
-      let payload: (FileUploadResponse & { error?: string }) | null = null;
-      try {
-        payload = JSON.parse(request.responseText) as FileUploadResponse & { error?: string };
-      } catch {
-        reject(new Error(`Request failed (${request.status || 0})`));
-        return;
-      }
-      if (request.status < 200 || request.status >= 300) {
-        reject(new Error(payload.error || `Request failed (${request.status})`));
-        return;
-      }
-      onProgress(80);
-      resolve(payload);
-    });
-    request.addEventListener("error", () => reject(new Error("Network error while uploading file")));
-    request.addEventListener("abort", () => reject(new Error("File upload was cancelled")));
-    request.send(form);
-  });
 }
 async function runWithConcurrency<T>(items: T[], concurrency: number, worker: (item: T) => Promise<void>) {
   let cursor = 0;

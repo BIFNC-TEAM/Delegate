@@ -1,15 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { RepresentativeCreationConflictError } from "@delegate/web-data";
+import { RepresentativeCreationConflictError } from "../../../packages/web-data/src/workspace/creation-receipt";
 import { POST } from "../app/api/dashboard/representatives/route";
 
-const mock = vi.hoisted(() => ({ auth: vi.fn(), create: vi.fn() }));
+const mock = vi.hoisted(() => ({ auth: vi.fn(), create: vi.fn(), transaction: vi.fn() }));
+vi.mock("../../../packages/web-data/src/prisma", () => ({ prisma: { $transaction: mock.transaction } }));
 vi.mock("../app/api/dashboard/auth", () => ({
   requireDashboardApiOwnerSession: mock.auth,
   dashboardAuthErrorResponse: () => null,
 }));
-vi.mock("@delegate/web-data", () => ({
+vi.mock("@delegate/web-data", async () => ({
   createRepresentative: mock.create,
-  RepresentativeCreationConflictError: class extends Error {},
+  ...(await import("../../../packages/web-data/src/workspace/creation-receipt")),
 }));
 const operationId = "53e54945-a110-4af0-b4ed-279b6e627bad";
 const input = { ownerName: "Owner A", representativeName: "Support" };
@@ -37,6 +38,59 @@ describe("creating representatives requires an Owner even with optional Dashboar
     expect((await POST(request())).status).toBe(201);
     expect(mock.create).toHaveBeenCalledExactlyOnceWith(input, { ownerId: "owner-b", operationId });
   });
+
+  it("binds the onboarding draft to a single operation and the authenticated owner", async () => {
+    mock.auth.mockResolvedValue({ ownerId: "owner-b" });
+    const onboarding = {
+      requestId: operationId, version: 1, step: 3, fields: ["互联网"], customField: "",
+      name: input.representativeName, services: "介绍产品", tone: 0, avatarUrl: "",
+    };
+    const submit = (key?: string) => POST(new Request(request().url, {
+      method: "POST", body: JSON.stringify({ ...input, onboarding, operationId: key, ownerId: "wrong" }),
+    }));
+    expect((await submit(crypto.randomUUID())).status).toBe(400);
+    expect(mock.create).not.toHaveBeenCalled();
+    expect((await submit()).status).toBe(201);
+    expect((await submit(operationId)).status).toBe(201);
+    expect(mock.create).toHaveBeenCalledTimes(2);
+    for (const args of mock.create.mock.calls) {
+      expect(args).toEqual([{ ...input, onboarding }, { ownerId: "owner-b", operationId }]);
+    }
+  });
+
+  it.each([
+    { existingOwner: "owner-a", avatarUrl: "", status: 409 },
+    { existingOwner: "owner-b", avatarUrl: "", status: 409 },
+    { existingOwner: null, avatarUrl: "https://invalid.example/avatar.jpg", status: 400 },
+  ])("rejects unverified creation IDs and unmanaged avatars without writing ($existingOwner, $status)",
+    async ({ existingOwner, avatarUrl, status }) => {
+      vi.stubEnv("DATABASE_URL", "postgresql://localhost/unused_test");
+      try {
+        const { createRepresentative } = await import("../../../packages/web-data/src/representative-setup");
+        mock.auth.mockResolvedValue({ ownerId: "owner-b" });
+        mock.create.mockImplementationOnce(createRepresentative);
+        const write = vi.fn();
+        const existing = existingOwner ? { id: "onboarding-" + operationId, ownerId: existingOwner } : null;
+        mock.transaction.mockImplementationOnce(work => work({
+          $queryRaw: async () => [{ id: "owner-b", displayName: "Owner B", organizationId: null }],
+          $executeRaw: async () => 1,
+          workspaceReceipt: { findUnique: async () => null, create: write },
+          representative: { findFirst: async () => existing, create: write },
+        }));
+        const onboarding = { version: 1, requestId: operationId, step: 3, fields: ["产品"], customField: "",
+          name: input.representativeName, services: "产品评审", tone: 2, avatarUrl };
+        const response = await POST(new Request(request().url, {
+          method: "POST", body: JSON.stringify({ ...input, onboarding }),
+        }));
+        expect(response.status).toBe(status);
+        expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+        if (status === 409) expect(await response.json()).toMatchObject({ code: "WORKSPACE_CONFLICT" });
+        expect(mock.transaction).toHaveBeenCalledOnce();
+        expect(write).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
 
   it.each([null, false, "", "not-a-uuid", {}])("rejects missing or invalid operation IDs (%j)", async key => {
     mock.auth.mockResolvedValue({ ownerId: "owner-b" });

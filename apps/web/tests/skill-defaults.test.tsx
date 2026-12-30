@@ -27,7 +27,7 @@ afterEach(() => vi.unstubAllGlobals());
 describe("new representative skill defaults", () => {
   it("shows the owner's defaults before the first representative without a representative snapshot", async () => {
     const html = renderToStaticMarkup(<DashboardFramework
-      accountLabel="Owner" activeSlug="" activeView="skills" locale="zh" representatives={[]}
+      ownerId="owner" accountLabel="Owner" activeSlug="" activeView="skills" locale="zh" representatives={[]}
       operationalAlerts={buildUnavailableOwnerOperationalAlertSummary()} ownerSettings={buildUnavailableOwnerSettingsSnapshot({})}
       representativeOperations={null} conversationDetail={null} inboxSnapshot={null}
       settingsSection="profile" settingsTimeZones={[]} websiteBaseUrl="https://site.example" representativeBaseUrl="https://reps.example"

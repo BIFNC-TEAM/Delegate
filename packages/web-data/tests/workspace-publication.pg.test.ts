@@ -310,6 +310,33 @@ describe.skipIf(!enabled)("reviewed publication", () => {
     expect(await counts()).toEqual([1, 1, 1, 1, 0]);
   });
 
+  it("filters revoked knowledge labels from both active and pinned model authority while keeping the published FAQ", async () => {
+    const { ownerId, rep, where, full, command, setup } = await fixture();
+    await setup();
+    const titles = ["ARCHIVED", "DETACHED", "PRIVATE", "REJECTED", "RETAINED"];
+    const assets = await Promise.all(titles.map(title => db.knowledgeAsset.create({ data: {
+      ownerId, kind: "TEXT", status: "READY", title, extractedText: title, visibility: "SELECTED_REPRESENTATIVES",
+      checksum: createHash("sha256").update(title).digest("hex"),
+      representativeLinks: { create: { ...where, enabled: true, reviewStatus: "APPROVED" } },
+    } })));
+    const release = await publish(command((await preview(full)).previewId));
+    await db.representativeVersionResource.create({ data: {
+      ...where, publishedVersionId: release.id, sourceKind: "REPRESENTATIVE_VERSION_RESOURCE",
+      resourceKey: "faq/index.md", citationTitle: "Refund", safeText: "7 days",
+      contentHash: createHash("sha256").update("7 days").digest("hex"),
+    } });
+    const labels = async (id?: string) =>
+      (await getRepresentativeRuntimeAuthoritySnapshot(rep.slug, id))?.knowledgeResources.map(row => row.title).sort();
+    for (const id of [undefined, release.id]) expect(await labels(id)).toEqual([...titles, "Refund"].sort());
+
+    await db.knowledgeAsset.update({ where: { id: assets[0]!.id }, data: { archivedAt: new Date() } });
+    await db.knowledgeAssetRepresentative.updateMany({ where: { ...where, assetId: assets[1]!.id }, data: { enabled: false } });
+    await db.knowledgeAsset.update({ where: { id: assets[2]!.id }, data: { visibility: "OWNER_ONLY" } });
+    await db.knowledgeAssetRepresentative.updateMany({ where: { ...where, assetId: assets[3]!.id }, data: { reviewStatus: "REJECTED" } });
+    await db.knowledgeAsset.update({ where: { id: assets[4]!.id }, data: { title: "PRIVATE_DRAFT", visibility: "PUBLIC_MATERIAL" } });
+    for (const id of [undefined, release.id]) expect(await labels(id)).toEqual(["RETAINED", "Refund"]);
+  });
+
   it("checks the same bound assets in review and readiness, including stale signatures and title changes", async () => {
     const { ownerId, rep, where, full, knowledge, command, setup } = await fixture();
     await setup();
@@ -726,6 +753,11 @@ describe.skipIf(!enabled)("released access and live restrictions", () => {
     await expect(publish(old)).rejects.toThrow("WORKSPACE_CONFLICT");
     const fourth = await release();
     expect(await disableRepresentativeCompute(ownerId, rep.slug, stop)).toEqual(receipt);
+    expect(await disableRepresentativeCompute(ownerId, rep.slug, { ...stop, stopRunning: false })).toEqual(receipt);
+    await expect(disableRepresentativeCompute(ownerId, rep.slug, { ...stop, stopRunning: true }))
+      .rejects.toThrow("WORKSPACE_CONFLICT");
+    await expect(disableRepresentativeCompute(ownerId, rep.slug, { ...stop, stopRunning: "true" }))
+      .rejects.toThrow("WORKSPACE_INVALID");
     await expect(disableRepresentativeCompute(ownerId, rep.slug, { ...stop, operationId: randomUUID() })).rejects.toThrow();
     await check(fourth.id, true);
     expect(await db.eventAudit.count({ where: { ...where, type: "COMPUTE_POLICY_CHANGED",

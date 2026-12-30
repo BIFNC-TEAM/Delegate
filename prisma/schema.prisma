@@ -184,6 +184,7 @@ enum InvoiceStatus {
 }
 
 enum EventType {
+  REPRESENTATIVE_ORIGINAL_ACCESS_CHANGED
   REPRESENTATIVE_VERSION_PUBLISHED
   REPRESENTATIVE_VERSION_ACTIVATED
   MESSAGE_RECEIVED
@@ -1548,7 +1549,7 @@ model IdentityLinkConnectionProof {
   identityLink   IdentityLink           @relation(fields: [identityLinkId], references: [id], onDelete: Cascade)
   sourceMessages Message[]              @relation("MessageSourceIdentityConnectionProof")
 
-  @@unique([identityLinkId, issuer, connectionId])
+  @@unique([identityLinkId, issuer, connectionId], map: "IdentityLinkConnectionProof_identityLinkId_issuer_connectionId_")
   @@index([issuer, connectionId, revokedAt])
 }
 
@@ -1568,8 +1569,8 @@ model IdentityBindingChallenge {
   updatedAt               DateTime             @updatedAt
   audienceIdentity        AudienceIdentity     @relation(fields: [audienceIdentityId], references: [id], onDelete: Cascade)
 
-  @@index([audienceIdentityId, provider, createdAt])
-  @@index([provider, issuer, connectionId, expiresAt])
+  @@index([audienceIdentityId, provider, createdAt], map: "IdentityBindingChallenge_audienceIdentityId_provider_createdAt_")
+  @@index([provider, issuer, connectionId, expiresAt], map: "IdentityBindingChallenge_provider_issuer_connectionId_expiresAt")
   @@index([expiresAt, consumedAt, revokedAt])
 }
 
@@ -1588,8 +1589,8 @@ model BridgeIdentityMapping {
   updatedAt          DateTime              @updatedAt
   audienceIdentity   AudienceIdentity?     @relation(fields: [audienceIdentityId], references: [id], onDelete: SetNull)
 
-  @@unique([connectionId, transport, transportSubject])
-  @@unique([connectionId, sourceProvider, sourceSubject])
+  @@unique([connectionId, transport, transportSubject], map: "BridgeIdentityMapping_connectionId_transport_transportSubject_k")
+  @@unique([connectionId, sourceProvider, sourceSubject], map: "BridgeIdentityMapping_connectionId_sourceProvider_sourceSubject")
   @@index([audienceIdentityId, sourceProvider])
   @@index([revokedAt])
 }
@@ -1859,7 +1860,7 @@ model AgentTokenPurchase {
   @@index([userAgentWalletId, status, createdAt])
   @@index([agentWalletId, createdAt])
   @@index([representativeId, status, createdAt])
-  @@index([audienceIdentityId, representativeId, createdAt])
+  @@index([audienceIdentityId, representativeId, createdAt], map: "AgentTokenPurchase_audienceIdentityId_representativeId_createdA")
   @@index([entitlementAccountId, createdAt])
 }
 
@@ -1924,7 +1925,7 @@ model PublicChatRateLimitBucket {
   windowStartsAt DateTime
   windowEndsAt   DateTime
   createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  updatedAt      DateTime @default(now()) @updatedAt
 
   @@index([windowEndsAt])
 }
@@ -1976,7 +1977,7 @@ model AgentUsageCharge {
   @@index([userAgentWalletId, status, createdAt])
   @@index([agentWalletId, status, createdAt])
   @@index([representativeId, kind, createdAt])
-  @@index([audienceIdentityId, representativeId, createdAt])
+  @@index([audienceIdentityId, representativeId, createdAt], map: "AgentUsageCharge_audienceIdentityId_representativeId_createdAt_")
   @@index([entitlementAccountId, status, createdAt])
   @@index([conversationId, createdAt])
   @@index([generationRunId])
@@ -2001,9 +2002,9 @@ model ServiceEntitlementAccount {
   tokenPurchases     AgentTokenPurchase[]
   usageCharges       AgentUsageCharge[]
 
-  @@unique([audienceIdentityId, representativeId, productCode])
+  @@unique([audienceIdentityId, representativeId, productCode], map: "ServiceEntitlementAccount_audienceIdentityId_representativeId_p")
   @@index([representativeId, status, updatedAt])
-  @@index([audienceIdentityId, status, updatedAt])
+  @@index([audienceIdentityId, status, updatedAt], map: "ServiceEntitlementAccount_audienceIdentityId_status_updatedAt_i")
 }
 
 model ServicePaymentOrder {
@@ -2032,9 +2033,9 @@ model ServicePaymentOrder {
   providerEvents          ServicePaymentEvent[]
   entitlementEntries      ServiceEntitlementLedgerEntry[]
 
-  @@index([payerAudienceIdentityId, status, createdAt])
+  @@index([payerAudienceIdentityId, status, createdAt], map: "ServicePaymentOrder_payerAudienceIdentityId_status_createdAt_id")
   @@index([representativeId, status, createdAt])
-  @@index([provider, providerAccountId, status, createdAt])
+  @@index([provider, providerAccountId, status, createdAt], map: "ServicePaymentOrder_provider_providerAccountId_status_createdAt")
 }
 
 model ServicePaymentEvent {
@@ -2052,7 +2053,7 @@ model ServicePaymentEvent {
   receivedAt        DateTime                 @default(now())
   paymentOrder      ServicePaymentOrder?     @relation(fields: [paymentOrderId], references: [id], onDelete: SetNull)
 
-  @@unique([provider, providerAccountId, providerEventId])
+  @@unique([provider, providerAccountId, providerEventId], map: "ServicePaymentEvent_provider_providerAccountId_providerEventId_")
   @@index([paymentOrderId, receivedAt])
   @@index([provider, eventType, receivedAt])
 }
@@ -2074,7 +2075,7 @@ model ServiceEntitlementLedgerEntry {
   paymentOrder         ServicePaymentOrder?         @relation(fields: [paymentOrderId], references: [id], onDelete: SetNull)
   generationRun        GenerationRun?               @relation(fields: [generationRunId], references: [id], onDelete: SetNull)
 
-  @@index([entitlementAccountId, createdAt])
+  @@index([entitlementAccountId, createdAt], map: "ServiceEntitlementLedgerEntry_entitlementAccountId_createdAt_id")
   @@index([paymentOrderId, createdAt])
   @@index([generationRunId, createdAt])
 }
@@ -2452,7 +2453,24 @@ model Representative {
   @@index([activeVersionId])
 }
 
+model WorkbenchDownloadGrant {
+  representativeId     String
+  assetId              String
+  versionId            String
+  ownerId              String
+  processingVersion    Int
+  checksum             String
+  sourceObjectChecksum String
+  grantedAt            DateTime @default(now())
+  version              RepresentativeVersion @relation(fields: [versionId, representativeId], references: [id, representativeId], onDelete: Cascade, onUpdate: NoAction)
+  binding              KnowledgeAssetRepresentative @relation(fields: [assetId, representativeId], references: [assetId, representativeId], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([representativeId, assetId])
+  @@index([versionId])
+}
+
 model RepresentativeVersion {
+  downloadGrants WorkbenchDownloadGrant[]
   workspaceSnapshots WorkspaceSnapshot[]
   workspaceVersion   WorkspaceVersion?
   id                             String                          @id @default(cuid())
@@ -2472,6 +2490,7 @@ model RepresentativeVersion {
   memoryUseRuns                  MemoryUseRun[]
   publishedResources             RepresentativeVersionResource[]
   publicKnowledgeProjectionItems PublicKnowledgeProjectionItem[]
+  serviceRequests ServiceRequest[]
 
   @@unique([representativeId, versionNumber])
   @@unique([id, representativeId], map: "RepresentativeVersion_id_rep_key")
@@ -2564,9 +2583,9 @@ model TelegramBotCredential {
   activeForConnection     TelegramBotConnection?      @relation("ActiveTelegramBotCredential")
 
   @@unique([telegramBotConnectionId, version])
-  @@unique([telegramBotConnectionId, idempotencyKey])
+  @@unique([telegramBotConnectionId, idempotencyKey], map: "TelegramBotCredential_telegramBotConnectionId_idempotencyKey_ke")
   @@index([telegramBotConnectionId, fingerprint])
-  @@index([telegramBotConnectionId, status, createdAt])
+  @@index([telegramBotConnectionId, status, createdAt], map: "TelegramBotCredential_telegramBotConnectionId_status_createdAt_")
 }
 
 model RepresentativeChannelBinding {
@@ -2595,9 +2614,9 @@ model RepresentativeChannelBinding {
 
   @@unique([representativeId, kind])
   @@index([kind, status, updatedAt])
-  @@index([desiredState, healthStatus, updatedAt])
-  @@index([sourceProvider, transport, updatedAt])
-  @@index([telegramBotConnectionId, desiredState, updatedAt])
+  @@index([desiredState, healthStatus, updatedAt], map: "RepresentativeChannelBinding_desiredState_healthStatus_updatedA")
+  @@index([sourceProvider, transport, updatedAt], map: "RepresentativeChannelBinding_sourceProvider_transport_updatedAt")
+  @@index([telegramBotConnectionId, desiredState, updatedAt], map: "RepresentativeChannelBinding_telegramBotConnectionId_desiredSta")
 }
 
 model KnowledgePack {
@@ -2608,6 +2627,7 @@ model KnowledgePack {
   faq              Json
   materials        Json
   policies         Json
+  workbenchSettings Json?
   serviceBoundaries Json?
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
@@ -2952,8 +2972,8 @@ model McpToolDefinition {
   updatedAt               DateTime                 @updatedAt
   binding                 RepresentativeMcpBinding @relation(fields: [bindingId], references: [id], onDelete: Cascade)
 
-  @@unique([bindingId, bindingRevision, exactToolName])
-  @@index([bindingId, availability, observedAt])
+  @@unique([bindingId, bindingRevision, exactToolName], map: "McpToolDefinition_binding_revision_tool_key")
+  @@index([bindingId, availability, observedAt], map: "McpToolDefinition_binding_availability_observed_idx")
   @@index([toolSchemaHash])
   @@index([bindingDefinitionHash])
 }
@@ -3012,6 +3032,7 @@ model Contact {
 }
 
 model Conversation {
+  inboxTasks InboxTask[]
   id                            String                            @id @default(cuid())
   representativeId              String
   contactId                     String
@@ -3071,6 +3092,8 @@ model Conversation {
   memoryCandidates              MemoryCandidate[]
   memoryExtractionRuns          MemoryExtractionRun[]
   memoryChannelDisclosures      MemoryChannelDisclosureDelivery[]
+  serviceRequests ServiceRequest[]
+  serviceRequestPreparations ServiceRequestPreparation[]
 
   @@unique([representativeId, telegramChatId, contactId])
   @@unique([id, representativeId, contactId], map: "Conversation_id_rep_contact_key")
@@ -3181,10 +3204,14 @@ model ConversationChannelBinding {
 
   @@index([conversationId, kind])
   @@index([representativeBindingId])
-  @@index([sourceProvider, transport, externalConversationId])
+  @@index([sourceProvider, transport, externalConversationId], map: "ConversationChannelBinding_sourceProvider_transport_externalCon")
 }
 
 model Message {
+  inboxFeedback InboxFeedback[] @relation("feedbackTarget")
+  feedbackNotice InboxFeedback? @relation("feedbackNotice")
+  identifiedLead Lead? @relation("leadEvidence")
+  inboxTasks InboxTask[]
   id                                 String                              @id @default(cuid())
   conversationId                     String
   episodeId                          String?
@@ -3296,11 +3323,11 @@ model MessageDeliveryAttempt {
   conversation          Conversation                 @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   channelBinding        ConversationChannelBinding?  @relation(fields: [channelBindingId], references: [id], onDelete: SetNull)
 
-  @@unique([messageId, attemptNumber])
-  @@index([status, availableAt, createdAt])
-  @@index([conversationId, status, createdAt])
-  @@index([channelBindingId, status, createdAt])
-  @@index([deliveryOutboxId, deliveryLeaseAttempt])
+  @@unique([messageId, attemptNumber], map: "MessageDeliveryAttempt_message_attempt_key")
+  @@index([status, availableAt, createdAt], map: "MessageDeliveryAttempt_status_available_created_idx")
+  @@index([conversationId, status, createdAt], map: "MessageDeliveryAttempt_conversation_status_created_idx")
+  @@index([channelBindingId, status, createdAt], map: "MessageDeliveryAttempt_binding_status_created_idx")
+  @@index([deliveryOutboxId, deliveryLeaseAttempt], map: "MessageDeliveryAttempt_deliveryOutboxId_deliveryLeaseAttempt_id")
   @@index([attemptPhase, leaseExpiresAt])
 }
 
@@ -3610,7 +3637,7 @@ model WalletExceptionCase {
   actions               WalletExceptionAction[]
 
   @@unique([sourceType, sourceId])
-  @@index([ownerId, representativeId, status, severity, lastDetectedAt])
+  @@index([ownerId, representativeId, status, severity, lastDetectedAt], map: "WalletExceptionCase_ownerId_representativeId_status_severity_la")
   @@index([rechargeRefundId, status])
 }
 
@@ -3719,6 +3746,7 @@ model KnowledgeAsset {
 }
 
 model KnowledgeAssetRepresentative {
+  downloadGrants WorkbenchDownloadGrant[]
   id               String                     @id @default(cuid())
   assetId          String
   representativeId String
@@ -3800,7 +3828,7 @@ model CreatorTrainingSuggestion {
   feedbackSignal   CreatorFeedbackSignal?          @relation(fields: [feedbackSignalId], references: [id], onDelete: SetNull)
   versions         CreatorTrainingVersion[]
 
-  @@unique([representativeId, originKey, originRevision])
+  @@unique([representativeId, originKey, originRevision], map: "CreatorTrainingSuggestion_representativeId_originKey_originRevi")
   @@index([representativeId, originKey])
   @@index([representativeId, dedupeKey])
   @@index([representativeId, status, createdAt])
@@ -3861,6 +3889,9 @@ model HandoffRequest {
   recommendedPriority         Int                                 @default(0)
   recommendedOwnerAction      String
   status                      HandoffStatus                       @default(OPEN)
+  /// Creator workflow is independent of the handoff service/entitlement lifecycle.
+  inboxCompleted              Boolean?
+  inboxCompletedAt            DateTime?
   entitlementReservationState HandoffEntitlementReservationState?
   serviceLevelSnapshot        BillingHandoffServiceLevel?
   entitlementReservedAt       DateTime?
@@ -3886,6 +3917,10 @@ model HandoffRequest {
 }
 
 model Lead {
+  evidenceMessageId String? @unique
+  evidenceMessage Message? @relation("leadEvidence", fields: [evidenceMessageId], references: [id], onDelete: SetNull)
+  ignoredAt DateTime?
+  inboxTask InboxTask?
   id                   String               @id @default(cuid())
   representativeId     String
   contactId            String
@@ -3920,6 +3955,46 @@ model Lead {
   @@index([contactId, status, updatedAt])
   @@index([conversationId, status, updatedAt])
   @@index([assignedOperatorId, status, nextFollowUpAt])
+}
+
+model InboxTask {
+  id String @id @default(cuid())
+  conversationId String
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  kind String
+  sourceKey String
+  messageId String?
+  message Message? @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  leadId String? @unique
+  lead Lead? @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  title String
+  summary String
+  boundary String?
+  versionId String?
+  outcome String?
+  reply String?
+  decidedBy String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([conversationId, sourceKey])
+}
+
+model InboxFeedback {
+  id String @id @default(cuid())
+  messageId String
+  message Message @relation("feedbackTarget", fields: [messageId], references: [id], onDelete: Cascade)
+  noticeId String? @unique
+  notice Message? @relation("feedbackNotice", fields: [noticeId], references: [id], onDelete: SetNull)
+  kind String
+  sequence Int
+  requestKey String
+  before String
+  after String
+  note String
+  author String
+  createdAt DateTime @default(now())
+  @@unique([messageId, kind, sequence])
+  @@unique([messageId, requestKey])
 }
 
 model Invoice {
@@ -4162,7 +4237,7 @@ model SandboxProviderOperation {
   updatedAt             DateTime                      @updatedAt
   sandboxLease          SandboxLease                  @relation(fields: [sandboxLeaseId], references: [id], onDelete: Restrict)
 
-  @@unique([sandboxLeaseId, attemptNumber, operation])
+  @@unique([sandboxLeaseId, attemptNumber, operation], map: "SandboxProviderOperation_sandboxLeaseId_attemptNumber_operation")
   @@index([state, deadlineAt])
   @@index([provider, providerOperationId])
   @@index([ownerLeaseExpiresAt])
@@ -4205,7 +4280,7 @@ model ToolExecution {
   bytesRead              Int?
   bytesWritten           Int?
   createdAt              DateTime                  @default(now())
-  session                ComputeSession?           @relation(fields: [sessionId], references: [id])
+  session                ComputeSession?           @relation(fields: [sessionId], references: [id], onDelete: Restrict)
   mcpBinding             RepresentativeMcpBinding? @relation(fields: [mcpBindingId], references: [id])
   artifacts              Artifact[]
   browserNavigation      BrowserNavigation?
@@ -4531,7 +4606,7 @@ model OpenVikingMemoryRecord {
 
   @@index([representativeId, createdAt])
   @@index([representativeId, contactId, createdAt])
-  @@index([representativeId, contactId, status, updatedAt])
+  @@index([representativeId, contactId, status, updatedAt], map: "OpenVikingMemoryRecord_representativeId_contactId_status_update")
   @@index([audienceIdentityId, createdAt])
   @@index([status, updatedAt])
   @@index([status, nextDeleteAttemptAt, lastDeleteAttemptAt], map: "OVMemory_status_next_attempt_lease_idx")
@@ -4771,7 +4846,7 @@ model ContactMemorySharingConsent {
   confirmationEventHash     String?                               @unique
   proofHash                 String
   createdAt                 DateTime                              @default(now())
-  updatedAt                 DateTime                              @updatedAt
+  updatedAt                 DateTime                              @default(now()) @updatedAt
   representative            Representative                        @relation(fields: [representativeId], references: [id], onDelete: Cascade, map: "ContactMemorySharingConsent_rep_fkey")
   audienceIdentity          AudienceIdentity                      @relation(fields: [audienceIdentityId], references: [id], onDelete: Cascade, map: "ContactMemorySharingConsent_identity_fkey")
   challenge                 ContactMemorySharingChallenge?        @relation(fields: [challengeId], references: [id], onDelete: Restrict, map: "ContactMemorySharingConsent_challenge_fkey")
@@ -5319,6 +5394,9 @@ model ServiceRequest {
   payloadHash             String
   createdAt               DateTime @default(now())
   resolvedAt              DateTime?
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "ServiceRequest_conversation_fk")
+  representativeVersion RepresentativeVersion @relation(fields: [representativeVersionId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "ServiceRequest_version_fk")
+  preparations ServiceRequestPreparation[]
 
   @@index([ownerId, createdAt, id])
   @@unique([conversationId, idempotencyKey])
@@ -5350,10 +5428,12 @@ model ServiceRequestPreparation {
   payloadHash             String
   expiresAt               DateTime?
   createdAt               DateTime @default(now())
-  updatedAt               DateTime @updatedAt
+  updatedAt               DateTime @default(now()) @updatedAt
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "ServiceRequestPreparation_conversation_fk")
+  parent ServiceRequest? @relation(fields: [parentId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "ServiceRequestPreparation_parent_fk")
 
-  @@unique([conversationId, actorRole, idempotencyKey])
-  @@index([representativeId, conversationId, createdAt])
+  @@unique([conversationId, actorRole, idempotencyKey], map: "ServiceRequestPreparation_conversationId_actorRole_idempotencyK")
+  @@index([representativeId, conversationId, createdAt], map: "ServiceRequestPreparation_representativeId_conversationId_creat")
 }
 
 model ServiceRequestNotification {

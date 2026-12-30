@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@delegate/domain": "workspace:*",
+    "@delegate/model-runtime": "workspace:*",
     "@delegate/openviking": "workspace:*",
     "@delegate/registry": "workspace:*",
     "@delegate/web-data": "workspace:*",
@@ -19,11 +20,11 @@
     "@prisma/client": "^6.19.2",
     "busboy": "^1.6.0",
     "jszip": "^3.10.1",
+    "lucide-react": "1.17.0",
     "next": "^16.2.11",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
-    "zod": "^4.3.6",
-    "@delegate/model-runtime": "workspace:*"
+    "zod": "^4.3.6"
   },
   "devDependencies": {
     "@types/busboy": "^1.5.5"

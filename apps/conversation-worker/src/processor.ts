@@ -4,9 +4,13 @@ import { processV2ConversationTurn } from "./processor-v2";
 import { isConversationCancellationRequest } from "@delegate/runtime";
 
 import {
+  type ClaimedConversationMessageDeliveryWorkItem,
+  type ClaimedOperatorMessageWorkItem,
   ContactMemorySharingError,
+  FollowUpDispatchSkippedError,
   assertConversationChannelDeliveryAvailable,
   cancelGenerationPendingApprovals,
+  checkFollowUpBeforeDispatch,
   claimNextConversationMessageDeliveryWorkItem,
   claimNextGenerationWorkItem,
   claimNextOperatorMessageWorkItem,
@@ -61,7 +65,7 @@ export async function processNextConversationWork(config: ConversationWorkerConf
       ? { processingLeaseMs: config.outboxProcessingLeaseMs }
       : {}),
   });
-  if(operatorItem) return deliverOperatorItem(config, operatorItem);
+  if(operatorItem) return deliverQueuedMessage(config, operatorItem);
 
   const conversationMessageItem = await claimNextConversationMessageDeliveryWorkItem({
     telegramWorkerEnabled,
@@ -70,7 +74,7 @@ export async function processNextConversationWork(config: ConversationWorkerConf
       : {}),
   });
   if(conversationMessageItem) {
-    return deliverConversationMessageItem(config, conversationMessageItem);
+    return deliverQueuedMessage(config, conversationMessageItem);
   }
 
   const item = await claimNextGenerationWorkItem({
@@ -90,166 +94,110 @@ export async function processNextConversationWork(config: ConversationWorkerConf
   });
 }
 
-async function deliverOperatorItem(
+async function deliverQueuedMessage(
   config: ConversationWorkerConfig,
-  item: NonNullable<Awaited<ReturnType<typeof claimNextOperatorMessageWorkItem>>>,
+  item: ClaimedOperatorMessageWorkItem | ClaimedConversationMessageDeliveryWorkItem,
 ) {
-  const leaseAttempt = Number.isSafeInteger(item.leaseAttempt) ? item.leaseAttempt : 1;
+  const operator = "operatorName" in item;
+  const systemDelivery = !operator && item.deliveryKind === "system_notification";
+  const lease = {
+    outboxId: item.outboxId,
+    leaseAttempt: Number.isSafeInteger(item.leaseAttempt) ? item.leaseAttempt : 1,
+    messageId: item.messageId,
+  };
+  const followUpRequestId = operator ? undefined : item.followUpRequestId;
+  const result = { processed: true as const, runId: item.messageId };
+  let started = false;
+  let externalMessageId: string | undefined;
+  const dispatch = {
+    config,
+    conversationId: item.conversationId,
+    ...(followUpRequestId ? { followUp: { ...lease, followUpRequestId } } : {}),
+    onProviderRequestStart: () => { started = true; },
+    // The channel transaction can fail to commit after a valid response.
+    onProviderAccepted: (id: string) => { externalMessageId = id; },
+  };
   try {
+    if (!operator && !systemDelivery && containsToolProtocol(item.text)) throw new BlockedToolProtocolError();
     await assertConversationChannelDeliveryAvailable({
       conversationId: item.conversationId,
       channel: item.channel,
-      senderMode: "operator",
+      senderMode: operator ? "operator" : systemDelivery ? "system" : "ai",
+      ...(!operator ? { allowNeedsHumanDelivery: systemDelivery } : {}),
     });
-    let externalMessageId: string | undefined;
-    if(item.channel === "matrix") {
-      if(!item.matrixSenderUserId || !item.matrixEndpointLifecycleRevision) {
-        throw new Error("Matrix operator delivery is missing its sender or lifecycle fence.");
+    if (item.channel === "web") {
+      const completed = await completeConversationMessageDelivery({
+        ...lease, ...(followUpRequestId ? { followUpRequestId } : {}),
+      });
+      return { ...result, status: completed ? "completed" as const : "lease_lost" as const };
+    }
+    if (followUpRequestId && !await checkFollowUpBeforeDispatch(item)) {
+      return { ...result, status: "skipped" as const };
+    }
+    if (item.channel === "matrix") {
+      if (!item.externalConversationId || !item.matrixSenderUserId || !item.matrixEndpointLifecycleRevision) {
+        throw new Error("Matrix message delivery is missing its room, sender, or lifecycle fence.");
       }
       externalMessageId = await sendMatrixRepresentativeMessage({
-        config,
-        conversationId: item.conversationId,
+        ...dispatch,
         roomId: item.externalConversationId,
         senderUserId: item.matrixSenderUserId,
         expectedEndpointLifecycleRevision: item.matrixEndpointLifecycleRevision,
-        deliveryId: `operator-${item.messageId}`,
-        senderMode: "human_operator",
-        text: `${item.operatorName.trim().slice(0, 80) || "Operator"}: ${item.text}`,
+        deliveryId: operator ? `operator-${item.messageId}` : `conversation-message-${item.messageId}`,
+        senderMode: operator ? "human_operator" : "ai",
+        text: operator ? `${item.operatorName.trim().slice(0, 80) || "Operator"}: ${item.text}` : item.text,
       });
     } else {
+      if (!item.externalConversationId) throw new Error("Telegram message delivery is missing its chat binding.");
       externalMessageId = await sendTelegramMessage({
-        config,
-        conversationId: item.conversationId,
+        ...dispatch,
         chatId: item.externalConversationId,
         ...(item.telegramConnectionId ? { connectionId: item.telegramConnectionId } : {}),
-        text: `${item.operatorName}: ${item.text}`,
+        text: operator ? `${item.operatorName}: ${item.text}` : item.text,
       });
     }
-    if(externalMessageId) {
-      await recordOperatorMessageProviderAcceptance({
-        outboxId: item.outboxId,
-        leaseAttempt,
-        messageId: item.messageId,
-        externalMessageId,
+    if (!externalMessageId) throw new Error("Missing channel delivery receipt.");
+  } catch (error) {
+    if (!externalMessageId) {
+      if (!started && followUpRequestId && error instanceof FollowUpDispatchSkippedError) {
+        return { ...result, status: "skipped" as const };
+      }
+      if (!started && isRecoverableOperatorPause(error)) {
+        const defer = operator ? deferOperatorMessageDelivery : deferConversationMessageDelivery;
+        await defer({ ...lease, reason: error.code });
+        return { ...result, status: "deferred" as const };
+      }
+      const errorMessage = error instanceof Error ? error.message : "Channel message delivery failed.";
+      const retry = operator ? retryOperatorMessageDelivery : retryConversationMessageDelivery;
+      const outcome = buildProviderOutcomeUnknownRetry(error);
+      // Once the request has started, only a confirmed rejection permits a resend.
+      await retry({
+        ...lease, errorMessage,
+        ...(error instanceof BlockedToolProtocolError ? { blockedToolProtocol: true as const } : {}),
+        ...(started && !outcome.providerRejected
+          ? { providerOutcomeUnknown: true, providerOutcomeCode: item.channel === "matrix"
+              ? "matrix_provider_outcome_unknown" as const : "telegram_provider_outcome_unknown" as const }
+          : outcome),
       });
+      return { ...result, status: "failed" as const, error: errorMessage };
     }
-    const completed = await completeOperatorMessageDelivery({
-      outboxId: item.outboxId,
-      leaseAttempt,
-      messageId: item.messageId,
-      ...(externalMessageId ? { externalMessageId } : {}),
-    });
-    return {
-      processed: true as const,
-      runId: item.messageId,
-      status: completed
-        ? "completed" as const
-        : externalMessageId ? "accepted_pending_reconciliation" as const : "lease_lost" as const,
-    };
-  } catch(error) {
-    const errorMessage = error instanceof Error ? error.message : "Operator message delivery failed.";
-    if(isRecoverableOperatorPause(error)) {
-      await deferOperatorMessageDelivery({
-        outboxId: item.outboxId,
-        leaseAttempt,
-        messageId: item.messageId,
-        reason: error.code,
-      });
-      return { processed: true as const, runId: item.messageId, status: "deferred" as const };
-    }
-    await retryOperatorMessageDelivery({
-      outboxId: item.outboxId,
-      leaseAttempt,
-      messageId: item.messageId,
-      errorMessage,
-      ...buildProviderOutcomeUnknownRetry(error),
-    });
-    return { processed: true as const, runId: item.messageId, status: "failed" as const, error: errorMessage };
   }
-}
 
-async function deliverConversationMessageItem(
-  config: ConversationWorkerConfig,
-  item: NonNullable<Awaited<ReturnType<typeof claimNextConversationMessageDeliveryWorkItem>>>,
-) {
-  try {
-    const systemDelivery = item.deliveryKind === "system_notification";
-    if (!systemDelivery && containsToolProtocol(item.text)) throw new BlockedToolProtocolError();
-    await assertConversationChannelDeliveryAvailable({
-      conversationId: item.conversationId,
-      channel: item.channel,
-      senderMode: systemDelivery ? "system" : "ai",
-      allowNeedsHumanDelivery: systemDelivery,
-    });
-    let externalMessageId: string | undefined;
-    if(item.channel === "matrix") {
-      if(!item.externalConversationId || !item.matrixSenderUserId || !item.matrixEndpointLifecycleRevision) {
-        throw new Error("Matrix conversation-message delivery is missing its room, sender, or lifecycle fence.");
-      }
-      externalMessageId = await sendMatrixRepresentativeMessage({
-        config,
-        conversationId: item.conversationId,
-        roomId: item.externalConversationId,
-        senderUserId: item.matrixSenderUserId,
-        expectedEndpointLifecycleRevision: item.matrixEndpointLifecycleRevision,
-        deliveryId: `conversation-message-${item.messageId}`,
-        senderMode: "ai",
-        text: item.text,
-      });
-    } else if(item.channel === "telegram") {
-      if(!item.externalConversationId) {
-        throw new Error("Telegram conversation-message delivery is missing its chat binding.");
-      }
-      externalMessageId = await sendTelegramMessage({
-        config,
-        conversationId: item.conversationId,
-        chatId: item.externalConversationId,
-        ...(item.telegramConnectionId ? { connectionId: item.telegramConnectionId } : {}),
-        text: item.text,
-      });
+  // Never schedule another channel send for an accepted message. Both local
+  // transitions are idempotent. An unresolved lease is reconciled on expiry.
+  const receipt = { ...lease, externalMessageId };
+  const record = operator ? recordOperatorMessageProviderAcceptance : recordConversationMessageProviderAcceptance;
+  const complete = operator ? completeOperatorMessageDelivery : completeConversationMessageDelivery;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await record(receipt);
+      if (await complete(receipt)) return { ...result, status: "completed" as const };
+      break;
+    } catch {
+      // A transient database failure must not enter the channel retry path.
     }
-    if(externalMessageId) {
-      await recordConversationMessageProviderAcceptance({
-        outboxId: item.outboxId,
-        leaseAttempt: item.leaseAttempt,
-        messageId: item.messageId,
-        externalMessageId,
-      });
-    }
-    const completed = await completeConversationMessageDelivery({
-      outboxId: item.outboxId,
-      leaseAttempt: item.leaseAttempt,
-      messageId: item.messageId,
-      ...(externalMessageId ? { externalMessageId } : {}),
-    });
-    return {
-      processed: true as const,
-      runId: item.messageId,
-      status: completed
-        ? "completed" as const
-        : externalMessageId ? "accepted_pending_reconciliation" as const : "lease_lost" as const,
-    };
-  } catch(error) {
-    const errorMessage = error instanceof Error ? error.message : "Conversation message delivery failed.";
-    if(isRecoverableOperatorPause(error)) {
-      await deferConversationMessageDelivery({
-        outboxId: item.outboxId,
-        leaseAttempt: item.leaseAttempt,
-        messageId: item.messageId,
-        reason: error.code,
-      });
-      return { processed: true as const, runId: item.messageId, status: "deferred" as const };
-    }
-    await retryConversationMessageDelivery({
-      ...(error instanceof BlockedToolProtocolError ? { blockedToolProtocol: true as const } : {}),
-      outboxId: item.outboxId,
-      leaseAttempt: item.leaseAttempt,
-      messageId: item.messageId,
-      errorMessage,
-      ...buildProviderOutcomeUnknownRetry(error),
-    });
-    return { processed: true as const, runId: item.messageId, status: "failed" as const, error: errorMessage };
   }
+  return { ...result, status: "accepted_pending_reconciliation" as const };
 }
 
 async function processGenerationItem(config: ConversationWorkerConfig, item: GenerationItem) {

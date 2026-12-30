@@ -34,11 +34,18 @@ const scopeSchema = z.object({
 const remoteSchema = z.object({ executionId: z.string(), revision: z.string().regex(/^[a-f0-9]{64}$/u), toolName: z.string() }).strict();
 const memoryGrantSchema = z.object({ useRunId: z.string(), itemIds: z.array(z.string()).max(256) }).strict();
 const messageStampsSchema = z.array(z.object({ id: z.string(), hash: z.string() }).strict()).max(32);
+// Keep verifiable offsets, without duplicating the file title. A quoted title is an
+// authorization dependency, never a passage injection or citation.
+const outputLabelSchema = z.object({
+  itemId: z.string(), start: z.number().int().nonnegative(), length: z.number().int().positive(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/u),
+}).strict();
 const stateSchema = z.object({
   version: z.literal(1), scope: scopeSchema,
   messages: messageStampsSchema,
   attachmentsHash: z.string(),
   memory: z.array(memoryGrantSchema).max(1),
+  outputLabels: z.array(outputLabelSchema).optional(),
   // Optional preserves the proof of existing v1 manifests without remote data.
   remote: z.array(remoteSchema).max(64).optional(),
   derivedHistory: derivedCitationHistorySchema.optional(),
@@ -47,7 +54,10 @@ const stateSchema = z.object({
     potentiallySentPairs: z.number().int().min(0).max(8),
   }).strict().optional(),
 }).strict();
-type ModelDispatchSelection = { accepted: boolean; selectedItemIds?: string[]; historyPairCount?: number };
+type ModelDispatchSelection = {
+  accepted: boolean; selectedItemIds?: string[]; historyPairCount?: number;
+  outputLabels?: Array<z.infer<typeof outputLabelSchema>>;
+};
 const modelDispatchSchema = z.object({
   leaseAttempt: z.number().int().positive(),
   calls: z.number().int().positive(),
@@ -308,6 +318,7 @@ export async function createAgentContextAuthorization(input: {
   readPublicKnowledgeCandidate(candidate: PublicKnowledgeCandidate, query: string): Promise<PublishedKnowledgePassage | undefined>;
   reviewPublicKnowledgeBatch(itemIds: string[]): Promise<string[]>;
   exposePublicKnowledge(itemIds: string[]): Promise<string[]>;
+  bindPublicKnowledgeLabels(labels: Array<{ label: string; start: number; itemIds: string[] }>): Promise<void>;
   preparePublicKnowledgeDispatch<T extends ModelDispatchSelection>(itemIds: string[], prepare: (eligibleIds: string[]) => T):
     Promise<{ eligible: string[]; prepared: T }>;
   registerToolResult(executionId: string): Promise<string | undefined>;
@@ -432,6 +443,9 @@ export async function createAgentContextAuthorization(input: {
           ? undefined
           : modelDispatchSchema.parse(current.snapshot[modelDispatchKey]);
         let updated = candidates && eligible.length ? addKnowledgeToState(latest, candidates.useRunId, eligible) : latest;
+        if (prepared.outputLabels?.length) {
+          updated = stateSchema.parse({ ...updated, outputLabels: prepared.outputLabels });
+        }
         if (historyDispatch && trackDispatch) {
           const count = prepared.historyPairCount;
           if (!latest.derivedHistory || count === undefined || !Number.isInteger(count)
@@ -517,7 +531,7 @@ export async function createAgentContextAuthorization(input: {
         await validate(tx, updated);
         await tx.generationRun.update({ where: { id: input.runId }, data: { contextSnapshot: snapshotWithState(current.snapshot, latest, updated) as Prisma.InputJsonObject } });
         return updated;
-      }));
+      }), { retryConflicts: true });
     }),
     hasHistoricalPublicKnowledge: (requestText = "") => serialize(() => safe(() => prisma.$transaction(async tx => {
       await fenceGenerationWorkLease(tx, input);
@@ -586,6 +600,17 @@ export async function createAgentContextAuthorization(input: {
     }), { retryConflicts: true })),
     reviewPublicKnowledgeBatch: async itemIds => (await checkPublicKnowledge(itemIds, false, () => ({ accepted: true }))).eligible,
     exposePublicKnowledge: async itemIds => (await checkPublicKnowledge(itemIds, true, () => ({ accepted: true }))).eligible,
+    bindPublicKnowledgeLabels: async labels => {
+      const ids = [...new Set(labels.flatMap(entry => entry.itemIds))];
+      await checkPublicKnowledge(ids, true, available => {
+        const outputLabels = labels.map(({ label, start, itemIds }) => {
+          const itemId = itemIds.find(id => available.includes(id));
+          if (!itemId || start < 0 || !label) return fail();
+          return { itemId, start, length: label.length, digest: hash(label) };
+        });
+        return { accepted: true, selectedItemIds: [...new Set(outputLabels.map(entry => entry.itemId))], outputLabels };
+      });
+    },
     preparePublicKnowledgeDispatch: (itemIds, prepare) => checkPublicKnowledge(itemIds, true, prepare, !!state.historyDispatch),
     registerToolResult: (executionId) => serialize(async () => {
       let reference: string | undefined;
@@ -698,6 +723,19 @@ export function readStoredCitationScope(snapshot: unknown): CitationHistoryScope
   return parsed.success ? parsed.data : null;
 }
 
+export function readOutputLabelDependencies(snapshot: unknown, text: string) {
+  const raw = record(record(snapshot)[key]);
+  if (raw.outputLabels === undefined) return [];
+  const parsed = stateSchema.safeParse(raw);
+  if (!parsed.success) return fail();
+  const grant = parsed.data.memory[0];
+  return (parsed.data.outputLabels ?? []).map(({ itemId, start, length, digest }) => {
+    const label = text.slice(start, start + length);
+    if (!grant?.itemIds.includes(itemId) || label.length !== length || hash(label) !== digest) return fail();
+    return { start, end: start + length };
+  });
+}
+
 export function matchesStoredCitationInput(snapshot: unknown, inputMessageId: string, text: string) {
   const parsed = messageStampsSchema.safeParse(record(record(snapshot)[key]).messages);
   return parsed.success && parsed.data.some(message => message.id === inputMessageId && message.hash === hash(text));
@@ -790,9 +828,9 @@ export async function revalidateAgentContextDeliveryInTransaction(tx: Tx, input:
 
 /** Conservative inheritance of all registered generation sources. Unrelated
  * legacy/non-Pi artifacts keep their existing contract. */
-export async function isAgentContextArtifactAuthorized(input: { runId: string; representativeId: string; conversationId: string; audienceIdentityId: string; toolExecutionId?: string | null; artifactId?: string }) {
+export async function isAgentContextArtifactAuthorized(input: { runId: string; representativeId: string; conversationId: string; audienceIdentityId: string; toolExecutionId?: string | null; artifactId?: string }, client?: Tx) {
   try {
-    return await prisma.$transaction(async tx => {
+    const check = async (tx: Tx) => {
       if (input.toolExecutionId && input.artifactId) {
         const row = await tx.toolExecution.findFirst({ where: { id: input.toolExecutionId, session: { generationRunId: input.runId } }, select: { sourceReceipt: true } });
         if (row?.sourceReceipt) {
@@ -816,7 +854,8 @@ export async function isAgentContextArtifactAuthorized(input: { runId: string; r
         || current.scope.audienceIdentityId !== input.audienceIdentityId) return false;
       if (current.snapshot.piApprovalContinuation?.checkpoint?.replaySourcesTracked === false) return false;
       await validate(tx, stateSchema.parse(current.snapshot[key]), { delivery: true }); return true;
-    });
+    };
+    return client ? await check(client) : await prisma.$transaction(check);
   } catch { return false; }
 }
 

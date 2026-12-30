@@ -1,5 +1,5 @@
 import { cookies, headers } from "next/headers";
-import { redirect } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 
 import {
   getCookieLocale,
@@ -16,6 +16,7 @@ import {
 import {
   buildUnavailableOwnerOperationalAlertSummary,
   buildUnavailableOwnerSettingsSnapshot,
+  readWorkspaceCounts,
   getOwnerDashboardPreferences,
   getOwnerOperationalAlertSummary,
   getOwnerSettingsSnapshot,
@@ -48,6 +49,9 @@ export default async function DashboardPage({
   const requestedView = params?.view?.trim();
   const activeView = isDashboardView(requestedView) ? requestedView : "overview";
   const ownerId = ownerSession?.ownerId?.trim() || null;
+  if (activeView === "inbox" && !ownerId && process.env.DATABASE_URL?.trim()) {
+    redirect(buildCreatorLoginPathForReturnTo(buildDashboardReturnTo(params)));
+  }
   const unavailableSettings = buildUnavailableOwnerSettingsSnapshot();
   const unavailableAlerts = buildUnavailableOwnerOperationalAlertSummary();
   const [
@@ -78,10 +82,12 @@ export default async function DashboardPage({
     ?? "zh";
   const fallbackSlug = representatives[0]?.slug ?? "";
   const requestedSlug = params?.rep?.trim();
-  const activeSlug =
-    requestedSlug && representatives.some((representative) => representative.slug === requestedSlug)
-      ? requestedSlug
-      : fallbackSlug;
+  // Never apply a deep link for a missing or unauthorized representative
+  // to the first editable representative in this account.
+  if (requestedSlug && !representatives.some((representative) => representative.slug === requestedSlug)) {
+    notFound();
+  }
+  const activeSlug = requestedSlug || fallbackSlug;
   if (requestedView === "memory") {
     const legacyMemoryParams = new URLSearchParams({
       view: "representatives",
@@ -155,6 +161,9 @@ export default async function DashboardPage({
 
   return (
     <DashboardFramework
+      ownerId={ownerId ?? "local"}
+      counts={ownerId && (activeView === "overview" || activeView === "analytics")
+        ? await readWorkspaceCounts(ownerId).catch(()=>null) : null}
       accountLabel={accountLabel}
       activeSlug={activeSlug}
       activeView={activeView}

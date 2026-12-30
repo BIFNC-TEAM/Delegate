@@ -12,6 +12,16 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
+// These tests exercise token and version checks after a successful login.
+vi.mock("next/headers", () => ({ cookies: async () => ({ get: vi.fn() }) }));
+vi.mock("../app/reps/[slug]/public-principal", () => ({
+  resolvePublicAudienceRequestPrincipal: async () => ({
+    principal: { mode: "authenticated", audienceId: "device", audienceIdentityId: "visitor" },
+    revalidate: async () => {}, sessionState: {},
+  }),
+  publicAudiencePrincipalErrorStatus: () => null,
+  setPublicAudienceSessionCookie: vi.fn(),
+}));
 vi.mock("@delegate/web-data", () => ({
   PublicMaterialAccessError: mocks.PublicMaterialAccessError,
   resolveGovernedPublicMaterialDownload:

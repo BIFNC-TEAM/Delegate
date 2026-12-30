@@ -13,11 +13,12 @@ import type { PiArtifact, PiCapabilityResult, PiSource } from "../pi/types";
 import { PI_THINKING_ANSWER_RESERVE_TOKENS, v2BudgetSchema, v2ModelProfile, type V2Budget } from "./config";
 import { bounded, byteLength, fingerprint, safeError, Semaphore, truncateUtf8 } from "./guards";
 import { readPlatformSystemPrompt } from "./platform-system";
+import { KNOWLEDGE_ANSWER_INSTRUCTIONS } from "./prompt";
 import { CITATION_FAILURE_TEXT, parseReferences, readCitationAnswer, type CitationDiagnostics, type CitationParseResult } from "./citations";
 import { REWRITE_FEEDBACK, unsupportedRewriteClaim } from "./rewrite";
 import { observeSkillDenial } from "./skill-denial";
 import { isSkillToolName, REQUIRED_RESOURCE_INSTRUCTIONS, skillEnvelope, type V2DeliveredSkillContent, type V2SkillDelivery } from "./skill-tools";
-import { emptyV2Usage, V2ContextLimitError, V2Error, V2RecoverableToolError, type V2RunInput, type V2RunResult, type V2Session, type V2Tool, type V2TraceCall } from "./types";
+import { emptyV2Usage, V2ConfirmedCommandTimeout, V2ContextLimitError, V2Error, V2RecoverableToolError, type V2RunInput, type V2RunResult, type V2Session, type V2Tool, type V2TraceCall } from "./types";
 
 function isEmptyFaqAnswer(raw: string) {
   // Tolerate leading blank lines and up to three spaces on a state tag.
@@ -49,12 +50,14 @@ const MODEL_INPUT_OVERHEAD = 128;
 // The complete, authorized request still goes through calculateModelBudget.
 export function canStartV2ModelTurn(
   spent: V2Session["usage"], budget: V2Budget,
-  model: V2RunInput["model"], userText: string,
+  model: V2RunInput["model"] | undefined, userText: string,
 ) {
   const minimumInput = byteLength(userText) + MODEL_INPUT_OVERHEAD;
   if (spent.modelTurns >= budget.modelTurns || spent.attempts >= budget.attempts
     || budget.totalTokens - spent.tokens < minimumInput + MIN_SHORT_OUTPUT_TOKENS) return false;
-  if (budget.costUsd === undefined) return true;
+  // Offline featured answers have no model price. Preserve the active task
+  // unless its model-independent limits already prove exhaustion.
+  if (budget.costUsd === undefined || !model) return true;
   const price = model.model.cost;
   return (budget.costUsd - spent.costUsd) * 1e6 >= minimumInput * price.input + MIN_SHORT_OUTPUT_TOKENS * price.output;
 }
@@ -143,6 +146,7 @@ export class DelegateAgentV2 {
       && !(selectedDirectory === "empty" && tool.name === "read_skill_resource");
     const pendingPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
     const knowledgeCandidateBatches = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
+    const shownCandidates = new Map<string, KnowledgeCandidates[number]>();
     let dispatchedPublicKnowledge = new Map<string, Awaited<ReturnType<typeof normalizeResult>>>();
     let revisedKnowledgeResults = new Map<string, { text: string; isError: boolean }>();
     let publicKnowledgeIncomplete = false;
@@ -190,6 +194,8 @@ export class DelegateAgentV2 {
     let modelOutputCeiling = 0;
     let lastModelPrefix: { revision: string; systemPrompt: string; toolsHash: string } | undefined;
     let finalMode = false;
+    let commandTimedOut = false;
+    let failureNoticeOnly = false;
     let shortAnswerMode = false;
     let shortResponse: { text: string; intent?: "consultation" | "application_deferred" } | undefined;
     let contextLimitReason: V2RunResult["contextLimitReason"];
@@ -261,7 +267,9 @@ export class DelegateAgentV2 {
       completedToolResultsThisRequest: calls.filter(call => call.attempts > 0).map(call => ({
         tool: call.toolName, status: call.status, sourceCount: (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length,
       })),
-      attachments: input.context.attachments, remainingBudget: { ...budgetSummary(), finalAnswerOnly: short || finalMode || citationRecoveryUsed || rewriteRecovery } })}\n${input.instructions ?? ""}${automaticSkillQuery === undefined ? "" : `\n${INITIAL_SKILL_DIRECTORY_INSTRUCTIONS}`}${hasMethod ? `\n${FIXED_SKILL_METHOD_INSTRUCTIONS}` : ""}${short ? `\n${SHORT_ANSWER_INSTRUCTIONS}` : ""}`;
+      attachments: input.context.attachments, remainingBudget: { ...budgetSummary(), finalAnswerOnly: short || finalMode || citationRecoveryUsed || rewriteRecovery } })}\n${input.instructions ?? ""}${automaticSkillQuery === undefined ? "" : `\n${INITIAL_SKILL_DIRECTORY_INSTRUCTIONS}`}${hasMethod ? `\n${FIXED_SKILL_METHOD_INSTRUCTIONS}` : ""}${calls.some(call =>
+        call.category === "knowledge" && (traceUpdates?.get(call)?.sourceIds ?? call.sourceIds).length > 0
+      ) ? `\n${KNOWLEDGE_ANSWER_INSTRUCTIONS}` : ""}${short ? `\n${SHORT_ANSWER_INSTRUCTIONS}` : ""}`;
     const authorizeBoundary = async <T>(boundary: Parameters<V2RunInput["authorize"]>[0], check: () => Promise<T>, tool?: V2Tool): Promise<T> => {
       try {
         localTraceEvent("authorization.started", { boundary, tool: tool?.name });
@@ -370,11 +378,13 @@ export class DelegateAgentV2 {
       const sourcesToPublish: Array<{ retained: PiSource[]; bindings: Map<string, string> }> = [];
       const traceUpdates = new Map<V2TraceCall, { sourceIds: string[]; outputBytes: number }>();
       const selectedItemIds = new Set<string>();
+      const visibleCandidates: KnowledgeCandidates = [];
       for (const callId of orderedCalls) {
         const batch = knowledgeCandidateBatches.get(callId);
         const eligible = reviewed.get(callId);
         if (!batch?.knowledgeCandidates || !eligible) continue;
         const candidates = batch.knowledgeCandidates.filter(candidate => eligible.has(candidate.memoryUseItemId) && exposed.has(candidate.memoryUseItemId));
+        visibleCandidates.push(...candidates);
         const revised = { ...batch.envelope, text: displayKnowledgeCandidates(candidates), status: candidates.length ? "completed" : "not_found" };
         revisions.set(callId, { text: JSON.stringify(revised), isError: false });
         const trace = callRecords.get(callId)?.trace;
@@ -429,14 +439,14 @@ export class DelegateAgentV2 {
         const trace = callRecords.get(callId)?.trace;
         if (trace) traceUpdates.set(trace, { sourceIds: visible.map(source => auditReference(source.id)), outputBytes: byteLength(revised) });
       }
-      return { revisions, sourcesToPublish, traceUpdates, batches, selectedItemIds: [...selectedItemIds] };
+      return { revisions, sourcesToPublish, traceUpdates, batches, visibleCandidates, selectedItemIds: [...selectedItemIds] };
     }
     const wrap = (tool: V2Tool): AgentTool<any> => ({
       name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters,
-      executionMode: tool.effect === "read" ? "parallel" : "sequential",
-      replay: tool.effect === "read" ? "safe" : "never",
+      executionMode: tool.effect === "read" && tool.executionMode !== "sequential" ? "parallel" : "sequential",
+      replay: tool.effect === "read" && tool.replay !== "never" ? "safe" : "never",
       execute: async (callId, args) => semaphore.run(signal, async () => {
-        if (clarification || stopped || citationRecoveryUsed || rewriteRecovery) throw new V2Error(stopped === "permission_denied" ? "permission_denied" : "budget_exhausted");
+        if (clarification || stopped || commandTimedOut || citationRecoveryUsed || rewriteRecovery) throw new V2Error(stopped === "permission_denied" ? "permission_denied" : "budget_exhausted");
         if (tool.effect === "unknown") throw new V2Error("permission_denied");
         const key = fingerprint([tool.name, args]);
         if (tool.effect === "write" && writes.has(key)) throw new V2Error("unknown_effect");
@@ -509,11 +519,27 @@ export class DelegateAgentV2 {
             } catch (error) {
               localTraceEvent("tool.attempt_failed", { callId, name: tool.name, attempt: attempt + 1,
                 ...(skillSensitive ? { errorCode: safeError(error) } : { error }) });
+              if (error instanceof V2ConfirmedCommandTimeout && !active.aborted) {
+                // Keep the attempted write recorded. Close this batch and all
+                // future dispatches, allowing only an answer about the receipt.
+                commandTimedOut = true;
+                finalMode = true;
+                throw error;
+              }
               if (tool.effect === "write") {
                 if (error instanceof V2RecoverableToolError && error.disposition !== "read_failed") writes.delete(key);
-                else stopped = "unknown_effect";
+                else {
+                  stopped = "unknown_effect";
+                  // A local wait expired, not a confirmed command timeout. Retain
+                  // the actual Broker action slot for a later authorized lookup.
+                  if (tool.category === "sandbox" && tool.name === "execute_in_sandbox"
+                    && local.signal.aborted && !signal.aborted && error === local.signal.reason) {
+                    const trace = callRecords.get(callId)?.trace;
+                    if (trace) trace.logicalActionOrdinal = context.logicalAction.ordinal;
+                  }
+                }
               }
-              if (tool.effect !== "read" || !(error instanceof V2Error) || error.code !== "transient" || attempt >= budget.readRetries) throw error;
+              if (tool.effect !== "read" || tool.replay === "never" || !(error instanceof V2Error) || error.code !== "transient" || attempt >= budget.readRetries) throw error;
               // Retry only a host-classified transient failure. All attempts share the deadline/budget.
             }
           }
@@ -543,6 +569,14 @@ export class DelegateAgentV2 {
           const previous = repeated.get(key);
           const output = `error:${code}`;
           repeated.set(key, { output, count: previous?.output === output ? previous.count + 1 : 1 });
+        }
+        if (commandTimedOut && error instanceof V2ConfirmedCommandTimeout && !signal.aborted) {
+          const reason = "isolated_python_command_timeout";
+          const feedback = JSON.stringify({ status: "failed", error: "timeout", reason, correctionAllowed: false,
+            message: "隔离计算已确认超时，未交付结果。请说明限制，不要重新执行。" });
+          const record = callRecords.get(callId)?.trace;
+          if (record) { record.error = reason; record.outputBytes = byteLength(feedback); }
+          throw new Error(feedback);
         }
         if (error instanceof KnowledgeIndexUnavailable && !signal.aborted) {
           indexNotice = error.notice;
@@ -686,7 +720,7 @@ export class DelegateAgentV2 {
           localTraceEvent("model.preflight", { nextTurn: totals().modelTurns + 1, usage: totals(), remaining: budgetSummary(), citationRecoveryUsed });
           try {
             await checkRecordedUsage();
-            const needsFinalMode = () => emptyTruncationFinalization || totals().modelTurns >= budget.modelTurns - 1 || totals().toolCalls >= budget.toolCalls
+            const needsFinalMode = () => commandTimedOut || emptyTruncationFinalization || totals().modelTurns >= budget.modelTurns - 1 || totals().toolCalls >= budget.toolCalls
               || totals().attempts >= budget.attempts - 1 || remainingMs() <= budget.finalReserveMs;
             finalMode = needsFinalMode();
             const messages = [...context.messages];
@@ -769,18 +803,30 @@ export class DelegateAgentV2 {
                 const toolsHash = short ? noToolsHash : baseToolsHash;
                 const prefixChanged = lastModelPrefix && (lastModelPrefix.revision !== platform.revision
                   || lastModelPrefix.systemPrompt !== systemPrompt || lastModelPrefix.toolsHash !== toolsHash);
+                // A model can repeat a candidate's name in prose or a read query.
+                // Redact only the outgoing replay, preserving the native tool call/result pairs.
+                const withdrawn = withdrawnCandidateLabels(shownCandidates, prepared.visibleCandidates, input.userText);
+                const hiddenArguments = new Set<string>();
+                let afterDiscovery = false;
                 const messages = baseRequest.messages.slice(dropped * 2).map(message => {
                   if (message.role === "toolResult") {
+                    if (knowledgeCandidateBatches.has(message.toolCallId)) afterDiscovery = true;
                     const allowed = reviewedSkills.get(message.toolCallId);
                     if (allowed !== undefined) return { ...message, isError: !allowed,
                       content: [{ type: "text" as const, text: allowed ? skillResults.get(message.toolCallId)!.text : SKILL_RESULT_WITHHELD }] };
                     const revised = prepared.revisions.get(message.toolCallId);
                     if (revised) return { ...message, isError: revised.isError, content: [{ type: "text" as const, text: revised.text }] };
+                    // Validation errors can echo the model's original arguments.
+                    if (message.isError && afterDiscovery && (hiddenArguments.has(message.toolCallId) || echoesCandidate(message.content, withdrawn))) {
+                      return { ...message, content: [{ type: "text" as const, text: "[unavailable]" }], details: undefined };
+                    }
                   }
                   // Usage measures the prefix actually sent on the previous turn.
                   // Clear it only in the outgoing projection when the prefix changed.
                   if (message.role === "assistant" && (dropped || prepared.revisions.size || reviewedSkills.size || prefixChanged)) {
-                    return { ...message, usage: { ...message.usage, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } };
+                    const content = afterDiscovery && withdrawn.length
+                      ? omitCandidateEchoes(message.content, withdrawn, hiddenArguments) : message.content;
+                    return { ...message, content, usage: { ...message.usage, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } };
                   }
                   return message;
                 });
@@ -875,6 +921,10 @@ export class DelegateAgentV2 {
             shortAnswerMode = dispatch.short;
             finalMode ||= shortAnswerMode;
             revisedKnowledgeResults = dispatch.prepared.revisions;
+            for (const candidate of dispatch.prepared.visibleCandidates) {
+              shownCandidates.set(JSON.stringify([candidate.candidateId, candidate.title, candidate.heading]), candidate);
+            }
+            if (dispatch.prepared.visibleCandidates.length) knowledgeDispatch?.recordCandidates?.(dispatch.prepared.visibleCandidates);
             dispatchedPublicKnowledge = dispatch.prepared.batches;
             for (const { retained, bindings } of dispatch.prepared.sourcesToPublish) recordModelSources(retained, bindings);
             for (const [trace, update] of dispatch.prepared.traceUpdates) Object.assign(trace, update);
@@ -1137,7 +1187,7 @@ export class DelegateAgentV2 {
             const code = ["permission_denied", "unavailable", "invalid_result", "empty_result", "transient", "timeout", "cancelled", "budget_exhausted", "no_progress", "unknown_effect"].find(c => raw === c);
             record.trace.durationMs = telemetry.offset() - record.start;
             record.trace.attempts = attempts.get(event.toolCallId) ?? 0;
-            record.trace.status = event.isError ? code === "timeout" ? "timeout" : code === "cancelled" ? "cancelled" : record.trace.attempts ? "error" : "blocked" : "ok";
+            record.trace.status = event.isError ? code === "timeout" || record.trace.error === "isolated_python_command_timeout" ? "timeout" : code === "cancelled" ? "cancelled" : record.trace.attempts ? "error" : "blocked" : "ok";
             if (event.isError) record.trace.error ??= code ?? "invalid_arguments_or_tool";
             telemetry.end(record.span, { status: event.isError ? "error" : "ok" });
             await telemetry.event({ type: event.isError ? "tool.failed" : "tool.completed", toolName: record.trace.toolName, spanId: record.span, status: event.isError ? "failed" : "completed", data: { toolCallId: event.toolCallId, sourceCount: record.trace.sourceIds.length } });
@@ -1195,6 +1245,15 @@ export class DelegateAgentV2 {
         && (finishReason === "stop" || finishReason === "length") && isEmptyFaqAnswer(answer);
       if (faqOnly) answer = faqLink?.available ? faqNavigation.browse : faqNavigation.empty;
       if (faqPartial) answer = faqNavigation.unanswered;
+      // A confirmed timeout closes this task. Never save a resumable
+      // clarification that would reopen its tools on the next message.
+      if (commandTimedOut && (clarification || recoveringClarification
+        || (referenceProtocol ? readCitationAnswer(answer).state === "waiting_user" : /(?:^|\n)<waiting_user>/u.test(answer)))) {
+        clarification = undefined;
+        recoveringClarification = false;
+        answer = "<partial>本次隔离计算已确认超时，未交付结果。";
+        failureNoticeOnly = !artifacts.size && !faqLink?.available;
+      }
       if (referenceProtocol) {
         declaredCitationState = clarification || recoveringClarification ? "waiting_user" : readCitationAnswer(answer).state;
         citationResult = inspectCitationDraft(clarification ?? answer);
@@ -1293,7 +1352,7 @@ export class DelegateAgentV2 {
       telemetry.closeOpen(signal.aborted ? "cancelled" : "error");
     }
     const invalidCitations: string[] = [];
-    let failureNoticeOnly = (referenceProtocol && citationDiagnostics.status === "invalid")
+    failureNoticeOnly ||= (referenceProtocol && citationDiagnostics.status === "invalid")
       || shortResponse?.intent === "application_deferred";
     const cited = new Set<string>();
     if (referenceProtocol) {
@@ -1318,6 +1377,12 @@ export class DelegateAgentV2 {
         status = "partial";
         answer += "\n\n本次回答未提供可解析的来源引用。";
       }
+    }
+    // Reading inputs (including a visitor's CSV) does not establish delivery.
+    // A successful calculation or business write has its own host receipt.
+    if (commandTimedOut && !cited.size && !artifacts.size && !faqLink?.available) {
+      const completedOperation = calls.some(call => call.status === "ok" && registry.get(call.toolName)?.effect === "write");
+      if (!completedOperation) failureNoticeOnly = true;
     }
     if (!answer) failureNoticeOnly = true;
     if (!answer) answer = status === "cancelled" ? "任务已取消。已发生的操作不会自动撤销。"
@@ -1428,6 +1493,31 @@ function selectKnowledgeExcerpt(body: string, title: string, bytes: number, quer
 }
 
 type KnowledgeCandidates = NonNullable<PiCapabilityResult["knowledgeCandidates"]>;
+
+function withdrawnCandidateLabels(shown: Map<string, KnowledgeCandidates[number]>, visible: KnowledgeCandidates, userText: string) {
+  if (!shown.size) return [];
+  const labels = (candidate: KnowledgeCandidates[number]) => [candidate.candidateId, candidate.title, candidate.heading ?? ""];
+  const current = new Set(visible.flatMap(labels));
+  return [...new Set([...shown.values()].flatMap(labels))]
+    .filter(label => label && !current.has(label) && !userText.includes(label));
+}
+
+function echoesCandidate(value: unknown, withdrawn: string[]) {
+  const serialized = JSON.stringify(value);
+  return withdrawn.some(label => serialized.includes(JSON.stringify(label).slice(1, -1)));
+}
+
+function omitCandidateEchoes(content: Extract<Message, { role: "assistant" }>["content"], withdrawn: string[], hiddenArguments: Set<string>) {
+  const retained: typeof content = [];
+  for (const part of content) {
+    if (!echoesCandidate(part, withdrawn)) retained.push(part);
+    else if (part.type === "toolCall") {
+      hiddenArguments.add(part.id);
+      retained.push({ type: "toolCall", id: part.id, name: part.name, arguments: {} });
+    }
+  }
+  return retained.length ? retained : [{ type: "text" as const, text: "[unavailable]" }];
+}
 
 function displayKnowledgeCandidates(candidates: KnowledgeCandidates) {
   return candidates.length ? JSON.stringify({ candidates: candidates.map(candidate => ({

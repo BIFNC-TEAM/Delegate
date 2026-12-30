@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  checkFollowUp: vi.fn(),
   getMatrixRoomSecuritySnapshot: vi.fn(),
   isolateMatrixConversationRoom: vi.fn(),
   withActiveMatrixRepresentativeChannelFence: vi.fn(),
@@ -8,6 +9,8 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@delegate/web-data", () => ({
+  checkFollowUpBeforeDispatch: mocks.checkFollowUp,
+  FollowUpDispatchSkippedError: class extends Error { readonly code = "follow_up_dispatch_skipped"; },
   GenerationMemoryDeliveryBlockedError:
     class GenerationMemoryDeliveryBlockedError extends Error {
       readonly code = "generation_memory_delivery_source_revoked";
@@ -41,9 +44,27 @@ describe("Matrix outbound authorship", () => {
     vi.clearAllMocks();
   });
 
+  it("rechecks a reminder after the room checks and before declaring a provider request", async () => {
+    mockActiveRoom();
+    mocks.checkFollowUp.mockResolvedValueOnce(false);
+    const fetchMock = validatedRoomFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const onProviderRequestStart = vi.fn();
+    const followUp = { outboxId: "job", leaseAttempt: 1, messageId: "message", followUpRequestId: "ask" };
+    await expect(sendMatrixRepresentativeMessage({
+      config, conversationId, roomId, senderUserId, expectedEndpointLifecycleRevision: 7,
+      deliveryId: "conversation-message-1", senderMode: "ai", text: "数量？", followUp, onProviderRequestStart,
+    })).rejects.toMatchObject({ code: "follow_up_dispatch_skipped" });
+    expect(mocks.withActiveMatrixRepresentativeChannelFence).toHaveBeenCalledBefore(mocks.checkFollowUp);
+    expect(mocks.checkFollowUp).toHaveBeenCalledWith(followUp, {});
+    expect(onProviderRequestStart).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("labels human Operator delivery without a generation-run claim", async () => {
     mockActiveRoom();
     const fetchMock = successfulMatrixFetch("$operator-event");
+    const onProviderAccepted = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(sendMatrixRepresentativeMessage({
@@ -55,7 +76,9 @@ describe("Matrix outbound authorship", () => {
       deliveryId: "operator-message-1",
       senderMode: "human_operator",
       text: "Owner: I am taking over.",
+      onProviderAccepted,
     })).resolves.toBe("$operator-event");
+    expect(onProviderAccepted).toHaveBeenCalledExactlyOnceWith("$operator-event");
 
     const [, request] = fetchMock.mock.calls[2] as [URL, RequestInit];
     expect(JSON.parse(String(request.body))).toEqual({
@@ -146,6 +169,10 @@ describe("Matrix outbound authorship", () => {
     {
       label: "accepted response without event id",
       providerResult: () => Promise.resolve(jsonResponse({})),
+    },
+    {
+      label: "accepted response with a blank event id",
+      providerResult: () => Promise.resolve(jsonResponse({ event_id: "  " })),
     },
   ])("marks an unknown Matrix $label as non-retryable", async ({ providerResult }) => {
     mockActiveRoom();

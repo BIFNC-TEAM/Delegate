@@ -3,8 +3,8 @@ import type { Prisma } from "@prisma/client";
 import { ServiceRequestError } from "./service-request-contract";
 
 /** Host adapters supply the trusted identity; a contact alone grants no access. */
-export async function requireRegisteredServiceVisitor(
-  tx: Prisma.TransactionClient,
+export async function isRegisteredServiceVisitor(
+  tx: Pick<Prisma.TransactionClient, "audienceIdentity">,
   audienceIdentityId: string | null,
 ) {
   const identity = audienceIdentityId
@@ -21,5 +21,12 @@ export async function requireRegisteredServiceVisitor(
         select: { id: true },
       })
     : null;
-  if (!identity) throw new ServiceRequestError("authentication_required", 401);
+  return Boolean(identity);
+}
+
+export async function requireRegisteredServiceVisitor(
+  tx: Prisma.TransactionClient,
+  audienceIdentityId: string | null,
+) {
+  if (!await isRegisteredServiceVisitor(tx, audienceIdentityId)) throw new ServiceRequestError("authentication_required", 401);
 }

@@ -33,6 +33,8 @@ export type V2TraceCall = {
   requestId: string; traceId: string; toolCallId: string; toolName: string; category: string;
   argumentCount: number; startedAt: string; durationMs: number; attempts: number;
   status: "ok" | "error" | "cancelled" | "timeout" | "blocked"; error?: string;
+  /** Host-only lookup key for an expired sandbox attempt, never proof of a result. */
+  logicalActionOrdinal?: number;
   sourceIds: string[]; outputBytes: number;
 };
 export type V2RunInput = {
@@ -68,6 +70,8 @@ export type V2RunInput = {
   /** Required together for live public knowledge. Offline fixtures can omit the group. */
   publicKnowledgeDispatch?: {
     reviewBatch(itemIds: string[]): Promise<string[]>;
+    /** Host-only labels from committed model requests, for validating the eventual reply. */
+    recordCandidates?(candidates: Array<{ title: string; heading?: string; memoryUseItemId: string }>): void;
     /** Prepare the actual request from the final eligible IDs before committing them. The callback can run again on transaction retry. */
     expose<T extends { accepted: boolean; selectedItemIds?: string[]; historyPairCount?: number }>(input: {
       itemIds: string[];
@@ -127,6 +131,11 @@ export class V2Error extends Error {
 
 export class V2ContextLimitError extends V2Error {
   constructor(readonly reason: NonNullable<V2RunResult["contextLimitReason"]>) { super("context_limit"); }
+}
+
+/** Distinct from an expired wait for a receipt, where the effect is unknown. */
+export class V2ConfirmedCommandTimeout extends V2Error {
+  constructor() { super("timeout"); }
 }
 
 /** A trusted host has established that parameter correction is safe. */

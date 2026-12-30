@@ -23,6 +23,7 @@ export type OwnerSettingsSnapshot = {
   persistenceAvailable: boolean;
   profile: {
     displayName: string;
+    accountName?: string;
     timezone: string;
     preferredLocale: OwnerPreferredLocale | null;
     version: number;
@@ -205,6 +206,7 @@ export async function getOwnerSettingsSnapshot(
     dataSource: "database",
     persistenceAvailable: true,
     profile: {
+      accountName: owner.displayName,
       displayName: owner.accountDisplayName ?? owner.displayName,
       timezone: owner.timezone,
       preferredLocale: normalizeStoredLocale(owner.preferredLocale),
@@ -342,7 +344,7 @@ export async function updateOwnerProfileSettings(
     191,
   );
   const profile = parseMutation(
-    ownerProfileSettingsUpdateSchema,
+    ownerProfileSettingsUpdateSchema.or(ownerProfileSettingsUpdateSchema.pick({displayName:true,expectedVersion:true})),
     input.profile,
   );
   const requestHash = hashSettingsRequest("profile", profile);
@@ -380,8 +382,8 @@ export async function updateOwnerProfileSettings(
       };
       const after = {
         displayName: profile.displayName,
-        timezone: profile.timezone,
-        preferredLocale: profile.preferredLocale,
+        timezone: 'timezone' in profile ? profile.timezone : before.timezone,
+        preferredLocale: 'preferredLocale' in profile ? profile.preferredLocale : before.preferredLocale,
       };
       const changedFields = changedSettingFields(before, after);
       if (!changedFields.length) {
@@ -411,8 +413,8 @@ export async function updateOwnerProfileSettings(
         },
         data: {
           accountDisplayName: profile.displayName,
-          timezone: profile.timezone,
-          preferredLocale: profile.preferredLocale,
+          timezone: after.timezone,
+          preferredLocale: after.preferredLocale,
           settingsVersion: { increment: 1 },
         },
       });
@@ -891,4 +893,14 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : null;
+}
+
+/** Counters for authenticated workspaces. An unavailable query must not be rendered as zero. */
+export async function readWorkspaceCounts(ownerId:string) {
+  if (!ownerId.trim() || !process.env.DATABASE_URL) return null;
+  const [conversations,assets]=await prisma.$transaction([
+    prisma.representative.findMany({where:{ownerId},select:{id:true,_count:{select:{conversations:true}}}}),
+    prisma.knowledgeAsset.count({where:{ownerId,status:{not:"ARCHIVED"}}}),
+  ]);
+  return {assets, conversations:Object.fromEntries(conversations.map(row=>[row.id,row._count.conversations]))};
 }

@@ -1,6 +1,6 @@
+import { RepresentativeWorkbench } from "./representative-workbench";
+import { WorkbenchInbox } from "./workbench-inbox";
 import Link from "next/link";
-import type { ReactNode } from "react";
-
 import { buildLocalizedHref, type Locale } from "@delegate/web-ui";
 import type {
   ConversationDetailSnapshot,
@@ -15,9 +15,7 @@ import type {
 
 import {
   dashboardNavigation,
-  dashboardSectionBlueprints,
   localize,
-  type DashboardSectionBlueprint,
   type DashboardView,
 } from "./dashboard-ui-data";
 import { DashboardKnowledgeLibrary } from "./dashboard-knowledge-library";
@@ -33,6 +31,7 @@ import type { SettingsSection } from "./settings-section-navigation";
 
 const channelControlPlaneViews = ["channels", "audit"] as const;
 const functionalDashboardViews = new Set<DashboardView>([
+  "overview","analytics",
   "knowledge",
   "representatives",
   "inbox",
@@ -42,6 +41,8 @@ const functionalDashboardViews = new Set<DashboardView>([
 ]);
 
 type DashboardFrameworkProps = {
+  counts?: {assets:number;conversations:Record<string,number>}|null;
+  ownerId: string;
   accountLabel: string;
   activeSlug: string;
   activeView: DashboardView;
@@ -127,6 +128,22 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
   const activeNavigationItem = dashboardNavigation
     .flatMap((group) => group.items)
     .find((item) => item.id === props.activeView);
+
+  const newRepresentative = props.representatives.find(rep => rep.slug === props.activeSlug)?.id.startsWith("onboarding-") ?? false;
+  function navigationHref(view: DashboardView) {
+    const href = buildDashboardHref(view, props.activeSlug, props.locale, view === "settings" ? props.settingsSection : undefined);
+    return newRepresentative && view === "representatives" ? href + "&repSection=setup" : href;
+  }
+  const workbenchInbox = props.activeView === "inbox" && newRepresentative && props.inboxSnapshot;
+  if (props.activeView === "representatives" || workbenchInbox) {
+    return <RepresentativeWorkbench representativeBaseUrl={props.representativeBaseUrl} logoutHref={props.logoutHref} workbenchChannels={newRepresentative} accountLabel={props.accountLabel} representativeName={props.representatives.find(rep => rep.slug === props.activeSlug)?.name || "我的对外代理"} count={props.representatives.length} activeSlug={props.activeSlug} locale={props.locale} loginHref={props.loginHref}>
+      {workbenchInbox ? <WorkbenchInbox key={props.activeSlug} initial={workbenchInbox} initialDetail={props.conversationDetail} ownerId={props.ownerId} locale={props.locale}/> :
+      <DashboardRepresentativeOperations key={JSON.stringify([props.ownerId, props.activeSlug])} ownerId={props.ownerId}
+        accountLabel={props.loginHref ? (props.locale === "zh" ? "以登录账号为准" : "Signed-in account") : props.accountLabel}
+        activeSlug={props.activeSlug} initialSnapshot={props.representativeOperations} locale={props.locale} representativeBaseUrl={props.representativeBaseUrl} representatives={props.representatives}/>
+      }
+    </RepresentativeWorkbench>;
+  }
 
   return (
     <main
@@ -219,12 +236,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
                       item.id === props.activeView ? "page" : undefined
                     }
                     className={item.id === props.activeView ? "is-active" : undefined}
-                    href={buildDashboardHref(
-                      item.id,
-                      props.activeSlug,
-                      props.locale,
-                      item.id === "settings" ? props.settingsSection : undefined,
-                    )}
+                    href={navigationHref(item.id)}
                     key={item.id}
                   >
                     <span>{item.index}</span>
@@ -254,12 +266,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
                     <Link
                       aria-current={isActive ? "page" : undefined}
                       className={isActive ? "dashboard-v2-nav-item is-active" : "dashboard-v2-nav-item"}
-                      href={buildDashboardHref(
-                        item.id,
-                        props.activeSlug,
-                        props.locale,
-                        item.id === "settings" ? props.settingsSection : undefined,
-                      )}
+                      href={navigationHref(item.id)}
                       key={item.id}
                     >
                       <span className="dashboard-v2-nav-index">{item.index}</span>
@@ -320,7 +327,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
               <a className="dashboard-v2-text-link" href={buildLocalizedHref(`${props.websiteBaseUrl}/`, props.locale)}>
                 {t.website}
               </a>
-              {props.activeView !== "settings" && hasActiveRepresentative ? (
+              {props.activeView !== "settings" && hasActiveRepresentative && (!props.representatives.some(rep => rep.slug === props.activeSlug && rep.id.startsWith("onboarding-")) || props.representatives.some(rep => rep.slug === props.activeSlug && rep.activeVersion && rep.publicMode)) ? (
                 <a
                   className="dashboard-v2-top-button"
                   href={buildLocalizedHref(`${props.representativeBaseUrl}/reps/${props.activeSlug}`, props.locale)}
@@ -341,7 +348,6 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
 
           <div className="dashboard-v2-content">
             {!hasActiveRepresentative
-              && props.activeView !== "representatives"
               && props.activeView !== "knowledge"
               && props.activeView !== "skills"
               && props.activeView !== "settings" ? (
@@ -349,31 +355,14 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
                 activeView={props.activeView}
                 locale={props.locale}
               />
-            ) : props.activeView === "overview" ? (
-              <DashboardOverviewFramework
-                activeSlug={props.activeSlug}
-                locale={props.locale}
-                representativeBaseUrl={props.representativeBaseUrl}
-                representativeCount={props.representatives.length}
-              />
+            ) : props.activeView === "overview" || props.activeView === "analytics" ? (
+              <WorkspaceSummary {...props}/>
             ) : props.activeView === "knowledge" ? (
               <DashboardKnowledgeLibrary
                 key={props.activeSlug}
                 activeSlug={props.activeSlug}
                 locale={props.locale}
                 canManageKnowledgeTasks={Boolean(props.logoutHref)}
-              />
-            ) : props.activeView === "representatives" ? (
-              <DashboardRepresentativeOperations
-                key={props.activeSlug}
-                accountLabel={props.loginHref
-                  ? (props.locale === "zh" ? "以登录账号为准" : "Signed-in account")
-                  : props.accountLabel}
-                activeSlug={props.activeSlug}
-                initialSnapshot={props.representativeOperations}
-                locale={props.locale}
-                representativeBaseUrl={props.representativeBaseUrl}
-                representatives={props.representatives}
               />
             ) : props.activeView === "inbox" && props.inboxSnapshot ? (
               <DashboardInbox
@@ -409,10 +398,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
                 timeZones={props.settingsTimeZones}
               />
             ) : (
-              <DashboardSectionFramework
-                blueprint={dashboardSectionBlueprints[props.activeView]}
-                locale={props.locale}
-              />
+              <p>{props.locale==="zh"?"暂无可显示的数据":"No data available"}</p>
             )}
           </div>
         </section>
@@ -490,265 +476,35 @@ function DashboardRepresentativeOnboarding({
   );
 }
 
-function DashboardOverviewFramework({
-  activeSlug,
-  locale,
-  representativeBaseUrl,
-  representativeCount,
-}: {
-  activeSlug: string;
-  locale: Locale;
-  representativeBaseUrl: string;
-  representativeCount: number;
-}) {
-  const zh = locale === "zh";
-  const metricCards = [
-    { label: zh ? "对外代理总数" : "Representatives", value: String(Math.max(representativeCount, 1)).padStart(2, "0"), detail: zh ? "覆盖整个工作区" : "Across this workspace", tone: "teal" },
-    { label: zh ? "已发布代表" : "Published", value: String(Math.max(representativeCount, 1)).padStart(2, "0"), detail: zh ? "正在公开接待" : "Live public interfaces" },
-    { label: zh ? "知识库文件" : "Knowledge files", value: "24", detail: zh ? "19 个已完成处理" : "19 fully processed" },
-    { label: zh ? "今日会话" : "Conversations today", value: "18", detail: zh ? "较昨日 +12%" : "+12% from yesterday", tone: "indigo" },
-    { label: zh ? "待审批 Action" : "Pending actions", value: "05", detail: zh ? "2 个高风险" : "2 high risk", tone: "warning" },
-    { label: zh ? "本月收入" : "Revenue this month", value: "—", detail: zh ? "进入钱包查看实时数据" : "Open Wallet for live data" },
+function WorkspaceSummary({locale,counts,representatives,operationalAlerts,activeView}: DashboardFrameworkProps) {
+  const zh=locale==="zh";
+  const published=representatives.filter(rep=>rep.lifecycleState==="published" && rep.activeVersion!=null);
+  const total=counts?representatives.reduce((n,r)=>n+(counts.conversations[r.id]??0),0):null;
+  const unavailable=zh?"暂时无法读取":"Unavailable";
+  const alerts=operationalAlerts.dataSource==="database"?operationalAlerts.topics:null;
+  const rows=[
+    [zh?"对外代理总数":"Representatives",representatives.length],
+    [zh?"已发布代理":"Published",published.length],
+    [zh?"未归档知识资产":"Knowledge assets",counts?.assets],
+    [zh?"累计会话":"Conversations",total],
+    [zh?"待审批":"Pending approvals",alerts?.approvals.count],
+    [zh?"人工接管提醒":"Handoff alerts",alerts?.handoffs.count],
   ] as const;
-  const resources = [
-    [zh ? "知识库文件" : "Knowledge files", "24", "19 / 5"],
-    [zh ? "已处理文件" : "Processed files", "19", "79%"],
-    ["FAQ", "36", zh ? "31 已批准" : "31 approved"],
-    [zh ? "服务范围" : "Service scopes", "12", zh ? "9 已发布" : "9 published"],
-    [zh ? "技能" : "Skills", "08", zh ? "6 已启用" : "6 enabled"],
-    [zh ? "待处理 Inbox" : "Open inbox", "12", zh ? "4 需接手" : "4 handoffs"],
-    [zh ? "未发布草稿" : "Unpublished drafts", "03", zh ? "需要审核" : "Needs review"],
-  ];
-  const todos = [
-    { label: zh ? "审批发送报价文件" : "Approve proposal delivery", meta: zh ? "高风险 · 28 分钟后过期" : "High risk · expires in 28 min", tone: "warning" },
-    { label: zh ? "处理 Alex Chen 的 Handoff" : "Review Alex Chen handoff", meta: zh ? "Collaboration · 已付费" : "Collaboration · Paid", tone: "indigo" },
-    { label: zh ? "审核 6 条生成 FAQ" : "Review 6 generated FAQs", meta: zh ? "来自 Founder profile.pdf" : "From Founder profile.pdf", tone: "teal" },
-    { label: zh ? "补全招聘代表的价格配置" : "Complete recruiting rep pricing", meta: zh ? "发布检查 6 / 8" : "Publish checklist 6 / 8", tone: "neutral" },
-  ];
-  const activities = [
-    { time: "10:42", title: zh ? "审批 Action 已通过" : "Action approved", detail: zh ? "Lin AI · 发送报价文件" : "Lin AI · Proposal delivery", kind: "AP" },
-    { time: "09:52", title: zh ? "对外代理已发布" : "Representative published", detail: zh ? "招聘接待代表 · v0.8" : "Recruiting front desk · v0.8", kind: "DR" },
-    { time: "09:18", title: zh ? "知识文件处理完成" : "Knowledge processing complete", detail: "Founder profile.pdf · 18 chunks", kind: "KB" },
-  ];
-
-  return (
-    <>
-      <DashboardPageHeader
-        action={zh ? "上传知识文件" : "Upload knowledge"}
-        description={zh ? "先看运营脉冲和需要你介入的事项，再进入知识、代表和收益细节。" : "Start with the operating pulse and items that need you, then move into knowledge, representatives, and revenue."}
-        eyebrow="Control Plane / 00"
-        title={zh ? "早上好，今天有 5 个 Action 等你决定。" : "Good morning. Five actions need your decision."}
-      />
-
-      <section className="dashboard-v2-metric-grid dashboard-v2-metric-grid-six">
-        {metricCards.map((metric) => <MetricCard key={metric.label} {...metric} />)}
-      </section>
-
-      <div className="dashboard-v2-overview-grid">
-        <Panel
-          action={<Link href={buildDashboardHref("knowledge", activeSlug, locale)}>{zh ? "管理知识库" : "Manage library"} →</Link>}
-          eyebrow={zh ? "资源矩阵" : "Resource matrix"}
-          title={zh ? "工作区资产与发布状态" : "Workspace assets and publishing state"}
-        >
-          <div className="dashboard-v2-resource-matrix">
-            {resources.map(([label, value, detail], index) => (
-              <article key={label}>
-                <span className={index === 5 || index === 6 ? "is-attention" : undefined}>{String(index + 1).padStart(2, "0")}</span>
-                <div>
-                  <strong>{label}</strong>
-                  <small>{detail}</small>
-                </div>
-                <b>{value}</b>
-              </article>
-            ))}
-          </div>
-        </Panel>
-
-        <Panel
-          action={<Link href={buildDashboardHref("approvals", activeSlug, locale)}>{zh ? "进入待办" : "Open queue"} →</Link>}
-          eyebrow={zh ? "待办中心" : "Action center"}
-          title={zh ? "现在最值得处理的事项" : "What deserves attention now"}
-          tone="indigo"
-        >
-          <div className="dashboard-v2-todo-list">
-            {todos.map((todo, index) => (
-              <article key={todo.label}>
-                <span className={`dashboard-v2-todo-tone is-${todo.tone}`} />
-                <div>
-                  <strong>{todo.label}</strong>
-                  <small>{todo.meta}</small>
-                </div>
-                <b>{String(index + 1).padStart(2, "0")}</b>
-              </article>
-            ))}
-          </div>
-        </Panel>
-      </div>
-
-      <div className="dashboard-v2-overview-grid dashboard-v2-overview-grid-bottom">
-        <Panel
-          action={<Link href={buildDashboardHref("wallet", activeSlug, locale)}>{zh ? "查看钱包" : "Open wallet"} →</Link>}
-          eyebrow={zh ? "钱包摘要" : "Wallet summary"}
-          title={zh ? "收入、可提现与最近交易" : "Revenue, withdrawable balance, and recent transactions"}
-        >
-          <div className="dashboard-v2-wallet-summary">
-            <div className="dashboard-v2-wallet-balance">
-              <small>{zh ? "实时资金数据" : "Live money data"}</small>
-              <strong>—</strong>
-              <span>{zh ? "概览暂不加载资金数据" : "Financial data is not loaded in Overview"}</span>
-            </div>
-            <div className="dashboard-v2-wallet-split">
-              <div><span>{zh ? "可提现" : "Withdrawable"}</span><strong>—</strong></div>
-              <div><span>{zh ? "待释放" : "Pending"}</span><strong>—</strong></div>
-            </div>
-          </div>
-          <div className="dashboard-v2-mini-transactions">
-            <div>
-              <span>→</span>
-              <p>
-                <strong>{zh ? "资金数据仅在钱包模块读取" : "Financial data loads only in Wallet"}</strong>
-                <small>{zh ? "避免示例金额冒充真实余额" : "Sample amounts are never presented as live balances"}</small>
-              </p>
-              <b>—</b>
-            </div>
-          </div>
-        </Panel>
-
-        <Panel
-          action={<Link href={buildDashboardHref("audit", activeSlug, locale)}>{zh ? "全部活动" : "All activity"} →</Link>}
-          eyebrow={zh ? "最近活动" : "Recent activity"}
-          title={zh ? "工作区刚刚发生了什么" : "What just happened in this workspace"}
-        >
-          <div className="dashboard-v2-activity-list">
-            {activities.map((activity) => (
-              <article key={`${activity.time}:${activity.title}`}>
-                <span>{activity.kind}</span>
-                <div><strong>{activity.title}</strong><small>{activity.detail}</small></div>
-                <time>{activity.time}</time>
-              </article>
-            ))}
-          </div>
-        </Panel>
-
-        <Panel eyebrow={zh ? "快捷操作" : "Quick actions"} title={zh ? "从常用入口开始" : "Start from a common task"} tone="teal">
-          <div className="dashboard-v2-quick-actions">
-            <Link href={buildDashboardHref("knowledge", activeSlug, locale)}><span>01</span><strong>{zh ? "上传知识文件" : "Upload knowledge"}</strong><b>→</b></Link>
-            <Link href={buildDashboardHref("representatives", activeSlug, locale)}><span>02</span><strong>{zh ? "创建对外代理" : "Create representative"}</strong><b>→</b></Link>
-            <Link href={buildDashboardHref("approvals", activeSlug, locale)}><span>03</span><strong>{zh ? "查看待审批" : "Review approvals"}</strong><b>→</b></Link>
-            <a href={buildLocalizedHref(`${representativeBaseUrl}/reps/${activeSlug}`, locale)}><span>04</span><strong>{zh ? "打开公开代表页" : "Open public page"}</strong><b>↗</b></a>
-          </div>
-        </Panel>
-      </div>
-    </>
-  );
+  return <>
+    <h1>{activeView==="analytics"?(zh?"数据分析":"Analytics"):(zh?"工作台总览":"Overview")}</h1>
+    <section className="dashboard-v2-metric-grid dashboard-v2-metric-grid-six">
+      {rows.map(([label,n])=><MetricCard key={label} label={label} value={n==null?"—":String(n)} detail={n==null?unavailable:zh?"当前工作区":"This workspace"}/>)}
+    </section>
+    <p>{zh?"概览暂不加载资金数据，实际金额请查看钱包与账单。":"Open Wallet & Billing to view current amounts."}</p>
+    <section className="dashboard-v2-panel">
+      <header><h2>{zh?"各代理会话统计":"Conversations by representative"}</h2></header>
+      {representatives.map(r=><div className="dashboard-v2-panel-action" key={r.id} style={{display:"flex",justifyContent:"space-between",gap:12,padding:"12px 0",borderTop:"1px solid #e5e7ec"}}>
+        <Link href={buildDashboardHref("inbox",r.slug,locale)}>{r.name} · {r.slug}</Link>
+        <span>{counts?(counts.conversations[r.id]??0)+(zh?" 个会话":" conversations"):unavailable}</span>
+      </div>)}
+    </section>
+  </>
 }
-
-function DashboardSectionFramework({ blueprint, locale }: { blueprint: DashboardSectionBlueprint; locale: Locale }) {
-  const t = frameworkCopy[locale];
-  return (
-    <>
-      <DashboardPageHeader
-        action={localize(locale, blueprint.primaryAction)}
-        description={localize(locale, blueprint.description)}
-        eyebrow={localize(locale, blueprint.eyebrow)}
-        title={localize(locale, blueprint.title)}
-      />
-
-      <nav aria-label="Section navigation" className="dashboard-v2-subnav">
-        {blueprint.tabs.map((tab, index) => (
-          <button className={index === 0 ? "is-active" : undefined} key={tab.en} title={t.notConnected} type="button">
-            {localize(locale, tab)}
-            {index === 0 ? <span /> : null}
-          </button>
-        ))}
-      </nav>
-
-      <section className="dashboard-v2-metric-grid">
-        {blueprint.metrics.map((metric) => (
-          <MetricCard
-            detail={localize(locale, metric.detail)}
-            key={metric.label.en}
-            label={localize(locale, metric.label)}
-            value={metric.value}
-            {...(metric.tone ? { tone: metric.tone } : {})}
-          />
-        ))}
-      </section>
-
-      <div className="dashboard-v2-section-layout">
-        <Panel
-          action={<button title={t.notConnected} type="button">{t.export} ↗</button>}
-          eyebrow={localize(locale, blueprint.eyebrow)}
-          title={localize(locale, blueprint.table.title)}
-        >
-          <p className="dashboard-v2-panel-description">{localize(locale, blueprint.table.description)}</p>
-          <div className="dashboard-v2-toolbar">
-            <div><span>⌕</span><input aria-label={t.searchList} placeholder={t.searchList} /></div>
-            <button title={t.notConnected} type="button">≡ {t.filters}</button>
-            <button title={t.notConnected} type="button">•••</button>
-          </div>
-          <div className="dashboard-v2-table-scroll">
-            <table className="dashboard-v2-table">
-              <thead><tr>{blueprint.table.columns.map((column) => <th key={column.en}>{localize(locale, column)}</th>)}</tr></thead>
-              <tbody>
-                {blueprint.table.rows.map((row, rowIndex) => (
-                  <tr key={`${blueprint.table.title.en}:${rowIndex}`}>
-                    {row.map((cell, cellIndex) => (
-                      <td key={`${cell.en}:${cellIndex}`}>
-                        {cellIndex === 0 ? <span className="dashboard-v2-row-primary"><i>{String(rowIndex + 1).padStart(2, "0")}</i><strong>{localize(locale, cell)}</strong></span> : localize(locale, cell)}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <div className="dashboard-v2-table-footer"><span>1–3 / 24</span><div><button type="button">←</button><button type="button">→</button></div></div>
-        </Panel>
-
-        <aside className="dashboard-v2-module-stack">
-          {blueprint.modules.map((module, index) => (
-            <Panel
-              action={module.status ? <span className="dashboard-v2-module-status">{localize(locale, module.status)}</span> : undefined}
-              eyebrow={`${String(index + 1).padStart(2, "0")} / ${localize(locale, blueprint.eyebrow)}`}
-              key={module.title.en}
-              title={localize(locale, module.title)}
-              tone={index === 1 ? "indigo" : "teal"}
-            >
-              <p className="dashboard-v2-panel-description">{localize(locale, module.description)}</p>
-              <div className="dashboard-v2-module-list">
-                {module.items.map((item, itemIndex) => (
-                  <button key={item.en} title={t.notConnected} type="button">
-                    <span>{String(itemIndex + 1).padStart(2, "0")}</span>
-                    <strong>{localize(locale, item)}</strong>
-                    <b>→</b>
-                  </button>
-                ))}
-              </div>
-            </Panel>
-          ))}
-        </aside>
-      </div>
-    </>
-  );
-}
-
-function DashboardPageHeader({ eyebrow, title, description, action }: { eyebrow: string; title: string; description: string; action: string }) {
-  return (
-    <header className="dashboard-v2-page-header">
-      <div>
-        <p>{eyebrow}</p>
-        <h1>{title}</h1>
-        <span>{description}</span>
-      </div>
-      <div className="dashboard-v2-page-actions">
-        <button className="dashboard-v2-button-secondary" title="UI framework" type="button">•••</button>
-        <button className="dashboard-v2-button-primary" title="UI framework" type="button"><span>＋</span>{action}</button>
-      </div>
-    </header>
-  );
-}
-
 function MetricCard({ label, value, detail, tone = "neutral" }: { label: string; value: string; detail: string; tone?: "teal" | "indigo" | "warning" | "neutral" }) {
   return (
     <article className={`dashboard-v2-metric-card is-${tone}`}>
@@ -756,18 +512,6 @@ function MetricCard({ label, value, detail, tone = "neutral" }: { label: string;
       <strong>{value}</strong>
       <p>{detail}</p>
     </article>
-  );
-}
-
-function Panel({ eyebrow, title, action, children, tone = "default" }: { eyebrow: string; title: string; action?: ReactNode; children: ReactNode; tone?: "default" | "teal" | "indigo" }) {
-  return (
-    <section className={`dashboard-v2-panel is-${tone}`}>
-      <header>
-        <div><p>{eyebrow}</p><h2>{title}</h2></div>
-        {action ? <div className="dashboard-v2-panel-action">{action}</div> : null}
-      </header>
-      {children}
-    </section>
   );
 }
 

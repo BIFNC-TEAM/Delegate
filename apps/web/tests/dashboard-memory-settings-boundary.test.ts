@@ -81,7 +81,7 @@ describe("representative-scoped memory settings", () => {
     expect(operations).toContain("记忆页单独保存的实时策略立即生效");
     expect(setup).toContain("实时策略，保存即生效");
     expect(setup).toContain('activeSection === "memory"');
-    expect(setup).toContain('case "memory":\n      return [];');
+    expect(setup.replaceAll("\r\n", "\n")).toContain('case "memory":\n      return [];');
     expect(setup).not.toContain('value: "Policy applied"');
     expect(setup).not.toContain('value: "策略自动应用"');
   });

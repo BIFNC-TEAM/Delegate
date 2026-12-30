@@ -788,6 +788,25 @@ describe("memory use execution", () => {
       .resolves.toEqual(["item_0"]);
   });
 
+  it("checks one workbench release per batch and limits superseded versions to their exact Web grants", async () => {
+    const { tx, input, sources, check, permissions } = publicAssetBatch("onboarding-public");
+    const source = sources[0]!;
+    const grant = { useRunId: input.useRunId, items: [{
+      id: input.itemIds[0]!, projectionId: source.id, assetId: source.knowledgeAssetId, contentHash: source.contentHash,
+    }] };
+    check.mockResolvedValueOnce([{ id: "onboarding-public" }]);
+    await expect(revalidateMemoryUseContextSourcesInTransaction(tx, input, { lockPublicKnowledge: true }))
+      .resolves.toEqual(input.itemIds);
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(check.mock.calls[0]![0].text).toContain("FOR SHARE OF rep NOWAIT");
+    check.mockImplementation((statement) => statement.text?.includes("RepresentativeContextSync") ? [] : permissions);
+    await expect(revalidateMemoryUseContextSourcesInTransaction(tx, input, { lockPublicKnowledge: true }))
+      .rejects.toMatchObject({ code: "memory_use_source_rejected" });
+    await expect(revalidateMemoryUseContextSourcesInTransaction(tx, input, {
+      skipWithdrawnPublicKnowledge: true, authorizedWebKnowledge: grant,
+    })).resolves.toEqual(["item_0"]);
+  });
+
   it("limits withdrawal exceptions to the exact grant, even for two projections of one asset", async () => {
     const { tx, input, sources, permissions } = publicAssetBatch();
     permissions[0]!.active = false;
@@ -1170,8 +1189,8 @@ describe("memory use execution", () => {
   });
 });
 
-function publicAssetBatch() {
-  const run = runSnapshot();
+function publicAssetBatch(representativeId = "representative_1") {
+  const run = runSnapshot({ representativeId });
   const sources = ["asset_a", "asset_b", "asset_a"].map((knowledgeAssetId, index) => {
     const resource = {
       representativeId: run.representativeId, knowledgeAssetId, sourceKind: "KNOWLEDGE_ASSET",

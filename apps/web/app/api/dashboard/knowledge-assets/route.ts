@@ -21,9 +21,11 @@ import {
   storeKnowledgeSource,
   type KnowledgeAssetCreateInput,
   type KnowledgeAssetListFilters,
+  type KnowledgeAssetRecord,
 } from "@delegate/web-data";
 
 import { dashboardAuthErrorResponse, requireDashboardApiOwnerSession } from "../auth";
+import { withPrivateNoStore } from "../../private-response";
 import { obsidianImportSchema } from "@delegate/web-data/knowledge-obsidian";
 import { notionImportSchema } from "@delegate/web-data/notion-types";
 
@@ -53,6 +55,7 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  const filesOnly = new URL(request.url).searchParams.get("view") === "files";
   let cleanup: (() => Promise<void>) | undefined;
   let release: (() => void) | undefined;
   try {
@@ -60,6 +63,12 @@ export async function POST(request: Request) {
     const ownerId = await resolveKnowledgeLibraryOwnerId(session?.ownerId, request.headers.get("x-delegate-representative"));
     const contentType = request.headers.get("content-type") ?? "";
     if (contentType.includes("multipart/form-data")) {
+      function receipt(asset: KnowledgeAssetRecord) {
+        if (!filesOnly) return asset;
+        const { id, title, kind, status, originalFileName } = asset;
+        return { id, title, kind, status, originalFileName };
+      }
+      const headers = { "Cache-Control": "private, no-store" };
       release = acquireKnowledgeUpload();
       const upload = await readKnowledgeUpload(request);
       cleanup = upload.cleanup;
@@ -95,13 +104,13 @@ export async function POST(request: Request) {
       });
       if (conflictPolicy === "skip_duplicates" && conflicts.exact) {
         return NextResponse.json({
-          asset: await getKnowledgeAsset(ownerId, conflicts.exact.id),
+          asset: receipt(await getKnowledgeAsset(ownerId, conflicts.exact.id)),
           upload: {
             outcome: "skipped_duplicate",
             conflictType: "exact",
             conflictAssetId: conflicts.exact.id,
           },
-        });
+        }, { headers });
       }
       const replacement = conflictPolicy === "replace_existing"
         ? conflicts.exact ?? conflicts.sameName
@@ -159,7 +168,7 @@ export async function POST(request: Request) {
       const assetId = asset.id;
       if (!replacement) await enqueueKnowledgeIngestion(ownerId, assetId);
       return NextResponse.json({
-        asset,
+        asset: receipt(asset),
         upload: {
           outcome: replacement ? "replaced" : "created",
           ...(replacement
@@ -171,7 +180,7 @@ export async function POST(request: Request) {
               ? { conflictType: "same_name", conflictAssetId: conflicts.sameName.id }
               : {}),
         },
-      }, { status: replacement ? 200 : 201 });
+      }, { status: replacement ? 200 : 201, headers });
     }
 
     const body = (await request.json()) as Record<string, unknown>;
@@ -199,6 +208,7 @@ export async function POST(request: Request) {
     await enqueueKnowledgeIngestion(ownerId, assetId);
     return NextResponse.json({ asset }, { status: 201 });
   } catch (error) {
+    if (filesOnly) return withPrivateNoStore(knowledgeErrorResponse(error, "文件上传失败，请稍后重试。", false));
     return knowledgeErrorResponse(error, "Failed to import knowledge.");
   } finally { try { await cleanup?.(); } finally { release?.(); } }
 }

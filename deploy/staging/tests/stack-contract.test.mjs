@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const stackPath = fileURLToPath(new URL("../stack.yml", import.meta.url));
-const stack = readFileSync(stackPath, "utf8");
+const stack = readFileSync(stackPath, "utf8").replace(/\r\n/g, "\n");
 const logtoBlock = stack.match(/\n  logto:\n[\s\S]*?\n  temporal:\n/u)?.[0] ?? "";
 const dashboardBlock = stack.match(/\n  dashboard:\n[\s\S]*?\n  reps:\n/u)?.[0] ?? "";
 const workflowBlock = stack.match(/\n  workflow-runner:\n[\s\S]*?\n  conversation-worker:\n/u)?.[0] ?? "";
@@ -105,4 +105,17 @@ test("staging reconciles the unified Logto experience after connector setup", ()
 test("Dashboard and workflow-runner receive their scoped Owner profile environments", () => {
   assert.match(dashboardBlock, /\/dashboard\.env/u);
   assert.match(workflowBlock, /\/workflow\.env/u);
+});
+
+test("staging backs up both databases before any seed and retains post-deploy backups", () => {
+  const deploy = readFileSync(new URL("../server-deploy.sh", import.meta.url), "utf8");
+  const before = deploy.indexOf('backup_databases "$before_dir"');
+  assert.ok(before > deploy.indexOf("Closing idle database sessions"));
+  assert.ok(deploy.indexOf("Seeding fresh Logto database") > before);
+  assert.ok(deploy.indexOf("pnpm db:deploy") > before);
+  assert.ok(deploy.indexOf('backup_databases "$STATE_ROOT/backups/') > deploy.indexOf("Starting the complete service set"));
+  const fn = deploy.slice(deploy.indexOf("backup_databases()"), before);
+  assert.match(fn, /pg_dump .* -d delegate -Fc/);
+  assert.match(fn, /pg_dump .* -d logto -Fc/);
+  assert.match(fn, /chmod 600/);
 });

@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from "vitest";
-const m = vi.hoisted(() => ({ runtime: vi.fn(), principal: vi.fn(), read: vi.fn(), prepare: vi.fn(), list: vi.fn(), query: vi.fn(), execute: vi.fn(), network: vi.fn(), admission: vi.fn(), representative: vi.fn(), catalog: vi.fn() }));
+const m = vi.hoisted(() => ({ runtime: vi.fn(), principal: vi.fn(), read: vi.fn(), prepare: vi.fn(), list: vi.fn(), query: vi.fn(), execute: vi.fn(), network: vi.fn(), admission: vi.fn(), representative: vi.fn(), prior: vi.fn(), catalog: vi.fn() }));
 vi.mock("next/headers", () => ({ cookies: async () => ({}) }));
 vi.mock("../app/reps/[slug]/public-principal", () => ({ resolvePublicAudienceRequestPrincipal: m.principal, publicAudiencePrincipalErrorStatus: () => null, setPublicAudienceSessionCookie: () => undefined }));
 vi.mock("@delegate/model-runtime", () => ({ generateServiceRequestOptions: vi.fn(), summarizeServiceRequest: vi.fn(), ServiceRequestSummaryTimeoutError: class extends Error {} }));
@@ -7,7 +7,7 @@ vi.mock("@delegate/web-data", async () => ({
   getPublicRepresentativeRuntime: m.runtime, readWebServiceRequestContext: m.read, prepareWebServiceRequestContext: m.prepare,
   listPreparations: m.list, queryWorkflowRequests: m.query, executeParsedConversationRequestOperation: m.execute,
   parseConversationRequestOperation: (await import("../../../packages/web-data/src/conversation-service-request-contract")).parseConversationRequestOperation,
-  publishedRequestCatalog: m.catalog, prisma: { representative: { findUniqueOrThrow: m.representative } },
+  publishedRequestCatalog: m.catalog, prisma: { serviceRequest: { findFirst: m.prior }, representative: { findUniqueOrThrow: m.representative } },
   enforcePublicChatNetworkAdmission: m.network, enforcePublicChatPrincipalAdmission: m.admission,
   serviceRequestPublicResult: (v: unknown) => v,
   parseRequestWorkflowJson: (await import("../../../packages/web-data/src/request-workflow-body")).parseRequestWorkflowJson,
@@ -24,6 +24,7 @@ beforeEach(() => {
   m.principal.mockResolvedValue({ principal: { mode: "authenticated", audienceId: "web-id", audienceIdentityId: "visitor" }, revalidate: async () => undefined });
   m.read.mockResolvedValue(context); m.prepare.mockResolvedValue(context); m.list.mockResolvedValue([]); m.query.mockResolvedValue({ items: [], nextCursor: null });
   m.representative.mockResolvedValue({ id: "rep", activeVersionId: "v1" }); m.execute.mockResolvedValue({ status: "accepted" });
+  m.prior.mockResolvedValue(null);
   m.catalog.mockResolvedValue({ items: [] });
   m.network.mockResolvedValue(undefined); m.admission.mockResolvedValue(undefined);
 });
@@ -32,6 +33,20 @@ it("uses only read context on polls and passes cursor filters without applying m
   expect(result.status).toBe(200); expect(m.prepare).not.toHaveBeenCalled(); expect(m.network).not.toHaveBeenCalled(); expect(m.admission).not.toHaveBeenCalled();
   expect(m.principal).toHaveBeenCalledWith(expect.objectContaining({ authenticatedRead: true }));
   expect(m.query.mock.calls[0]![1].get("cursor")).toBe("next");
+});
+it("loads submitted requests for the verified account on a new browser without restoring another thread's drafts", async () => {
+  m.read.mockResolvedValue(null);
+  m.prior.mockResolvedValue({ contactId: "prior-contact" });
+  m.query.mockResolvedValue({ items: [{ id: "submitted" }], nextCursor: null });
+  const result = await GET(new Request("http://local/reps/test/request-workflow?audienceIdentityId=other&representativeId=other"), { params: Promise.resolve({ slug: "test" }) });
+  expect(m.prior).toHaveBeenCalledWith({
+    where: { representativeId: "rep", audienceIdentityId: "visitor" },
+    select: { contactId: true },
+  });
+  expect(m.query).toHaveBeenCalledWith({ ...context.actor, contactId: "prior-contact" }, expect.any(URLSearchParams));
+  expect(await result.json()).toMatchObject({ conversationId: null, preparations: [], requests: { items: [{ id: "submitted" }] } });
+  expect(m.list).not.toHaveBeenCalled();
+  expect(m.prepare).not.toHaveBeenCalled();
 });
 it("returns an empty workflow for a visitor with no persisted context instead of creating it", async () => {
   m.read.mockResolvedValue(null);
@@ -163,4 +178,30 @@ it("only distinguishes a timeout from the visitor summary step, not an uncertain
   const unavailable = await preview();
   expect(unavailable.status).toBe(503);
   expect(await unavailable.json()).toEqual({ error: "request_workflow_unavailable" });
+});
+
+it("C018 binds polls and writes to both the account and the browser that loaded the application", async () => {
+  const url = "http://local/reps/test/request-workflow";
+  const ctx = { params: Promise.resolve({ slug: "test" }) };
+  const snapshot = await GET(new Request(url), ctx);
+  const account = snapshot.headers.get("X-Delegate-Checkout-Scope");
+  const draft = snapshot.headers.get("X-Delegate-Draft-Scope");
+  expect(account).toMatch(/^[a-f0-9]{64}$/);
+  expect(draft).toMatch(/^[a-f0-9]{64}$/);
+  const headers = { "X-Delegate-Checkout-Scope": account!, "X-Delegate-Draft-Scope": draft! };
+  const submit = () => POST(new Request(url, {
+    method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ operation: "intake", text: "visitor A", key: "intake-a" }),
+  }), ctx);
+  expect((await GET(new Request(url, { headers }), ctx)).status).toBe(200);
+  expect((await GET(new Request(url, { headers: { "X-Delegate-Draft-Scope": draft! } }), ctx)).status).toBe(403);
+  m.read.mockClear();
+  for (const [audienceId, audienceIdentityId] of [["web-id", "visitor-b"], ["browser-b", "visitor"]]) {
+    m.principal.mockResolvedValue({ principal: { mode: "authenticated", audienceId, audienceIdentityId }, revalidate: async () => undefined });
+    expect((await GET(new Request(url + "?id=selected", { headers }), ctx)).status).toBe(403);
+    expect((await submit()).status).toBe(403);
+  }
+  expect(m.read).not.toHaveBeenCalled();
+  expect(m.prepare).not.toHaveBeenCalled();
+  expect(m.execute).not.toHaveBeenCalled();
 });

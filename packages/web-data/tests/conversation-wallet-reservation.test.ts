@@ -390,6 +390,19 @@ describe("generation wallet reservation lifecycle", () => {
       expect.anything(),
       "conversation-1",
     );
+    expect(mocks.tx.generationRun.count).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        conversationId: "conversation-1",
+        id: { not: "run-free" },
+        OR: expect.arrayContaining([{
+          status: "COMPLETED",
+          AND: [
+            { contextSnapshot: { path: ["deliveryBilling", "version"], equals: 1 } },
+            { contextSnapshot: { path: ["deliveryBilling", "status"], equals: "pending" } },
+          ],
+        }]),
+      }),
+    });
     expect(mocks.tx.generationRun.update).toHaveBeenCalledWith({
       where: { id: "run-free" },
       data: {
@@ -1330,6 +1343,13 @@ describe("generation wallet reservation lifecycle", () => {
           {
             id: { in: ["run-retrying-free"] },
             status: "FAILED",
+          },
+          {
+            status: "COMPLETED",
+            AND: [
+              { contextSnapshot: { path: ["deliveryBilling", "version"], equals: 1 } },
+              { contextSnapshot: { path: ["deliveryBilling", "status"], equals: "pending" } },
+            ],
           },
         ],
         runtimePolicySnapshot: {

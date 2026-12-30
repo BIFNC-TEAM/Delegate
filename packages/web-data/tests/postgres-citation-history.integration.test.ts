@@ -63,6 +63,23 @@ suite("safe citation conversation history on real PostgreSQL", () => {
     await guard.registerDerivedHistory(history);
     await guard.check("model");
   });
+  it("excludes a legacy tool protocol reply and its paired question from subsequent model input", async () => {
+    const first = await fixture();
+    await createAgentContextAuthorization(first.input);
+    const reply = await completeInlineGenerationRun({
+      ...first.input, replyText: "Original", senderDisplayName: "Synthetic", countUsage: false, completeOutbox: false,
+    });
+    // Simulate an already delivered reply predating the protocol guard.
+    await prisma.message.update({ where: { id: reply.message.id }, data: {
+      deliveryStatus: "SENT", text: '<｜｜DSML｜｜ invoke name="read_authorized_knowledge">private-marker',
+    } });
+    const next = await nextRun(first);
+    await createAgentContextAuthorization(next.input);
+    const history = await loadSafeCitationHistory({ ...next.input, byteBudget: 20_000 });
+    expect(history.messages).toEqual([]);
+    expect(history.proof.pairs).toHaveLength(0);
+  });
+
   it.each([0, 1])("rechecks revoked history when the first dispatch retained %i pairs", async historyPairCount => {
     const f = await prepared(true);
     await allocateEpisodeCitationSource({ ...f.input, source: f.source });

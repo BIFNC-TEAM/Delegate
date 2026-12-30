@@ -22,6 +22,7 @@ import {
 } from "@prisma/client";
 
 import { prisma } from "./prisma";
+import { currentWorkbenchRetrieval } from "./workbench-retrieval";
 import { hasCurrentMemoryChannelDisclosureForMessage } from "./memory-disclosure";
 import { resolveContactMemorySharingEligibility } from "./memory-extraction";
 import {
@@ -478,7 +479,9 @@ export async function recordMemoryUseSearchHitsInTransaction(
   );
   const governedById = new Map(governedRows.map((row) => [row.id, row]));
   const publicById = new Map(publicRows.map((row) => [row.id, row]));
-  const currentAssets = options.checkCurrentPublicAssets
+  const releaseCurrent = !options.checkCurrentPublicAssets || !publicRows.length
+    || await currentPublicRelease(tx, run);
+  const currentAssets = options.checkCurrentPublicAssets && releaseCurrent
     ? await loadPublicAssetPermissions(tx, run, publicRows)
     : undefined;
   let anonymousRejectedCount = 0;
@@ -487,7 +490,7 @@ export async function recordMemoryUseSearchHitsInTransaction(
   for (const hit of hits) {
     if (hit.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE) {
       const source = publicById.get(hit.publicKnowledgeProjectionId);
-      if (!source || !publicSourceMatchesRun(source, run)
+      if (!releaseCurrent || !source || !publicSourceMatchesRun(source, run)
         || (currentAssets && source.sourceKind === "KNOWLEDGE_ASSET"
           && (!source.knowledgeAssetId || !currentAssets.get(source.knowledgeAssetId)))) {
         anonymousRejectedCount += 1;
@@ -1719,6 +1722,13 @@ async function loadItemsForFinalization(
 
 type FinalizationItem = Awaited<ReturnType<typeof loadItemsForFinalization>>[number];
 
+/** Workbench consent is version-wide, including non-asset projections.
+ * Check it once per batch before locking any individual assets. */
+async function currentPublicRelease(tx: MemoryUseTransaction, run: RunSnapshotRecord, lock = false) {
+  return !run.representativeId.startsWith("onboarding-")
+    || currentWorkbenchRetrieval(tx, run.representativeId, run.representativeVersionId, lock);
+}
+
 /** Missing means no owner match. A withdrawn asset can only be used with
  * the exact Web enqueue grant, never for a fresh model request or admission. */
 async function loadPublicAssetPermissions(
@@ -1761,10 +1771,13 @@ async function authorizedPublicSourcesByItem(
   const ids = items.flatMap(item => item.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE
     && item.publicKnowledgeProjectionId ? [item.publicKnowledgeProjectionId] : []);
   const sources = await loadPublicProjectionSources(tx, ids);
+  const authorized = new Map<string, PublicProjectionSource>();
+  if (!sources.length) return authorized;
+  const grant = options.lockPublicKnowledge ? undefined : options.authorizedWebKnowledge;
+  const releaseCurrent = await currentPublicRelease(tx, run, options.lockPublicKnowledge);
+  if (!releaseCurrent && grant?.useRunId !== run.id) return authorized;
   const byProjection = new Map(sources.map(source => [source.id, source]));
   const permissions = await loadPublicAssetPermissions(tx, run, sources, options.lockPublicKnowledge);
-  const grant = options.authorizedWebKnowledge;
-  const authorized = new Map<string, PublicProjectionSource>();
   for (const item of items) {
     if (item.sourceKind !== MemoryUseSourceKind.PUBLIC_KNOWLEDGE || !item.publicKnowledgeProjectionId) continue;
     const source = byProjection.get(item.publicKnowledgeProjectionId);
@@ -1772,13 +1785,13 @@ async function authorizedPublicSourcesByItem(
     if (source.sourceKind === "KNOWLEDGE_ASSET") {
       const assetId = source.knowledgeAssetId;
       if (!assetId || !permissions.has(assetId)) continue;
-      if (!permissions.get(assetId)) {
-        const permitsWithdrawal = !options.lockPublicKnowledge && grant?.useRunId === run.id
+      if (!releaseCurrent || !permissions.get(assetId)) {
+        const permitsWithdrawal = grant?.useRunId === run.id
           && grant.items.some(verified => verified.id === item.id && verified.projectionId === source.id
             && verified.assetId === assetId && verified.contentHash === source.contentHash);
         if (!permitsWithdrawal) continue;
       }
-    }
+    } else if (!releaseCurrent) continue;
     authorized.set(item.id, source);
   }
   return authorized;

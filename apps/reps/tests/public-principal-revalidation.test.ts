@@ -54,6 +54,7 @@ describe("public request principal revalidation", () => {
       provider: "logto",
       accountId: "account-1",
       authIdentityId: "identity-1",
+      appSessionId: "app-session",
       audienceIdentityId: "session-identity",
       audienceId: "signed-device-audience",
       issuer: "https://auth.example.com/oidc",
@@ -122,6 +123,7 @@ describe("public request principal revalidation", () => {
         },
       },
     });
+    expect(audienceRequest.v2ApprovalAuth).toEqual({ expiresAt: verifiedSession.expiresAt });
     await audienceRequest.revalidate();
 
     expect(mocks.resolvePublicAudiencePrincipal).toHaveBeenCalledTimes(2);
@@ -266,6 +268,8 @@ describe("public request principal revalidation", () => {
         },
       },
     });
+    expect(requestPrincipal.v2ApprovalAuth).toEqual({ expiresAt: 4_102_444_800, appSessionId: "app-session" });
+    expect(JSON.stringify(requestPrincipal.v2ApprovalAuth)).not.toContain("opaque-reps-token");
     await requestPrincipal.revalidate();
 
     expect(mocks.resolveAccountSessionAuthority).toHaveBeenCalledTimes(2);

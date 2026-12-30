@@ -4,7 +4,7 @@ import { getOwnerConversationAttachmentDownload } from "@delegate/web-data";
 
 import {
   dashboardAuthErrorResponse,
-  requireDashboardRepresentativeAccess,
+  requireDashboardInboxAccess,
 } from "../../../../../../auth";
 
 export async function GET(
@@ -21,7 +21,7 @@ export async function GET(
 ) {
   const { slug, conversationId, attachmentId } = await params;
   try {
-    const session = await requireDashboardRepresentativeAccess(slug);
+    const session = await requireDashboardInboxAccess(slug);
     const attachment = await getOwnerConversationAttachmentDownload({
       representativeSlug: slug,
       conversationId,

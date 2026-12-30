@@ -21,6 +21,28 @@ import {
   type RepresentativeSetupSnapshot,
 } from "../src/representative-setup";
 import { createHash } from "node:crypto";
+import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
+
+it("never leaks draft workbench permissions into a published version",()=>{
+ const draft={...currentDraft(),knowledgeSettings:defaultKnowledgeSettings(["draft-file"])};
+ expect(applyRepresentativeVersionSnapshot(draft,publishedSnapshot()).knowledgeSettings).toBeUndefined();
+ const published=defaultKnowledgeSettings(["published-file"]);
+ expect(applyRepresentativeVersionSnapshot(draft,{...publishedSnapshot(), knowledgeSettings:published}).knowledgeSettings).toEqual(published);
+});
+
+it("uses the creator name frozen at publication instead of a later nickname", () => {
+  const draft = { ...currentDraft(), ownerName: "新昵称" };
+  const version = { identity: { ...publishedSnapshot().identity, ownerName: "发布时昵称" } };
+  expect(applyRepresentativeVersionSnapshot(draft, version).ownerName).toBe("发布时昵称");
+  expect(draft.ownerName).toBe("新昵称");
+});
+
+it("only shows an avatar from the published identity", () => {
+  const draft = { ...currentDraft(), avatarUrl: "/draft.png" };
+  expect(applyRepresentativeVersionSnapshot(draft, publishedSnapshot()).avatarUrl).toBeNull();
+  const snapshot = { identity: { ...publishedSnapshot().identity, avatarUrl: "/published.png" } };
+  expect(applyRepresentativeVersionSnapshot(draft, snapshot).avatarUrl).toBe("/published.png");
+});
 
 function currentDraft(): RepresentativeSetupSnapshot {
   return {

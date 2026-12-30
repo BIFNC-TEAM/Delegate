@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   commitRepresentativeSectionNavigation,
   planRepresentativeSectionNavigation,
+  resolveRepresentativeSection,
 } from "../app/dashboard/representative-section-navigation";
 
 const baseNavigation = {
@@ -16,6 +17,13 @@ const baseNavigation = {
 };
 
 describe("representative section navigation", () => {
+  it("opens the workbench directory without overriding legacy or explicit sections", () => {
+    expect(resolveRepresentativeSection(null, true)).toBe("directory");
+    expect(resolveRepresentativeSection(null, false)).toBe("operations");
+    expect(resolveRepresentativeSection("operations", true)).toBe("operations");
+    expect(resolveRepresentativeSection("setup", true)).toBe("setup");
+  });
+
   it("does nothing when the active section is clicked again", () => {
     expect(
       planRepresentativeSectionNavigation({
@@ -48,6 +56,12 @@ describe("representative section navigation", () => {
     expect(pushes).toEqual([
       "/dashboard?view=representatives&rep=sktone&lang=zh&repSection=setup&setupSection=compute",
     ]);
+  });
+
+  it("uses the right default for unknown sections and preserves explicit directory links", () => {
+    expect(resolveRepresentativeSection("obsolete", true)).toBe("directory");
+    expect(resolveRepresentativeSection("obsolete", false)).toBe("operations");
+    expect(resolveRepresentativeSection("directory", false)).toBe("directory");
   });
 
   it("does nothing when the active setup subsection is selected again", () => {

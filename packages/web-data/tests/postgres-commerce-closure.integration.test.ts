@@ -31,7 +31,7 @@ import {
   TipContributionStatus,
   WithdrawRequestStatus,
 } from "@prisma/client";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type {
   NormalizedPaymentProviderEvent,
@@ -74,8 +74,16 @@ import {
   resolveHandoffRequestInTransaction,
 } from "../src/handoff-entitlements";
 import { prisma } from "../src/prisma";
+import { DEFAULT_CREATOR_REVENUE_SHARE_BPS } from "../src/agent-wallet-revenue-policy";
+import { createWeChatRefundIntent } from "../src/agent-wallet-wechat-refund-submission";
 import { AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE } from "../src/service-entitlements";
-import { mergeAudienceIdentity } from "../src/web-audience";
+import { buildWebAudienceKey, buildWebChannelUserId, buildWebConversationThreadId, mergeAudienceIdentity } from "../src/web-audience";
+import { requestPublicAudienceHandoff } from "../src/public-handoff";
+import {
+  acceptInboundConversationMessage, assignConversationOperator, controlPublicAudienceHandoff, sendOperatorConversationMessage,
+  listConversationInboxSnapshot, returnConversationToAi, setConversationResolution,
+} from "../src/conversation-platform";
+import { setHandoffRequestStatus } from "../src/owner-dashboard";
 import type { NormalizedWeChatPayRefundResult } from "../src/wechat-pay-api-v3";
 
 const describePostgres =
@@ -102,6 +110,110 @@ describePostgres("representative commerce PostgreSQL closure", () => {
 
   afterAll(async () => {
     await prisma.$disconnect();
+  });
+
+  it.each([
+    ["default", DEFAULT_CREATOR_REVENUE_SHARE_BPS, 2_000, 8_000],
+    ["historical", 3_333, 3_333, 6_667],
+  ] as const)("WeChat frozen terms %s: CNY 100 consumed vs unused refund", async (label, bps, creator, platform) => {
+    const fixture = await createCommerceFixture(`wechat-${label}`);
+    const product = await createCommercialProduct(fixture, {
+      kind: BillingProductKind.SERVICE_PACKAGE,
+      amountMinor: 10_000, creatorRevenueShareBps: bps, entitlementUnits: 100,
+      handoffAllowance: BillingHandoffAllowance.UNLIMITED, handoffUnits: null,
+      handoffServiceLevel: BillingHandoffServiceLevel.STANDARD, handoffValidityDays: 30,
+    });
+    const pay = async (suffix: string) => {
+      const order = await createRechargeOrder(
+        commercialRechargeInput(fixture, product, suffix), localWeChatAdapter,
+      );
+      const providerTransactionId = randomUUID().replaceAll("-", "");
+      const paid = verifiedPaidEvent({
+        orderId: order.id, amountCents: 10_000, providerTransactionId,
+        providerEventId: `${fixture.suffix}:${suffix}:paid`,
+      });
+      await expect(completeRechargeAndPurchaseAgentTokensFromVerifiedProviderEvent({
+        ...paid, amountCents: 9_999,
+      })).rejects.toThrow();
+      const where = { rechargeOrderId: order.id };
+      expect(await prisma.agentTokenPurchase.count({ where })).toBe(0);
+      expect(await prisma.handoffEntitlementGrant.count({ where })).toBe(0);
+      await completeRechargeAndPurchaseAgentTokensFromVerifiedProviderEvent(paid);
+      await completeRechargeAndPurchaseAgentTokensFromVerifiedProviderEvent(paid);
+      expect(await prisma.agentTokenPurchase.findMany({ where })).toMatchObject([{
+        amountCents: 10_000, remainingTokenAmount: 100,
+        creatorRevenueShareBps: bps, creatorPendingCents: creator,
+      }]);
+      expect(await prisma.handoffEntitlementGrant.findMany({ where })).toMatchObject([{
+        allowance: "UNLIMITED", remainingUses: null, status: "ACTIVE",
+      }]);
+      return { orderId: order.id, providerTransactionId };
+    };
+    const spent = await pay("consumed");
+    const generationRunId = await createGenerationRun(fixture, "usage");
+    const reserved = await reserveConversationWalletUsage({
+      externalUserId: fixture.externalUserId, audienceIdentityId: fixture.audienceIdentityId,
+      representativeId: fixture.representativeId, conversationId: fixture.conversationId,
+      generationRunId, tokenAmount: 100, idempotencyKey: fixture.suffix + ":reserve",
+    });
+    const attemptRefund = () => createWeChatRefundIntent({
+      rechargeOrderId: spent.orderId, requestedByOwnerId: fixture.ownerId,
+      requestIdempotencyKey: fixture.suffix + ":refund", reason: "fixture",
+      refundNotifyUrl: "https://delegate.example/api/payments/wechat/refund-notify",
+    });
+    await expect(attemptRefund()).rejects.toThrow(/consumed, reserved/);
+    const settled = await settleConversationWalletUsage({
+      usageChargeId: reserved.usageCharge.id, expectedGenerationRunId: generationRunId,
+      settledTokenAmount: 100, providerCostCents: 0, provider: "local-test",
+      idempotencyKey: fixture.suffix + ":settle",
+    });
+    expect(settled.usageCharge).toMatchObject({
+      tokenValueCents: 10_000, creatorWithdrawableCents: creator, platformRevenueCents: platform,
+    });
+    await expect(attemptRefund()).rejects.toThrow(/consumed, reserved/);
+    expect(await prisma.rechargeRefund.count({ where: { rechargeOrderId: spent.orderId } })).toBe(0);
+
+    const unused = await pay("unused");
+    const result = verifiedRefundResult({ ...unused, suffix: fixture.suffix, amountCents: 10_000 });
+    await persistVerifiedWeChatPayRefund(result);
+    await persistVerifiedWeChatPayRefund(result);
+    const where = { rechargeOrderId: unused.orderId };
+    const [refund] = await prisma.rechargeRefund.findMany({ where });
+    expect(await prisma.rechargeRefund.count({ where })).toBe(1);
+    expect(await applyVerifiedWeChatPayRefund(refund!.id)).toMatchObject({ reversalStatus: "applied" });
+    expect(await applyVerifiedWeChatPayRefund(refund!.id)).toMatchObject({ reversalStatus: "applied" });
+    expect(await prisma.rechargeOrder.findUnique({ where: { id: spent.orderId } })).toMatchObject({ status: "PAID" });
+    expect(await prisma.rechargeOrder.findUnique({ where: { id: unused.orderId } })).toMatchObject({ status: "REFUNDED" });
+    expect(await prisma.agentTokenPurchase.findFirst({ where })).toMatchObject({ remainingTokenAmount: 0 });
+    expect(await prisma.handoffEntitlementGrant.findFirst({ where })).toMatchObject({ status: "REFUNDED" });
+    const ledger = await prisma.walletLedgerEntry.findMany({
+      where: { eventGroupId: `recharge_refund:${unused.orderId}` },
+    });
+    expect(ledger.map(row => row.amountCents).sort((a, b) => a - b)).toEqual([-10_000, 10_000]);
+  });
+
+  it("WeChat frozen terms: tips give no rights and cannot be actively refunded", async () => {
+    const { fixture, order, providerTransactionId, contribution } = await createPaidWeChatTip("tip-policy");
+    const where = { rechargeOrderId: order.id };
+    expect(contribution).toMatchObject({ amountMinor: 13, creatorAmountMinor: 4, platformAmountMinor: 9 });
+    expect(await prisma.agentTokenPurchase.count({ where })).toBe(0);
+    expect(await prisma.handoffEntitlementGrant.count({ where })).toBe(0);
+    await expect(createWeChatRefundIntent({
+      ...where, requestedByOwnerId: fixture.ownerId, requestIdempotencyKey: fixture.suffix + ":refund",
+      reason: "fixture", refundNotifyUrl: "https://delegate.example/api/payments/wechat/refund-notify",
+    })).rejects.toThrow(/non-refundable/);
+    expect(await prisma.rechargeRefund.count({ where })).toBe(0);
+    // A provider-forced reversal is separate from voluntary refund eligibility.
+    await persistVerifiedWeChatPayRefund(verifiedRefundResult({
+      suffix: fixture.suffix, orderId: order.id, providerTransactionId, amountCents: 13,
+    }));
+    const refund = await prisma.rechargeRefund.findFirstOrThrow({ where });
+    await applyVerifiedWeChatPayRefund(refund.id);
+    await applyVerifiedWeChatPayRefund(refund.id);
+    const ledger = await prisma.walletLedgerEntry.findMany({
+      where: { eventGroupId: `tip_refund:${contribution.id}:${refund.id}` },
+    });
+    expect(ledger.map(row => row.amountCents).sort((a, b) => a - b)).toEqual([-9, -4, 13]);
   });
 
   it("fulfills one paid service package with credits and one handoff grant under replay", async () => {
@@ -209,6 +321,374 @@ describePostgres("representative commerce PostgreSQL closure", () => {
     ]);
     expect(userWallet.cashBalanceCents).toBe(0);
   }, 30_000);
+
+  // Exercise both directions against the same order. The commercial terms here
+  // are test inputs, independent of the catalog defaults selected during onboarding.
+  describe("C018 independent AI and priority handoff balances", () => {
+    it("settles a 20 yuan order once after another representative lists the same code for 19", async () => {
+      const older = await createCommerceFixture("c018-older");
+      const current = await createCommerceFixture("c018-current");
+      const terms = { kind: BillingProductKind.SERVICE_PACKAGE, handoffAllowance: BillingHandoffAllowance.NONE,
+        handoffUnits: null, handoffServiceLevel: null, handoffValidityDays: null, code: "shared-c018" };
+      const oldOffer = await createCommercialProduct(older, { ...terms, amountMinor: 2000, entitlementUnits: 1500 });
+      const order = await createMockRechargeOrder(commercialRechargeInput(older, oldOffer, "older"));
+      const newOffer = await createCommercialProduct(current, { ...terms, amountMinor: 1900, entitlementUnits: 2000 });
+      const settle = () => completeMockRechargeAndPurchaseAgentTokens({
+        rechargeOrderId: order.id, externalUserId: older.externalUserId, representativeId: older.representativeId,
+        amountCents: 2000, providerEventId: older.suffix + ":paid", purchaseIdempotencyKey: older.suffix + ":purchase",
+      });
+      const original = await settle();
+      expect(await settle()).toEqual(original);
+      expect(original.tokenPurchase).toMatchObject({ amountCents: 2000, tokenAmount: 1500 });
+      expect(await prisma.agentTokenPurchase.count({ where: { rechargeOrderId: order.id } })).toBe(1);
+      expect(await prisma.rechargeOrder.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({
+        billingPriceVersionId: oldOffer.price.id, representativeId: older.representativeId,
+      });
+      expect(await prisma.rechargeOrder.count({ where: { billingPriceVersionId: newOffer.price.id } })).toBe(0);
+    });
+
+    async function purchaseBundle() {
+      const fixture = await createCommerceFixture("c018-bundle");
+      const terms = {
+        kind: BillingProductKind.SERVICE_PACKAGE, amountMinor: 4_900, entitlementUnits: 5_000,
+        handoffAllowance: BillingHandoffAllowance.LIMITED, handoffUnits: 2,
+        handoffServiceLevel: BillingHandoffServiceLevel.PRIORITY, handoffValidityDays: 30,
+      };
+      const product = await createCommercialProduct(fixture, terms);
+      const order = await createMockRechargeOrder(commercialRechargeInput(fixture, product, "c018-bundle"));
+      const where = { rechargeOrderId: order.id };
+      await completeMockRechargeAndPurchaseAgentTokens({
+        ...where, externalUserId: fixture.externalUserId, representativeId: fixture.representativeId,
+        amountCents: terms.amountMinor, providerEventId: fixture.suffix + ":paid",
+        purchaseIdempotencyKey: fixture.suffix + ":purchase",
+      });
+      const conversation = { id: fixture.conversationId };
+      await prisma.conversation.update({ where: conversation, data: { freeRepliesUsed: 4 } });
+      const scope = await loadHandoffScope(fixture.conversationId);
+      const grant = () => prisma.handoffEntitlementGrant.findUniqueOrThrow({ where });
+      const credits = async () => {
+        const purchase = await prisma.agentTokenPurchase.findFirstOrThrow({ where });
+        return purchase.remainingTokenAmount;
+      };
+      const request = () => prisma.$transaction(tx => createOrReuseHandoffRequestInTransaction(
+        handoffDraft(fixture, scope, "priority"), tx,
+      ));
+      const resolve = (handoffRequestId: string, status: "DECLINED" | "CLOSED") =>
+        prisma.$transaction(tx => resolveHandoffRequestInTransaction({
+          handoffRequestId, status, reason: "c018-bundle",
+        }, tx));
+      async function consume() {
+        const result = await request();
+        if (!result.request) throw new Error("expected a paid handoff request");
+        const handoffRequestId = result.request.id;
+        const accept = () => prisma.$transaction(tx => acceptHandoffRequestInTransaction({ handoffRequestId }, tx));
+        await accept();
+        await accept();
+        await resolve(handoffRequestId, "CLOSED");
+      }
+      async function spendAI(units: number) {
+        const generationRunId = await createGenerationRun(fixture, "c018-usage");
+        const reservation = await reserveConversationWalletUsage({
+          externalUserId: fixture.externalUserId, audienceIdentityId: fixture.audienceIdentityId,
+          representativeId: fixture.representativeId, conversationId: fixture.conversationId,
+          generationRunId, tokenAmount: units, idempotencyKey: fixture.suffix + ":reserve",
+        });
+        await settleConversationWalletUsage({
+          usageChargeId: reservation.usageCharge.id, expectedGenerationRunId: generationRunId,
+          settledTokenAmount: units, providerCostCents: 0, provider: "postgres-c018",
+          idempotencyKey: fixture.suffix + ":settle",
+        });
+        await prisma.generationRun.update({ where: { id: generationRunId }, data: { status: "COMPLETED", completedAt: new Date() } });
+      }
+      expect(await credits()).toBe(terms.entitlementUnits);
+      expect(await grant()).toMatchObject({ remainingUses: 2, serviceLevel: "PRIORITY" });
+      return { fixture, scope, request, resolve, consume, spendAI, grant, credits, conversation, terms };
+    }
+
+    async function directFixture() {
+      const bundle = await purchaseBundle();
+      const { fixture, scope } = bundle;
+      const audienceId = randomUUID();
+      const audienceIdentityId = fixture.audienceIdentityId;
+      const representativeId = fixture.representativeId;
+      const representativeSlug = fixture.suffix;
+      await prisma.audienceIdentity.update({ where: { id: audienceIdentityId },
+        data: { audienceKey: buildWebAudienceKey(audienceId) } });
+      const link = await prisma.identityLink.create({ data: {
+        audienceIdentityId, provider: "LOGTO", issuer: "https://synthetic.invalid", providerSubject: fixture.suffix,
+        verifiedAt: new Date(), assuranceLevel: "PLATFORM_VERIFIED",
+      } });
+      const version = await prisma.representativeVersion.create({ data: {
+        representativeId, versionNumber: 1, status: "PUBLISHED", snapshot: { conversation: { handoffWindowHours: 12 } },
+      } });
+      await prisma.representative.update({ where: { id: representativeId }, data: {
+        activeVersionId: version.id, lifecycleState: "PUBLISHED", publicMode: true, humanInLoop: true,
+        accessMode: "TRIAL_THEN_CREDITS", freeReplyLimit: 4,
+      } });
+      await prisma.representativeChannelBinding.create({ data: { representativeId, kind: "WEB", healthStatus: "HEALTHY" } });
+      await prisma.contact.update({ where: { id: scope.contactId }, data: { telegramUserId: buildWebChannelUserId(audienceId) } });
+      const thread = buildWebConversationThreadId(audienceId);
+      await prisma.conversation.update({ where: bundle.conversation, data: { channelThreadId: thread, telegramChatId: thread } });
+      const principal = { representativeSlug, audienceId, audienceIdentityId, sourceIdentityLinkId: link.id };
+      const ask = (requestId = randomUUID()) => requestPublicAudienceHandoff({ ...principal, requestId });
+      return { ...bundle, principal, ask };
+    }
+
+    it("orders later priority direct requests ahead of standard ones using the reserved grant", async () => {
+      const f = await directFixture();
+      const other = await directFixture();
+      const { representativeId, ownerId } = f.fixture;
+      const { representativeSlug } = f.principal;
+      // The other visitor has priority service elsewhere but only a standard grant here.
+      const fixture = { ...other.fixture, representativeId, ownerId };
+      const product = await createCommercialProduct(fixture, { ...f.terms, handoffServiceLevel: "STANDARD" });
+      const order = await createMockRechargeOrder(commercialRechargeInput(fixture, product, "c018-standard"));
+      await completeMockRechargeAndPurchaseAgentTokens({
+        rechargeOrderId: order.id, externalUserId: fixture.externalUserId, representativeId,
+        amountCents: f.terms.amountMinor, providerEventId: fixture.suffix + ":standard",
+        purchaseIdempotencyKey: fixture.suffix + ":standard",
+      });
+      const standard = await requestPublicAudienceHandoff({ ...other.principal, representativeSlug, requestId: randomUUID() });
+      const priority = await f.ask();
+      await f.ask();
+      expect((await f.request()).request).toMatchObject({ id: priority.handoffId, reason: "web_direct" });
+      const inbox = await listConversationInboxSnapshot(representativeSlug, ownerId, ownerId);
+      expect(inbox?.pending).toMatchObject([
+        { id: priority.handoffId, directHandoff: true, summary: "访客申请优先人工接待", priority: 85, reason: "优先人工接待" },
+        { id: standard.handoffId, summary: "访客申请人工接待", priority: 50, reason: "人工接待" },
+      ]);
+      expect(await other.grant()).toMatchObject({ remainingUses: 2, reservedUses: 0 });
+    }, 30000);
+
+    it("rejects old owner actions after another direct request opens in the same conversation", async () => {
+      const f = await directFixture();
+      const owner = { representativeSlug: f.principal.representativeSlug, conversationId: f.conversation.id,
+        operatorId: f.fixture.ownerId, operatorName: "Test owner" };
+      const first = { ...owner, expectedHandoffId: (await f.ask()).handoffId! };
+      await assignConversationOperator(first);
+      await controlPublicAudienceHandoff({ ...f.principal, action: "end_human_service", expectedHandoffId: first.expectedHandoffId });
+      const second = { ...owner, expectedHandoffId: (await f.ask()).handoffId! };
+      expect(second.expectedHandoffId).not.toBe(first.expectedHandoffId);
+      await expect(assignConversationOperator(first)).rejects.toMatchObject({ status: 409 });
+      await expect(assignConversationOperator(owner)).rejects.toMatchObject({ status: 409 });
+      await expect(setConversationResolution({ ...first, resolved: true })).rejects.toMatchObject({ status: 409 });
+      expect(await f.grant()).toMatchObject({ reservedUses: 1, consumedUses: 1 });
+      await assignConversationOperator(second);
+      await expect(returnConversationToAi(first)).rejects.toMatchObject({ status: 409 });
+      expect(await prisma.conversation.findUniqueOrThrow({ where: f.conversation })).toMatchObject({ state: "HUMAN_ACTIVE" });
+      await returnConversationToAi(second);
+      expect(await f.grant()).toMatchObject({ reservedUses: 0, consumedUses: 2 });
+    }, 30000);
+
+    it("releases a pending direct grant on owner resolution and guards stale transitions", async () => {
+      const f = await directFixture();
+      const { representativeSlug } = f.principal;
+      const owner = { representativeSlug, conversationId: f.conversation.id, operatorId: f.fixture.ownerId, operatorName: "Test owner" };
+      const resolve = (resolved: boolean) => setConversationResolution({ ...owner, resolved });
+      const key = randomUUID();
+      const pending = await f.ask(key);
+      await setHandoffRequestStatus({ representativeSlug, handoffId: pending.handoffId!, status: "reviewing" });
+      await expect(returnConversationToAi(owner)).rejects.toMatchObject({ status: 409 });
+      await expect(resolve(false)).rejects.toMatchObject({ status: 409 });
+      expect(await f.grant()).toMatchObject({ remainingUses: 1, reservedUses: 1, consumedUses: 0 });
+      await setConversationResolution({ ...owner, expectedHandoffId: pending.handoffId!, resolved: true });
+      await resolve(true);
+      await expect(returnConversationToAi(owner)).rejects.toMatchObject({ status: 409 });
+      expect(await f.grant()).toMatchObject({ remainingUses: 2, reservedUses: 0, consumedUses: 0 });
+      expect(await prisma.handoffEntitlementLedgerEntry.count({ where: { kind: "RELEASE", handoffRequestId: pending.handoffId! } })).toBe(1);
+      expect(await prisma.workflowRun.findFirstOrThrow({ where: { handoffRequestId: pending.handoffId! } })).toMatchObject({ status: "CANCELED" });
+      await expect(f.ask(key)).rejects.toMatchObject({ code: "handoff_request_closed" });
+      await resolve(false);
+      await expect(assignConversationOperator(owner)).rejects.toMatchObject({ code: "HANDOFF_ENTITLEMENT_REQUIRED" });
+      const next = await f.ask();
+      expect(next.handoffId).not.toBe(pending.handoffId);
+      await assignConversationOperator({ ...owner, expectedHandoffId: next.handoffId! });
+      await expect(resolve(true)).rejects.toMatchObject({ status: 409 });
+      await expect(resolve(false)).rejects.toMatchObject({ status: 409 });
+      await expect(setHandoffRequestStatus({ representativeSlug, handoffId: next.handoffId!, status: "closed" }))
+        .rejects.toMatchObject({ code: "HANDOFF_STATE_CONFLICT" });
+      await returnConversationToAi({ ...owner, expectedHandoffId: next.handoffId! });
+      await resolve(true);
+      expect(await f.grant()).toMatchObject({ remainingUses: 1, reservedUses: 0, consumedUses: 1 });
+    }, 30000);
+
+    it("keeps a direct Web handoff independent of AI, including replay after refusal, cancel, takeover and reply", async () => {
+      const f = await directFixture();
+      await f.consume();
+      await f.spendAI(f.terms.entitlementUnits);
+      const { representativeSlug } = f.principal;
+      const conversationId = f.conversation.id;
+      const owner = { representativeSlug, conversationId, operatorId: f.fixture.ownerId, operatorName: "Test owner" };
+      await prisma.representativeMemoryPolicy.create({ data: {
+        representativeId: f.fixture.representativeId, namespaceKey: randomUUID(),
+        longTermMemoryEnabled: true, contactMemoryEnabled: true, autoExtract: true, webExtractEnabled: true,
+      } });
+      const memoryRuns = () => prisma.memoryExtractionRun.count({ where: { sourceConversationId: conversationId } });
+      const generations = () => prisma.generationRun.count({ where: { conversationId } });
+      const before = await generations();
+      const requestId = randomUUID();
+      const [a, b] = await Promise.all([f.ask(requestId), f.ask(requestId)]);
+      expect(a).toMatchObject({ status: "waiting_human", handoffId: b.handoffId });
+      expect([a.replayed, b.replayed].sort()).toEqual([false, true]);
+      expect(await f.ask()).toMatchObject({ handoffId: a.handoffId });
+      expect(await f.grant()).toMatchObject({ remainingUses: 0, reservedUses: 1, consumedUses: 1 });
+      expect(await prisma.message.count({ where: { conversationId, senderType: "AUDIENCE", text: "申请人工接待" } })).toBe(1);
+      await setHandoffRequestStatus({ representativeSlug, handoffId: a.handoffId!, status: "declined" });
+      expect(await prisma.conversation.findUniqueOrThrow({ where: f.conversation })).toMatchObject({ state: "ACTIVE" });
+      await expect(f.ask(requestId)).rejects.toMatchObject({ code: "handoff_request_closed" });
+      const pending = await f.ask();
+      await setHandoffRequestStatus({ representativeSlug, handoffId: a.handoffId!, status: "declined" });
+      expect(await prisma.conversation.findUniqueOrThrow({ where: f.conversation })).toMatchObject({ state: "NEEDS_HUMAN" });
+      await expect(f.ask(requestId)).rejects.toMatchObject({ code: "handoff_request_closed" });
+      const cancel = () => controlPublicAudienceHandoff({ ...f.principal, action: "cancel_request" });
+      await cancel();
+      await cancel();
+      expect(await prisma.handoffEntitlementLedgerEntry.count({ where: { kind: "RELEASE", handoffRequestId: pending.handoffId! } })).toBe(1);
+      expect(await f.grant()).toMatchObject({ remainingUses: 1, reservedUses: 0, consumedUses: 1 });
+      const final = await f.ask();
+      await expect(controlPublicAudienceHandoff({
+        ...f.principal, action: "cancel_request", expectedHandoffId: pending.handoffId!,
+      })).rejects.toMatchObject({ code: "handoff_request_changed" });
+      expect(await f.grant()).toMatchObject({ remainingUses: 0, reservedUses: 1, consumedUses: 1 });
+      const supplement = () => acceptInboundConversationMessage({
+        representativeSlug, conversationId, channel: "web", text: "补充给接待人员的信息", clientMessageId: randomUUID(),
+        senderId: f.principal.audienceId, sourceIdentityLinkId: f.principal.sourceIdentityLinkId,
+        walletBilling: { externalUserId: f.fixture.externalUserId, representativeId: f.fixture.representativeId,
+          freeReplyLimit: 4, tokenAmount: 1, idempotencyKey: randomUUID() },
+      });
+      expect(await memoryRuns()).toBe(0);
+      expect(await supplement()).toMatchObject({ heldForOperator: true, run: null, walletReservation: null });
+      expect(await memoryRuns()).toBe(1);
+      await assignConversationOperator({ ...owner, expectedHandoffId: final.handoffId! });
+      await assignConversationOperator({ ...owner, expectedHandoffId: final.handoffId! });
+      expect(await supplement()).toMatchObject({ heldForOperator: true, run: null, walletReservation: null });
+      expect(await f.ask()).toMatchObject({ status: "human_active" });
+      const reply = { ...owner, text: "已为你接入人工服务。", clientMessageId: randomUUID() };
+      const first = await sendOperatorConversationMessage(reply);
+      expect((await sendOperatorConversationMessage(reply)).id).toBe(first.id);
+      expect(await prisma.handoffEntitlementLedgerEntry.count({ where: { kind: "CONSUME", handoffRequestId: final.handoffId! } })).toBe(1);
+      expect(await generations()).toBe(before);
+      expect(await f.grant()).toMatchObject({ remainingUses: 0, reservedUses: 0, consumedUses: 2 });
+      expect(await f.credits()).toBe(0);
+      expect((await prisma.conversation.findUniqueOrThrow({ where: f.conversation })).freeRepliesUsed).toBe(4);
+    }, 30000);
+
+    it.each(["expired", "exhausted"])("denies direct handoff when %s without blocking ordinary AI", async stage => {
+      const f = await directFixture();
+      try {
+        if (stage === "expired") {
+          const grant = await f.grant();
+          vi.useFakeTimers({ toFake: ["Date"] });
+          vi.setSystemTime(grant.expiresAt!.getTime() + 1000);
+        } else {
+          await f.consume();
+          await f.consume();
+        }
+        await expect(f.ask()).rejects.toMatchObject({ code: "handoff_entitlement_required", statusCode: 402 });
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(await f.credits()).toBe(5000);
+      expect(await prisma.message.count({ where: { conversationId: f.conversation.id } })).toBe(0);
+      await f.spendAI(100);
+      expect(await f.credits()).toBe(4900);
+    }, 30000);
+
+    it.each(["switch", "boundary"])("honors an existing paid direct handoff grant after disabling new free service by %s", async mode => {
+      const f = await directFixture();
+      await f.consume();
+      const representativeId = f.fixture.representativeId;
+      const version = await prisma.representativeVersion.create({ data: {
+        representativeId, versionNumber: 2, status: "PUBLISHED", snapshot: {
+          knowledge: { serviceBoundaries: { version: 1, boundaries:
+            ["appointment", "discount", "scope", "dispute", "human"].map(rule => ({
+              id: rule, request: "", action: rule === "human" && mode === "boundary" ? "decline" : "handoff",
+            })),
+          } },
+        },
+      } });
+      await prisma.representative.update({ where: { id: representativeId }, data: {
+        humanInLoop: mode !== "switch", handoffAccessMode: "FREE", activeVersionId: version.id,
+      } });
+      const id = randomUUID();
+      const pending = await f.ask(id);
+      expect(await f.ask()).toMatchObject({ status: "waiting_human", handoffId: pending.handoffId });
+      expect(await f.grant()).toMatchObject({ remainingUses: 0, reservedUses: 1, consumedUses: 1 });
+      await assignConversationOperator({
+        representativeSlug: f.principal.representativeSlug, conversationId: f.conversation.id,
+        operatorId: f.fixture.ownerId, operatorName: "Test owner", expectedHandoffId: pending.handoffId!,
+      });
+      expect(await f.ask(id)).toMatchObject({ status: "human_active", handoffId: pending.handoffId });
+      await controlPublicAudienceHandoff({ ...f.principal, action: "end_human_service" });
+      await expect(f.ask(id)).rejects.toMatchObject({ code: "handoff_request_closed" });
+      await expect(f.ask()).rejects.toMatchObject({ code: "handoff_disabled" });
+      expect(await f.grant()).toMatchObject({ remainingUses: 0, reservedUses: 0, consumedUses: 2 });
+      expect(await f.credits()).toBe(5000);
+    }, 30000);
+
+    it("enforces live Web availability for new and retried direct requests", async () => {
+      const f = await directFixture();
+      const representativeId = f.fixture.representativeId;
+      const where = { id: representativeId };
+      await prisma.representative.update({ where, data: { publicMode: false } });
+      await expect(f.ask()).rejects.toMatchObject({ code: "representative_unavailable", statusCode: 404 });
+      await prisma.representative.update({ where, data: { publicMode: true, lifecycleState: "PAUSED" } });
+      await expect(f.ask()).rejects.toMatchObject({ code: "representative_unavailable", statusCode: 423 });
+      await prisma.representative.update({ where, data: { lifecycleState: "PUBLISHED" } });
+      const id = randomUUID();
+      await f.ask(id);
+      await prisma.representativeChannelBinding.updateMany({
+        where: { representativeId, kind: "WEB" }, data: { desiredState: "DISCONNECTED" },
+      });
+      await expect(f.ask(id)).rejects.toMatchObject({ code: "representative_unavailable" });
+      expect(await f.grant()).toMatchObject({ remainingUses: 1, reservedUses: 1, consumedUses: 0 });
+      expect(await prisma.message.count({ where: { conversationId: f.conversation.id } })).toBe(1);
+    }, 30000);
+
+    it("rejects mismatched direct handoff credentials, representative and revoked identity", async () => {
+      const a = await directFixture();
+      const b = await directFixture();
+      const send = (change: Partial<typeof a.principal>) =>
+        requestPublicAudienceHandoff({ ...a.principal, requestId: randomUUID(), ...change });
+      await expect(send({ audienceIdentityId: b.principal.audienceIdentityId })).rejects.toMatchObject({ code: "audience_mismatch" });
+      await expect(send({ sourceIdentityLinkId: b.principal.sourceIdentityLinkId })).rejects.toMatchObject({ code: "audience_mismatch" });
+      await expect(send({ representativeSlug: b.principal.representativeSlug })).rejects.toMatchObject({ code: "handoff_entitlement_required" });
+      await prisma.identityLink.update({ where: { id: a.principal.sourceIdentityLinkId }, data: { revokedAt: new Date() } });
+      await expect(a.ask()).rejects.toMatchObject({ code: "audience_mismatch" });
+      expect(await a.grant()).toMatchObject({ remainingUses: 2, reservedUses: 0 });
+      expect(await b.grant()).toMatchObject({ remainingUses: 2, reservedUses: 0 });
+    }, 30000);
+
+    it("reserves, releases and redeems the last priority use with zero AI credits and no free replies", async () => {
+      const bundle = await purchaseBundle();
+      await bundle.consume();
+      await bundle.spendAI(bundle.terms.entitlementUnits);
+      expect(await bundle.credits()).toBe(0);
+      expect(await bundle.grant()).toMatchObject({ remainingUses: 1, reservedUses: 0, consumedUses: 1 });
+      const [a, b] = await Promise.all([bundle.request(), bundle.request()]);
+      expect(a.request).toMatchObject({ serviceLevelSnapshot: "PRIORITY", entitlementReservationState: "RESERVED" });
+      expect(b.request?.id).toBe(a.request!.id);
+      expect(await bundle.grant()).toMatchObject({ remainingUses: 0, reservedUses: 1, consumedUses: 1 });
+      await bundle.resolve(a.request!.id, "DECLINED");
+      expect(await bundle.grant()).toMatchObject({ remainingUses: 1, reservedUses: 0, consumedUses: 1 });
+      await bundle.consume();
+      expect(await bundle.grant()).toMatchObject({ remainingUses: 0, reservedUses: 0, consumedUses: 2 });
+      expect(await bundle.credits()).toBe(0);
+      expect(await prisma.conversation.findUniqueOrThrow({ where: bundle.conversation }))
+        .toMatchObject({ freeRepliesUsed: 4 });
+    });
+
+    it("refuses a third handoff but still allows paid AI usage after both handoffs have been consumed", async () => {
+      const bundle = await purchaseBundle();
+      await bundle.consume();
+      await bundle.consume();
+      expect(await bundle.request()).toMatchObject({ outcome: "entitlement_required", request: null });
+      expect(await bundle.credits()).toBe(bundle.terms.entitlementUnits);
+      await bundle.spendAI(100);
+      expect(await bundle.credits()).toBe(bundle.terms.entitlementUnits - 100);
+      expect(await bundle.grant()).toMatchObject({ status: "EXHAUSTED", consumedUses: 2, reservedUses: 0 });
+    });
+  });
 
   it("closes ACTIVE and EXPIRED handoff refund transitions with deferred ledger evidence", async () => {
     const fixture = await createCommerceFixture("handoff-refund");
@@ -2179,6 +2659,8 @@ async function createCommerceFixture(label: string): Promise<CommerceFixture> {
 async function createCommercialProduct(
   fixture: CommerceFixture,
   input: {
+    creatorRevenueShareBps?: number;
+    code?: string;
     kind: BillingProductKind;
     amountMinor: number;
     entitlementUnits: number;
@@ -2195,7 +2677,7 @@ async function createCommercialProduct(
   const product = await prisma.billingProduct.create({
     data: {
       representativeId: fixture.representativeId,
-      code: label,
+      code: input.code ?? label,
       name: input.kind === BillingProductKind.TIP
         ? "PostgreSQL tip"
         : "PostgreSQL service package",
@@ -2212,8 +2694,8 @@ async function createCommercialProduct(
       amountMinor: input.amountMinor,
       unitName: input.kind === BillingProductKind.TIP ? "tip" : "credit",
       entitlementUnits: input.entitlementUnits,
-      creatorRevenueShareBps: 3_333,
-      platformRevenueShareBps: 6_667,
+      creatorRevenueShareBps: input.creatorRevenueShareBps ?? 3_333,
+      platformRevenueShareBps: 10_000 - (input.creatorRevenueShareBps ?? 3_333),
       refundPolicy,
       expiryPolicy: BillingEntitlementExpiryPolicy.NEVER_EXPIRES,
       entitlementValidityDays: null,

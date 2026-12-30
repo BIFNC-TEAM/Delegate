@@ -1,0 +1,511 @@
+.representative-workbench dialog.d-owner-dialog {
+  position: fixed;
+  inset: 12px 12px 12px auto;
+  margin: 0;
+  width: min(480px, calc(100% - 24px));
+  height: calc(100dvh - 24px);
+  max-width: none;
+  max-height: calc(100dvh - 24px);
+  padding: 0;
+  border: 1px solid #dfe5ef;
+  border-radius: 18px;
+  background: var(--d-panel);
+  color: var(--d-text);
+  box-shadow: -16px 12px 70px #14274420;
+  font: inherit;
+  overflow: hidden;
+}
+.representative-workbench dialog.d-owner-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.representative-workbench dialog.d-owner-dialog::backdrop {
+  background: #17223626;
+}
+.representative-workbench .d-od-header {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 20px 20px 16px;
+  border-bottom: 1px solid var(--d-line);
+  flex: none;
+  background: #fff;
+}
+.representative-workbench .d-od-header > div {
+  min-width: 0;
+  flex: 1;
+}
+.representative-workbench .d-od-header h2 {
+  font-size: 17px;
+  line-height: 1.5;
+  font-weight: 650;
+  letter-spacing: -0.2px;
+}
+.representative-workbench .d-od-header p {
+  color: var(--d-muted);
+  font-size: 11px;
+  line-height: 1.7;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
+.representative-workbench .d-od-header > .d-avatar,
+.representative-workbench .d-od-header > .d-avatar-preview,
+.representative-workbench .d-od-header > .d-od-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  flex: none;
+}
+.representative-workbench .d-od-header > .d-button {
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 6px;
+  flex: none;
+  color: #7d8797;
+}
+.representative-workbench .d-od-context {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 10px 20px 0;
+  color: #8390a2;
+  font-size: 10px;
+  line-height: 1.7;
+  flex: none;
+}
+.representative-workbench .d-od-context strong {
+  color: #5d6b7f;
+  font-weight: 500;
+}
+.representative-workbench .d-od-context code {
+  border-radius: 4px;
+  padding: 1px 6px;
+  background: rgba(26, 28, 31, 0.1);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.5px;
+}
+.representative-workbench .d-od-mode-note {
+  font-size: 10px;
+  line-height: 1.75;
+  color: #8b96a6;
+  padding: 9px 20px 12px;
+  border-bottom: 1px solid #edf0f5;
+  flex: none;
+}
+.representative-workbench .d-od-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 23px 20px;
+  background: linear-gradient(180deg, #fafbfe 0, #fff 200px);
+  scrollbar-width: thin;
+  scrollbar-color: #d7dee8 transparent;
+}
+.representative-workbench .d-od-welcome {
+  padding: 8px 0 22px;
+}
+.representative-workbench .d-od-welcome > svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  color: var(--d-accent);
+  margin: 0;
+}
+.representative-workbench .d-od-welcome h3 {
+  font-size: 19px;
+  line-height: 1.5;
+  letter-spacing: -0.3px;
+  font-weight: 650;
+}
+.representative-workbench .d-od-welcome p {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.9;
+  color: #7b8799;
+}
+.representative-workbench .d-od-suggestions {
+  display: grid;
+  gap: 8px;
+  margin: 15px 0 23px;
+}
+.representative-workbench .d-od-suggestions button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 42px;
+  text-align: left;
+  white-space: normal;
+  padding: 11px 12px;
+  border: 1px solid #e1e7f2;
+  border-radius: 10px;
+  background: #fff;
+  color: #52657f;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.7;
+  cursor: pointer;
+}
+.representative-workbench .d-od-suggestions button:hover {
+  border-color: #c7d7f5;
+  color: var(--d-accent);
+  background: #f8faff;
+}
+.representative-workbench .d-od-suggestions button svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: #a0afc3;
+}
+.representative-workbench .d-od-message {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  margin: 0 0 19px;
+}
+.representative-workbench .d-od-message > .d-od-avatar {
+  margin-top: 2px;
+}
+.representative-workbench .d-od-avatar {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  background: var(--d-soft);
+  color: var(--d-accent);
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 9px;
+  overflow: hidden;
+}
+.representative-workbench .d-od-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.representative-workbench .d-od-avatar svg {
+  width: 16px;
+  height: 16px;
+}
+.representative-workbench .d-od-bubble {
+  min-width: 0;
+  max-width: calc(100% - 36px);
+  padding: 12px 14px;
+  border-radius: 3px 12px 12px 12px;
+  background: #f3f6fb;
+  color: #4f6076;
+  font-size: 12px;
+  line-height: 1.9;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.representative-workbench .d-od-message.is-owner {
+  flex-direction: row-reverse;
+  margin-left: 26px;
+}
+.representative-workbench .d-od-message.is-owner .d-od-avatar {
+  background: #f0f1f4;
+  color: #717987;
+}
+.representative-workbench .d-od-message.is-owner .d-od-bubble {
+  background: #edf3ff;
+  color: #33578f;
+  border-radius: 12px 3px 12px 12px;
+}
+.representative-workbench .d-od-message.is-assistant .d-od-bubble {
+  background: #f5f7fa;
+}
+.representative-workbench .d-od-proposal {
+  margin: 0 0 20px 36px;
+  border: 1px solid #dce6f8;
+  border-radius: 13px;
+  background: #fff;
+  overflow: hidden;
+  box-shadow: 0 3px 13px #2859b305;
+}
+.representative-workbench .d-od-proposal-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 13px 14px;
+  background: #f7faff;
+  border-bottom: 1px solid #e8eef9;
+  font-size: 12px;
+  color: #355d9d;
+}
+.representative-workbench .d-od-proposal-head h3,
+.representative-workbench .d-od-proposal-head strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+.representative-workbench .d-od-proposal-head > svg {
+  width: 15px;
+  height: 15px;
+}
+.representative-workbench .d-od-proposal-head small {
+  font-size: 10px;
+  color: #8b9bb0;
+  margin-left: auto;
+}
+.representative-workbench .d-od-change {
+  padding: 14px;
+  border-bottom: 1px solid #eef1f6;
+  font-size: 12px;
+  line-height: 1.8;
+}
+.representative-workbench .d-od-change > small,
+.representative-workbench .d-od-change > label {
+  display: block;
+  color: #8b96a6;
+  font-size: 10px;
+  line-height: 1.7;
+  margin-bottom: 6px;
+}
+.representative-workbench .d-od-change > strong {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 8px;
+  color: #42516a;
+}
+.representative-workbench .d-od-change > div {
+  min-width: 0;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+.representative-workbench .d-od-before,
+.representative-workbench .d-od-change-old {
+  color: #8994a4;
+}
+.representative-workbench .d-od-after,
+.representative-workbench .d-od-change-new {
+  color: var(--d-accent);
+  font-weight: 500;
+}
+.representative-workbench .d-od-change del {
+  color: #929baa;
+  text-decoration-color: #bac3d1;
+}
+.representative-workbench .d-od-change ins {
+  color: var(--d-accent);
+  text-decoration: none;
+  font-weight: 600;
+}
+.representative-workbench .d-od-change svg {
+  width: 13px;
+  height: 13px;
+  color: #98a6ba;
+}
+.representative-workbench .d-od-response {
+  margin: 12px 14px;
+  padding: 11px 12px;
+  border-left: 2px solid #c9d8f2;
+  background: #f7f9fc;
+  font-size: 11px;
+  line-height: 1.8;
+  color: #697b94;
+  border-radius: 0 7px 7px 0;
+  white-space: pre-wrap;
+}
+.representative-workbench .d-od-response strong,
+.representative-workbench .d-od-response small {
+  display: block;
+  font-size: 10px;
+  font-weight: 500;
+  color: #8a98aa;
+  margin-bottom: 4px;
+}
+.representative-workbench .d-od-effect {
+  padding: 0 14px 12px;
+  font-size: 10px;
+  line-height: 1.8;
+  color: #929bac;
+}
+.representative-workbench .d-od-effect p + p {
+  margin-top: 4px;
+}
+.representative-workbench .d-od-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 12px 14px;
+  border-top: 1px solid #edf1f7;
+}
+.representative-workbench .d-od-actions .d-button {
+  font-size: 11px;
+  min-height: 33px;
+  padding: 7px 11px;
+}
+.representative-workbench .d-od-success {
+  padding: 12px 14px;
+  margin: 0 0 18px 36px;
+  background: #f1f8f4;
+  border: 1px solid #dceee3;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.85;
+  color: #3f795a;
+}
+.representative-workbench .d-od-success svg {
+  width: 15px;
+  height: 15px;
+  margin-right: 5px;
+  vertical-align: -2px;
+}
+.representative-workbench .d-od-success .d-button {
+  margin-top: 7px;
+  background: #fff;
+  border-color: #dce9e0;
+  color: #3f795a;
+  font-size: 11px;
+}
+.representative-workbench .d-od-error {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid #efdbd2;
+  border-radius: 8px;
+  background: #fff8f4;
+  color: #a05e37;
+  font-size: 11px;
+  line-height: 1.8;
+}
+.representative-workbench .d-od-compose {
+  padding: 14px 20px 16px;
+  border-top: 1px solid var(--d-line);
+  background: #fff;
+  flex: none;
+}
+.representative-workbench .d-od-compose textarea {
+  min-height: 76px;
+  max-height: 160px;
+  width: 100%;
+  border-radius: 11px;
+  border-color: #dfe6f1;
+  background: #fafbfe;
+  padding: 11px 13px;
+  font-size: 12px;
+  line-height: 1.8;
+  resize: vertical;
+}
+.representative-workbench .d-od-compose textarea::placeholder {
+  color: #9aa5b6;
+}
+.representative-workbench .d-od-compose textarea:focus {
+  background: #fff;
+  outline-color: var(--d-accent);
+}
+.representative-workbench .d-od-compose-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+}
+.representative-workbench .d-od-compose-actions > span,
+.representative-workbench .d-od-compose-actions > small {
+  font-size: 9px;
+  line-height: 1.7;
+  color: #a0a9b7;
+  flex: 1;
+  min-width: 0;
+}
+.representative-workbench .d-od-compose-actions .d-button {
+  min-height: 35px;
+  font-size: 11px;
+  flex: none;
+}
+.representative-workbench .d-directory-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: none;
+}
+.representative-workbench .d-owner-entry {
+  white-space: nowrap;
+}
+.representative-workbench .d-agent-heading-action {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+@media (max-width: 900px) {
+  .representative-workbench dialog.d-owner-dialog {
+    width: min(460px, calc(100% - 24px));
+  }
+  .representative-workbench .d-directory-actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+  }
+  .representative-workbench .d-directory-actions .d-button {
+    font-size: 11px;
+  }
+}
+@media (max-width: 650px) {
+  .representative-workbench dialog.d-owner-dialog {
+    inset: 0;
+    width: 100%;
+    height: 100dvh;
+    max-height: 100dvh;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .representative-workbench .d-od-header {
+    padding: 16px 16px 13px;
+  }
+  .representative-workbench .d-od-context {
+    padding: 9px 16px 0;
+  }
+  .representative-workbench .d-od-mode-note {
+    padding: 9px 16px 11px;
+  }
+  .representative-workbench .d-od-body {
+    padding: 20px 16px;
+  }
+  .representative-workbench .d-od-compose {
+    padding: 12px 16px max(14px, env(safe-area-inset-bottom));
+  }
+  .representative-workbench .d-od-proposal,
+  .representative-workbench .d-od-success {
+    margin-left: 0;
+  }
+  .representative-workbench .d-od-message.is-owner {
+    margin-left: 15px;
+  }
+  .representative-workbench .d-od-proposal-head,
+  .representative-workbench .d-od-change {
+    padding: 12px;
+  }
+  .representative-workbench .d-od-actions {
+    padding: 11px 12px;
+    justify-content: flex-start;
+  }
+  .representative-workbench .d-od-actions .d-button {
+    min-height: 38px;
+  }
+  .representative-workbench .d-directory-actions {
+    flex-direction: row;
+    flex-basis: 100%;
+    padding-left: 44px;
+  }
+  .representative-workbench .d-agent-heading-action {
+    margin-left: 52px;
+  }
+}
+
+.representative-workbench .d-owner-dialog svg {
+  stroke-width: 1.6;
+}

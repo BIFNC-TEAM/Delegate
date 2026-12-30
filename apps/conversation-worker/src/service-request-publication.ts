@@ -11,6 +11,6 @@ export function publishedServiceRequestText(value: unknown, preparationId: strin
   const parsed = receiptSchema.safeParse(value);
   if (!parsed.success || parsed.data.results.some(r => r.request.id === preparationId)) return null;
   if (recovered) return `原申请已发出。\n\n${parsed.data.results.map(({ request }) => `申请编号：${request.id}`).join("\n")}\n\n请在申请记录查看当前状态。`;
-  const labels = { pending: "待 owner 审批", accepted: "已同意", rejected: "已拒绝", completed: "已处理", disabled: "已失效" };
+  const labels = { pending: "待创建者审批", accepted: "已同意", rejected: "已拒绝", completed: "已处理", disabled: "已失效" };
   return `申请已成功发布。\n\n${parsed.data.results.map(({ request }) => `申请编号：${request.id}\n当前状态：${labels[request.status]}`).join("\n\n")}\n\n此草稿已结束，后续结果会在对话中更新。`;
 }

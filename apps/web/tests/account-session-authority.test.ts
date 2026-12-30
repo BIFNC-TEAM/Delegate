@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   cookies: vi.fn(),
@@ -31,9 +31,12 @@ vi.mock("@delegate/web-data", () => ({
   verifyDelegateAuthSession: mocks.verifyDelegateAuthSession,
 }));
 
-import { getOwnerAuthSession } from "../app/auth/owner-session";
+import { redirect } from "next/navigation";
+import { getOwnerAuthSession, requireOwnerAuthSession } from "../app/auth/owner-session";
 
 describe("Dashboard account-session authority guard", () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.readAccountSessionMode.mockReturnValue("legacy");
@@ -76,6 +79,20 @@ describe("Dashboard account-session authority guard", () => {
       expiresAt: 4_102_444_800,
     });
   });
+
+  it.each([null, { actor: "owner" }, { actor: "owner", ownerId: " " }])(
+    "redirects a database-backed page without a verified Owner id (%j)",
+    async (session) => {
+      vi.stubEnv("DATABASE_URL", "postgresql://localhost/dashboard_test");
+      vi.stubEnv("DELEGATE_DASHBOARD_AUTH_MODE", "optional");
+      mocks.verifyDelegateAuthSession.mockReturnValue(session);
+
+      await requireOwnerAuthSession("/dashboard?view=overview");
+      expect(redirect).toHaveBeenCalledWith(
+        "/auth/login?actor=owner&returnTo=%2Fdashboard%3Fview%3Doverview",
+      );
+    },
+  );
 
   it.each(["legacy", "shadow"])(
     "continues the bounded legacy authority in %s",

@@ -1,6 +1,8 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
+import { publicCheckoutScope } from "../public-checkout-scope";
+import { publicCheckoutTerms, type PublicWalletStateSnapshot } from "../public-wallet-client";
 
 import {
   AGENT_WALLET_SERVICE_CREDIT_PRODUCT_CODE,
@@ -45,6 +47,18 @@ import {
 const PUBLIC_WALLET_CURRENCIES = new Set(["CNY", "USD"]);
 const WECHAT_RECHARGE_CREATE_LEASE_MS = 75_000;
 
+function checkoutAccountChanged(request: Request, slug: string, audienceIdentityId: string) {
+  const scope = request.headers.get("X-Delegate-Checkout-Scope");
+  return scope !== null && scope !== publicCheckoutScope(slug, audienceIdentityId);
+}
+
+function accountChangedResponse() {
+  return privateJson({
+    code: "checkout_account_changed",
+    error: "登录账户已切换，请刷新页面后核对账户和所选商品。",
+  }, 409);
+}
+
 export async function GET(
   request: Request,
   { params }: { params: Promise<{ slug: string }> },
@@ -70,6 +84,10 @@ export async function GET(
       cookieStore,
     });
     await requestPrincipal.revalidate();
+    if ((request.headers.has("X-Delegate-Checkout-Scope") && requestPrincipal.principal.mode !== "authenticated")
+      || checkoutAccountChanged(request, slug, requestPrincipal.principal.audienceIdentityId)) {
+      return accountChangedResponse();
+    }
     const [state, commerceProducts, commerceSettings, handoffEntitlement] =
       await Promise.all([
       getPublicAgentWalletState({
@@ -230,7 +248,7 @@ async function listPublicCommerceOrders(input: {
     currency: order.currency,
     provider: order.provider.toLowerCase(),
     status: order.status.toLowerCase(),
-    checkoutUrl: order.checkoutUrl,
+    checkoutUrl: order.status === "REQUIRES_PAYMENT" ? order.checkoutUrl : null,
     checkoutExpiresAt:
       order.provider === "WECHAT_PAY"
       && order.status === "REQUIRES_PAYMENT"
@@ -303,11 +321,18 @@ export async function POST(
       );
     }
     const cookieStore = await cookies();
-    const { principal, sessionState } = await resolvePublicAudienceRequestPrincipal({
+    const requestPrincipal = await resolvePublicAudienceRequestPrincipal({
       representativeSlug: slug,
       cookieStore,
     });
+    const { principal, sessionState } = requestPrincipal;
     assertAuthenticatedPublicAudiencePrincipal(principal);
+    if (checkoutAccountChanged(request, slug, principal.audienceIdentityId)) {
+      return accountChangedResponse();
+    }
+    if (request.headers.has("X-Delegate-Checkout-Scope") && typeof body.checkoutTerms !== "string") {
+      return privateJson({ code: "checkout_terms_changed", error: "请重新核对所选商品。" }, 409);
+    }
     if (continuationChannel === "telegram") {
       const connectionId =
         await resolveRepresentativeTelegramBotConnectionId(slug);
@@ -490,6 +515,7 @@ export async function POST(
         }
       }
 
+      await requestPrincipal.revalidate();
       const orderInput = {
         externalUserId,
         audienceIdentityId: principal.audienceIdentityId,
@@ -523,9 +549,34 @@ export async function POST(
         idempotencyKey,
         ...(createGateLease
           ? {
-              creationFence: createWeChatRechargeCreationFence(
-                createGateLease,
-              ),
+              creationFence: createWeChatRechargeCreationFence(createGateLease, async client => {
+                // Settings writers lock the representative, whereas a price change
+                // locks the product. Match their lock order before re-reading terms.
+                // Both locks are released before contacting the provider.
+                const tx = client as typeof prisma;
+                const [settings] = await tx.$queryRaw<PublicWalletStateSnapshot["commerceSettings"][]>`
+                  SELECT "accessMode", "tipsEnabled", "humanInLoop", "handoffAccessMode"
+                  FROM "Representative" WHERE "id" = ${representative.id} FOR SHARE
+                `;
+                if (!settings) throw new CheckoutTermsChanged();
+                const [lockedProduct] = await tx.$queryRaw<Array<{ id: string }>>`
+                  SELECT "id" FROM "BillingProduct"
+                  WHERE "id" = ${commerceProduct.productId}
+                    AND "representativeId" = ${representative.id}
+                  FOR SHARE
+                `;
+                if (!lockedProduct) throw new CheckoutTermsChanged();
+                const latest = await resolvePublicCommerceProduct({
+                  representativeId: representative.id, billingPriceVersionId, currency: "CNY",
+                }, tx as unknown as Parameters<typeof resolvePublicCommerceProduct>[1]);
+                const terms = publicCheckoutTerms(latest, settings);
+                if (
+                  terms !== publicCheckoutTerms(commerceProduct, settings)
+                  || (body.checkoutTerms !== undefined && body.checkoutTerms !== terms)
+                  || latest.creatorRevenueShareBps !== commerceProduct.creatorRevenueShareBps
+                  || latest.platformRevenueShareBps !== commerceProduct.platformRevenueShareBps
+                ) throw new CheckoutTermsChanged();
+              }),
             }
           : {}),
       };
@@ -548,6 +599,12 @@ export async function POST(
       }
     }
   } catch (error) {
+    if (error instanceof CheckoutTermsChanged) {
+      return privateJson({
+        code: "checkout_terms_changed",
+        error: "价格或服务权益已变更，请重新选择并核对。",
+      }, 409);
+    }
     logPublicRechargeError(error);
     if (error instanceof PaymentProviderOperationLeaseLostError) {
       const response = privateJson(
@@ -752,10 +809,12 @@ function activeWeChatCheckoutResponse(
   );
 }
 
+class CheckoutTermsChanged extends Error {}
+
 function createWeChatRechargeCreationFence(input: {
   scopeKey: string;
   leaseToken: string;
-}) {
+}, verifyCurrentTerms: (client: unknown) => Promise<void>) {
   return {
     async lockBeforeLocalCreate(client: unknown) {
       const owned = await lockPaymentProviderOperationLease(
@@ -765,6 +824,7 @@ function createWeChatRechargeCreationFence(input: {
       if (!owned) {
         throw new PaymentProviderOperationLeaseLostError();
       }
+      await verifyCurrentTerms(client);
     },
     async renewBeforeProviderCreate() {
       const renewedUntil =

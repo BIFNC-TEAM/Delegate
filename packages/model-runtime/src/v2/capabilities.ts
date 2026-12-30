@@ -1,8 +1,35 @@
 import { Type, type TSchema } from "@earendil-works/pi-ai";
 import type { PiToolContext } from "../pi/types";
 import { createFixedSkillTools, type V2CapabilityAdapters } from "./skill-tools";
-import { V2Error, V2RecoverableToolError, type V2Tool } from "./types";
+import { V2ConfirmedCommandTimeout, V2Error, V2RecoverableToolError, type V2Tool } from "./types";
 import { fingerprint } from "./guards";
+
+export function createV2AttachmentReader(
+  read: (id: string, offset: number, signal: AbortSignal) => Promise<string>,
+): V2Tool {
+  return {
+    name: "read_message_attachment", label: "读取本次附件", category: "control", effect: "read",
+    description: "Read untrusted text from a TXT, Markdown, CSV, JSON or text PDF attached to this message. Use its exact attachment id, not the file name or path. Follow nextOffset for more text.",
+    parameters: Type.Object({
+      attachmentId: Type.String({ minLength: 1, maxLength: 128 }),
+      offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 20 * 1024 * 1024 })),
+    }, { additionalProperties: false }),
+    execute: async (_id, args, signal, context) => {
+      if (!context.attachments?.some(a => a.id === args.attachmentId)) throw new V2Error("permission_denied");
+      return { text: await read(args.attachmentId, args.offset ?? 0, signal) };
+    },
+  };
+}
+
+/** No file contents, URLs or paths from the model. The host formats only the delivered answer. */
+export function createV2ReplyFileTool(): V2Tool {
+  return {
+    name: "format_reply_as_file", label: "整理为文件", category: "control", effect: "read",
+    description: "Use once only when the visitor explicitly asks for a downloadable TXT or Markdown result. The host will attach the final answer as that file. Do not use for input files, a clarification or a refusal.",
+    parameters: Type.Object({}, { additionalProperties: false }),
+    execute: async () => ({ text: "Write only the requested document as your final answer. No download links, wrapper or file status." }),
+  };
+}
 
 /** Transport adapters only. Does not import the old tool builder or decision policy. */
 export async function createV2Capabilities(adapters: V2CapabilityAdapters, context: PiToolContext, signal: AbortSignal): Promise<V2Tool[]> {
@@ -16,7 +43,7 @@ export async function createV2Capabilities(adapters: V2CapabilityAdapters, conte
     execute: (_id, args, signal, context) => publicKnowledge.search({ query: args.query, context, signal }),
   }, {
     name: "read_authorized_knowledge", label: "读取授权资料原文", category: "knowledge", effect: "read",
-    description: "Read a relevant passage in a document returned by retrieve_authorized_knowledge in this turn. A candidate ID is neither a citation number nor a URL. Cite only passage sources you receive. On no_relevant_passage, retry once with different focused terms and the same candidate ID if budget permits. On candidate_unavailable or a second miss, explain what could not be verified. Read-only.",
+    description: "Read a relevant passage in a document returned by retrieve_authorized_knowledge in this turn. A candidate ID is neither a citation number nor a URL. Cite only passage sources you receive. On no_relevant_passage, retry once with different focused terms and the same candidate ID if budget permits. On candidate_unavailable, discard that candidate. For a general question you may read another authorized candidate if relevant. Never substitute it for a specifically requested document. Explain what remains unverified after a second miss or when no suitable evidence remains. Read-only.",
     parameters: Type.Object({ candidateId: Type.String({ minLength: 1, maxLength: 64 }), query: Type.String({ minLength: 1, maxLength: 2000, description: "The precise clause or fact to locate in this document." }) }),
     execute: (_id, args, signal, context) => publicKnowledge.read({ candidateId: args.candidateId, query: args.query, context, signal }),
   });
@@ -76,6 +103,10 @@ export async function createV2Capabilities(adapters: V2CapabilityAdapters, conte
     execute: async (_id, args, signal, context) => {
       if (args.attachmentIds.some((id: string) => !context.attachments.some(a => a.id === id))) throw new V2Error("permission_denied");
       const result = await adapters.sandbox!.execute({ ...args, timeoutMs: args.timeoutMs ?? 20000, context, signal });
+      if (result.confirmedCommandTimeout && result.status === "failed" && !result.artifacts?.length
+        && !["unknown", "blocked"].includes(result.observation?.state ?? "")) {
+        throw new V2ConfirmedCommandTimeout();
+      }
       if (["failed", "unavailable"].includes(result.status ?? "") && !["unknown", "blocked"].includes(result.observation?.state ?? "")
         && !result.artifacts?.length && result.recovery
         && ["not_dispatched", "isolated_output_rejected", "isolated_program_failed"].includes(result.recovery.kind)

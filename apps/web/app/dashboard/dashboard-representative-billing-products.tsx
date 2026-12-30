@@ -1332,17 +1332,19 @@ function BillingProductEditor({
   );
 }
 
-function PriceFields({
+export function PriceFields({
   editor,
   fieldErrors,
   locale,
   onChange,
   revenuePolicy,
+  workbench = false,
 }: {
   editor: Extract<ProductEditor, { mode: "create" | "price" }>;
   fieldErrors: Record<string, string[]>;
   locale: Locale;
   onChange: (value: ProductEditor) => void;
+  workbench?: boolean;
   revenuePolicy: OwnerBillingCatalog["revenueSharePolicy"];
 }) {
   const zh = locale === "zh";
@@ -1369,7 +1371,7 @@ function PriceFields({
           <label>
             <span>{zh ? "包含服务额度" : "Included credits"}</span>
             <input aria-describedby={errors.entitlementUnits ? fieldErrorId("product-entitlement-units") : undefined} aria-invalid={Boolean(errors.entitlementUnits)} max={10_000_000} min={1} onChange={(event) => changePrice({ entitlementUnits: Number(event.target.value || 0) })} type="number" value={price.entitlementUnits} />
-            <small>{zh ? "金额与额度可使用任意正整数比例。" : "Any positive price-to-credit ratio is allowed."}</small>
+            {!workbench && <small>{zh ? "金额与额度可使用任意正整数比例。" : "Any positive price-to-credit ratio is allowed."}</small>}
             <FieldError id={fieldErrorId("product-entitlement-units")} message={errors.entitlementUnits} />
           </label>
           <label>
@@ -1423,11 +1425,11 @@ function PriceFields({
         </div>
       )}
 
-      <div className="representative-billing-editor-summary">
+      {!workbench && <div className="representative-billing-editor-summary">
         <span>{zh ? "将发布" : "Will publish"}</span>
         <strong>{formatCny(price.amountMinor, locale)}{editor.productKind === "SERVICE_PACKAGE" ? ` · ${formatInteger(price.entitlementUnits, locale)} ${zh ? "额度" : "credits"}` : ""}</strong>
         <small>Creator {revenuePolicy ? revenuePolicy.creatorRevenueShareBps / 100 : "—"}% · Platform {revenuePolicy ? revenuePolicy.platformRevenueShareBps / 100 : "—"}% · {zh ? "平台政策只读" : "read-only platform policy"}</small>
-      </div>
+      </div>}
     </>
   );
 }
@@ -1453,7 +1455,7 @@ function fieldErrorId(field: string) {
   return `representative-commerce-${field}-error`;
 }
 
-function defaultPriceTerms(kind: ProductKind): PriceTerms {
+export function defaultPriceTerms(kind: ProductKind): PriceTerms {
   return {
     amountMinor: kind === "TIP" ? 100 : 1_000,
     entitlementUnits: kind === "TIP" ? 0 : 100_000,
@@ -1464,7 +1466,7 @@ function defaultPriceTerms(kind: ProductKind): PriceTerms {
   };
 }
 
-function pricePayload(kind: ProductKind, price: PriceTerms) {
+export function pricePayload(kind: ProductKind, price: PriceTerms) {
   if (kind === "TIP") return { amountMinor: price.amountMinor };
   if (price.handoffAllowance === "NONE") {
     return {
@@ -1546,7 +1548,7 @@ function commerceSettingsChanged(current: CommerceSettings, next: CommerceSettin
     || (next.accessMode === "TRIAL_THEN_CREDITS" && current.freeReplyLimit !== next.freeReplyLimit);
 }
 
-function commerceSettingsPatch(
+export function commerceSettingsPatch(
   current: CommerceSettings,
   next: CommerceSettings,
 ) {
@@ -1587,25 +1589,31 @@ function yuanToMinor(value: string) {
   return Number.isFinite(amount) ? Math.round(amount * 100) : 0;
 }
 
-async function readResponse<T>(response: Response): Promise<T> {
+export async function readResponse<T>(response: Response): Promise<T> {
   const payload = await response.json().catch(() => null) as {
     error?: unknown;
+    code?: unknown;
     fieldErrors?: unknown;
   } | null;
   if (!response.ok) {
     throw new BillingRequestError(
       typeof payload?.error === "string" ? payload.error : "The commerce request failed.",
       normalizeFieldErrors(payload?.fieldErrors),
+      payload?.code === "billing_product_conflict",
     );
   }
   return payload as T;
 }
 
 class BillingRequestError extends Error {
-  constructor(message: string, readonly fieldErrors: Record<string, string[]>) {
+  constructor(message: string, readonly fieldErrors: Record<string, string[]>, readonly catalogConflict = false) {
     super(message);
     this.name = "BillingRequestError";
   }
+}
+
+export function isCatalogConflict(error: unknown) {
+  return error instanceof BillingRequestError && error.catalogConflict;
 }
 
 function requestFailure(error: unknown, zh: boolean): RequestFailure {
@@ -1615,14 +1623,18 @@ function requestFailure(error: unknown, zh: boolean): RequestFailure {
   };
 }
 
-function localizedError(error: unknown, zh: boolean) {
+export function localizedError(error: unknown, zh: boolean) {
   const message = error instanceof Error ? error.message : "";
   if (!zh) return message || "The commerce request failed. Refresh and retry.";
+  if (message.includes("Authentication required")) return "请先登录，再查看价格配置。";
+  if (message.includes("Paid handoff cannot be disabled")) return "仍有在售或尚未履行的付费人工权益。";
   if (message.includes("Archive every active service package")) return "切换为永久免费前，请先归档全部销售中的服务套餐。";
   if (message.includes("Archive every active tip option")) return "关闭打赏前，请先归档全部销售中的打赏档位。";
   if (message.includes("Free representatives cannot publish")) return "永久免费模式不能发布服务套餐。";
   if (message.includes("Enable tips before publishing")) return "请先启用打赏，再发布打赏档位。";
   if (message.includes("Enable package-required human handoff")) return "套餐包含付费人工权益，请先启用“需要套餐权益”的人工接管方式。";
+  if (message.includes("service package changed")) return "套餐已被其他操作更新，请重新核对。";
+  if (message.includes("Only active commerce products") || message.includes("already archived") || message.includes("Archived commerce products")) return "该商品已不在售，请核对当前状态。";
   if (message.includes("changed concurrently") || message.includes("active price changed")) return "商品目录已被其他操作更新，请刷新后重新确认。";
   return message || "价格请求失败，请刷新后重试。";
 }

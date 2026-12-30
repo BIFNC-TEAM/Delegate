@@ -6,6 +6,18 @@ import type {
   RepresentativeReplyPrompt,
 } from "./types";
 
+function extractionOptions(endpoint: URL, model: string, prompt: RepresentativeReplyPrompt) {
+  if (!prompt.disableThinking || !prompt.strictJsonSchema ||
+      endpoint.href !== "https://api.agicto.cn/v1/chat/completions") return {};
+  if (model === "qwen3.8-max") return { enable_thinking: false };
+  // GLM still reasons with enable_thinking=false. Only the application
+  // summary has been verified with its low reasoning setting.
+  if (model === "glm-5.3-flash" && prompt.strictJsonSchema.name === "service_request_summary") {
+    return { reasoning_effort: "low" };
+  }
+  return {};
+}
+
 /**
  * AGICTO exposes an OpenAI-compatible HTTP request shape, but remains a
  * distinct provider for transport, configuration, telemetry, and billing.
@@ -37,12 +49,7 @@ export async function generateAgictoResponse(params: {
     },
     body: JSON.stringify({
       model: params.env.agicto.model,
-      // This setting is provider-specific. Other compatible gateways and
-      // ordinary requests retain their existing payload and reasoning defaults.
-      ...(params.prompt.disableThinking && params.prompt.strictJsonSchema
-        && params.env.agicto.model === "qwen3.8-max"
-        && endpoint.href === "https://api.agicto.cn/v1/chat/completions"
-        ? { enable_thinking: false } : {}),
+      ...extractionOptions(endpoint, params.env.agicto.model, params.prompt),
       messages: [
         { role: "system", content: params.prompt.instructions },
         { role: "user", content: params.prompt.input },

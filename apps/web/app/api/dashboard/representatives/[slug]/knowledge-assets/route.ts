@@ -2,6 +2,8 @@ import { after, NextResponse } from "next/server";
 
 import {
   listKnowledgeAssets,
+  listWorkbenchKnowledgeBindingIds,
+  listWorkbenchKnowledgeFiles,
   processKnowledgeAsset,
   resolveKnowledgeLibraryOwnerId,
   setRepresentativeKnowledgeAssetBindings,
@@ -12,17 +14,29 @@ import {
   requireDashboardRepresentativeAccess,
 } from "../../../auth";
 import { knowledgeErrorResponse } from "../../../knowledge-assets/route";
+import { withPrivateNoStore } from "../../../../private-response";
 
 type RouteContext = { params: Promise<{ slug: string }> };
 
-export async function GET(_request: Request, context: RouteContext) {
+export async function GET(request: Request, context: RouteContext) {
+  const view = new URL(request.url).searchParams.get("view");
   try {
     const { slug } = await context.params;
     const session = await requireDashboardRepresentativeAccess(slug);
     const ownerId = await resolveKnowledgeLibraryOwnerId(session?.ownerId, slug);
+    if (view === "bindings") {
+      return NextResponse.json({ selectedAssetIds: await listWorkbenchKnowledgeBindingIds(ownerId, slug) },
+        { headers: { "Cache-Control": "private, no-store" } });
+    }
+    if (view === "files") {
+      return NextResponse.json({assets: await listWorkbenchKnowledgeFiles(ownerId)}, {headers: {"Cache-Control":"private, no-store"}});
+    }
     const assets = await listKnowledgeAssets(ownerId);
     return NextResponse.json({ assets });
   } catch (error) {
+    if (view === "files" || view === "bindings") {
+      return withPrivateNoStore(knowledgeErrorResponse(error, "无法读取知识文件，请稍后重试。", false));
+    }
     return representativeKnowledgeErrorResponse(error, "Failed to load representative knowledge assets.");
   }
 }

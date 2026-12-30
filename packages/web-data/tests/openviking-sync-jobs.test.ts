@@ -4,13 +4,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { mockPrisma } = vi.hoisted(() => ({
   mockPrisma: {
-    $queryRaw: vi.fn(),
     $transaction: vi.fn(),
+    $queryRaw: vi.fn(),
     eventAudit: {
       create: vi.fn(),
     },
     representative: {
       findUnique: vi.fn(),
+      findFirst: vi.fn(),
       updateMany: vi.fn(),
     },
     representativeContextSync: {
@@ -43,8 +44,10 @@ vi.mock("../src/prisma", () => ({
 
 import {
   enqueueRepresentativeOpenVikingSync,
+  maybeSyncRepresentativeOpenVikingResources,
   getPublishedKnowledgeReadiness,
   processRepresentativeOpenVikingSyncJob,
+  readPublishedKnowledgeByProjectionInTransaction,
 } from "../src/openviking";
 import { syncRepresentativeResourceDocumentToOpenViking } from "../src/openviking-boundaries";
 
@@ -301,7 +304,7 @@ describe("durable OpenViking sync jobs", () => {
       status: "PUBLISHED",
       snapshot,
     });
-    mockPrisma.representativeVersionResource.findMany.mockResolvedValue([{
+    const pinnedAsset = {
       publishedVersionId: "version-1",
       representativeId: "rep-1",
       sourceKind: "KNOWLEDGE_ASSET",
@@ -310,7 +313,12 @@ describe("durable OpenViking sync jobs", () => {
       contentHash: assetChecksum,
       safeText: assetText,
       citationTitle: "Pinned asset",
-    }]);
+    };
+    mockPrisma.representativeVersionResource.findMany.mockResolvedValue([pinnedAsset]);
+    mockPrisma.representativeVersionResource.createMany.mockImplementationOnce(async ({ data }) => {
+      mockPrisma.representativeVersionResource.findMany.mockResolvedValue([pinnedAsset, ...data]);
+      return { count: data.length };
+    });
     mockPrisma.knowledgeAsset.findMany.mockResolvedValue([{
       id: "asset-1",
       ownerId: "owner-1",
@@ -363,6 +371,11 @@ describe("durable OpenViking sync jobs", () => {
       ]),
       skipDuplicates: true,
     });
+    expect(mockPrisma.representativeVersionResource.createMany).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.arrayContaining([expect.objectContaining({ resourceKey: pinnedAsset.resourceKey })]),
+      }),
+    );
     expect(mockPrisma.publicKnowledgeProjectionItem.createMany).toHaveBeenCalledTimes(2);
     expect(mockPrisma.publicKnowledgeProjectionItem.createMany.mock.calls.map(
       (call) => call[0].data[0].resourceKey,
@@ -411,6 +424,128 @@ describe("durable OpenViking sync jobs", () => {
         }),
       }),
     });
+  });
+
+  function workbenchJob() {
+    const now = new Date();
+    const representativeId = "onboarding-sample";
+    const representative = buildRepresentative({
+      id: representativeId, lifecycleState: "PUBLISHED", openvikingLastSyncJobId: "job",
+    });
+    const job = {
+      id: "job", representativeId, requestedVersionId: "version-1", status: "running",
+      representative, trigger: "owner_published_version", requestedByOwnerId: "owner-1",
+      attemptCount: 1, availableAt: now,
+    };
+    const content = "合成项目资料编号 TC-4826。";
+    const checksum = createHash("sha256").update(content).digest("hex");
+    const snapshot = {
+      ...publishedSnapshot("合成资料服务"),
+      knowledge: { identitySummary: "", faq: [{ title: "时间", summary: "周一" }], materials: [], policies: [] },
+      knowledgeAssets: [{ assetId:"doc", checksum, processingVersion:1 }],
+    };
+    const binding = { id: representativeId, knowledgeAssetLinks: [{assetId:"doc"}] };
+    mockPrisma.knowledgeAssetRepresentative.findMany.mockResolvedValue([{ assetId: "doc" }]);
+    mockPrisma.representative.findFirst.mockResolvedValue(binding);
+    mockPrisma.representative.findUnique.mockResolvedValue(representative);
+    mockPrisma.representative.updateMany.mockResolvedValue({count:1});
+    mockPrisma.representativeContextSync.updateMany.mockResolvedValue({count:1});
+    mockPrisma.representativeContextSync.findUnique.mockImplementation(async ({select}) =>
+      select ? {...job, status:"queued", attemptCount:0, leaseExpiresAt:null} : job);
+    mockPrisma.representativeVersion.findFirst.mockResolvedValue({
+      id: job.requestedVersionId, representativeId, status:"PUBLISHED", representative, snapshot,
+    });
+    const manifest = {
+      publishedVersionId: job.requestedVersionId, representativeId, sourceKind: "KNOWLEDGE_ASSET",
+      resourceKey: "knowledge/doc.md", knowledgeAssetId: "doc", contentHash: checksum,
+      safeText: content, citationTitle: "合成项目",
+    };
+    mockPrisma.representativeVersionResource.findMany.mockResolvedValue([manifest]);
+    mockPrisma.representativeVersionResource.createMany.mockImplementationOnce(async ({data}) => {
+      mockPrisma.representativeVersionResource.findMany.mockResolvedValue([...data, manifest]);
+      return {count:data.length};
+    });
+    const syncDocument = vi.fn(async ({document}) => ({
+      remoteUri:document.uri, contentHash:createHash("sha256").update(document.content).digest("hex"),
+    }));
+    const run = () => processRepresentativeOpenVikingSyncJob({jobId:job.id, now, syncDocument});
+    return {job, run, syncDocument, binding, content};
+  }
+
+  it.each(["publish", "manual", "activate", "setup_update", "retry"])(
+    "never treats a legacy %s job as workbench consent", async (trigger) => {
+      const {job,run,syncDocument} = workbenchJob();
+      job.trigger = trigger;
+      expect(await run()).toMatchObject({status:"disabled"});
+      expect(syncDocument).not.toHaveBeenCalled();
+    });
+  it.each(["owner", "release", "job", "switch"])("rejects changed %s authority", async (change) => {
+    const {job,run,syncDocument} = workbenchJob();
+    if (change === "owner") job.requestedByOwnerId = "owner-2";
+    if (change === "release") job.requestedVersionId = "version-2";
+    if (change === "job") job.id = "replaced";
+    if (change === "switch") process.env.OPENVIKING_RESOURCE_SYNC_ENABLED = "false";
+    expect(await run()).toMatchObject({status:"disabled"});
+    expect(syncDocument).not.toHaveBeenCalled();
+  });
+  it("does not replace an authorized job after a draft edit", async () => {
+    const {job} = workbenchJob();
+    await maybeSyncRepresentativeOpenVikingResources({
+      representativeSlug:job.representative.slug, ownerId:job.requestedByOwnerId, trigger:"setup_update",
+    });
+    expect(mockPrisma.representativeContextSync.create).not.toHaveBeenCalled();
+  });
+  it("checks the release, owner and approved live link before uploading immutable bytes", async () => {
+    const {run,syncDocument,content} = workbenchJob();
+    expect(await run()).toMatchObject({status:"succeeded"});
+    expect(syncDocument.mock.calls.map(([input]) => input.document.category)).toEqual(["faq", "knowledge_asset", "identity"]);
+    expect(syncDocument.mock.calls[1]?.[0].document.content).toBe(content);
+    expect(mockPrisma.representative.findFirst).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: expect.objectContaining({activeVersionId:"version-1", ownerId:"owner-1", openvikingLastSyncJobId:"job"}),
+      select: expect.objectContaining({knowledgeAssetLinks:expect.objectContaining({where:expect.objectContaining({
+        assetId:{in:["doc"]}, enabled:true, reviewStatus:"APPROVED",
+        asset:{ownerId:"owner-1",archivedAt:null,status:{not:"ARCHIVED"},
+          visibility:{in:["SELECTED_REPRESENTATIVES","PUBLIC_MATERIAL"]}},
+      })})}),
+    }));
+    expect(mockPrisma.representative.updateMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      data:expect.objectContaining({openvikingAutoRecall:true,openvikingLastSyncStatus:"succeeded"}),
+    }));
+  });
+  it("stops before the revoked file even if authority changes while syncing", async () => {
+    const {run,syncDocument,binding,content} = workbenchJob();
+    mockPrisma.representative.findFirst.mockResolvedValueOnce(binding)
+      .mockResolvedValue({id:binding.id, knowledgeAssetLinks:[]});
+    expect(await run()).toMatchObject({status:"disabled"});
+    expect(syncDocument).toHaveBeenCalledTimes(1);
+    expect(syncDocument.mock.calls.some(([input]) => input.document.content === content)).toBe(false);
+    expect(mockPrisma.publicKnowledgeProjectionItem.createMany).toHaveBeenCalledTimes(1);
+  });
+  it("disables the whole authorized release when a document is withdrawn while in flight", async () => {
+    const { run, syncDocument } = workbenchJob();
+    syncDocument.mockImplementation(async ({ document }) => {
+      if (document.category === "knowledge_asset") {
+        mockPrisma.knowledgeAssetRepresentative.findMany.mockResolvedValue([]);
+        mockPrisma.representative.findFirst.mockResolvedValue(null);
+      }
+      return { remoteUri: document.uri, contentHash: createHash("sha256").update(document.content).digest("hex") };
+    });
+    expect(await run()).toMatchObject({ status: "disabled" });
+    expect(syncDocument.mock.calls.map(([input]) => input.document.category)).toEqual(["faq", "knowledge_asset"]);
+    expect(mockPrisma.publicKnowledgeProjectionItem.createMany).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.representative.updateMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ openvikingLastSyncStatus: "disabled" }),
+    }));
+  });
+  it("does not rehydrate old or partially uploaded citations", async () => {
+    const {job} = workbenchJob();
+    mockPrisma.$queryRaw.mockResolvedValue([]);
+    const tx = mockPrisma as unknown as Parameters<typeof readPublishedKnowledgeByProjectionInTransaction>[0];
+    expect(await readPublishedKnowledgeByProjectionInTransaction(tx,job.representativeId,"version-1",["projection"])).toEqual([]);
+    expect(mockPrisma.$queryRaw).toHaveBeenCalledWith(expect.objectContaining({
+      values:[job.representativeId,"version-1","local_owner_version","owner_published_version"],
+    }));
+    expect(mockPrisma.representativeVersionResource.findMany).not.toHaveBeenCalled();
   });
 
   it("counts only verified, currently authorized resources of the requested version", async () => {

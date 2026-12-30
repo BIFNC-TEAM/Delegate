@@ -130,11 +130,11 @@ export async function getAudienceCodeExecutionPreflight(sessionId: string) {
 export async function executeAudienceTool(sessionId: string, request: ToolExecutionRequest) {
   // Older brokers strip unknown schema fields. Verify support before sending a
   // V2 operation, so an old broker cannot silently create an unresumable wait.
-  if (request.rejectApprovalWait) {
-    const features = await callComputeBroker<{ rejectApprovalWait?: number }>("/internal/compute/features", {
+  if (request.rejectApprovalWait || request.v2Approval) {
+    const features = await callComputeBroker<{ rejectApprovalWait?: number; v2Approval?: number }>("/internal/compute/features", {
       method: "GET", signal: AbortSignal.timeout(5_000),
     });
-    if (features.rejectApprovalWait !== 1) throw new ComputeBrokerError("broker_approval_guard_unavailable", 409, "The compute service does not support this execution policy.");
+    if (features.rejectApprovalWait !== 1 || (request.v2Approval && features.v2Approval !== 1)) throw new ComputeBrokerError("broker_approval_guard_unavailable", 409, "The compute service does not support this execution policy.");
   }
   return callComputeBroker<ExecuteToolResponse>(
     `/internal/compute/sessions/${sessionId}/executions`,

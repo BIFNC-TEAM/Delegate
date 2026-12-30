@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 
-import { setHandoffRequestStatus } from "@delegate/web-data";
+import { HandoffStateConflictError, setHandoffRequestStatus } from "@delegate/web-data";
 import {
   dashboardAuthErrorResponse,
   authorizeDashboardRepresentativeAccess,
@@ -32,6 +32,9 @@ export async function PATCH(
 
     return NextResponse.json({ handoff });
   } catch (error) {
+    if (error instanceof HandoffStateConflictError) {
+      return NextResponse.json({ code: error.code, error: error.message }, { status: 409 });
+    }
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) {
       return authResponse;

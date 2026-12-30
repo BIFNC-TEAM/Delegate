@@ -6,6 +6,7 @@ import { getPublicRepresentativeRuntime, prepareWebServiceRequestContext, readWe
   executeParsedConversationRequestOperation, parseConversationRequestOperation, parseRequestWorkflowJson, serviceRequestPublicResult, ServiceRequestError } from "@delegate/web-data";
 import { resolvePublicAudienceRequestPrincipal, publicAudiencePrincipalErrorStatus, setPublicAudienceSessionCookie } from "../public-principal";
 import { resolvePublicChatClientAddress } from "../public-client-address";
+import { publicCheckoutScope, publicDraftScope } from "../public-checkout-scope";
 
 async function handle(request: Request, params: Promise<{ slug: string }>) {
   try {
@@ -22,15 +23,38 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
     await principal?.revalidate();
     if (principal?.principal.mode !== "authenticated") return response({ error: "authentication_required", suggestedActions: [{ type: "login" }] }, 401);
     const identity = { slug, audienceId: principal.principal.audienceId, audienceIdentityId: principal.principal.audienceIdentityId };
+    // Compare only after session verification and before reading a selected
+    // request or preparing a conversation. Legacy clients send neither marker.
+    const account = publicCheckoutScope(slug, identity.audienceIdentityId);
+    const draft = publicDraftScope(slug, identity.audienceId);
+    const shownAccount = request.headers.get("X-Delegate-Checkout-Scope");
+    const shownDraft = request.headers.get("X-Delegate-Draft-Scope");
+    if ((shownAccount !== null || shownDraft !== null) && (shownAccount !== account || shownDraft !== draft)) {
+      return response({ error: "request_scope_changed" }, 403);
+    }
     let result: unknown;
     if (request.method === "GET") {
       const context = await readWebServiceRequestContext(identity);
       const representative = await prisma.representative.findUniqueOrThrow({ where: { slug }, select: { id: true, activeVersionId: true } });
       const versionId = representative.activeVersionId;
+      // A fresh browser may have no thread yet. Submitted requests belong
+      // to the signed-in visitor and this representative, drafts to the thread.
+      const priorRequest = !context && identity.audienceIdentityId
+        ? await prisma.serviceRequest.findFirst({
+            where: { representativeId: representative.id, audienceIdentityId: identity.audienceIdentityId },
+            select: { contactId: true },
+          })
+        : null;
+      const reader = context?.actor ?? (priorRequest ? {
+        role: "visitor" as const,
+        representativeId: representative.id,
+        audienceIdentityId: identity.audienceIdentityId,
+        contactId: priorRequest.contactId,
+      } : null);
       const [catalog, preparations, requests] = await Promise.all([
         versionId ? publishedRequestCatalog(representative.id, versionId) : { items: [] },
         context ? listPreparations(context) : [],
-        context ? queryWorkflowRequests(context.actor, new URL(request.url).searchParams) : { items: [], nextCursor: null },
+        reader ? queryWorkflowRequests(reader, new URL(request.url).searchParams) : { items: [], nextCursor: null },
       ]);
       result = { conversationId: context?.conversationId ?? null, catalog, preparations, requests };
     } else {
@@ -54,6 +78,10 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
     }
     await principal.revalidate();
     const output = response(result);
+    if (request.method === "GET") {
+      output.headers.set("X-Delegate-Checkout-Scope", account);
+      output.headers.set("X-Delegate-Draft-Scope", draft);
+    }
     setPublicAudienceSessionCookie(output, request, slug, principal.sessionState);
     return output;
   } catch (error) {

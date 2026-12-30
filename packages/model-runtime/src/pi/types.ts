@@ -263,6 +263,8 @@ export type PiSandboxAdapter = {
     signal: AbortSignal;
     onProgress?: (message: string) => void;
   }): Promise<PiCapabilityResult & {
+    /** A terminal host receipt. It permits summarizing the timeout, never another dispatch. */
+    confirmedCommandTimeout?: true;
     /** Host-verified only: never infer from stdout or accept from remote MCP data.
      * Program/output recovery requires a terminal receipt from the isolated no-egress
      * Python profile, with no deliverable file published. */

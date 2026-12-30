@@ -32,6 +32,7 @@ type PublicAudienceCookieReader = {
 };
 
 export type PublicAudienceRequestPrincipal = {
+  v2ApprovalAuth?: { expiresAt: number; appSessionId?: string };
   principal: PublicAudiencePrincipal;
   sessionState: PublicChatSessionState;
   /**
@@ -45,6 +46,7 @@ export type PublicAudienceRequestPrincipal = {
 export type PublicAudienceVerifiedAuthContext = {
   session: DelegateAuthSession | null;
   accountSessionToken: string | null;
+  appSessionId?: string;
 };
 
 export async function resolvePublicAudienceVerifiedAuthContext(input: {
@@ -133,6 +135,7 @@ export async function resolvePublicAudienceVerifiedAuthContext(input: {
   }
   return {
     session: accountPrincipalToVerifiedAudienceSession(principal),
+    appSessionId: principal.appSessionId,
     accountSessionToken,
   };
 }
@@ -192,6 +195,7 @@ export async function resolvePublicAudienceRequestPrincipal(
       sessionState,
       verifiedAuthSession: audienceAuthSession,
       accountSessionToken: verifiedAuth.accountSessionToken,
+      ...(verifiedAuth.appSessionId ? { appSessionId: verifiedAuth.appSessionId } : {}),
       ...activity,
     });
   }
@@ -233,6 +237,7 @@ function createRequestPrincipal(input: {
   sessionState: PublicChatSessionState;
   verifiedAuthSession: ReturnType<typeof verifyDelegateAuthSession>;
   accountSessionToken: string | null;
+  appSessionId?: string;
   recordActivity?: false;
 }): PublicAudienceRequestPrincipal {
   const expectedPrincipal = input.principal;
@@ -242,6 +247,12 @@ function createRequestPrincipal(input: {
 
   return {
     principal: expectedPrincipal,
+    // Only the verified server-side session reference travels with queued work.
+    ...(verifiedAuthSession && expectedPrincipal.mode === "authenticated" &&
+      (!accountSessionToken || input.appSessionId) ? { v2ApprovalAuth: {
+        expiresAt: verifiedAuthSession.expiresAt,
+        ...(input.appSessionId ? { appSessionId: input.appSessionId } : {}),
+      } } : {}),
     sessionState: input.sessionState,
     async revalidate() {
       let currentAuthSession = verifiedAuthSession;

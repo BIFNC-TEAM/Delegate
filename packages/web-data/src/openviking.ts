@@ -467,7 +467,7 @@ async function syncPublishedDocuments({ job, lease, client, versionResourceRoot,
       await prisma.$transaction(async tx => {
         await renewRepresentativeOpenVikingSyncJobLease(lease, tx);
         await tx.representativeContextSync.updateMany({
-          where: { id: job.id, leaseToken },
+          where: { id: job.id, leaseToken: lease.leaseToken },
           data: { failedResourceKeys: [...new Set([...job.failedResourceKeys, ...failedResourceKeys])] },
         });
       });

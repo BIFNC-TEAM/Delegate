@@ -19,6 +19,8 @@ it("sends and returns business content only when summarizing a reply", async () 
   expect(result).toEqual({ content: "Q: 访客申请商品a八折。\n\nA: 最低9折。\n\nQ: 访客重新申请商品a九折。", summary: "商品a九折。" });
   const prompt = mocks.call.mock.calls[0]![2];
   expect(prompt.disableThinking).toBe(true);
+  expect(prompt.strictJsonSchema.name).toBe("service_request_summary");
+  expect(prompt.instructions).toContain("保留业务中已明确且仍适用的申请单位和活动名称");
   const data = JSON.parse(prompt.input);
   expect(data.businessHistory[0]).toEqual({ content: "申请商品a八折。" });
   expect(data).not.toHaveProperty("internalClassification");

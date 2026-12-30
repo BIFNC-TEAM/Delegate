@@ -1740,7 +1740,6 @@ export async function recallRepresentativeContext(params: {
       // A withdrawal while the provider is ranking may consume the last
       // slot. Refill once, using only the intersection and its safe terms.
       // Admission and delivery still perform their own fresh checks.
-      if (hits.resources.length < target.limit || !hits.resources.length) return hits;
       const fresh = await loadPublicKnowledgeRecallAuthorization({
         representative, publishedVersionId: pinnedVersion.id, snapshot: pinnedSnapshot.data,
       });

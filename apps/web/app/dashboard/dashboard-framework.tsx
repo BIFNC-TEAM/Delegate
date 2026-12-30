@@ -130,11 +130,17 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
     .find((item) => item.id === props.activeView);
 
   const newRepresentative = props.representatives.find(rep => rep.slug === props.activeSlug)?.id.startsWith("onboarding-") ?? false;
+  function navigationHref(view: DashboardView) {
+    const href = buildDashboardHref(view, props.activeSlug, props.locale, view === "settings" ? props.settingsSection : undefined);
+    return newRepresentative && view === "representatives" ? href + "&repSection=setup" : href;
+  }
   const workbenchInbox = props.activeView === "inbox" && newRepresentative && props.inboxSnapshot;
   if (props.activeView === "representatives" || workbenchInbox) {
     return <RepresentativeWorkbench representativeBaseUrl={props.representativeBaseUrl} logoutHref={props.logoutHref} workbenchChannels={newRepresentative} accountLabel={props.accountLabel} representativeName={props.representatives.find(rep => rep.slug === props.activeSlug)?.name || "我的对外代理"} count={props.representatives.length} activeSlug={props.activeSlug} locale={props.locale} loginHref={props.loginHref}>
       {workbenchInbox ? <WorkbenchInbox key={props.activeSlug} initial={workbenchInbox} initialDetail={props.conversationDetail} ownerId={props.ownerId} locale={props.locale}/> :
-      <DashboardRepresentativeOperations key={JSON.stringify([props.ownerId, props.activeSlug])} ownerId={props.ownerId} accountLabel={props.accountLabel} activeSlug={props.activeSlug} initialSnapshot={props.representativeOperations} locale={props.locale} representativeBaseUrl={props.representativeBaseUrl} representatives={props.representatives}/>
+      <DashboardRepresentativeOperations key={JSON.stringify([props.ownerId, props.activeSlug])} ownerId={props.ownerId}
+        accountLabel={props.loginHref ? (props.locale === "zh" ? "以登录账号为准" : "Signed-in account") : props.accountLabel}
+        activeSlug={props.activeSlug} initialSnapshot={props.representativeOperations} locale={props.locale} representativeBaseUrl={props.representativeBaseUrl} representatives={props.representatives}/>
       }
     </RepresentativeWorkbench>;
   }
@@ -230,12 +236,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
                       item.id === props.activeView ? "page" : undefined
                     }
                     className={item.id === props.activeView ? "is-active" : undefined}
-                    href={buildDashboardHref(
-                      item.id,
-                      props.activeSlug,
-                      props.locale,
-                      item.id === "settings" ? props.settingsSection : undefined,
-                    )}
+                    href={navigationHref(item.id)}
                     key={item.id}
                   >
                     <span>{item.index}</span>
@@ -265,12 +266,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
                     <Link
                       aria-current={isActive ? "page" : undefined}
                       className={isActive ? "dashboard-v2-nav-item is-active" : "dashboard-v2-nav-item"}
-                      href={buildDashboardHref(
-                        item.id,
-                        props.activeSlug,
-                        props.locale,
-                        item.id === "settings" ? props.settingsSection : undefined,
-                      )}
+                      href={navigationHref(item.id)}
                       key={item.id}
                     >
                       <span className="dashboard-v2-nav-index">{item.index}</span>
@@ -353,6 +349,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
           <div className="dashboard-v2-content">
             {!hasActiveRepresentative
               && props.activeView !== "knowledge"
+              && props.activeView !== "skills"
               && props.activeView !== "settings" ? (
               <DashboardRepresentativeOnboarding
                 activeView={props.activeView}
@@ -362,6 +359,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
               <WorkspaceSummary {...props}/>
             ) : props.activeView === "knowledge" ? (
               <DashboardKnowledgeLibrary
+                key={props.activeSlug}
                 activeSlug={props.activeSlug}
                 locale={props.locale}
                 canManageKnowledgeTasks={Boolean(props.logoutHref)}

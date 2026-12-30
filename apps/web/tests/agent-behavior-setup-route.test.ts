@@ -9,7 +9,8 @@ vi.mock("../app/api/dashboard/auth", () => ({ requireDashboardRepresentativeAcce
 vi.mock("next/server", async importOriginal => ({ ...await importOriginal<typeof import("next/server")>(), after: vi.fn() }));
 import { PATCH } from "../app/api/dashboard/representatives/[slug]/setup/route";
 const policy = { version: 1, answerScope: "open_public", knowledgePolicy: "owner_facts", commitmentPolicy: "information_only" };
-const request = (body: unknown) => PATCH(new Request("https://example.invalid/setup", { method: "PATCH", body: JSON.stringify(body) }), { params: Promise.resolve({ slug: "owned" }) });
+const request = (body: unknown) => PATCH(new Request("https://example.invalid/setup", { method: "PATCH", body: JSON.stringify({ operationId: crypto.randomUUID(), publicMode: false,
+  compute: { enabled: false }, knowledgePackRevision: 1, ...body as object }) }), { params: Promise.resolve({ slug: "owned" }) });
 
 describe("Owner-only answer policy setup input", () => {
   beforeEach(() => { vi.clearAllMocks(); mocks.auth.mockResolvedValue({ ownerId: "owner" }); mocks.authError.mockReturnValue(null); mocks.update.mockResolvedValue({ slug: "owned" }); });

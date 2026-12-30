@@ -56,19 +56,28 @@ export async function PATCH(
   const { slug, conversationId } = await params;
   try {
     const session = await requireDashboardInboxAccess(slug);
-    const body = (await request.json()) as {
+    const body = (await request.json().catch(() => null)) as {
       action?: "assign" | "return_to_ai" | "mark_read" | "resolve" | "reopen" | "complete_handoff";
       handoffId?: string;
       readCursor?: string;
       operatorName?: string;
       handoffSummary?: string;
-    };
+    } | null;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "无效的会话操作。" }, { status: 400 });
+    }
+    if (body.handoffId !== undefined && (typeof body.handoffId !== "string"
+      || !body.handoffId || body.handoffId.length > 191 || /[\s\p{Cc}]/u.test(body.handoffId))) {
+      return NextResponse.json({ error: "无效的人工申请编号。" }, { status: 400 });
+    }
+    // Missing means the operator saw no direct request. Never look up a newer one here.
+    const expectedHandoffId = body.handoffId ?? null;
     const operatorId = session?.ownerId || "local-owner";
     const operatorName = body.operatorName?.trim() || "Owner";
 
     if (body.action === "complete_handoff") {
       if (!session?.ownerId) return NextResponse.json({ error: "请先登录。" }, { status: 401 });
-      if (!body.handoffId || typeof body.handoffId !== "string") return NextResponse.json({ error: "请选择待处理事项。" }, { status: 400 });
+      if (!body.handoffId) return NextResponse.json({ error: "请选择待处理事项。" }, { status: 400 });
       await completeInboxHandoff(slug, conversationId, body.handoffId, session.ownerId);
       return NextResponse.json({ completed: true });
     }
@@ -77,6 +86,7 @@ export async function PATCH(
       const assignment = await assignConversationOperator({
         representativeSlug: slug,
         conversationId,
+        expectedHandoffId,
         operatorId,
         operatorName,
       });
@@ -87,6 +97,7 @@ export async function PATCH(
       const result = await returnConversationToAi({
         representativeSlug: slug,
         conversationId,
+        expectedHandoffId,
         operatorId,
         ...(body.handoffSummary ? { handoffSummary: body.handoffSummary } : {}),
       });
@@ -108,6 +119,7 @@ export async function PATCH(
       const result = await setConversationResolution({
         representativeSlug: slug,
         conversationId,
+        expectedHandoffId,
         operatorId,
         resolved: body.action === "resolve",
         ...(body.handoffSummary ? { reason: body.handoffSummary } : {}),

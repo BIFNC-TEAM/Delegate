@@ -1,3 +1,6 @@
+import { PublicMaterialAccessError } from "./public-material-delivery";
+import { readWorkbenchDownload } from "./workbench-download";
+import { containsToolProtocol } from "@delegate/model-runtime/tool-protocol";
 import { Prisma } from "@prisma/client";
 import { revalidateCitationHistoryAcquisitionInTransaction } from "./agent-context-authorization";
 import {
@@ -6,10 +9,11 @@ import {
   readHistoricalCitationAcquisition, readHistoricalPublicCitationProjectionInTransaction,
 } from "./citation-persistence";
 import { prisma } from "./prisma";
+import { publicKnowledgeAssetFilter } from "./workspace/public-knowledge";
 import { buildWebConversationThreadId } from "./web-audience";
 
 export type PublicCitationRange = { id: string; start: number; end: number };
-export type PublicRangeSource = { title: string; number?: number; domain?: string; url?: string };
+export type PublicRangeSource = { downloadUrl?: string; title: string; number?: number; domain?: string; url?: string };
 export type PublicCitationSources = { status: "available" | "unavailable"; sources: PublicRangeSource[] };
 export const publicCitationRangeProjection = {
   orderBy: { ordinal: "asc" as const }, select: { id: true, start: true, end: true, ordinal: true, bodyHash: true,
@@ -37,7 +41,35 @@ const unavailable = (): PublicCitationSources => ({ status: "unavailable", sourc
 /** Read-only range lookup under the requesting visitor's current identity.
  * Never trust client-supplied source lists, titles, coordinates or old metadata.
  */
-export async function getPublicCitationSources(input: { representativeSlug: string; audienceIdentityId: string; audienceId: string; messageId: string; rangeId: string }): Promise<PublicCitationSources> {
+type CitationScope = { representativeSlug: string; audienceIdentityId: string; audienceId: string; messageId: string; rangeId: string };
+type CitationPin = { versionId: string; assetId: string; ordinal: number };
+function citationPath(input: CitationScope, pin: CitationPin) {
+  const params = new URLSearchParams({ versionId: pin.versionId, messageId: input.messageId,
+    rangeId: input.rangeId, ordinal: String(pin.ordinal) });
+  return `/reps/${encodeURIComponent(input.representativeSlug)}/knowledge/${encodeURIComponent(pin.assetId)}/download?${params}`;
+}
+
+export async function readCitationDownload(input: CitationScope & CitationPin) {
+  const { versionId, assetId, ordinal, ...scope } = input;
+  const expected = citationPath(scope, { versionId, assetId, ordinal });
+  const check = async () => {
+    let liveVersion: string | undefined;
+    const card = await resolveSources(scope, (url, live) => { if (url === expected) liveVersion = live; })
+      .catch(error => { if (!(error instanceof PublicCitationSourceError)) throw error; return unavailable(); });
+    if (card.status !== "available" || !liveVersion) throw new PublicMaterialAccessError("此引用已不可用。", 403);
+    return liveVersion;
+  };
+  const live = await check();
+  const file = await readWorkbenchDownload(scope.representativeSlug, assetId, live);
+  if (await check() !== live) throw new PublicMaterialAccessError("引用授权已变更。", 410);
+  return file;
+}
+
+export function getPublicCitationSources(input: CitationScope) {
+  return resolveSources(input);
+}
+
+async function resolveSources(input: CitationScope, onOriginal?: (url: string, live: string) => void): Promise<PublicCitationSources> {
   for (const value of Object.values(input)) if (typeof value !== "string" || !value.trim() || value.length > 191) throw new PublicCitationSourceError(400);
   return prisma.$transaction(async tx => {
     const message = await tx.message.findFirst({ where: { id: input.messageId, senderType: "REPRESENTATIVE", deliveryStatus: "SENT", redactedAt: null,
@@ -46,7 +78,7 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
       select: { id: true, text: true, content: true, outputForGenerationRuns: { where: { status: "COMPLETED" }, take: 1, orderBy: { completedAt: "desc" }, select: { id: true } } } });
     if (!message) throw new PublicCitationSourceError(404);
     const origin = message.outputForGenerationRuns[0];
-    if (!origin || !message.text) return unavailable();
+    if (!origin || !message.text || containsToolProtocol(message.text)) return unavailable();
     const rangeExists = await tx.messageCitationRange.findFirst({ where: { id: input.rangeId, messageId: message.id }, select: { id: true } });
     if (!rangeExists) throw new PublicCitationSourceError(404);
     const ranges = await readCitationRangesInTransaction(tx, message.id, message.text);
@@ -60,6 +92,7 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
       const sources: PublicRangeSource[] = [];
       for (const item of [...range.sources].sort((a, b) => a.source.ordinal - b.source.ordinal)) {
         const source = item.source;
+        let downloadUrl: string | undefined;
         const acquisition = readHistoricalCitationAcquisition(historical, source, item.acquisition);
         if (!acquisition) return unavailable();
         if (source.sourceKind === "public_knowledge") {
@@ -67,6 +100,11 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
           // with live asset/binding checks; it does not grant model reuse.
           const projection = await readHistoricalPublicCitationProjectionInTransaction(tx, historical, source, acquisition);
           if (!projection) return unavailable();
+          if (projection.knowledgeAssetId) {
+            const asset = await tx.knowledgeAsset.findFirst({ where: { id: projection.knowledgeAssetId, ...publicKnowledgeAssetFilter(scope.ownerId),
+              representativeLinks: { some: { representativeId: scope.representativeId, enabled: true, reviewStatus: "APPROVED" } } }, select: { id: true } });
+            if (!asset) return unavailable();
+          }
           const resource = await tx.representativeVersionResource.findUnique({ where: { publishedVersionId_resourceKey: { publishedVersionId: source.versionKey, resourceKey: projection.resourceKey } },
             select: { representativeId: true, contentHash: true, safeText: true, sourceKind: true, knowledgeAssetId: true, publishedVersion: { select: { status: true } } } });
           if (!resource || resource.representativeId !== scope.representativeId || resource.contentHash !== source.contentHash
@@ -74,9 +112,26 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
             || resource.publishedVersion.status !== "PUBLISHED" || !resource.safeText
             || citationBodyHash(resource.safeText) !== resource.contentHash) return unavailable();
           if (resource.knowledgeAssetId) {
-            const asset = await tx.knowledgeAsset.findFirst({ where: { id: resource.knowledgeAssetId, ownerId: scope.ownerId, archivedAt: null, status: { not: "ARCHIVED" },
-              representativeLinks: { some: { representativeId: scope.representativeId, enabled: true, reviewStatus: "APPROVED" } } }, select: { id: true } });
-            if (!asset) return unavailable();
+            // Join the immutable source referenced by this answer to a matching
+            // live grant. A later FAQ release may still use the exact same bytes.
+            const [match] = await tx.$queryRaw<Array<{ versionId: string }>>`
+              SELECT g."versionId" FROM "WorkbenchDownloadGrant" g
+              JOIN "Representative" r ON r.id = g."representativeId" AND r."activeVersionId" = g."versionId"
+              JOIN "RepresentativeVersion" v ON v."representativeId" = r.id AND v.id = ${source.versionKey}
+              JOIN "KnowledgeAsset" a ON a.id = g."assetId" AND a."ownerId" = r."ownerId"
+              WHERE g."representativeId" = ${scope.representativeId} AND g."assetId" = ${resource.knowledgeAssetId}
+                AND g."ownerId" = ${scope.ownerId} AND r."ownerId" = g."ownerId" AND a.status = 'READY'
+                AND r."publicMode" AND r."lifecycleState" = 'PUBLISHED' AND a."archivedAt" IS NULL
+                AND g."sourceObjectChecksum" = a."sourceObjectChecksum" AND g."processingVersion" = a."processingVersion"
+                AND g.checksum = ${source.contentHash} AND g.checksum = a.checksum
+                AND v.snapshot->'knowledgeAssets' @> jsonb_build_array(jsonb_build_object(
+                  'assetId', g."assetId", 'processingVersion', g."processingVersion", 'checksum', g.checksum,
+                  'sourceObjectChecksum', g."sourceObjectChecksum"))
+            `;
+            if (match) {
+              downloadUrl = citationPath(input, { assetId: resource.knowledgeAssetId, versionId: source.versionKey, ordinal: source.ordinal });
+              onOriginal?.(downloadUrl, match.versionId);
+            }
           }
         } else if (!historical.merged && ["governed_memory", "web", "mcp"].includes(source.sourceKind)) {
           await revalidateCitationHistoryAcquisitionInTransaction(tx, scope, origin.id, acquisition, { delivery: true });
@@ -88,6 +143,7 @@ export async function getPublicCitationSources(input: { representativeSlug: stri
           const url = new URL(metadata.url);
           if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash) { visible.url = url.href; visible.domain = url.hostname; }
         }
+        if (downloadUrl) visible.downloadUrl = downloadUrl;
         sources.push(visible);
       }
       return { status: "available", sources };

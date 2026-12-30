@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 
 import {
   getPublicConversationArtifactDownload,
-  getPublicRepresentativeRuntime,
+  getPublicRepresentativeAccess,
 } from "@delegate/web-data";
 
 import {
@@ -17,7 +17,7 @@ export async function GET(
   { params }: { params: Promise<{ slug: string; artifactId: string }> },
 ) {
   const { slug, artifactId } = await params;
-  const runtime = await getPublicRepresentativeRuntime(slug);
+  const runtime = await getPublicRepresentativeAccess(slug);
   if (runtime.status !== "available") {
     return NextResponse.json(
       { error: "Representative is not publicly available." },

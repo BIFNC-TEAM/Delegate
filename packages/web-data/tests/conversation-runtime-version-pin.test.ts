@@ -32,6 +32,7 @@ vi.hoisted(() => {
       updateMany: vi.fn(),
     },
     generationRun: {
+      findMany: vi.fn(),
       upsert: vi.fn(),
       findFirst: vi.fn(),
       findUnique: vi.fn(),
@@ -59,6 +60,7 @@ vi.hoisted(() => {
       updateMany: vi.fn(),
     },
     outboxEvent: {
+      createMany: vi.fn(),
       create: vi.fn(),
       upsert: vi.fn(),
       update: vi.fn(),
@@ -115,6 +117,7 @@ describe("conversation runtime version pin", () => {
       async (callback: (client: typeof tx) => unknown) => callback(tx),
     );
     tx.message.upsert.mockResolvedValue({ id: "message-1" });
+    tx.generationRun.findMany.mockResolvedValue([]);
     tx.generationRun.upsert.mockResolvedValue({ id: "run-1" });
     tx.outboxEvent.upsert.mockResolvedValue({ id: "outbox-1" });
     tx.outboxEvent.updateMany.mockResolvedValue({ count: 1 });
@@ -165,6 +168,7 @@ describe("conversation runtime version pin", () => {
         activeVersionId: "representative-version-2",
         lifecycleState: "PUBLISHED",
         publicMode: true,
+        channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
         runtimePolicyOverlays: [],
       },
       episodes: [{
@@ -220,6 +224,7 @@ describe("conversation runtime version pin", () => {
         activeVersionId: "representative-version-2",
         lifecycleState: "PUBLISHED",
         publicMode: true,
+        channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
         runtimePolicyOverlays: [],
       },
       episodes: [{
@@ -252,6 +257,9 @@ describe("conversation runtime version pin", () => {
       clientMessageId: "client-message-waiting-user",
     });
 
+    expect(tx.generationRun.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ conversationId: "conversation-1", episodeId: "episode-1" }),
+    }));
     expect(tx.conversationEpisode.update).toHaveBeenCalledWith({
       where: { id: "episode-1" },
       data: {
@@ -827,6 +835,7 @@ describe("conversation runtime version pin", () => {
           lifecycleState: "PUBLISHED",
           activeVersionId: "representative-version-1",
           publicMode: true,
+          channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
           runtimePolicyOverlays: [],
         },
         channelBindings: [{
@@ -1932,7 +1941,7 @@ describe("conversation runtime version pin", () => {
         id: "outbox-telegram-reassigned",
         aggregateType: "generation_run",
         aggregateId: "run-telegram-reassigned",
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: "PROCESSING",
         attemptCount: 1,
       },
@@ -2422,12 +2431,15 @@ describe("conversation runtime version pin", () => {
     );
     const bindingStart = source.indexOf("async function ensurePublishedWebBinding");
     const publishStart = source.indexOf("export async function publishRepresentativeVersion", bindingStart);
-    const publishEnd = source.indexOf("export async function activateRepresentativeVersion", publishStart);
-    expect(source.slice(publishStart, publishEnd)).toContain("await ensurePublishedWebBinding(tx, representative)");
-    const upsertSource = source.slice(bindingStart, publishStart);
+    const publishEnd = source.indexOf("export { activateRepresentativeVersion,", publishStart);
+    const publishSource = source.slice(publishStart, publishEnd);
+    expect(publishSource).toContain("await ensurePublishedWebBinding(tx, representative)");
+    const upsertSource = source.slice(bindingStart, source.indexOf("async function prepareRepresentativePublication", bindingStart));
     const updateSource = upsertSource.slice(upsertSource.lastIndexOf("update: {"));
 
-    expect(updateSource).toContain('status: "CONNECTED"');
+    expect(publishSource).toContain('!representative.channelBindings.some(b => b.kind === "WEB")');
+    expect(upsertSource).toContain('status: "CONNECTED"');
+    expect(updateSource).toContain("update: {}");
     expect(updateSource).not.toContain("desiredState:");
     expect(updateSource).not.toContain("healthStatus:");
     expect(updateSource).not.toContain("lastError:");

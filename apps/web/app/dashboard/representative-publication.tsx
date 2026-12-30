@@ -1,6 +1,6 @@
 "use client";
 
-import { pricingIssue } from "@delegate/web-data/workbench-price-check";
+import { publicationAnswerIssue, publicationPriceReadiness, readPublicationResponse } from "./publication-readiness";
 import { useEffect, useRef, useState } from "react";
 import {
   CircleAlert,
@@ -30,6 +30,8 @@ import {
 } from "./dashboard-representative-billing-products";
 import { RepresentativeId } from "./representative-id";
 import { DraftStatus, WorkbenchNotice } from "./representative-workbench";
+import { PublicationDetails, type PublicationReview } from "./publication-details";
+import { OriginalPermissions } from "./representative-originals";
 import { PublicationPreview } from "./representative-publication-preview";
 import "./representative-publication.css";
 import { slowFile, useWorkbenchFiles } from "./workbench-files";
@@ -41,6 +43,7 @@ type Props = {
   draft: RepresentativeSetupSnapshot;
   saved: RepresentativeSetupSnapshot;
   linkedIds: string[];
+  waitingForLinks: boolean;
 
   onAdoptFaq:(question:string,answer:string,fingerprint:string)=>void;
   ownerPreview:boolean;
@@ -50,6 +53,8 @@ type Props = {
   dirty: boolean;
   onChange: (channels: Channels) => void;
   onSave: () => void;
+  onPublished: () => void;
+  onReviewHistory: () => void;
   onNavigate: (section: RepresentativeSetupSectionId) => void;
 };
 
@@ -66,16 +71,22 @@ export function RepresentativePublication(p: Props) {
   const [ops, setOps] = useState<RepresentativeOperationsSnapshot | null>(null);
   const [price, setPrice] = useState<OwnerBillingCatalog | null>(null);
   const [publishing, setPublishing] = useState(false);
-  const [authorizeSync, setAuthorizeSync] = useState(false);
+  const [review, setReview] = useState<{
+    preview: PublicationReview;
+    operationId: string;
+    controls: ReturnType<typeof publicationControls>;
+  }>();
   const submitting = useRef(false);
   const [publishError, setPublishError] = useState("");
   const [idCopied, setIdCopied] = useState<boolean | null>(null);
   const [copied, setCopied] = useState(false);
   const [confirmedVersion, setConfirmedVersion] = useState(0);
   const [priceError, setPriceError] = useState("");
+  const [originalNotice, setOriginalNotice] = useState("");
   const [opsError, setOpsError] = useState("");
   const [detailId, setDetailId] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  useEffect(() => { setOriginalNotice(""); }, [p.slug]);
   useEffect(() => {
     const controller = new AbortController();
     const base = "/api/dashboard/representatives/" + encodeURIComponent(p.slug);
@@ -91,19 +102,22 @@ export function RepresentativePublication(p: Props) {
         if (data.representative.id !== p.saved.id)
           throw new Error("未能读取当前代表的发布记录，请重新检查。");
         setOps(data);
+        if (data.publicationPricing !== "catalog") return;
+        return fetch(base + "/billing-products", options)
+          .then(readResponse<OwnerBillingCatalog>)
+          .then((catalog) => {
+            if (controller.signal.aborted) return;
+            if (catalog?.representative.id !== p.saved.id)
+              throw new Error("未能读取当前代表的价格配置，请重新检查。");
+            setPrice(catalog);
+          })
+          .catch((error) => {
+            if (!controller.signal.aborted) setPriceError(localizedError(error, true));
+          });
       })
       .catch((error) => {
         if (!controller.signal.aborted)
           setOpsError(localizedError(error, true));
-      });
-    void fetch(base + "/billing-products", options)
-      .then(readResponse<OwnerBillingCatalog>)
-      .then((data) => {
-        if (!controller.signal.aborted) setPrice(data);
-      })
-      .catch((error) => {
-        if (!controller.signal.aborted)
-          setPriceError(localizedError(error, true));
       });
     return () => controller.abort();
   }, [p.slug, p.saved.id, p.saved.knowledgePackRevision, p.saved.ownerName, attempt]);
@@ -123,12 +137,13 @@ export function RepresentativePublication(p: Props) {
   const missing = processing + failed;
   const delayed = assets.filter(a => ids.includes(a.id) && slowFile(a)).length;
   const checkingFiles = ids.length > 0 && (loading || !!readError);
-  const basicOk = [p.saved.ownerName, p.saved.name, p.saved.tagline].every(
+  const answerIssue = ops ? publicationAnswerIssue(p.saved.agentBehavior, ops.readiness) : "";
+  const basicOk = !answerIssue && [p.saved.ownerName, p.saved.name, p.saved.tagline].every(
     (v) => v.trim(),
   );
-  const pricing = price
-    ? pricingIssue(price)
-    : priceError || "正在读取价格配置…";
+  const pricing = publicationPriceReadiness(
+    !ops && !opsError ? "loading" : ops?.publicationPricing, price, priceError,
+  );
   const faqCount = p.saved.knowledgePack.faq.length;
   const rows: {
     section: RepresentativeSetupSectionId;
@@ -143,7 +158,7 @@ export function RepresentativePublication(p: Props) {
       ok: basicOk,
       note: basicOk
         ? "名称与简介已填写"
-        : "请填写创建者昵称、对外代理名称和简介。",
+        : answerIssue || "请填写创建者昵称、对外代理名称和简介。",
     },
     {
       section: "knowledge",
@@ -159,15 +174,15 @@ export function RepresentativePublication(p: Props) {
           : processing
             ? `已就绪 ${ids.length - processing}/${ids.length}，还有 ${processing} 份处理中。${delayed ? "处理时间较长，可先做其他设置。若持续未完成，请联系管理员检查解析服务。" : "完成后自动更新。"}`
             : ids.length || faqCount
-              ? ids.length + " 份文件，" + faqCount + " 条常见问题；下载与边界随版本生效"
+              ? ids.length + " 份文件，" + faqCount + " 条常见问题，原件下载权限可单独管理"
               : "暂未添加资料，将依据基本信息提供服务。"),
     },
     {
       section: "pricing",
       name: "价格",
-      waiting: !price && !priceError,
-      ok: !pricing,
-      note: pricing || "当前生效设置无权益冲突",
+      waiting: pricing.waiting,
+      ok: pricing.ok,
+      note: pricing.note,
     },
   ];
   const skills = ops?.readiness.find((item) => item.id === "skills");
@@ -187,6 +202,7 @@ export function RepresentativePublication(p: Props) {
   function closeModal() {
     setIdCopied(null);
     setDetailId(null);
+    setReview(undefined);
     setModal(null);
   }
   const publicStatus = !ops
@@ -203,42 +219,69 @@ export function RepresentativePublication(p: Props) {
   const latestVersion = ops?.versions[0]?.versionNumber ?? 0;
   const checksPass =
     !!ops && rows.every((row) => row.ok) && !p.dirty && !p.saving;
-  const unchanged =
-    ops?.publishedDraftRevision === p.saved.knowledgePackRevision && !ops?.creatorChanged;
-  async function publish() {
-    if (
-      submitting.current ||
-      !checksPass ||
-      unchanged ||
-      ops?.publicationRestriction !== null
-    )
+  // Skill bindings can change independently of the saved knowledge revision.
+  // The publication service checks for an unchanged version during preview.
+  function publicationControls(authorizeSync: boolean, latestOwner: boolean) {
+    return {
+      mode: "full" as const,
+      expectedRevision: p.saved.knowledgePackRevision,
+      expectedOwnerName: p.saved.ownerName,
+      expectedLatestVersion: latestVersion,
+      expectedActiveVersion: version ?? 0,
+      ...(authorizeSync && ops?.canAuthorizeKnowledgeSync ? { authorizeKnowledgeSync: true } : {}),
+      ...(latestOwner ? { owner: "latest" as const } : {}),
+    };
+  }
+  const authorizeSync = review?.controls.authorizeKnowledgeSync === true;
+  const latestOwner = review?.controls.owner === "latest";
+  async function submitPublication(action: "preview" | "confirm", sync = false, latest = false) {
+    if (submitting.current || !checksPass || ops?.publicationRestriction !== null) return;
+    const controls = publicationControls(sync, latest);
+    if (action === "confirm" && (!review || JSON.stringify(controls) !== JSON.stringify(review.controls))) {
+      closeModal();
+      setPublishError("草稿、线上版本或检索授权已变化，请重新预览。");
       return;
+    }
     submitting.current = true;
     setPublishing(true);
     setPublishError("");
     try {
-      const result = await fetch(
-        "/api/dashboard/representatives/" +
-          encodeURIComponent(p.slug) +
-          "/versions",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            expectedRevision: p.saved.knowledgePackRevision,
-            expectedOwnerName: p.saved.ownerName,
-            expectedLatestVersion: latestVersion,
-            ...(authorizeSync && ops.canAuthorizeKnowledgeSync ? { authorizeKnowledgeSync: true } : {}),
-          }),
-        },
-      ).then(readResponse<{ version: { versionNumber: number } }>);
+      const response = await fetch("/api/dashboard/representatives/" + encodeURIComponent(p.slug) + "/versions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action, ...controls,
+          ...(action === "confirm" && review ? {
+            previewId: review.preview.previewId, operationId: review.operationId,
+          } : {}),
+        }),
+      });
+      // A lost confirmation response can be retried with the same operation ID.
+      if (action === "confirm" && response.status >= 500) {
+        setPublishError("尚未收到发布回执。请重试确认，或关闭窗口后核对发布记录。");
+        return;
+      }
+      if (action === "preview") {
+        const { review: preview } = await readPublicationResponse<{ review: PublicationReview }>(response);
+        if (!preview?.previewId || preview.mode !== "full") throw new Error("未能读取发布预览，请重试。");
+        setReview({ preview, controls, operationId: crypto.randomUUID() });
+        setModal("confirm");
+        return;
+      }
+      const result = await readPublicationResponse<{ version: { versionNumber: number } }>(response);
       setConfirmedVersion(result.version.versionNumber);
+      setReview(undefined);
       setModal("success");
       setAttempt((n) => n + 1);
+      p.onPublished();
     } catch (e) {
+      if (action === "confirm" && (e instanceof TypeError || e instanceof SyntaxError)) {
+        setPublishError("尚未收到发布回执。请重试确认，或关闭窗口后核对发布记录。");
+        return;
+      }
       setPublishError(localizedError(e, true));
       setAttempt((n) => n + 1);
-      setModal(null);
+      closeModal();
     } finally {
       submitting.current = false;
       setPublishing(false);
@@ -309,6 +352,17 @@ export function RepresentativePublication(p: Props) {
   return (
     <div className="d-publication">
       {publishedPanel}
+      {originalNotice && <p role="status" className="d-help">
+        {opsError ? "无法核实最新的原件下载权限，请重新检查。" : !ops ? "正在核对最新的下载权限…" : originalNotice}
+      </p>}
+      {!!version && !!published?.originals?.length && (
+        <OriginalPermissions key={p.slug + ":" + version}
+          slug={p.slug} version={version} originals={published.originals} restriction={ops?.publicationRestriction}
+          onRefresh={(message) => {
+            setOriginalNotice(message);
+            setAttempt(n => n + 1);
+          }} />
+      )}
       <section className="d-panel">
         <header className="d-panel-head">
           <div>
@@ -323,8 +377,9 @@ export function RepresentativePublication(p: Props) {
           <span className="d-badge">发布后生效</span>
         </header>
         <div className="d-panel-body">
+          {p.waitingForLinks && <p role="status">核对关联资料后才能编辑渠道设置。</p>}
           <fieldset
-            disabled={p.saving || loading}
+            disabled={p.saving || loading || p.waitingForLinks}
             className="d-basic-fieldset d-grid2"
           >
             <div>
@@ -400,18 +455,20 @@ export function RepresentativePublication(p: Props) {
                 <strong>{row.name}</strong>
                 <p role="status" className="d-muted d-small">{row.note}</p>
               </div>
-              <button
-                type="button"
-                className="d-button d-ghost"
-                disabled={p.saving}
-                onClick={() => p.onNavigate(row.section)}
-              >
+              {(row.section !== "pricing" || pricing.catalog) && (
+                <button
+                  type="button"
+                  className="d-button d-ghost"
+                  disabled={p.saving}
+                  onClick={() => p.onNavigate(row.section)}
+                >
                   {row.ok || row.waiting ? "查看" : "去完善"}
-              </button>
+                </button>
+              )}
             </div>
           ))}
           {opsError && <WorkbenchNotice kind="error">{opsError}</WorkbenchNotice>}
-          {(opsError || priceError) && (
+          {(opsError || answerIssue || (!pricing.waiting && !pricing.ok)) && (
             <button
               className="d-button"
               onClick={() => setAttempt((n) => n + 1)}
@@ -433,16 +490,14 @@ export function RepresentativePublication(p: Props) {
             </button>
             <button
               className="d-button d-primary"
-              disabled={!checksPass || unchanged || publishing}
-              onClick={() => {
-                setPublishError("");
-                setAuthorizeSync(false);
-                setModal("confirm");
-              }}
+              disabled={!checksPass || publishing || ops?.publicationRestriction !== null}
+              onClick={() => void submitPublication("preview")}
             >
-              发布新版本
+              {publishing ? "正在预览…" : "发布新版本"}
             </button>
           </div>
+          <button className="d-button d-ghost" type="button" disabled={publishing}
+            onClick={p.onReviewHistory}>仅发布知识与查看版本修订</button>
           <p className="d-help">
             记忆、访问与人工请求权限、打赏独立保存；套餐金额与权益通过价格版本生效。
           </p>
@@ -470,7 +525,7 @@ export function RepresentativePublication(p: Props) {
           </button>
         </div>
       </footer>
-      {modal === "confirm" && (
+      {modal === "confirm" && review && (
         <Modal
           title="确认发布新版本"
           busy={publishing}
@@ -489,16 +544,16 @@ export function RepresentativePublication(p: Props) {
                 disabled={
                   !checksPass ||
                   publishing ||
-                  unchanged ||
                   ops?.publicationRestriction !== null
                 }
-                onClick={publish}
+                onClick={() => void submitPublication("confirm", authorizeSync, latestOwner)}
               >
                 {publishing ? "正在发布…" : "确认发布"}
               </button>
             </>
           }
         >
+          {publishError && <WorkbenchNotice kind="error">{publishError}</WorkbenchNotice>}
           <dl className="d-publication-summary">
             {[
               ["对外代理", p.saved.name],
@@ -520,11 +575,13 @@ export function RepresentativePublication(p: Props) {
           <p className="d-help">
             {ops?.publicationRestriction || "发布后，新的对话将使用这份配置。"}
           </p>
+          <PublicationDetails review={review.preview} zh isPending={publishing}
+            onOwnerChange={latest => void submitPublication("preview", authorizeSync, latest)} />
           {ops?.canAuthorizeKnowledgeSync && (ids.length > 0 || faqCount > 0) && <>
             <label className="d-switch">
               <input type="checkbox" role="switch" checked={authorizeSync} disabled={publishing}
                 aria-describedby="publication-knowledge-scope"
-                onChange={(event) => setAuthorizeSync(event.target.checked)} />
+                onChange={(event) => void submitPublication("preview", event.target.checked, latestOwner)} />
               <span>为本版本开启知识检索</span>
             </label>
             <p className="d-help" id="publication-knowledge-scope">
@@ -584,8 +641,8 @@ export function RepresentativePublication(p: Props) {
           assets={assets} linkedIds={p.linkedIds} representativeBaseUrl={p.representativeBaseUrl} ownerPreview={p.ownerPreview} onAdoptFaq={(q,a,f)=>{closeModal();p.onAdoptFaq(q,a,f)}}
           draft={p.draft}
           dirty={p.dirty}
-          catalog={price}
-          pricingStatus={priceError}
+          catalog={pricing.catalog}
+          pricingStatus={pricing.note}
           onClose={p.ownerPreview?p.onReturnToOwner:closeModal}
         />
       )}

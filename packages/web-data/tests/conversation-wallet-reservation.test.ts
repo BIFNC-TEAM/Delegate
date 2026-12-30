@@ -44,6 +44,7 @@ const mocks = vi.hoisted(() => {
       findUnique: vi.fn(),
     },
     outboxEvent: {
+      createMany: vi.fn(),
       create: vi.fn(),
       findMany: vi.fn(),
       findFirst: vi.fn(),
@@ -147,6 +148,7 @@ const availableRepresentative = {
   activeVersionId: "version-1",
   lifecycleState: "PUBLISHED",
   publicMode: true,
+  channelBindings: [{ id: "live-web", status: "CONNECTED", desiredState: "ACTIVE", healthStatus: "HEALTHY" }],
   runtimePolicyOverlays: [],
 };
 
@@ -388,6 +390,19 @@ describe("generation wallet reservation lifecycle", () => {
       expect.anything(),
       "conversation-1",
     );
+    expect(mocks.tx.generationRun.count).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        conversationId: "conversation-1",
+        id: { not: "run-free" },
+        OR: expect.arrayContaining([{
+          status: "COMPLETED",
+          AND: [
+            { contextSnapshot: { path: ["deliveryBilling", "version"], equals: 1 } },
+            { contextSnapshot: { path: ["deliveryBilling", "status"], equals: "pending" } },
+          ],
+        }]),
+      }),
+    });
     expect(mocks.tx.generationRun.update).toHaveBeenCalledWith({
       where: { id: "run-free" },
       data: {
@@ -611,10 +626,10 @@ describe("generation wallet reservation lifecycle", () => {
     expect(mocks.reserveConversationWalletUsage).not.toHaveBeenCalled();
   });
 
-  it("transfers a paid reservation when editing replaces an active run", async () => {
+  it("transfers a paid reservation when editing replaces a queued run", async () => {
     const paidRun = {
       ...reservedRun,
-      status: "PROCESSING",
+      status: "QUEUED",
       runtimePolicySnapshot: {
         billingMode: "service_credit",
         walletReservation: {
@@ -645,7 +660,7 @@ describe("generation wallet reservation lifecycle", () => {
         text: "edited paid request",
         editedBy: "audience-1",
       }),
-    ).resolves.toMatchObject({ action: "cancel_and_requeue" });
+    ).resolves.toMatchObject({ action: "replace_queued_run" });
 
     expect(
       mocks.transferAgentUsageEntitlementReservation,
@@ -659,7 +674,7 @@ describe("generation wallet reservation lifecycle", () => {
       mocks.tx,
     );
     expect(mocks.tx.generationRun.updateMany).toHaveBeenCalledWith({
-      where: { id: "run-paid", status: { in: ["PROCESSING"] } },
+      where: { id: "run-paid", status: { in: ["QUEUED"] } },
       data: {
         status: "CANCELED",
         canceledAt: expect.any(Date),
@@ -760,7 +775,7 @@ describe("generation wallet reservation lifecycle", () => {
       where: {
         aggregateType: "generation_run",
         aggregateId: "run-paid",
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: { in: ["PENDING", "PROCESSING", "FAILED"] },
       },
       select: {
@@ -1025,6 +1040,7 @@ describe("generation wallet reservation lifecycle", () => {
     );
     expect(mocks.tx.generationRun.upsert).not.toHaveBeenCalled();
     expect(mocks.tx.outboxEvent.upsert).not.toHaveBeenCalled();
+    expect(mocks.tx.outboxEvent.createMany).not.toHaveBeenCalled();
   });
 
   it("pins CREDITS_ONLY and reserves from the first reply", async () => {
@@ -1260,8 +1276,15 @@ describe("generation wallet reservation lifecycle", () => {
     expect(
       mocks.tx.generationRun.update.mock.invocationCallOrder[0]!,
     ).toBeLessThan(
-      mocks.tx.outboxEvent.upsert.mock.invocationCallOrder[0]!,
+      mocks.tx.outboxEvent.createMany.mock.invocationCallOrder[0]!,
     );
+    expect(mocks.tx.outboxEvent.createMany).toHaveBeenCalledExactlyOnceWith({
+      data: expect.objectContaining({
+        idempotencyKey: "generation.requested:run-new", eventType: "generation.requested",
+        aggregateId: "run-new", payload: expect.objectContaining({ runId: "run-new", messageId: "message-in" }),
+      }),
+      skipDuplicates: true,
+    });
   });
 
   it("keeps a retryable failed free run occupying its quota slot during backoff", async () => {
@@ -1302,7 +1325,7 @@ describe("generation wallet reservation lifecycle", () => {
       where: {
         conversationId: "conversation-1",
         aggregateType: "generation_run",
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: "FAILED",
         attemptCount: { lt: 5 },
       },
@@ -1320,6 +1343,13 @@ describe("generation wallet reservation lifecycle", () => {
           {
             id: { in: ["run-retrying-free"] },
             status: "FAILED",
+          },
+          {
+            status: "COMPLETED",
+            AND: [
+              { contextSnapshot: { path: ["deliveryBilling", "version"], equals: 1 } },
+              { contextSnapshot: { path: ["deliveryBilling", "status"], equals: "pending" } },
+            ],
           },
         ],
         runtimePolicySnapshot: {
@@ -1386,6 +1416,7 @@ describe("generation wallet reservation lifecycle", () => {
     if (provenance === null) await expect(request).resolves.toMatchObject({ run: { id: existing.id }, replayed: true });
     else await expect(request).rejects.toMatchObject({ code: "identity_provenance_invalid" });
     expect(mocks.tx.outboxEvent.upsert).not.toHaveBeenCalled();
+    expect(mocks.tx.outboxEvent.createMany).not.toHaveBeenCalled();
     expect(mocks.reserveConversationWalletUsage).not.toHaveBeenCalled();
   });
 
@@ -1422,6 +1453,7 @@ describe("generation wallet reservation lifecycle", () => {
       },
     })).rejects.toBeInstanceOf(ServiceCreditRequiredError);
     expect(mocks.tx.outboxEvent.upsert).not.toHaveBeenCalled();
+    expect(mocks.tx.outboxEvent.createMany).not.toHaveBeenCalled();
   });
 
   it("keeps a legacy pending-credit run out of the free lane", async () => {
@@ -1534,7 +1566,7 @@ describe("generation wallet reservation lifecycle", () => {
         id: "outbox-paid",
         aggregateType: "generation_run",
         aggregateId: reservedRun.id,
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: "PROCESSING",
         attemptCount: 1,
       },
@@ -1629,7 +1661,7 @@ describe("generation wallet reservation lifecycle", () => {
         id: "outbox-paid",
         aggregateType: "generation_run",
         aggregateId: reservedRun.id,
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: "PROCESSING",
         attemptCount: 4,
       },
@@ -1676,7 +1708,7 @@ describe("generation wallet reservation lifecycle", () => {
         id: "outbox-paid",
         aggregateType: "generation_run",
         aggregateId: reservedRun.id,
-        eventType: "generation.requested",
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] },
         status: "PROCESSING",
         attemptCount: 5,
       },

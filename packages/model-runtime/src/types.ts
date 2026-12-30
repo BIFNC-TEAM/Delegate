@@ -96,6 +96,8 @@ export type RepresentativeReplyPrompt = {
   instructions: string;
   input: string;
   responseFormat?: "json_object";
+  /** Opt in to fast extraction only where the transport has verified support. */
+  disableThinking?: true;
   strictJsonSchema?: {
     name: string;
     description?: string;

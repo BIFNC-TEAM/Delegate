@@ -26,4 +26,3 @@ export async function readBody(request: Request): Promise<{ tooLarge: boolean; v
     reader.releaseLock();
   }
 }
-

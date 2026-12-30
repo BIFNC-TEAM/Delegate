@@ -21,7 +21,8 @@ import { resolveServerOwnedMcpCapabilityPolicy } from "./mcp-server-policy";
 import { derivedCitationHistorySchema, type CitationHistoryMessage, type DerivedCitationHistoryProof } from "./citation-history-types";
 import { loadHistoricalPublicProjectionIdsInTransaction, revalidateDerivedCitationHistoryInTransaction } from "./citation-history";
 import { readClarificationRetryBinding } from "./clarification-retry-run";
-import { readPublishedKnowledgeByProjectionInTransaction } from "./openviking";
+import { knowledgePassageTerms, knowledgeQueryWords } from "./knowledge-passages";
+import { readPublishedKnowledgeByProjectionInTransaction, readPublishedKnowledgePassagesInTransaction, type PublicKnowledgeAdmissionOptions, type PublicKnowledgeCandidate, type PublishedKnowledgePassage } from "./openviking";
 import { readRequestInteraction } from "./conversation-service-request-contract";
 
 const scopeSchema = z.object({
@@ -33,11 +34,18 @@ const scopeSchema = z.object({
 const remoteSchema = z.object({ executionId: z.string(), revision: z.string().regex(/^[a-f0-9]{64}$/u), toolName: z.string() }).strict();
 const memoryGrantSchema = z.object({ useRunId: z.string(), itemIds: z.array(z.string()).max(256) }).strict();
 const messageStampsSchema = z.array(z.object({ id: z.string(), hash: z.string() }).strict()).max(32);
+// Keep verifiable offsets, without duplicating the file title. A quoted title is an
+// authorization dependency, never a passage injection or citation.
+const outputLabelSchema = z.object({
+  itemId: z.string(), start: z.number().int().nonnegative(), length: z.number().int().positive(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/u),
+}).strict();
 const stateSchema = z.object({
   version: z.literal(1), scope: scopeSchema,
   messages: messageStampsSchema,
   attachmentsHash: z.string(),
   memory: z.array(memoryGrantSchema).max(1),
+  outputLabels: z.array(outputLabelSchema).optional(),
   // Optional preserves the proof of existing v1 manifests without remote data.
   remote: z.array(remoteSchema).max(64).optional(),
   derivedHistory: derivedCitationHistorySchema.optional(),
@@ -46,7 +54,10 @@ const stateSchema = z.object({
     potentiallySentPairs: z.number().int().min(0).max(8),
   }).strict().optional(),
 }).strict();
-type ModelDispatchSelection = { accepted: boolean; selectedItemIds?: string[]; historyPairCount?: number };
+type ModelDispatchSelection = {
+  accepted: boolean; selectedItemIds?: string[]; historyPairCount?: number;
+  outputLabels?: Array<z.infer<typeof outputLabelSchema>>;
+};
 const modelDispatchSchema = z.object({
   leaseAttempt: z.number().int().positive(),
   calls: z.number().int().positive(),
@@ -121,9 +132,17 @@ async function attachmentStamp(tx: Tx, messageId: string) {
     select: { id: true, fileName: true, mimeType: true, sizeBytes: true, checksum: true, objectKey: true } });
   return hash(rows);
 }
-async function validate(tx: Tx, state: State, delivery = false, graph: Graph = { visiting: new Set(), checked: new Set() }, historical = false,
-  modelTime = Date.now(), directKnowledge?: { authorizedWebKnowledge?: WebPublicKnowledgeGrant | undefined; lockPublicKnowledge?: true }) {
-  const current = await frame(tx, state.scope.runId, delivery || historical);
+async function validate(tx: Tx, state: State, options: {
+  delivery?: boolean;
+  graph?: Graph;
+  historical?: boolean;
+  modelTime?: number;
+  directKnowledge?: { authorizedWebKnowledge?: WebPublicKnowledgeGrant | undefined; lockPublicKnowledge?: true } | undefined;
+  currentFrame?: Awaited<ReturnType<typeof frame>>;
+} = {}) {
+  const { delivery = false, historical = false, modelTime = Date.now(), directKnowledge, currentFrame } = options;
+  const graph: Graph = options.graph ?? { visiting: new Set(), checked: new Set() };
+  const current = currentFrame ?? await frame(tx, state.scope.runId, delivery || historical);
   // Compare recipient/scope before reading any message body for its fingerprint.
   if (hash(current.scope) !== hash(state.scope)) return fail();
   const sentPairs = state.historyDispatch?.potentiallySentPairs ?? state.derivedHistory?.pairs.length ?? 0;
@@ -181,7 +200,7 @@ async function validateRemote(tx: Tx, scope: State["scope"], reference: z.infer<
   if (receipt.executionId !== reference.executionId || fingerprint(receipt) !== reference.revision || hash(receipt.input.scope) !== hash(scope)
     || receiptToolName(receipt.access) !== reference.toolName) return fail();
   graph.visiting.add(key);
-  await validate(tx, receipt.input, delivery, graph, historical, modelTime);
+  await validate(tx, receipt.input, { delivery, graph, historical, modelTime });
   if (receipt.access.kind === "public_mcp") {
     const currentAccess = await mcpAccess(tx, scope, receipt.access.bindingId, receipt.access.toolName);
     if (!currentAccess || fingerprint(currentAccess) !== fingerprint(receipt.access)) return fail();
@@ -290,11 +309,16 @@ export async function createAgentContextAuthorization(input: {
   checkpointProof?: unknown; restoring: boolean; signal?: AbortSignal;
 }): Promise<AgentContextAuthorization & {
   registerKnowledge(useRunId: string, itemIds: string[]): Promise<void>;
-  admitPublicKnowledge(batch: PublicKnowledgeBatchInput, options?: { historical?: boolean }): Promise<RecordMemoryUseSearchHitsResult>;
+  admitPublicKnowledge(batch: PublicKnowledgeBatchInput, options?: PublicKnowledgeAdmissionOptions): Promise<RecordMemoryUseSearchHitsResult>;
   hasHistoricalPublicKnowledge(requestText?: string): Promise<boolean>;
-  readHistoricalPublicKnowledge(maximumResults: number, query?: string, requestText?: string): ReturnType<typeof readPublishedKnowledgeByProjectionInTransaction>;
+  readHistoricalPublicKnowledge(maximumResults: number, query?: string, requestText?: string): Promise<{
+    matches: Array<PublishedKnowledgePassage & { text: string }>;
+    authorizedDocumentFound: boolean;
+  }>;
+  readPublicKnowledgeCandidate(candidate: PublicKnowledgeCandidate, query: string): Promise<PublishedKnowledgePassage | undefined>;
   reviewPublicKnowledgeBatch(itemIds: string[]): Promise<string[]>;
   exposePublicKnowledge(itemIds: string[]): Promise<string[]>;
+  bindPublicKnowledgeLabels(labels: Array<{ label: string; start: number; itemIds: string[] }>): Promise<void>;
   preparePublicKnowledgeDispatch<T extends ModelDispatchSelection>(itemIds: string[], prepare: (eligibleIds: string[]) => T):
     Promise<{ eligible: string[]; prepared: T }>;
   registerToolResult(executionId: string): Promise<string | undefined>;
@@ -345,6 +369,39 @@ export async function createAgentContextAuthorization(input: {
     }] });
   }
 
+  function readHistoricalKnowledge(maximumResults: number, query = "", requestText = "") {
+    return serialize(() => safe(() => prisma.$transaction(async tx => {
+      await fenceGenerationWorkLease(tx, input);
+      const current = await frame(tx, input.runId);
+      const latest = stateSchema.parse(current.snapshot[key]);
+      if (hash(latest) !== hash(state)) return fail();
+      await validate(tx, latest);
+      const version = latest.scope.representativeVersionId;
+      if (!version) return { matches: [], authorizedDocumentFound: false };
+      const ordinal = historicalCitationOrdinal(requestText) ?? historicalCitationOrdinal(query, true);
+      const earlierPhase = /(?:上一(?:个)?|上个|上次的?|之前的?|旧的?)(?:会话)?阶段|\b(?:previous|earlier|prior|last) (?:conversation )?(?:phase|episode)\b/iu;
+      if (ordinal !== undefined && (earlierPhase.test(requestText) || earlierPhase.test(query))) {
+        return { matches: [], authorizedDocumentFound: false };
+      }
+      const ids = await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope, ordinal);
+      const focus = ordinal !== undefined && !knowledgePassageTerms(query).length && knowledgePassageTerms(requestText).length ? requestText : query;
+      const entries = await readPublishedKnowledgePassagesInTransaction(tx, latest.scope.representativeId, version, ids, focus,
+        { allowShortDocument: ordinal !== undefined || !focus });
+      const normalized = focus.normalize("NFKC").toLowerCase();
+      const words = knowledgeQueryWords(focus);
+      const matches = entries.flatMap(entry => {
+        if (!entry.text) return [];
+        const title = entry.title.normalize("NFKC").toLowerCase();
+        const body = entry.text.normalize("NFKC").toLowerCase();
+        const titleMatch = title.length > 1 && normalized.includes(title) ? words.length * 4 + 1 : 0;
+        const score = words.reduce((total, word) => total + (title.includes(word) ? 3 : body.includes(word) ? 1 : 0), titleMatch);
+        return [{ entry: { ...entry, text: entry.text }, score }];
+      }).sort((a, b) => b.score - a.score).map(({ entry }) => entry)
+        .slice(0, Math.min(8, Math.max(0, maximumResults)));
+      return { matches, authorizedDocumentFound: entries.length > 0 };
+    }), { retryConflicts: true }));
+  }
+
   function checkPublicKnowledge<T extends ModelDispatchSelection>(itemIds: string[], expose: boolean, prepare: (eligibleIds: string[]) => T, trackDispatch = false) {
     return serialize(async () => {
       if (!itemIds.length && !trackDispatch) return { eligible: [], prepared: prepare([]) };
@@ -357,7 +414,7 @@ export async function createAgentContextAuthorization(input: {
         const candidates = itemIds.length ? memoryGrantSchema.parse(current.snapshot[candidateKey]) : undefined;
         if (itemIds.some(itemId => !candidates?.itemIds.includes(itemId))) return fail();
         const lock = expose ? { lockPublicKnowledge: true as const } : undefined;
-        await validate(tx, latest, false, undefined, false, undefined, lock);
+        await validate(tx, latest, { directKnowledge: lock });
         let available = candidates ? await revalidateMemoryUseContextSourcesInTransaction(tx, {
           generationRunId: input.runId,
           conversationId: latest.scope.conversationId,
@@ -386,6 +443,9 @@ export async function createAgentContextAuthorization(input: {
           ? undefined
           : modelDispatchSchema.parse(current.snapshot[modelDispatchKey]);
         let updated = candidates && eligible.length ? addKnowledgeToState(latest, candidates.useRunId, eligible) : latest;
+        if (prepared.outputLabels?.length) {
+          updated = stateSchema.parse({ ...updated, outputLabels: prepared.outputLabels });
+        }
         if (historyDispatch && trackDispatch) {
           const count = prepared.historyPairCount;
           if (!latest.derivedHistory || count === undefined || !Number.isInteger(count)
@@ -481,29 +541,25 @@ export async function createAgentContextAuthorization(input: {
       return historicalCitationOrdinal(requestText) !== undefined
         || (await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope)).length > 0;
     }), { retryConflicts: true })),
-    readHistoricalPublicKnowledge: (maximumResults, query = "", requestText = "") => serialize(() => safe(() => prisma.$transaction(async tx => {
+    readHistoricalPublicKnowledge: readHistoricalKnowledge,
+    readPublicKnowledgeCandidate: (candidate, query) => serialize(() => safe(() => prisma.$transaction(async tx => {
       await fenceGenerationWorkLease(tx, input);
       const current = await frame(tx, input.runId);
       const latest = stateSchema.parse(current.snapshot[key]);
       if (hash(latest) !== hash(state)) return fail();
       await validate(tx, latest);
       const version = latest.scope.representativeVersionId;
-      if (!version) return [];
-      const ordinal = historicalCitationOrdinal(requestText) ?? historicalCitationOrdinal(query, true);
-      const ids = await loadHistoricalPublicProjectionIdsInTransaction(tx, latest.scope, ordinal);
-      const normalized = query.normalize("NFKC").toLowerCase();
-      const segments = new Intl.Segmenter(undefined, { granularity: "word" }).segment(normalized);
-      const words = [...new Set([...segments].filter(segment => segment.isWordLike && segment.segment.length > 1).map(segment => segment.segment))];
-      const entries = await readPublishedKnowledgeByProjectionInTransaction(tx, latest.scope.representativeId, version, ids, words);
-      return entries.map(entry => {
-        const title = entry.title.normalize("NFKC").toLowerCase();
-        const body = entry.text.normalize("NFKC").toLowerCase();
-        const titleMatch = title.length > 1 && normalized.includes(title) ? words.length * 4 + 1 : 0;
-        const score = words.reduce((total, word) => total + (title.includes(word) ? 3 : body.includes(word) ? 1 : 0), titleMatch);
-        return { entry, score };
-      }).sort((a, b) => b.score - a.score).map(({ entry }) => entry)
-        .slice(0, Math.min(8, Math.max(0, maximumResults)));
-    }), { retryConflicts: true })),
+      const grant = current.snapshot[candidateKey] === undefined ? undefined : memoryGrantSchema.parse(current.snapshot[candidateKey]);
+      if (!version || !grant?.itemIds.includes(candidate.memoryUseItemId)) return undefined;
+      const eligible = await revalidateMemoryUseContextSourcesInTransaction(tx, {
+        generationRunId: input.runId, conversationId: latest.scope.conversationId,
+        useRunId: grant.useRunId, itemIds: [candidate.memoryUseItemId],
+      }, { skipWithdrawnPublicKnowledge: true });
+      if (!eligible.includes(candidate.memoryUseItemId)) return undefined;
+      const [passage] = await readPublishedKnowledgePassagesInTransaction(tx, latest.scope.representativeId, version,
+        [candidate.projectionId], query, { contentHash: candidate.contentHash, requestText: input.userText });
+      return passage;
+    }), { retryConflicts: true, retryConnection: true, signal: input.signal })),
     admitPublicKnowledge: (batch, options) => serialize(() => safe(() => prisma.$transaction(async tx => {
       // Completion takes the advisory run lock before the lease. Starting the
       // ledger inside this transaction must follow that order as well.
@@ -534,7 +590,8 @@ export async function createAgentContextAuthorization(input: {
       const historicalIds = new Set(z.array(z.string()).parse(current.snapshot[historicalCandidateKey] ?? []));
       for (const item of result.eligibleItems) {
         if (historicalProjections) historicalIds.add(item.memoryUseItemId);
-        else historicalIds.delete(item.memoryUseItemId);
+        // Discovery does not independently reacquire any body already read through history.
+        else if (!options?.discoveryOnly) historicalIds.delete(item.memoryUseItemId);
       }
       await tx.generationRun.update({ where: { id: input.runId }, data: {
         contextSnapshot: { ...current.snapshot, [candidateKey]: grant, [historicalCandidateKey]: [...historicalIds] } as Prisma.InputJsonObject,
@@ -543,6 +600,17 @@ export async function createAgentContextAuthorization(input: {
     }), { retryConflicts: true })),
     reviewPublicKnowledgeBatch: async itemIds => (await checkPublicKnowledge(itemIds, false, () => ({ accepted: true }))).eligible,
     exposePublicKnowledge: async itemIds => (await checkPublicKnowledge(itemIds, true, () => ({ accepted: true }))).eligible,
+    bindPublicKnowledgeLabels: async labels => {
+      const ids = [...new Set(labels.flatMap(entry => entry.itemIds))];
+      await checkPublicKnowledge(ids, true, available => {
+        const outputLabels = labels.map(({ label, start, itemIds }) => {
+          const itemId = itemIds.find(id => available.includes(id));
+          if (!itemId || start < 0 || !label) return fail();
+          return { itemId, start, length: label.length, digest: hash(label) };
+        });
+        return { accepted: true, selectedItemIds: [...new Set(outputLabels.map(entry => entry.itemId))], outputLabels };
+      });
+    },
     preparePublicKnowledgeDispatch: (itemIds, prepare) => checkPublicKnowledge(itemIds, true, prepare, !!state.historyDispatch),
     registerToolResult: (executionId) => serialize(async () => {
       let reference: string | undefined;
@@ -592,7 +660,9 @@ export async function assertAgentContextForExecution(generationRunId: string) {
 export async function citationAuthorityInTransaction(tx: Tx, generationRunId: string, includeKnowledgeCandidates = false) {
   const current = await frame(tx, generationRunId);
   const state = stateSchema.parse(current.snapshot[key]);
-  await validate(tx, state);
+  // Use the very frame the proof came from. Delivery still loads a fresh frame
+  // after GenerationRun is updated and uses its own authorization mode.
+  await validate(tx, state, { currentFrame: current });
   const candidates = includeKnowledgeCandidates && current.snapshot[candidateKey] !== undefined
     ? [memoryGrantSchema.parse(current.snapshot[candidateKey])]
     : [];
@@ -632,7 +702,18 @@ export async function readInterruptedV2Generation(input: { runId: string; outbox
       },
       select: { id: true, revision: true, status: true, result: true },
     }) : null;
+    // Only use host records tied to this input. A missing draft does not rule
+    // out a handoff or a dispatched tool whose outcome is still unknown.
+    const checkOperation = !preparation && canUseRunEvidence && Boolean(interaction || state.remote?.length || await tx.generationRun.findFirst({
+      where: { id: scope.runId, OR: [
+        { computeSessions: { some: {} } },
+        { approvalRequests: { some: {} } },
+        { conversation: { messages: { some: { senderType: "SYSTEM", clientMessageId: `service-handoff:${scope.inputMessageId}` } } } },
+      ] },
+      select: { id: true },
+    }));
     return { preparation: preparation ? { id: preparation.id, revision: preparation.revision, status: preparation.status } : null,
+      ...(checkOperation ? { checkOperation: true as const } : {}),
       canUseRunEvidence, ...(preparation?.status === "published" && preparation.result !== null ? { publicationReceipt: preparation.result } : {}) };
   }), { retryConflicts: true, retryConnection: true, signal: input.signal });
 }
@@ -640,6 +721,19 @@ export async function readInterruptedV2Generation(input: { runId: string; outbox
 export function readStoredCitationScope(snapshot: unknown): CitationHistoryScope | null {
   const parsed = scopeSchema.safeParse(record(record(snapshot)[key]).scope);
   return parsed.success ? parsed.data : null;
+}
+
+export function readOutputLabelDependencies(snapshot: unknown, text: string) {
+  const raw = record(record(snapshot)[key]);
+  if (raw.outputLabels === undefined) return [];
+  const parsed = stateSchema.safeParse(raw);
+  if (!parsed.success) return fail();
+  const grant = parsed.data.memory[0];
+  return (parsed.data.outputLabels ?? []).map(({ itemId, start, length, digest }) => {
+    const label = text.slice(start, start + length);
+    if (!grant?.itemIds.includes(itemId) || label.length !== length || hash(label) !== digest) return fail();
+    return { start, end: start + length };
+  });
 }
 
 export function matchesStoredCitationInput(snapshot: unknown, inputMessageId: string, text: string) {
@@ -655,16 +749,51 @@ export async function citationHistoryScopeInTransaction(tx: Tx, runId: string, c
   return current.scope;
 }
 
+async function checkedHistoryOrigin(tx: Tx, scope: CitationHistoryScope, originRunId: string) {
+  const origin = await frame(tx, originRunId, true);
+  for (const field of ["representativeId", "ownerId", "representativeVersionId", "conversationId", "contactId", "audienceIdentityId", "episodeId", "messageEpisodeId", "sourceChannel", "channel"] as const) {
+    if (origin.scope[field] !== scope[field]) return fail();
+  }
+  return origin;
+}
+
+// Called only for already bound public citations from a single historical
+// answer. Never share an admission decision between transactions or runs.
+export async function authorizedHistoricalItemsInTransaction(tx: Tx, scope: CitationHistoryScope,
+  originRunId: string, useRunId: string, itemIds: Set<string>, lockPublicKnowledge?: true) {
+  const allowed = new Set<string>();
+  try {
+    await checkedHistoryOrigin(tx, scope, originRunId);
+  } catch (error) {
+    if (error instanceof AgentContextAuthorizationError) return allowed;
+    throw error;
+  }
+  async function check(ids: string[]): Promise<void> {
+    try {
+      const authorized = await revalidateMemoryUseContextSourcesInTransaction(tx, {
+        generationRunId: originRunId, conversationId: scope.conversationId, useRunId, itemIds: ids,
+      }, lockPublicKnowledge ? { lockPublicKnowledge } : undefined);
+      for (const id of authorized) allowed.add(id);
+    } catch (error) {
+      // A withdrawn item must hide just the affected ranges. Propagate
+      // transaction failures, including NOWAIT, to the outer retry boundary.
+      if (!(error instanceof MemoryUseExecutionError)
+        || !["memory_use_source_rejected", "memory_use_scope_conflict", "memory_use_invalid_input"].includes(error.code)) throw error;
+      if (ids.length > 1) for (const id of ids) await check([id]);
+    }
+  }
+  const ids = [...itemIds];
+  for (let offset = 0; offset < ids.length; offset += 100) await check(ids.slice(offset, offset + 100));
+  return allowed;
+}
+
 /** Historical source checks may read a completed origin run, but remain model
  * input checks: the one-hour window is not bypassed by reading an origin run.
  */
 export async function revalidateCitationHistoryAcquisitionInTransaction(tx: Tx, scope: CitationHistoryScope, originRunId: string,
   acquisition: { kind: "memory"; useRunId: string; itemId: string } | { kind: "remote"; executionId: string; revision: string; toolName: string },
   options: { modelTime?: number; delivery?: boolean; lockPublicKnowledge?: true } = {}) {
-  const origin = await frame(tx, originRunId, true);
-  for (const field of ["representativeId", "ownerId", "representativeVersionId", "conversationId", "contactId", "audienceIdentityId", "episodeId", "messageEpisodeId", "sourceChannel", "channel"] as const) {
-    if (origin.scope[field] !== scope[field]) return fail();
-  }
+  const origin = await checkedHistoryOrigin(tx, scope, originRunId);
   if (acquisition.kind === "memory") {
     await revalidateMemoryUseContextSourcesInTransaction(tx, { generationRunId: originRunId, conversationId: scope.conversationId,
       useRunId: acquisition.useRunId, itemIds: [acquisition.itemId] },
@@ -686,7 +815,9 @@ export async function revalidateAgentContextDeliveryInTransaction(tx: Tx, input:
   if (!snapshot[key]) return !snapshot.piExecutionProtocol && !snapshot.piApprovalContinuation;
   if (run?.conversationId !== input.conversationId || run.outputMessageId !== input.outputMessageId) return false;
   try {
-    await validate(tx, stateSchema.parse(snapshot[key]), true, undefined, false, undefined, { authorizedWebKnowledge: input.authorizedWebKnowledge });
+    await validate(tx, stateSchema.parse(snapshot[key]), {
+      delivery: true, directKnowledge: { authorizedWebKnowledge: input.authorizedWebKnowledge },
+    });
     return true;
   } catch (error) {
     if (error instanceof AgentContextAuthorizationError
@@ -697,9 +828,9 @@ export async function revalidateAgentContextDeliveryInTransaction(tx: Tx, input:
 
 /** Conservative inheritance of all registered generation sources. Unrelated
  * legacy/non-Pi artifacts keep their existing contract. */
-export async function isAgentContextArtifactAuthorized(input: { runId: string; representativeId: string; conversationId: string; audienceIdentityId: string; toolExecutionId?: string | null; artifactId?: string }) {
+export async function isAgentContextArtifactAuthorized(input: { runId: string; representativeId: string; conversationId: string; audienceIdentityId: string; toolExecutionId?: string | null; artifactId?: string }, client?: Tx) {
   try {
-    return await prisma.$transaction(async tx => {
+    const check = async (tx: Tx) => {
       if (input.toolExecutionId && input.artifactId) {
         const row = await tx.toolExecution.findFirst({ where: { id: input.toolExecutionId, session: { generationRunId: input.runId } }, select: { sourceReceipt: true } });
         if (row?.sourceReceipt) {
@@ -722,8 +853,9 @@ export async function isAgentContextArtifactAuthorized(input: { runId: string; r
       if (current.scope.representativeId !== input.representativeId || current.scope.conversationId !== input.conversationId
         || current.scope.audienceIdentityId !== input.audienceIdentityId) return false;
       if (current.snapshot.piApprovalContinuation?.checkpoint?.replaySourcesTracked === false) return false;
-      await validate(tx, stateSchema.parse(current.snapshot[key]), true); return true;
-    });
+      await validate(tx, stateSchema.parse(current.snapshot[key]), { delivery: true }); return true;
+    };
+    return client ? await check(client) : await prisma.$transaction(check);
   } catch { return false; }
 }
 

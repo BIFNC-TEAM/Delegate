@@ -30,18 +30,20 @@ import {
   proposeFaq,
   type Suggestion,
 } from "./representative-owner-commands";
+import { ToneActivation, toneSource, type ToneControl, type ToneEdit } from "./workspace-tone";
 import "./representative-owner-dialog.css";
 
 export type OwnerEntry = {
   faq?: { question: string; answer: string; fingerprint: string };
 };
-type Pending = Suggestion & { fingerprint: string; version: number };
+type Pending = Suggestion & { fingerprint: string; version: number; toneEdit?: ToneEdit };
 type Message = { text: string; owner: boolean };
 type Clarification = Extract<OwnerChange, { kind: "boundary" }>;
 type Receipt = {
   title: string;
   kind: OwnerChange["kind"];
   published: boolean | null;
+  revisionId?: string;
 };
 export type OwnerConversation = {
   messages: Message[];
@@ -69,6 +71,7 @@ type Props = {
   draft: Draft;
   version: number;
   canPublish: boolean;
+  tone: ToneControl;
   onClose: () => void;
   onApply: (
     p: Pending,
@@ -82,7 +85,8 @@ export function OwnerDialog({
   entry,
   draft,
   version,
-  canPublish,
+  canPublish: allowPublish,
+  tone,
   onClose,
   onApply,
   onTest,
@@ -102,6 +106,7 @@ export function OwnerDialog({
   const [proposal, setProposal] = useState<Pending | null>(
     () => previous?.proposal ?? null,
   );
+  const canPublish = allowPublish && proposal?.change.kind !== "tone";
   const [clarify, setClarify] = useState<Clarification | null>(
     () => previous?.clarify ?? null,
   );
@@ -126,7 +131,7 @@ export function OwnerDialog({
     else sessions.delete(draft.id);
   }, [sessions, draft.id, messages, text, proposal, clarify, result, lastFaq]);
   function reviewFaq(f: NonNullable<OwnerEntry["faq"]>) {
-    return f.fingerprint === JSON.stringify(draft)
+    return f.fingerprint === JSON.stringify({ ...draft, tone: tone.current?.value ?? "" })
       ? proposeFaq(f.question, f.answer, draft)
       : { message: "配置已发生变化，请先重新测试这个问题，再整理为常见问题。" };
   }
@@ -137,11 +142,23 @@ export function OwnerDialog({
     setConfirmPublish(false);
     setResult(null);
     setError("");
+    if (parsed.proposal?.change.kind === "tone") {
+      if (!tone.current?.editable || tone.edit || tone.editorBusy || tone.saving) {
+        parsed = { message: "暂时无法从对话修改语气。请在高级设置核对指令来源、开关、语气长度和手写格式，并处理未保存的输入。" };
+      } else {
+        parsed = { ...parsed, proposal: { ...parsed.proposal,
+          location: draft.name + " · " + toneSource(tone.current) + " → 本代表 AGENTS.md / 基础配置 / 语气",
+        } };
+      }
+    }
     say(parsed.message);
     setClarify(parsed.clarify ?? null);
     setProposal(
       parsed.proposal
-        ? { ...parsed.proposal, fingerprint: JSON.stringify(draft), version }
+        ? { ...parsed.proposal, fingerprint: JSON.stringify(draft), version,
+            ...(parsed.proposal.change.kind === "tone" && tone.current?.editable ? {
+              toneEdit: { value: parsed.proposal.change.value, expectedRevision: tone.current.revision, operationId: crypto.randomUUID() },
+            } : {}) }
         : null,
     );
   }
@@ -189,14 +206,34 @@ export function OwnerDialog({
       accept(reviewFaq(lastFaq));
       return;
     }
-    // The editor has one shared rule for meetings and appointments. Require a
-    // scope choice even if the model would only ask a free-form follow-up.
-    const direct = parseDirectOwnerCommand(value, draft);
+    if (/(?:技能|补丁|skill\b)/iu.test(value) && /修改|调整|设置|更改|改为|改成|添加|补充|删除|语气|表达风格/u.test(value)) {
+      accept({ message: "请在高级设置的「技能与补充」中选择要改的技能，核对版本后编辑该技能的补充指令。" });
+      return;
+    }
+    // A direct profile change is independent of the workspace instruction.
+    const effective = { ...draft, tone: tone.current?.value ?? "" };
+    const direct = parseDirectOwnerCommand(value, effective);
+    if (direct && direct.proposal?.change.kind !== "tone") {
+      accept(direct);
+      return;
+    }
+    // Never ask the model to reason about a stale, truncated or synthetic
+    // replacement for the active instruction.
+    const reason = !tone.current ? (tone.failed ? "无法读取工作指令，请核对权限后重试。" : "正在读取工作指令，请稍后重试。")
+      : !tone.current.value ? "请先在高级设置核对指令来源、开关和手写基础配置。"
+      : tone.current.value.length > 600 ? "当前语气超过管理对话的 600 字限制，请在高级设置中核对完整指令。"
+      : tone.edit || tone.editorBusy || tone.saving ? "请先处理尚未保存的语气或工作指令。" : "";
+    if (reason) {
+      setMessages(previous => previous.slice(0, -1));
+      setText(value);
+      setError(reason);
+      return;
+    }
     if (direct) {
       accept(direct);
       return;
     }
-    const parsed = parseRuleOrStyle(value, draft);
+    const parsed = parseRuleOrStyle(value, effective);
     const instruction = !/假设|假如|模拟|试聊|怎么|如何|为什么|试问|帮我回答|解释|请问|吗[。！!]*$|[?？]/.test(value)
       && /以后|都|设置|改成|改为|审批|拒绝|先让我|转人工|接手|不提供|先问我|不接受/.test(value);
     if (instruction && (parsed.clarify || parsed.proposal?.change.kind === "boundary" || parsed.handled)) {
@@ -228,7 +265,7 @@ export function OwnerDialog({
             history: messages
               .slice(-10)
               .map((m) => ({ ...m, text: m.text.slice(0, 1500) })),
-            draft: previewProfile(draft, draft.ownerName, value),
+            draft: previewProfile(effective, draft.ownerName, value),
           }),
         },
       );
@@ -259,7 +296,7 @@ export function OwnerDialog({
         accept(proposeBoundary(change, draft));
         return;
       }
-      accept(proposeField(change, draft));
+      accept(proposeField(change, effective));
     } catch (error) {
       setText(value);
       setMessages((previous) => previous.slice(0, -1));
@@ -296,6 +333,13 @@ export function OwnerDialog({
     setBusy(true);
     setError("");
     try {
+      if (proposal.change.kind === "tone") {
+        if (!proposal.toneEdit) throw new Error("旧建议没有工作指令版本，请重新发送。");
+        const revisionId = await tone.save(proposal.toneEdit);
+        setResult({ title: proposal.title, kind: "tone", published: false, revisionId });
+        setProposal(null);
+        return;
+      }
       const outcome = await onApply(proposal, publish);
       setResult({
         title: proposal.title,
@@ -441,8 +485,12 @@ export function OwnerDialog({
               </div>
             )}
             <div className="d-od-effect">
-              <p>发布后用于新请求。已有会话和待处理事项保持原状态。</p>
-              {!canPublish && <p>请先加入草稿，再到发布检查中确认完整版本。</p>}
+              {proposal.change.kind === "tone"
+                ? <p>只改本代表的语气草稿。Owner 指令、其他代表和线上回复保持不变。</p>
+                : <>
+                  <p>发布后用于新请求。已有会话和待处理事项保持原状态。</p>
+                  {!canPublish && <p>请先加入草稿，再到发布检查中确认完整版本。</p>}
+                </>}
             </div>
             <div className="d-od-actions">
               <button
@@ -467,18 +515,18 @@ export function OwnerDialog({
                   disabled={busy}
                   onClick={() => setConfirmPublish(true)}
                 >
-                  确认并发布
+                  保存并预览发布
                 </button>
               )}
             </div>
           </section>
         )}
         {proposal && confirmPublish && canPublish && (
-          <section className="d-od-proposal" aria-label="确认发布新版本">
+          <section className="d-od-proposal" aria-label="保存并前往发布检查">
             <div className="d-od-change">
-              <strong>确认发布新版本？</strong>
-              <p>发布后，新请求将使用「{proposal.title}」的修改。</p>
-              <p className="d-help">本次发布不自动开启知识检索。如需开启，请在「知识与规则」中确认同步新版本。</p>
+              <strong>保存并前往发布检查？</strong>
+              <p>「{proposal.title}」将先保存到草稿，核对完整发布内容并确认后才会生效。</p>
+              <p className="d-help">如需开启知识检索，请在发布预览中明确授权。</p>
             </div>
             <div className="d-od-actions">
               <button
@@ -493,7 +541,7 @@ export function OwnerDialog({
                 disabled={busy}
                 onClick={() => void apply(true)}
               >
-                发布新版本
+                保存并前往发布检查
               </button>
             </div>
           </section>
@@ -516,6 +564,8 @@ export function OwnerDialog({
                   ? "尚未收到发布确认。"
                   : "本次修改已保存到草稿。"}
             </p>
+            {result.revisionId && tone.live && <ToneActivation
+              key={result.revisionId} control={tone} revisionId={result.revisionId} />}
             <div className="d-row">
               <button className="d-button d-primary" onClick={onTest}>
                 测试这次修改 <ArrowRight />

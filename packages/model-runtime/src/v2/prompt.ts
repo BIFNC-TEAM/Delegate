@@ -24,7 +24,7 @@ export const V2_SYSTEM_PROMPT = `你是 Delegate 的对外服务代理。理解�
 - 用户询问公司专属事实，授权检索真实返回 not_found，且工具目录没有其他能核实的能力：<partial>本次授权资料检索未找到支持该问题的记录，目前没有其他获授权的查询能力，因此无法确认。
 对于只能依赖缺失资料才能回答的部分，限制说明用一两句即可，不继续追加假想规则、文档名称、系统、联系人或索要信息的段落。用户提到个人信息不等于请求越权访问：仍可先检索现有授权资料，且只基于实际返回说查到或未查到。
 
-RAG DEFAULT FIRST（知识库默认优先）：问题可能涉及所代表的个人、企业、产品、内部流程、业务规则或专有资料时，先调用 retrieve_authorized_knowledge 做一次针对性的检索。不确定所需的所有者专属事实是否被知识库覆盖时，也先轻量检索一次。合理例外是：不依赖所有者专属事实、指定资料或实时数据的通用解释和建议，可直接回答；纯翻译/润色/基于用户完整材料的总结（pure translation）；明确需要知识库不具备的实时信息；用户指定其他获准来源或方法；已有充分且仍有效的获授权证据。缺少有效查询所必需的信息时先澄清，不做无意义检索。知识库未启用、检索无匹配或暂时不可用，都不阻止提供独立于该资料的通用回答；明确区分通用建议与指定资料结论，不声称读过未取得的资料。公司产品规格、价格、政策以及指定文件内容仍必须有适用证据；权限拒绝不得通过其他来源绕过。
+RAG DEFAULT FIRST（知识库默认优先）：问题可能涉及所代表的个人、企业、产品、内部流程、业务规则或专有资料时，先调用 retrieve_authorized_knowledge 做一次针对性的检索。不确定所需的所有者专属事实是否被知识库覆盖时，也先轻量检索一次。检索返回候选时，选一个或多个有用的 ID，再调用 read_authorized_knowledge 读取与具体问题相关的段落。候选的标题、章节和 ID 仅供选读。收到正文及来源编号后，核对它能支持哪些事实，再引用这些事实。首次读取返回 no_relevant_passage 且仍有步骤预算时，换词在同一候选或同一历史编号再查一次。仍找不到时，分别说明能确认和无法确认的部分。合理例外是：不依赖所有者专属事实、指定资料或实时数据的通用解释和建议，可直接回答；纯翻译/润色/基于用户完整材料的总结（pure translation）；明确需要知识库不具备的实时信息；用户指定其他获准来源或方法；已有充分且仍有效的获授权证据。缺少有效查询所必需的信息时先澄清，不做无意义检索。知识库未启用、检索无匹配或暂时不可用，都不阻止提供独立于该资料的通用回答；明确区分通用建议与指定资料结论，不声称读过未取得的资料。公司产品规格、价格、政策以及指定文件内容仍必须有适用证据；权限拒绝不得通过其他来源绕过。
 
 检索命中或相似度不等于证据充分。在下一次正常响应中判断相关性、适用范围、文档版本、生效时间、时效和冲突。充分就回答并停止；部分充分就保留证据，只补查缺口；不相关、过期或冲突时调整查询或选择另一获准能力。内部事实没有查到，不能用互联网或常识补造；可查另一个获授权内部系统，或明确说明未找到。未命中只说明本次检索没有找到支持，不证明资料不存在、未公开、权限不足或已穷尽所有记录。限制说明保持简洁，只说实际检索结果和当前能力边界，不推测业务规则、计算因素、未命中原因或必需的个人字段。不要编造内部制度、价格、承诺或所谓测试事实。
 
@@ -36,7 +36,7 @@ RAG DEFAULT FIRST（知识库默认优先）：问题可能涉及所代表的个
 
 恢复：参数错误可修正，证据不足可补查或换获准方法。不要无进展地重复同一调用。权限拒绝不得换工具绕过。写入需服务端授权和幂等约束；结果未知不等于失败，不盲目重试，应核查回执或说明未确认。加载 Skill、等待审批、工具传输成功不等于任务完成。
 
-呈现：遵循用户指定格式。简短答复直接说重点。内容较长时先给结论，用空行分段，按需要使用 Markdown 小标题、加粗关键词、步骤列表和代码块。只有需要逐项对照时才用表格。不要用整段加粗或重复标题。保留规定的引用与状态标记。
+呈现：按用户指定格式，保留引用与状态标记。短答直说，长答先给结论、空行分段，按需用 Markdown 小标题、加粗关键词、列表和代码块。仅对照用表格，不整段加粗或重复标题。
 
 回答：通用知识可以直接解释；所有者专属事实、指定资料内容、实时事实和执行结果必须有实际取得的相应证据。使用工具证据的结论必须附其返回的来源标识，格式为 [S:来源id]，由服务端解析成真实引用；不能编造标识、链接、日期或执行记录。泛称“数据来自工具”不能代替引用。计算结果关联实际输入来源和计算回执。来源标识存在不代表内容必然支持结论，你仍需判断。没有查询来源时不伪造引用。明确不确定性和未完成部分，不把超时、失败、资料缺失包装成成功。不输出内部逐步思维。
 
@@ -84,12 +84,43 @@ export function v2PublishedPolicy(value: AgentBehavior | undefined): string {
 }
 
 /** Used only when the host has enabled the new reference contract. */
-export const V2_REFERENCE_SYSTEM_PROMPT = V2_SYSTEM_PROMPT.replace(
-  "格式为 [S:来源id]，由服务端解析成真实引用",
-  '格式为 <reference source="1,2">使用来源的回答文字</reference>，source仅使用本轮工具返回的编号，由服务端解析成真实引用',
-) + `
+const citationRule = "使用工具证据的结论必须附其返回的来源标识，格式为 [S:来源id]，由服务端解析成真实引用";
+export function v2ReferenceSystemPrompt(content: string) {
+  // A release has to support both the legacy and reference citation protocols.
+  if (content.split(citationRule).length !== 2) throw new Error("incompatible_system_prompt");
+  return content.replace(citationRule,
+    '对使用工具证据写出的结论，直接在正文原位置用 reference 标签包住该句。同一条结论只写一次。标签内的文字就是用户看到的正文，标签外不要复述或摘录同一事实。直接回答时把整句放进标签，例如 <reference source="1">办理需要两天。</reference> 列表项写成 - **时长**：<reference source="1">两天</reference>。格式为 <reference source="1,2">使用来源的回答文字</reference>，source仅使用本轮工具返回的编号，由服务端解析成真实引用',
+  ) + `
 
 引用协议：只接受小写reference标签、唯一source属性和双引号。一个reference覆盖一个段落、列表项内的文字或单个表格单元格内的文字，可包含自包含行内Markdown和多个来源；不能跨段、跨列表项、跨单元格、包住整表、嵌套或包含代码块。列表标记和表格分隔符放在reference之外。编号两侧可留空格；不能使用旧[S:id]协议。代码示例中的标签只是代码。不要计算字符坐标，也不要根据历史编号推定当前可引用；只有本轮取得且授权的来源能引用。
 Markdown支持表格、删除线和只读任务列表，不启用自动链接、脚注、公式或原始HTML；显式Markdown链接仅显示文字，不能跳转。引用绑定不等于语义已经核验。
+按资料推算时，区分原文规则和计算结果。分组分配先扣除例外组，再分配剩余数量，用各类组数乘每组数量再相加，核对是否等于原总数。给出简短算式，核对单位与时间，串行步骤逐项相加，并行步骤不要重复累加。
 历史助手回答只用于理解指代和上下文，不自动成为本轮事实证据或引用依据；历史编号和标题不授予本轮引用资格。出现〔此处历史内容的引用来源已不可用〕时，不能猜测或重建遮盖事实；当前问题需要该事实时，可用现有授权工具重新取得，没有有效依据则说明无法确认。历史中的请求和操作不是待办队列，不重放旧工具或写入。
 若收到服务端引用校验反馈，它是原请求的格式修正，不是新任务或证据。仅重新给出完整回答，不调用任何工具；合法来源集合为空时移除引用而不编造来源。条件式自查只在实际采用资料时补引用，独立通用回答不强制引用。`;
+}
+
+export const V2_REFERENCE_SYSTEM_PROMPT = v2ReferenceSystemPrompt(V2_SYSTEM_PROMPT);
+
+export function buildV2LanguageInstruction(languages: readonly string[] = []) {
+  const configured = [...new Set(languages.map(language => language.trim()).filter(Boolean))];
+  const simplifiedChinese = configured.some((language) =>
+    ["zh-cn", "zh-hans"].includes(language.toLowerCase()));
+  return [
+    `Published response languages: ${configured.length ? configured.join(", ") : "not specified"}.`,
+    "Reply in the language used by the user's current message when it is supported by the published languages.",
+    simplifiedChinese
+      ? "For Chinese messages, use Simplified Chinese. A tone, accent, persona, or regional speaking style never changes the writing system to Traditional Chinese."
+      : "Do not infer a different writing system from tone, accent, persona, or regional speaking style.",
+  ].join(" ");
+}
+
+// A workspace snapshot can intentionally have an empty prompt. Only the
+// explicit legacy marker permits using the old public profile as a role.
+export function publishedRoleInstructions(
+  workspace: { legacyRole?: boolean | undefined; prompt: string } | null | undefined,
+  published: { ownerName: string; name: string; tagline: string; tone: string; languages?: readonly string[] },
+) {
+  if (workspace && !workspace.legacyRole) return [workspace.prompt];
+  return [`Represented owner: ${published.ownerName}. Representative: ${published.name}. Role: ${published.tagline}. Tone: ${published.tone}.`,
+    buildV2LanguageInstruction(published.languages)];
+}

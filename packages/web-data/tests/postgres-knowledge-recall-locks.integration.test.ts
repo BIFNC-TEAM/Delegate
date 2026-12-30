@@ -394,7 +394,7 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
     await expect(f.guard.exposePublicKnowledge([next!.memoryUseItemId])).rejects.toBeInstanceOf(AgentContextAuthorizationError);
   });
 
-  it("rejects a withdrawal committed after the enqueue transaction starts but before its source check", async () => {
+  it.each(["disabled", "OWNER_ONLY", "ORGANIZATION_SHARED"] as const)("rejects a withdrawal (%s) committed after the enqueue transaction starts but before its source check", async change => {
     const f = await prepared(true);
     const enqueue = await pauseOnDatabaseLock(
       tx => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${f.conversationId}))`,
@@ -402,9 +402,15 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
         intent: "agent_v2", countUsage: true, completeOutbox: false,
         memoryUse: { runId: f.knowledge.runId, outcome: "completed", injectedItemIds: [f.source.id], citedItemIds: [] },
       }),
-      async () => expect(await prisma.knowledgeAssetRepresentative.updateMany({
-        where: { assetId: f.assetId, representativeId: f.repId }, data: { enabled: false },
-      })).toMatchObject({ count: 1 }),
+      async () => {
+        if (change !== "disabled") {
+          await prisma.knowledgeAsset.update({ where: { id: f.assetId }, data: { visibility: change } });
+        } else {
+          expect(await prisma.knowledgeAssetRepresentative.updateMany({
+            where: { assetId: f.assetId, representativeId: f.repId }, data: { enabled: false },
+          })).toMatchObject({ count: 1 });
+        }
+      },
     );
     expect(enqueue).toMatchObject({ status: "rejected", reason: expect.any(AgentContextAuthorizationError) });
     expect(await prisma.generationRun.findUnique({ where: { id: f.runId } })).toMatchObject({ outputMessageId: null });
@@ -425,8 +431,8 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
   });
 
   it.each([
-    "none", "before preparation", "after preparation", "during publication", "legacy", "changed body",
-    "web receipt after preparation", "public knowledge and web receipt after preparation",
+    "none", "asset unchanged", "before preparation", "after preparation", "during publication", "legacy", "changed body",
+    "web receipt after preparation", "public knowledge and web receipt after preparation", "OWNER_ONLY", "ORGANIZATION_SHARED",
   ])("withholds reply, ranges and notice until authorized delivery (withdrawal: %s)", async (withdrawal) => {
     const f = await fixture();
     const guard = await createAgentContextAuthorization(f.input);
@@ -435,6 +441,9 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
     // webpage does not itself depend on the public source being withdrawn.
     const observation = withdrawal === "after preparation" || revokeWebReceipt ? await webObservation(f, guard) : undefined;
     const knowledge = await addKnowledge(f, withdrawal !== "none");
+    if (withdrawal !== "none") {
+      await prisma.knowledgeAsset.update({ where: { id: f.assetId }, data: { title: "Private draft title" } });
+    }
     await guard.registerKnowledge(knowledge.runId, [knowledge.itemId]);
     const source = { id: knowledge.itemId, title: "Synthetic", channel: "knowledge" as const };
     const audienceId = `r009-${f.runId}`;
@@ -451,6 +460,11 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
       citationRanges: [{ start: 0, end: text.length, sourceIds }],
       memoryUse: { runId: knowledge.runId, outcome: "completed", injectedItemIds: [source.id], citedItemIds: [source.id] },
     });
+    if (withdrawal !== "none") {
+      expect(await prisma.messageCitation.findFirstOrThrow({
+        where: { messageId: message.id, knowledgeAssetId: f.assetId }, select: { title: true },
+      })).toEqual({ title: "Synthetic source" });
+    }
     const range = await prisma.messageCitationRange.findFirstOrThrow({ where: { messageId: message.id } });
     const readSources = () => getPublicCitationSources({ ...coordinates, messageId: message.id, rangeId: range.id });
     const snapshot = () => getPublicGenerationRunSnapshot({ ...coordinates, runId: f.runId });
@@ -485,6 +499,11 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
       await expectHidden("canceled");
       return;
     }
+    // R009 approves this exact Web reply at enqueue. Live citation access
+    // still ends immediately when the asset's visibility changes.
+    if (withdrawal === "OWNER_ONLY" || withdrawal === "ORGANIZATION_SHARED") {
+      await prisma.knowledgeAsset.update({ where: { id: f.assetId }, data: { visibility: withdrawal } });
+    }
     if (withdrawal === "after preparation") await withdraw();
     if (withdrawal === "during publication") {
       await prisma.$executeRaw`
@@ -514,9 +533,22 @@ suite("r009 concurrent knowledge ledger operations on PostgreSQL", () => {
       await publish();
     }
     const published = { id: message.id, text, publicKnowledgeIncomplete: true, citationRanges: [{ id: range.id, start: 0, end: text.length }] };
-    expect(await snapshot()).toMatchObject({ status: "completed", message: published });
-    expect((await history()).messages).toContainEqual(expect.objectContaining(published));
-    await expect(readSources()).resolves.toMatchObject(withdrawal === "none"
+    const withdrawn = withdrawal !== "none" && withdrawal !== "asset unchanged";
+    const current = (await snapshot())?.message;
+    const restored = (await history()).messages.find(entry => entry.id === message.id);
+    for (const visible of [current, restored]) {
+      expect(visible).toMatchObject(published);
+      if (withdrawn) {
+        expect(visible?.citations).toEqual([]);
+        expect(visible).not.toHaveProperty("displayAck");
+      } else {
+        expect(visible?.citations).toHaveLength(1);
+        expect(visible).toHaveProperty("displayAck");
+        if (withdrawal === "asset unchanged") expect(visible?.citations[0]?.title).toBe("Synthetic source");
+      }
+    }
+    expect(await snapshot()).toMatchObject({ status: "completed" });
+    await expect(readSources()).resolves.toMatchObject(!withdrawn
       ? { status: "available", sources: [{ title: source.title }] }
       : { status: "unavailable" });
     expect((await history()).freeRepliesUsed).toBe(1);

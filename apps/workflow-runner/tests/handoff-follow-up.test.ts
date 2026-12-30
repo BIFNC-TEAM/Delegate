@@ -23,7 +23,8 @@ describe("handoff follow-up audit", () => {
     status: "RUNNING",
     input: { handoffId: "request-1", handoffWindowHours: 7 },
     handoffRequestId: "request-1",
-    handoffRequest: { id: "request-1", status: "OPEN" },
+    handoffRequest: { id: "request-1", status: "OPEN", inboxCompleted: false,
+      representativeId: "rep-1", contactId: "contact-1", conversationId: "chat-1" },
     representativeId: "rep-1",
     contactId: "contact-1",
     conversationId: "chat-1",
@@ -54,6 +55,23 @@ describe("handoff follow-up audit", () => {
         }),
       }),
     });
+  });
+
+  it.each([
+    { inboxCompleted: true }, { representativeId: "other" }, { contactId: "other" }, { conversationId: "other" },
+  ])("C018 does not remind for a completed or misbound handoff %j", async change => {
+    tx.$queryRaw.mockResolvedValue([{ ...run.handoffRequest, ...change }]);
+    await processWorkflowRunById(run.id);
+    expect(tx.eventAudit.create).not.toHaveBeenCalled();
+    expect(tx.workflowRun.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ output: expect.objectContaining({ outcome: "skipped_handoff_resolved" }) }),
+    }));
+  });
+
+  it("C018 ignores a handoff ID different from the workflow subject", async () => {
+    mockDb.workflowRun.findUnique.mockResolvedValue({ ...run, input: { ...run.input, handoffId: "another" } });
+    await processWorkflowRunById(run.id);
+    expect(tx.eventAudit.create).not.toHaveBeenCalled();
   });
 
   it("does not remind when cancellation wins after the initial read", async () => {

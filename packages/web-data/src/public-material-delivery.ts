@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
 import {
   KnowledgeAssetReviewStatus,
@@ -7,7 +7,9 @@ import {
   KnowledgeAssetVisibility,
 } from "@prisma/client";
 
-import { readKnowledgeSource } from "./knowledge-storage";
+import { originalChecksum, originalPin, type OriginalPin } from "./workbench-original-pins";
+import { getPublicRepresentativeAccess } from "./representative-setup";
+import { checksumKnowledgeSource, readKnowledgeSource } from "./knowledge-storage";
 import { prisma } from "./prisma";
 
 const PUBLIC_MATERIAL_LINK_TTL_SECONDS = 10 * 60;
@@ -28,7 +30,8 @@ type LegacyMaterial = {
 };
 
 type PublicMaterialTokenPayload = {
-  version: 1;
+  version: 2;
+  versionId: string;
   assetId: string;
   representativeId: string;
   representativeSlug: string;
@@ -36,6 +39,73 @@ type PublicMaterialTokenPayload = {
   checksum: string;
   expiresAt: number;
 };
+
+const materialSource = {
+  id: true, title: true, checksum: true, processingVersion: true, sourceUrl: true,
+  sourceObjectBucket: true, sourceObjectKey: true, sourceObjectChecksum: true,
+} as const;
+
+type MaterialSource = {
+  id: string; checksum: string | null; processingVersion: number; sourceUrl: string | null;
+  sourceObjectBucket: string | null; sourceObjectKey: string | null; sourceObjectChecksum: string | null;
+};
+
+async function publishedMaterials(input: { representativeId: string; representativeSlug: string }) {
+  const access = await getPublicRepresentativeAccess(input.representativeSlug);
+  if (access.status !== "available" || access.setup.id !== input.representativeId) return null;
+  const rep = await prisma.representative.findUnique({
+    where: { id: input.representativeId, slug: input.representativeSlug },
+    select: { ownerId: true, activeVersion: { select: { id: true, representativeId: true, status: true, snapshot: true } } },
+  });
+  const version = rep?.activeVersion;
+  if (!rep || !version || version.status !== "PUBLISHED" || version.representativeId !== input.representativeId) return null;
+  // Workbench originals must use /knowledge and its independent, revocable grant.
+  const snapshot = version.snapshot;
+  if (input.representativeId.startsWith("onboarding-") || !snapshot || typeof snapshot !== "object" ||
+      Array.isArray(snapshot) || "knowledgeSettings" in snapshot || !Array.isArray(snapshot.knowledgeAssets)) return null;
+  const pins = new Map<string, OriginalPin>();
+  for (const value of snapshot.knowledgeAssets) {
+    const pin = originalPin.safeParse(value);
+    if (!pin.success) continue;
+    if (pins.has(pin.data.assetId)) return null;
+    pins.set(pin.data.assetId, pin.data);
+  }
+  return {
+    versionId: version.id,
+    pins,
+    where: {
+      ownerId: rep.ownerId,
+      status: KnowledgeAssetStatus.READY,
+      visibility: KnowledgeAssetVisibility.PUBLIC_MATERIAL,
+      archivedAt: null,
+      representativeLinks: { some: {
+        representativeId: input.representativeId,
+        representative: { slug: input.representativeSlug, activeVersionId: version.id, ownerId: rep.ownerId },
+        enabled: true,
+        reviewStatus: KnowledgeAssetReviewStatus.APPROVED,
+        usageMode: { in: [KnowledgeAssetUsageMode.PUBLIC_MATERIAL, KnowledgeAssetUsageMode.BOTH] },
+      } },
+    },
+  };
+}
+
+type Release = NonNullable<Awaited<ReturnType<typeof publishedMaterials>>>;
+
+// A signed URL commits to the origin, owner and published content without
+// exposing a storage locator. Only URL-only materials may redirect externally.
+function sourceIdentity(release: Release, row: MaterialSource) {
+  const pin = release.pins.get(row.id);
+  if (!pin || pin.checksum !== row.checksum || pin.processingVersion !== row.processingVersion) return null;
+  const stored = !!(row.sourceObjectBucket || row.sourceObjectKey || row.sourceObjectChecksum || pin.sourceObjectChecksum);
+  const url = stored ? null : normalizePublicHttpUrl(row.sourceUrl);
+  if (stored) {
+    if (!pin.sourceObjectChecksum || originalChecksum(row) !== pin.sourceObjectChecksum) return null;
+  } else if (!url) return null;
+  const checksum = createHash("sha256").update(JSON.stringify([
+    release.where.ownerId, pin.checksum, row.sourceObjectChecksum, url,
+  ])).digest("hex");
+  return { checksum, url };
+}
 
 export async function resolveGovernedPublicMaterialDeliveries(input: {
   representativeId: string;
@@ -53,62 +123,31 @@ export async function resolveGovernedPublicMaterialDeliveries(input: {
     );
   }
 
+  const release = await publishedMaterials(input);
+  if (!release?.pins.size) return [];
   const rows = await prisma.knowledgeAsset.findMany({
-    where: {
-      status: KnowledgeAssetStatus.READY,
-      visibility: KnowledgeAssetVisibility.PUBLIC_MATERIAL,
-      archivedAt: null,
-      OR: [
-        { sourceUrl: { not: null } },
-        {
-          sourceObjectBucket: { not: null },
-          sourceObjectKey: { not: null },
-        },
-      ],
-      representativeLinks: {
-        some: {
-          representativeId: input.representativeId,
-          enabled: true,
-          reviewStatus: KnowledgeAssetReviewStatus.APPROVED,
-          usageMode: {
-            in: [
-              KnowledgeAssetUsageMode.PUBLIC_MATERIAL,
-              KnowledgeAssetUsageMode.BOTH,
-            ],
-          },
-        },
-      },
-    },
-    select: {
-      id: true,
-      title: true,
-      summary: true,
-      checksum: true,
-      sourceObjectChecksum: true,
-      processingVersion: true,
-      tags: true,
-      autoTags: true,
-      updatedAt: true,
-    },
+    where: { ...release.where, id: { in: [...release.pins.keys()] } },
+    select: { ...materialSource, summary: true, tags: true, autoTags: true },
     orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
   });
   const matchTerms = buildMatchTerms(input);
   const now = input.now ?? new Date();
   return rows
-    .map((row, index) => ({
-      row,
-      index,
-      score: scoreMaterial(
+    .flatMap((row, index) => {
+      const identity = sourceIdentity(release, row);
+      if (!identity) return [];
+      const score = scoreMaterial(
         `${row.title} ${row.summary ?? ""} ${row.tags.join(" ")} ${row.autoTags.join(" ")}`,
         matchTerms,
-      ),
-    }))
+      );
+      return [{ row, index, score, checksum: identity.checksum }];
+    })
     .sort((left, right) => right.score - left.score || left.index - right.index)
     .slice(0, 3)
-    .map(({ row }) => {
-      const checksum = row.sourceObjectChecksum || row.checksum || "unversioned";
+    .map(({ row, checksum }) => {
       const token = signPublicMaterialToken({
-        version: 1,
+        version: 2,
+        versionId: release.versionId,
         assetId: row.id,
         representativeId: input.representativeId,
         representativeSlug: input.representativeSlug,
@@ -128,6 +167,23 @@ export async function resolveGovernedPublicMaterialDeliveries(input: {
         ),
       };
     });
+}
+
+async function authorizedMaterial(payload: PublicMaterialTokenPayload) {
+  const release = await publishedMaterials(payload);
+  if (!release || release.versionId !== payload.versionId) {
+    throw new PublicMaterialAccessError("Public material link is stale.", 410);
+  }
+  const asset = await prisma.knowledgeAsset.findFirst({
+    where: { ...release.where, id: payload.assetId, processingVersion: payload.processingVersion },
+    select: { ...materialSource, originalFileName: true, mimeType: true },
+  });
+  if (!asset) throw new PublicMaterialAccessError("Public material is no longer available.", 404);
+  const identity = sourceIdentity(release, asset);
+  if (!identity || identity.checksum !== payload.checksum) {
+    throw new PublicMaterialAccessError("Public material link is stale.", 410);
+  }
+  return { asset, publicUrl: identity.url };
 }
 
 export async function resolveGovernedPublicMaterialDownload(input: {
@@ -157,49 +213,8 @@ export async function resolveGovernedPublicMaterialDownload(input: {
   ) {
     throw new PublicMaterialAccessError("Public material link does not match this resource.", 403);
   }
-  const asset = await prisma.knowledgeAsset.findFirst({
-    where: {
-      id: input.assetId,
-      status: KnowledgeAssetStatus.READY,
-      visibility: KnowledgeAssetVisibility.PUBLIC_MATERIAL,
-      archivedAt: null,
-      processingVersion: payload.processingVersion,
-      representativeLinks: {
-        some: {
-          representativeId: payload.representativeId,
-          representative: { slug: input.representativeSlug },
-          enabled: true,
-          reviewStatus: KnowledgeAssetReviewStatus.APPROVED,
-          usageMode: {
-            in: [
-              KnowledgeAssetUsageMode.PUBLIC_MATERIAL,
-              KnowledgeAssetUsageMode.BOTH,
-            ],
-          },
-        },
-      },
-    },
-    select: {
-      title: true,
-      originalFileName: true,
-      mimeType: true,
-      sourceUrl: true,
-      sourceObjectBucket: true,
-      sourceObjectKey: true,
-      sourceObjectChecksum: true,
-      checksum: true,
-      processingVersion: true,
-    },
-  });
-  if (!asset) {
-    throw new PublicMaterialAccessError("Public material is no longer available.", 404);
-  }
-  const currentChecksum = asset.sourceObjectChecksum || asset.checksum || "unversioned";
-  if (currentChecksum !== payload.checksum) {
-    throw new PublicMaterialAccessError("Public material link is stale.", 410);
-  }
+  const { asset, publicUrl } = await authorizedMaterial(payload);
   const fileName = sanitizeDownloadFileName(asset.originalFileName || asset.title);
-  const publicUrl = normalizePublicHttpUrl(asset.sourceUrl);
   if (publicUrl) {
     return {
       kind: "redirect",
@@ -215,6 +230,14 @@ export async function resolveGovernedPublicMaterialDownload(input: {
     bucket: asset.sourceObjectBucket,
     objectKey: asset.sourceObjectKey,
   });
+  if (checksumKnowledgeSource(object.bytes) !== asset.sourceObjectChecksum) {
+    throw new PublicMaterialAccessError("Public material source has changed.", 410);
+  }
+  const { asset: current } = await authorizedMaterial(payload);
+  if (current.sourceObjectBucket !== asset.sourceObjectBucket || current.sourceObjectKey !== asset.sourceObjectKey ||
+      payload.expiresAt <= Math.floor((input.now ?? new Date()).getTime() / 1_000)) {
+    throw new PublicMaterialAccessError("Public material link is stale.", 410);
+  }
   return {
     kind: "bytes",
     bytes: object.bytes,
@@ -255,7 +278,8 @@ function verifyPublicMaterialToken(token: string, now: Date): PublicMaterialToke
       Buffer.from(encoded, "base64url").toString("utf8"),
     ) as PublicMaterialTokenPayload;
     if (
-      payload.version !== 1
+      payload.version !== 2
+      || !payload.versionId
       || !payload.assetId
       || !payload.representativeId
       || !payload.representativeSlug

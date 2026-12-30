@@ -196,6 +196,7 @@ async function createReleasePinFixture() {
       publishedBy: representative.ownerId,
       changeSummary: "PostgreSQL release pin probe",
       snapshot: {
+        identity: { displayName: representative.displayName },
         skills: [{
           id: skillPack.id,
           slug: skillPack.slug,

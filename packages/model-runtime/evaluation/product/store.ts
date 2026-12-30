@@ -22,7 +22,7 @@ export async function openProductStore(env: NodeJS.ProcessEnv = process.env) {
     await prisma.representativeSkillPack.updateMany({ where: { representativeId: rep.id }, data: { enabled: false } });
     const setup = await data.getRepresentativeSetupSnapshot(slug);
     if (!setup) throw Error("fixture_setup_missing");
-    await data.updateRepresentativeSetup({ representativeSlug: slug, changedBy: ownerId, syncOpenViking: false, input: {
+    await data.updateRepresentativeSetup({ operationId: crypto.randomUUID(), representativeSlug: slug, changedBy: ownerId, syncOpenViking: false, input: {
       ...setup, publicMode: true, handoffPrompt: "当前未接入真人接待。", agentBehavior: { version: 1, answerScope: "open_public", knowledgePolicy: "owner_facts", commitmentPolicy: "information_only" },
       knowledgePack: { identitySummary: `${marker}：星河科技是合成测试企业。`, faq: [], materials: [], policies: [
         { id: "product10-leave", title: "星河科技年假制度（合成）", kind: "policy", summary: "版本2026.1，2026-01-01生效；正式员工每年年假12天，试用期不适用。" },
@@ -39,7 +39,9 @@ export async function openProductStore(env: NodeJS.ProcessEnv = process.env) {
     const brokerDb = (await import("../../../../apps/compute-broker/src/prisma")).prisma;
     try { for (const binding of await prisma.representativeMcpBinding.findMany({ where: { representativeId: rep.id } })) await syncRepresentativeMcpToolDefinitions(binding.id); }
     finally { await brokerDb.$disconnect(); }
-    await data.publishRepresentativeVersion({ representativeSlug: slug, publishedBy: ownerId, ownerId, changeSummary: marker + ": dedicated non-sandbox product acceptance" });
+    const proposal = { representativeSlug: slug, ownerId, mode: "full", changeSummary: marker + ": dedicated non-sandbox product acceptance" };
+    const { previewId } = await data.previewRepresentativeVersion(proposal);
+    await data.publishRepresentativeVersion({ ...proposal, publishedBy: ownerId, previewId, operationId: crypto.randomUUID() });
     const published = await prisma.representative.findUniqueOrThrow({ where: { slug } });
     if (!published.openvikingLastSyncJobId) throw Error("fixture_sync_missing");
     const sync = await data.processRepresentativeOpenVikingSyncJob({ jobId: published.openvikingLastSyncJobId });

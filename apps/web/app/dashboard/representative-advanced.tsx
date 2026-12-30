@@ -5,6 +5,7 @@ import type { RepresentativeSetupSnapshot } from "./dashboard-representative-set
 import { WorkbenchDialog } from "./workbench-dialog";
 import { WorkbenchPanelHeading, DraftStatus } from "./representative-workbench";
 import { TechnicalApprovals } from "./technical-approvals";
+import { ComputePolicyStatus } from "./compute-policy-status";
 import { WorkbenchMemory } from "./workbench-memory";
 type Task = RepresentativeSetupSnapshot["compute"];
 const ops = {
@@ -267,6 +268,7 @@ export function RepresentativeAdvanced({
           ) : (
             <p className="d-exec-off-note">日常接待无需开启；需要执行命令或运行工具时再配置。</p>
           )}
+          {!busy && <ComputePolicyStatus compact representativeSlug={slug} locale="zh" savedRevision={slug} />}
           <TechnicalApprovals key={slug} slug={slug} />
           <div className="d-exec-card-meta">
             <FileClock />

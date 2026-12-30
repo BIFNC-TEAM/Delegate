@@ -4,6 +4,17 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./workspace-patches": "./src/workspace/patches.ts",
+    "./workspace-skill-defaults": "./src/workspace/skill-defaults.ts",
+    "./workspace-impact": "./src/workspace/impact.ts",
+    "./workspace-restore": "./src/workspace/restore.ts",
+    "./workspace-publication": "./src/workspace/publication.ts",
+    "./workspace-live": "./src/workspace/live.ts",
+    "./workspace-trial": "./src/workspace/trial.ts",
+    "./workspace-editor": "./src/workspace/editor.ts",
+    "./workspace-agents": "./src/workspace/agents.ts",
+    "./file-task-fields": "./src/file-task-fields.ts",
+    "./public-skill-selection": "./src/public-skill-selection.ts",
     "./workbench-price-check": "./src/workbench-price-check.ts",
     "./notion": "./src/notion/service.ts",
     "./notion-content": "./src/notion/content.ts",
@@ -28,13 +39,14 @@
     "test:postgres:openviking": "DELEGATE_POSTGRES_E2E=1 vitest run --no-file-parallelism tests/postgres-openviking-operations.integration.test.ts",
     "test:postgres:wallet": "DELEGATE_POSTGRES_E2E=1 vitest run --no-file-parallelism tests/postgres-wallet-concurrency.integration.test.ts tests/postgres-wallet-business-closure.integration.test.ts tests/postgres-wechat-operations.integration.test.ts",
     "test:postgres:telegram-lease": "DELEGATE_TELEGRAM_LEASE_POSTGRES_E2E=1 vitest run tests/postgres-telegram-runtime-lease.integration.test.ts",
-    "test:postgres:skills": "DELEGATE_POSTGRES_E2E=1 vitest run tests/postgres-skill-concurrency.integration.test.ts tests/postgres-skill-trust.integration.test.ts tests/postgres-runtime-release-pin.integration.test.ts tests/postgres-workspace-audit.integration.test.ts"
+    "test:postgres:skills": "DELEGATE_POSTGRES_E2E=1 vitest run tests/postgres-skill-catalog.integration.test.ts tests/postgres-skill-concurrency.integration.test.ts tests/postgres-skill-trust.integration.test.ts tests/postgres-runtime-release-pin.integration.test.ts tests/postgres-workspace-audit.integration.test.ts tests/postgres-clawhub-text-skill.integration.test.ts tests/postgres-clawhub-trial.integration.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1092.0",
     "@delegate/artifacts": "workspace:*",
     "@delegate/compute-protocol": "workspace:*",
     "@delegate/domain": "workspace:*",
+    "@delegate/model-runtime": "workspace:*",
     "@delegate/obsidian-sync": "workspace:*",
     "@delegate/openviking": "workspace:*",
     "@delegate/registry": "workspace:*",

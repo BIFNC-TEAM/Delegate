@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { appendFileSync, chmodSync, mkdirSync, openSync, closeSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { minimizeAuditMetadata } from "./audit-minimization";
 
 const context = new AsyncLocalStorage<LocalTrace>();
 const secretKey = /^(?:authorization|proxy-authorization|cookie|set-cookie|password|passwd|secret|api[_-]?key|token|auth[_-]?token|session[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|credential|credentials|client[_-]?secret|private[_-]?key)$/i;
@@ -37,6 +38,7 @@ export class LocalTrace {
   readonly id = randomUUID();
   readonly file: string;
   private sequence = 0;
+  private sensitive = false;
   private readonly start = performance.now();
   private readonly secrets = Object.entries(process.env).filter(([k, v]) => /(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)(?:_|$)/i.test(k) && v && v.length >= 8).map(([, v]) => v!);
   constructor(directory: string, readonly scope: string, readonly coordinates: Record<string, unknown>) {
@@ -45,14 +47,21 @@ export class LocalTrace {
     this.file = join(directory, name);
     closeSync(openSync(this.file, "wx", 0o600));
   }
+  markSensitive() {
+    this.sensitive = true;
+  }
+
   record(event: string, data?: unknown) {
     try {
       appendFileSync(this.file, JSON.stringify({ version: 1, traceId: this.id, scope: this.scope, coordinates: sanitizeLocalTrace(this.coordinates, this.secrets),
         sequence: ++this.sequence, at: new Date().toISOString(), elapsedMs: performance.now() - this.start, pid: process.pid,
-        event, data: sanitizeLocalTrace(data, this.secrets) }) + "\n", { mode: 0o600 });
+        event, data: this.sensitive ? { ...minimizeAuditMetadata(data), skillContentRedacted: true } : sanitizeLocalTrace(data, this.secrets) }) + "\n", { mode: 0o600 });
     } catch { console.error("[local-trace] write failed; diagnostic record may be incomplete"); }
   }
 }
+/** A V2 run can expose protected tool data to later model and outer lifecycle events. */
+export function markLocalTraceSensitive() { context.getStore()?.markSensitive(); }
+
 export function localTraceEvent(event: string, data?: unknown) { context.getStore()?.record(event, data); }
 /** Build expensive diagnostic data only when a recorder actually exists. */
 export async function localTraceEventLazy(event: string, createData: () => unknown | Promise<unknown>): Promise<void> {

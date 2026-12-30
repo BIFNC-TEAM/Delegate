@@ -1,0 +1,85 @@
+.representative-chat-composer #csv-upload-hint {
+  margin: 0;
+  color: var(--marketing-ink);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.representative-chat-pending-attachments > div {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.representative-chat-pending-attachments :is(button, small) {
+  flex-shrink: 0;
+}
+
+.representative-session-row strong,
+.representative-run-elapsed {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 1180px) {
+  /* Size the single mobile column from the viewport, not its longest label. */
+  .representative-shell.representative-profile-page,
+  .representative-profile-page .representative-chat-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .representative-chat-composer-actions .button-row {
+    width: 100%;
+    min-width: 0;
+    gap: 8px;
+  }
+
+  .representative-chat-composer-actions .button-row > button {
+    min-height: 44px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .representative-chat-composer-actions .representative-chat-send {
+    margin-inline-start: auto;
+  }
+
+  .representative-chat-pending-attachments > div {
+    padding-block: 0;
+    padding-inline-end: 0;
+  }
+
+  .representative-chat-pending-attachments button {
+    width: 44px;
+    height: 44px;
+  }
+}
+
+@media (max-width: 360px) {
+  .representative-profile-page .representative-chat-identity-avatar {
+    display: none;
+  }
+
+  .representative-profile-page .representative-chat-surface .representative-chat-composer {
+    padding-block: 8px;
+    gap: 8px;
+  }
+
+  .representative-shell.representative-profile-page .representative-chat-textarea {
+    min-height: 72px;
+    height: 72px;
+  }
+}
+
+/* The default teal with white body text is below 4.5:1. */
+.representative-shell.representative-profile-page .representative-chat-message-user .representative-message-bubble,
+.representative-shell.representative-profile-page .representative-chat-send {
+  background-color: #0f766e;
+}
+
+.representative-shell.representative-profile-page .representative-chat-send:disabled {
+  background-color: var(--marketing-line);
+  color: var(--marketing-ink);
+  box-shadow: none;
+  opacity: 1;
+}

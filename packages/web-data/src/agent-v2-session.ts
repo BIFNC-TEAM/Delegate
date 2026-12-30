@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { MessageSenderType } from "@prisma/client";
 import { prisma } from "./prisma";
+import { readRequestInteraction } from "./conversation-service-request-contract";
 
 // Stored in the existing generation trace, never raw retrieval/tool transcripts.
 export const v2TaskRecordSchema = z.object({
@@ -17,7 +18,7 @@ export type V2TaskRecord = z.infer<typeof v2TaskRecordSchema>;
 /** Same episode, representative version, memory policy and deletion fences as recent context. */
 export async function loadGenerationV2Task(input: { conversationId: string; representativeId: string; representativeVersionId: string | null; beforeMessageId: string; scope: string }) {
   const [before, policy] = await Promise.all([
-    prisma.message.findFirst({ where: { id: input.beforeMessageId, conversationId: input.conversationId, redactedAt: null }, select: { createdAt: true, episodeId: true } }),
+    prisma.message.findFirst({ where: { id: input.beforeMessageId, conversationId: input.conversationId, redactedAt: null }, select: { createdAt: true, episodeId: true, content: true } }),
     prisma.representativeMemoryPolicy.findUnique({ where: { representativeId: input.representativeId }, select: { shortTermMemoryEnabled: true } }),
   ]);
   if (!before?.episodeId || policy?.shortTermMemoryEnabled === false) return null;
@@ -30,7 +31,11 @@ export async function loadGenerationV2Task(input: { conversationId: string; repr
   const record = parsed.data;
   const messages = await prisma.message.findMany({ where: { id: { in: record.inputMessageIds }, conversationId: input.conversationId,
     episodeId: before.episodeId, senderType: MessageSenderType.AUDIENCE, redactedAt: null, text: { not: null } },
-    select: { id: true, text: true, createdAt: true }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
+    select: { id: true, text: true, createdAt: true, content: true }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
   if (messages.length !== record.inputMessageIds.length) return null;
-  return { record, messages };
+  // A new intake does not bind an unrelated previous question to a case.
+  const current = readRequestInteraction(before.content);
+  const hasServiceInteraction = (current !== null && current.type !== "intake")
+    || messages.some(message => readRequestInteraction(message.content) !== null);
+  return { record, hasServiceInteraction, messages: messages.map(({ id, text, createdAt }) => ({ id, text, createdAt })) };
 }

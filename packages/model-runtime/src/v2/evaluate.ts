@@ -6,7 +6,7 @@ import { createV2Capabilities } from "./capabilities";
 import { resolveV2Budget } from "./config";
 import { v2FixtureAdapters } from "./fixtures";
 import { fingerprint } from "./guards";
-import { V2_SYSTEM_PROMPT } from "./prompt";
+import { readPlatformSystemPrompt } from "./platform-system";
 import { createV2ModelBindingFromEnv } from "./provider";
 import { DelegateAgentV2 } from "./runtime";
 import type { V2Session } from "./types";
@@ -65,7 +65,8 @@ const providerSha256 = fingerprint(await readFile(new URL("./provider.ts", impor
 const reasoningModel = v2Binding.binding.model;
 const reasoningFormat = reasoningModel.api === "openai-completions" && reasoningModel.compat && "thinkingFormat" in reasoningModel.compat
   ? reasoningModel.compat.thinkingFormat ?? null : null;
-const persist = () => writeFile(output, JSON.stringify({ suite, harnessSha256, casesSha256, capabilitySha256, fixtureSha256, providerSha256, v2Reasoning: { enabled: reasoningModel.reasoning && evaluationBudget.thinkingTokens > 0, format: reasoningFormat, maximumThinkingTokens: evaluationBudget.thinkingTokens, maximumOutputTokens: evaluationBudget.outputTokens }, caseIds: selected.map(c => c.id), expectedResumeCount: selected.filter(c => c.resumeWith).length * repeats, mode: "real-model-controlled-tools", provider: v2Binding.binding.provider, model: v2Binding.binding.modelId, temperature: 0, promptSha256: fingerprint(V2_SYSTEM_PROMPT), repeats,
+const initialPlatform = readPlatformSystemPrompt();
+const persist = () => writeFile(output, JSON.stringify({ suite, harnessSha256, casesSha256, capabilitySha256, fixtureSha256, providerSha256, v2Reasoning: { enabled: reasoningModel.reasoning && evaluationBudget.thinkingTokens > 0, format: reasoningFormat, maximumThinkingTokens: evaluationBudget.thinkingTokens, maximumOutputTokens: evaluationBudget.outputTokens }, caseIds: selected.map(c => c.id), expectedResumeCount: selected.filter(c => c.resumeWith).length * repeats, mode: "real-model-controlled-tools", provider: v2Binding.binding.provider, model: v2Binding.binding.modelId, temperature: 0, promptSha256: fingerprint(initialPlatform.content), initialPlatformRevision: initialPlatform.revision, repeats,
   conditions: "Synthetic internal policy, weather and calculator tools. No production credentials/data sent to tools. No semantic judge model. Checks below are fixture/path checks, not proof of arbitrary answer entailment. V2 only; historical comparison reports are retained, no global performance claim.", rows }, null, 2));
 for (let repeat = 0; repeat < repeats; repeat++) for (const [index, test] of selected.entries()) {
   for (const variant of ["v2"]) {
@@ -92,7 +93,7 @@ for (let repeat = 0; repeat < repeats; repeat++) for (const [index, test] of sel
         repeat, variant, status: result.status, checks, fixtureChecksPass: Object.values(checks).every(Boolean), text: result.text,
         sources: result.sources, ...("invalidCitations" in result ? { invalidCitations: result.invalidCitations } : {}), durationMs: performance.now() - started, firstTextMs: result.firstTextMs ?? null,
         firstFinalOutputMs: variant === "v2" ? result.firstTextMs ?? null : null,
-        modelCalls: measurement.requests, runtimeModelCalls: result.modelCalls, toolCalls: result.toolCalls, toolNames, ragCalls, ragDurationMs: result.spans.filter(s => s.module === "knowledge").reduce((n, s) => n + s.durationMs, 0),
+        modelCalls: measurement.requests, runtimeModelCalls: result.modelCalls, platformSystemRevisions: result.platformSystemRevisions, toolCalls: result.toolCalls, toolNames, ragCalls, ragDurationMs: result.spans.filter(s => s.module === "knowledge").reduce((n, s) => n + s.durationMs, 0),
         inputTokens: measurement.inputTokens, outputTokens: measurement.outputTokens,
         totalTokens: measurement.totalTokens, cacheReadTokens: measurement.cacheReadTokens, thinkingMessages: measurement.thinkingMessages,
         error: result.error ?? null });
@@ -116,7 +117,7 @@ for (const resumed of resumptions) {
     instructions: "继续隔离模拟场景中的任务；使用真实工具返回的场景数据，不要编造或把场景数据当成现实资讯。",
     tools: await createV2Capabilities(v2FixtureAdapters(), context, new AbortController().signal), authorize: async () => undefined, budget: evaluationBudget });
   const checks = checkV2EvaluationCase({ id, question: resumed.message, rag: false, web: true, fact: "20" }, result, result.events.filter(e => e.type === "tool.started").map(e => e.toolName!));
-  rows.push({ id, requestId, repeat: resumed.repeat, resumedFrom: resumed.id, variant: "v2", status: result.status, text: result.text, modelCalls: result.modelCalls, toolCalls: result.toolCalls, taskUsage: result.taskUsage,
+  rows.push({ id, requestId, repeat: resumed.repeat, resumedFrom: resumed.id, variant: "v2", status: result.status, text: result.text, modelCalls: result.modelCalls, platformSystemRevisions: result.platformSystemRevisions, toolCalls: result.toolCalls, taskUsage: result.taskUsage,
     toolNames: result.events.filter(e => e.type === "tool.started").map(e => e.toolName!),
     sources: result.sources, checks, thinkingMessages: measurement.thinkingMessages, durationMs: result.totalDurationMs, inputTokens: measurement.inputTokens, outputTokens: measurement.outputTokens,
     fixtureChecksPass: Object.values(checks).every(Boolean) });

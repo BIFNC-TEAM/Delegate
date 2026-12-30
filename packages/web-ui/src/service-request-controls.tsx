@@ -28,6 +28,7 @@ const copy = {
     reviewDraft: "检查申请草稿",
     reviewFollowUp: "检查补问草稿",
     reviewUpdated: "检查补充后的申请",
+    checking: "正在核对提交状态…",
     notSent: "尚未发送",
     replyOptions: "对方可选的回复",
     reserved: "固定选项", back: "返回预览", discard: "放弃修改", placeholder: "输入回复选项",
@@ -40,6 +41,8 @@ const copy = {
     working: "正在处理…",
     confirm: "确认并发送申请",
     ownerQuestion: "创建者需要你补充信息",
+    questionToVisitor: "向访客补问",
+    reviewReply: "请检查并发送你的补充回复。",
     submitted: "已提交的申请",
     visitorToOwner: "访客 → 创建者",
     ownerToVisitor: "创建者 → 访客",
@@ -75,6 +78,7 @@ const copy = {
     reviewDraft: "Review request draft",
     reviewFollowUp: "Review follow-up draft",
     reviewUpdated: "Review updated request",
+    checking: "Checking submission status…",
     notSent: "Not sent",
     replyOptions: "Reply options for the recipient",
     reserved: "Fixed options", back: "Back to preview", discard: "Discard edits", placeholder: "Enter a reply option",
@@ -86,7 +90,9 @@ const copy = {
     submitting: "Confirmed. Submitting request…",
     working: "Working…",
     confirm: "Confirm and send request",
-    ownerQuestion: "The owner needs more information",
+    ownerQuestion: "Question from the owner",
+    questionToVisitor: "Question for the visitor",
+    reviewReply: "Review and send your reply.",
     submitted: "Submitted request",
     visitorToOwner: "Visitor → Owner",
     ownerToVisitor: "Owner → Visitor",
@@ -105,7 +111,7 @@ const copy = {
 
 export type Option = { id: string; label: string; action: "accept" | "reject" | "complete" | "continue" | "other" };
 export type Item = { itemId: string; content: string; summary: string; ruleIds: string[]; options: Option[] };
-export type Preparation = { visitorName?: string; ownerName?: string; id: string; revision: number; mode: string; status: string; parentId: string | null; expiresAt?: string | null; createdAt?: string; confirmationPending?: boolean; publicationState?: "pending" | "failed"; clarificationState?: "pending" | "failed" | "held"; payload: { items: Item[]; awaitingAgent?: boolean; question?: string; choices?: { id: string; label: string; requiresText?: boolean; inputPlaceholder?: string }[] } };
+export type Preparation = { visitorName?: string; ownerName?: string; id: string; revision: number; mode: string; status: string; parentId: string | null; expiresAt?: string | null; createdAt?: string; confirmationPending?: boolean; checkingConfirmation?: boolean; publicationState?: "pending" | "failed"; clarificationState?: "pending" | "failed" | "held"; payload: { items: Item[]; awaitingAgent?: boolean; question?: string; choices?: { id: string; label: string; requiresText?: boolean; inputPlaceholder?: string }[] } };
 export type RequestRow = { visitorName?: string; ownerName?: string; id: string; parentId: string | null; direction: string; status: string; content: string; summary: string; displayContent?: string; displaySummary?: string; options: Option[]; createdAt: string; reply: { action?: string; text?: string; selectedOptionLabel?: string } | null };
 export type Perform = (body: Record<string, unknown>) => Promise<unknown>;
 const zhStatusLabels: Record<string, string> = { pending: "待回复", accepted: "已同意", rejected: "已拒绝", completed: "已处理", disabled: "历史申请 · 已失效", clarifying: "待补充信息", draft: "草稿 · 尚未发送", published: "已发布", canceled: "已取消" };
@@ -117,6 +123,24 @@ const enStatusLabels: Record<string, string> = {
 
 export function requestStatusLabel(status: string, locale: Locale) {
   return (locale === "zh" ? zhStatusLabels : enStatusLabels)[status] ?? status;
+}
+
+export function preparationStatusLabel(p: Preparation, locale: Locale) {
+  if (p.checkingConfirmation) return copy[locale].checking;
+  if (p.confirmationPending) return copy[locale].submitting;
+  return requestStatusLabel(p.status, locale);
+}
+
+function replyLabel(reply: NonNullable<RequestRow["reply"]>, locale: Locale): string {
+  if (reply.selectedOptionLabel) return reply.selectedOptionLabel;
+  switch (reply.action) {
+    case "follow_up": return locale === "zh" ? "补问" : "Follow-up question";
+    case "answer": return locale === "zh" ? "补充回复" : "Additional details";
+    case "accepted":
+    case "rejected":
+    case "completed": return requestStatusLabel(reply.action, locale);
+    default: return "";
+  }
 }
 
 export function requestOptionLabel(option: Pick<Option, "id" | "label">, locale: Locale) {
@@ -187,6 +211,10 @@ export function PreparationEditor({ onBack, preparation: p, busy, perform, embed
   const answer = clarificationAnswer(p, selectedChoiceId, text);
   const dirty = JSON.stringify(items) !== JSON.stringify(p.payload.items.map(item => ({ content: requestConversationDisplay(item.content, role, p), options: item.options.map(({ id, label }) => ({ id, label })) })));
   const [sendingAnswer, setSendingAnswer] = useState(false);
+  if (p.checkingConfirmation) return <section className={embedded ? "sr-inline-card" : "sr-panel"}>
+    <p role="status">{t.checking}</p>
+    {items.map((item, index) => <p key={index}>{item.content}</p>)}
+  </section>;
   const waiting = Boolean(p.payload.awaitingAgent);
   if (p.status === "clarifying" && waiting) return <section className={embedded ? "sr-inline-card sr-waiting" : "sr-panel sr-waiting"}>
     <p role={p.clarificationState === "failed" ? "alert" : "status"}>{p.clarificationState === "failed" ? t.answerFailed : p.clarificationState === "held" ? t.answerHeld : t.answerSaved}</p>
@@ -209,7 +237,7 @@ export function PreparationEditor({ onBack, preparation: p, busy, perform, embed
       <button className="sr-primary" disabled={busy || waiting || !answer} aria-live="polite">{sendingAnswer ? t.working : t.submitDetails}</button></div>
     </form>
   </section>;
-  return <section className={`${embedded ? "sr-inline-card" : "sr-panel"} sr-draft`}>{!onBack && <div className="sr-section-heading"><h2>{p.mode === "initial" ? t.reviewDraft : p.mode === "follow_up" ? t.reviewFollowUp : t.reviewUpdated}</h2><span className="sr-status">{role === "owner" ? `${t.version} ${p.revision}` : t.notSent}</span></div>}
+  return <section className={`${embedded ? "sr-inline-card" : "sr-panel"} sr-draft`}>{!onBack && <div className="sr-section-heading"><h2>{p.mode === "initial" ? t.reviewDraft : p.mode === "follow_up" ? t.reviewFollowUp : t.reviewUpdated}</h2><span className="sr-status">{p.confirmationPending ? t.submitting : role === "owner" ? `${t.version} ${p.revision}` : t.notSent}</span></div>}
     {items.map((item, index) => <div className="sr-draft-item" key={index}><label htmlFor={`content-${p.id}-${index}`}>{t.requestText}{items.length > 1 ? ` ${index + 1}` : ""}</label><textarea disabled={busy || p.confirmationPending} id={`content-${p.id}-${index}`} value={item.content} onChange={e => setItems(items.map((v, i) => i === index ? { ...v, content: e.target.value } : v))} maxLength={8000} />
       <ReplyOptions title={t.replyOptions} locale={locale} options={item.options}
         disabled={busy || !!p.confirmationPending}
@@ -220,20 +248,23 @@ export function PreparationEditor({ onBack, preparation: p, busy, perform, embed
       {dirty && <span className="sr-muted">{t.unsavedDraft}</span>}
       {onBack && <button type="button" disabled={busy} onClick={onBack}>{dirty ? t.discard : t.back}</button>}
       {dirty ? <button className="sr-primary" disabled={busy || p.confirmationPending || items.some(i => !i.content.trim() || i.options.some(o => !o.label.trim()))} onClick={() => void perform({ operation: "edit", id: p.id, revision: p.revision, items: items.map(item => ({ ...item, content: requestConversationCanonical(item.content, role, p) })) })}>{t.saveDraft}</button> : !onBack && <button className="sr-primary" disabled={busy || p.confirmationPending} onClick={() => void perform({ operation: "confirm", id: p.id, revision: p.revision })}>{p.confirmationPending ? t.submitting : busy ? t.working : t.confirm}</button>}</div>
-
   </section>;
 }
 export function RequestDetail({ compact = false, row, canAct, role, busy, perform, rows, select, embedded = false, preparations = [], locale = "zh" }: { compact?: boolean; row: RequestRow; canAct: boolean; role: RequestViewer; busy: boolean; perform: Perform; rows: RequestRow[]; select: (id: string) => void; embedded?: boolean; preparations?: Preparation[]; locale?: Locale }) {
   const t = copy[locale];
   const [text, setText] = useState(""); const [other, setOther] = useState(false);
   const successor = rows.find(r => r.parentId === row.id);
+  const heading = row.direction === "owner_to_visitor"
+    ? role === "owner" ? t.questionToVisitor : t.ownerQuestion
+    : t.submitted;
+  const recipient = row.direction === (role === "owner" ? "visitor_to_owner" : "owner_to_visitor");
   return <article className={embedded ? "sr-inline-detail" : "sr-detail"}>
-    {!compact && <><div className="sr-section-heading"><h3>{row.direction === "owner_to_visitor" ? t.ownerQuestion : t.submitted}</h3><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></div>{!embedded && role === "owner" && <details className="sr-reference"><summary>{locale === "zh" ? "申请编号" : "Request ID"}</summary><code>{row.id}</code></details>}</>}
+    {!compact && <><div className="sr-section-heading"><h3>{heading}</h3><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></div>{!embedded && role === "owner" && <details className="sr-reference"><summary>{locale === "zh" ? "申请编号" : "Request ID"}</summary><code>{row.id}</code></details>}</>}
     <p className="sr-request-content">{requestConversationDisplay(row.displayContent ?? row.content, role, row)}</p>
     {!compact && <><p className="sr-muted">{new Date(row.createdAt).toLocaleString(formatHtmlLang(locale))} · {row.direction === "visitor_to_owner" ? t.visitorToOwner : t.ownerToVisitor}</p>
     <div className="sr-chain">{row.parentId && <button onClick={() => select(row.parentId!)}>{t.previous}</button>}{successor && <button onClick={() => select(successor.id)}>{t.next}</button>}</div></>}
-    {row.reply && <div className="sr-reply"><strong>{t.savedReply}</strong><p>{row.reply.selectedOptionLabel ?? requestStatusLabel(row.reply.action ?? "", locale)} {row.reply.text}</p></div>}
-    {!canAct && <p className="sr-muted">{row.status === "pending" ? t.waitingForReply : t.historyOnly}</p>}
+    {row.reply && <div className="sr-reply"><strong>{t.savedReply}</strong><p>{replyLabel(row.reply, locale)} {row.reply.text}</p></div>}
+    {!canAct && <p className="sr-muted">{row.status !== "pending" ? t.historyOnly : recipient ? t.reviewReply : t.waitingForReply}</p>}
     {canAct && preparations.length === 0 && <>{!compact && <h3>{role === "owner" ? t.chooseReply : t.answerOwner}</h3>}<div className="sr-actions" role="group" aria-label={role === "owner" ? t.chooseReply : t.answerOwner}>{row.options.map(option => <button aria-pressed={option.action === "other" ? other : undefined} data-action={option.action} key={option.id} disabled={busy} className={option.action === "accept" ? "sr-primary" : ""} onClick={() => {
       if (option.action === "other") { setOther(true); return; }
       setOther(false); void perform(["continue"].includes(option.action) ? { operation: "preview", parentId: row.id, selectedOptionId: option.id } : { operation: "select", id: row.id, selectedOptionId: option.id });

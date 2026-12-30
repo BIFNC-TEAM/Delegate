@@ -1,4 +1,8 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { Prisma } from "@prisma/client";
+import { AgentContextAuthorizationError } from "@delegate/runtime";
+import * as ledger from "../src/memory-use-execution";
+import { commitKnowledgeAnswer } from "../src/knowledge-completion";
 import { createAssistantMessageEventStream, fauxAssistantMessage, fauxProvider, fauxToolCall, Type } from "../../model-runtime/node_modules/@earendil-works/pi-ai";
 import { DelegateAgentV2 } from "../../model-runtime/src/v2/runtime";
 import { prisma } from "../src/prisma";
@@ -8,12 +12,14 @@ import {
   admitGenerationMessageProviderDelivery,
   claimNextGenerationWorkItem,
   completeInlineGenerationRun,
+  fenceGenerationWorkLease,
   GENERATION_WORK_MAX_ATTEMPTS,
   GenerationWorkLeaseLostError,
   markGenerationDeliveryComplete,
   prepareGenerationMessageChannelDelivery,
   recordGenerationMessageProviderAcceptance,
   retryGenerationDelivery,
+  updateGenerationPiProgress,
   withGenerationMessageProviderDeliveryFence,
 } from "../src/conversation-platform";
 import { acknowledgePublicMemoryDisplay } from "../src/public-memory-display";
@@ -29,6 +35,126 @@ if (enabled) {
 const suite = enabled ? describe : describe.skip;
 suite("r003 correction, persistence and delivery on isolated PostgreSQL", () => {
   afterAll(async () => { await prisma.$disconnect(); });
+  it("serializes progress without rewriting the lease or losing other snapshot fields", async () => {
+    const f = await fixture();
+    const version = () => prisma.$queryRaw<{ version: string }[]>`SELECT xmin::text AS version FROM "OutboxEvent" WHERE id = ${f.outboxId}`;
+    const before = await version();
+    const progress = (sequence: number) => updateGenerationPiProgress({ ...f.input, sequence, stage: "knowledge" });
+    await Promise.all([
+      prisma.$executeRaw`UPDATE "GenerationRun" SET "contextSnapshot" = "contextSnapshot" || '{"concurrent":"retained"}'::jsonb WHERE id = ${f.runId}`,
+      progress(3), progress(4), progress(1), progress(2),
+    ]);
+    expect(await version()).toEqual(before);
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } });
+    expect(run.contextSnapshot).toMatchObject({ concurrent: "retained", piProgress: { sequence: 4, leaseAttempt: 1 } });
+  });
+  it("rejects a stale worker and lets the current lease restart progress at one", async () => {
+    const f = await fixture();
+    const write = (leaseAttempt: number, sequence: number) =>
+      updateGenerationPiProgress({ ...f.input, leaseAttempt, sequence, stage: "verifying" });
+    await write(1, 5);
+    await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { attemptCount: 2 } });
+    await expect(write(1, 6)).rejects.toBeInstanceOf(GenerationWorkLeaseLostError);
+    await write(2, 1);
+    try {
+      await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { availableAt: new Date(0) } });
+      await expect(write(2, 2)).rejects.toBeInstanceOf(GenerationWorkLeaseLostError);
+    } finally {
+      // Later tests claim the next eligible event across the entire isolated DB.
+      await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { status: "PROCESSED" } });
+    }
+    await expect(write(2, 3)).rejects.toBeInstanceOf(GenerationWorkLeaseLostError);
+    const run = await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } });
+    expect(run.contextSnapshot).toMatchObject({ piProgress: { sequence: 1, leaseAttempt: 2 } });
+  });
+
+  it("cannot reuse the previous attempt's generation lease after rollback", async () => {
+    const f = await prepared(true);
+    let attempts = 0;
+    await expect(commitKnowledgeAnswer(async (tx, markWeb) => {
+      if (++attempts === 2) {
+        await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { attemptCount: 2 } });
+      }
+      await fenceGenerationWorkLease(tx, f.input);
+      markWeb();
+      throw new Prisma.PrismaClientKnownRequestError("expired", {
+        code: "P2028", clientVersion: Prisma.prismaVersion.client, meta: { error: "Transaction not found. Transaction ID is invalid" },
+      });
+    })).rejects.toBeInstanceOf(GenerationWorkLeaseLostError);
+    expect(attempts).toBe(2);
+  });
+
+  it.each(["recover", "revoke"] as const)("rechecks Web knowledge after a failed commit callback: %s", async mode => {
+    const f = await prepared(true);
+    const number = await allocateEpisodeCitationSource({ ...f.input, source: f.source });
+    const finalize = ledger.finalizeMemoryUseGenerationInTransaction;
+    // Real serializable writes and rollback. Only the query failure is injected.
+    const spy = vi.spyOn(ledger, "finalizeMemoryUseGenerationInTransaction").mockImplementationOnce(async (...args) => {
+      if (mode === "recover") await finalize(...args);
+      if (mode === "revoke") await prisma.knowledgeAssetRepresentative.updateMany({
+        where: { assetId: f.assetId, representativeId: f.repId }, data: { enabled: false },
+      });
+      throw new Prisma.PrismaClientKnownRequestError("transaction expired", {
+        code: "P2028", clientVersion: Prisma.prismaVersion.client, meta: { error: "Transaction not found. Transaction ID is invalid" },
+      });
+    });
+    const complete = () => completeInlineGenerationRun({
+      ...f.input, intent: "agent_v2", countUsage: true, completeOutbox: false,
+      replyText: "answer", senderDisplayName: "Synthetic",
+      citationRanges: [{ start: 0, end: 6, sourceIds: [number] }],
+      memoryUse: { runId: f.knowledge.runId, outcome: "completed", injectedItemIds: [f.source.id], citedItemIds: [f.source.id] },
+    });
+    try {
+      if (mode === "recover") {
+        const first = await complete();
+        expect((await complete()).message.id).toBe(first.message.id);
+        expect(spy).toHaveBeenCalledTimes(2);
+        const coordinates = { ...f.input, outputMessageId: first.message.id };
+        const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(coordinates);
+        await markGenerationDeliveryComplete({ ...coordinates, deliveryAdmission });
+      } else {
+        await expect(complete()).rejects.toBeInstanceOf(AgentContextAuthorizationError);
+      }
+      const count = mode === "recover" ? 1 : 0;
+      expect(await prisma.message.count({ where: { conversationId: f.conversationId, senderType: "REPRESENTATIVE" } })).toBe(count);
+      expect(await prisma.messageCitationRange.count({ where: { episodeId: f.episodeId } })).toBe(count);
+      expect((await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).freeRepliesUsed).toBe(count);
+    } finally { spy.mockRestore(); }
+  });
+  it("replaces protocol output at commit and drops citations, handoff and successful billing", async () => {
+    const f = await fixture();
+    await createAgentContextAuthorization(f.input);
+    const reply = await completeInlineGenerationRun({
+      ...f.input, senderDisplayName: "Synthetic", countUsage: true, completeOutbox: false,
+      replyText: 'prefix <｜｜DSML｜｜ invoke name="read_authorized_knowledge">private-marker',
+      humanHandoff: { reason: "visitor_request", summary: "private-marker" },
+      citationRanges: [{ start: 0, end: 6, sourceIds: ["1"] }],
+    });
+    expect(reply.message.text).toBe("本次未能生成有效回答，请重试。");
+    expect(JSON.stringify(reply.message.content)).not.toContain("private-marker");
+    expect(reply.message.content).not.toHaveProperty("citationProtocol");
+    const coordinates = { ...f.input, outputMessageId: reply.message.id };
+    const { deliveryAdmission } = await prepareGenerationMessageChannelDelivery(coordinates);
+    await markGenerationDeliveryComplete({ ...coordinates, deliveryAdmission });
+    expect((await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).freeRepliesUsed).toBe(0);
+  });
+
+  it("does not retry or settle a legacy unsafe delivery before provider admission", async () => {
+    const f = await fixture();
+    await createAgentContextAuthorization(f.input);
+    const reply = await completeInlineGenerationRun({ ...f.input, senderDisplayName: "Synthetic",
+      replyText: "Initially safe", countUsage: true, completeOutbox: false });
+    await prisma.message.update({ where: { id: reply.message.id }, data: { text: "<｜｜DSML｜｜ calls>" } });
+    const coordinates = { ...f.input, outputMessageId: reply.message.id };
+    await retryGenerationDelivery({ ...coordinates, blockedToolProtocol: true, errorMessage: "tool_protocol_output_blocked" });
+    expect(await prisma.outboxEvent.findUniqueOrThrow({ where: { id: f.outboxId } })).toMatchObject({
+      status: "DEAD_LETTER", lastError: "tool_protocol_output_blocked",
+    });
+    expect((await prisma.conversation.findUniqueOrThrow({ where: { id: f.conversationId } })).freeRepliesUsed).toBe(0);
+    expect((await prisma.generationRun.findUniqueOrThrow({ where: { id: f.runId } })).contextSnapshot)
+      .toMatchObject({ deliveryBilling: { status: "released" } });
+  });
+
   it("clears old ranges when a skipped handoff replaces the answer", async () => {
     const f = await prepared();
     await prisma.audienceIdentity.update({ where: { id: f.audienceId }, data: {
@@ -216,6 +342,10 @@ suite("r003 correction, persistence and delivery on isolated PostgreSQL", () => 
     await prisma.representative.update({
       where: { id: f.repId }, data: { lifecycleState: "PUBLISHED" },
     });
+    // Legacy conversations can lack a binding FK. Delivery still needs the
+    // representative's current Web channel, independently of the retry clock.
+    const web = { representativeId: f.repId, kind: "WEB", healthStatus: "HEALTHY" } as const;
+    const binding = await prisma.representativeChannelBinding.create({ data: web });
     await prisma.conversationChannelBinding.create({
       data: { conversationId: f.conversationId, kind: "WEB", externalConversationId: `web:${f.conversationId}` },
     });
@@ -238,8 +368,23 @@ suite("r003 correction, persistence and delivery on isolated PostgreSQL", () => 
     })).toMatchObject({ status: "FAILED", attemptPhase: "FAILED_CONFIRMED" });
     await expect(claimNextGenerationWorkItem()).resolves.toBeNull();
 
-    // Simulate reaching the eligible time without waiting on wall-clock time.
-    await prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { availableAt: new Date(0) } });
+    const due = () => prisma.outboxEvent.update({ where: { id: f.outboxId }, data: { availableAt: new Date(0) } });
+    const where = { id: binding.id };
+    // While the answer is waiting, the channel can pause or disappear. A
+    // blocked claim must not consume the next delivery attempt.
+    await prisma.representativeChannelBinding.update({ where, data: { desiredState: "PAUSED" } });
+    await due();
+    await expect(claimNextGenerationWorkItem()).resolves.toBeNull();
+    await expect(prisma.outboxEvent.findUniqueOrThrow({ where: { id: f.outboxId } }))
+      .resolves.toMatchObject({ status: "FAILED", lastError: "channel_paused", attemptCount: 1 });
+    await prisma.representativeChannelBinding.delete({ where });
+    await due();
+    await expect(claimNextGenerationWorkItem()).resolves.toBeNull();
+    await expect(prisma.outboxEvent.findUniqueOrThrow({ where: { id: f.outboxId } }))
+      .resolves.toMatchObject({ status: "FAILED", lastError: "channel_not_connected", attemptCount: 1 });
+
+    await prisma.representativeChannelBinding.create({ data: web });
+    await due();
     const claimed = await claimNextGenerationWorkItem();
     expect(claimed).toMatchObject({
       outboxId: f.outboxId, leaseAttempt: 2, runId: f.runId,

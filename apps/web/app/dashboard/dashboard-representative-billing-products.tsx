@@ -768,7 +768,7 @@ function CommerceSettingsPanel({
 
         {settings.accessMode === "TRIAL_THEN_CREDITS" ? (
           <label className="representative-commerce-field">
-            <span>{zh ? "免费回复次数" : "Free reply limit"}</span>
+            <span>{zh ? "每次会话的免费回复次数" : "Free reply limit per conversation"}</span>
             <input
               aria-describedby={errors.freeReplyLimit ? fieldErrorId("settings-free-reply-limit") : undefined}
               aria-invalid={Boolean(errors.freeReplyLimit)}
@@ -782,7 +782,7 @@ function CommerceSettingsPanel({
               type="number"
               value={settings.freeReplyLimit}
             />
-            <small>{zh ? "仅试用模式可配置；0 表示不提供免费回复。" : "Available only in trial mode; 0 means no free replies."}</small>
+            <small>{zh ? "仅试用模式可配置。不同会话分别计数，0 表示不提供免费回复。" : "Trial mode only. Each conversation is counted separately. Set to 0 to disable free replies."}</small>
             <FieldError id={fieldErrorId("settings-free-reply-limit")} message={errors.freeReplyLimit} />
           </label>
         ) : null}
@@ -1592,22 +1592,28 @@ function yuanToMinor(value: string) {
 export async function readResponse<T>(response: Response): Promise<T> {
   const payload = await response.json().catch(() => null) as {
     error?: unknown;
+    code?: unknown;
     fieldErrors?: unknown;
   } | null;
   if (!response.ok) {
     throw new BillingRequestError(
       typeof payload?.error === "string" ? payload.error : "The commerce request failed.",
       normalizeFieldErrors(payload?.fieldErrors),
+      payload?.code === "billing_product_conflict",
     );
   }
   return payload as T;
 }
 
 class BillingRequestError extends Error {
-  constructor(message: string, readonly fieldErrors: Record<string, string[]>) {
+  constructor(message: string, readonly fieldErrors: Record<string, string[]>, readonly catalogConflict = false) {
     super(message);
     this.name = "BillingRequestError";
   }
+}
+
+export function isCatalogConflict(error: unknown) {
+  return error instanceof BillingRequestError && error.catalogConflict;
 }
 
 function requestFailure(error: unknown, zh: boolean): RequestFailure {
@@ -1627,6 +1633,8 @@ export function localizedError(error: unknown, zh: boolean) {
   if (message.includes("Free representatives cannot publish")) return "永久免费模式不能发布服务套餐。";
   if (message.includes("Enable tips before publishing")) return "请先启用打赏，再发布打赏档位。";
   if (message.includes("Enable package-required human handoff")) return "套餐包含付费人工权益，请先启用“需要套餐权益”的人工接管方式。";
+  if (message.includes("service package changed")) return "套餐已被其他操作更新，请重新核对。";
+  if (message.includes("Only active commerce products") || message.includes("already archived") || message.includes("Archived commerce products")) return "该商品已不在售，请核对当前状态。";
   if (message.includes("changed concurrently") || message.includes("active price changed")) return "商品目录已被其他操作更新，请刷新后重新确认。";
   return message || "价格请求失败，请刷新后重试。";
 }

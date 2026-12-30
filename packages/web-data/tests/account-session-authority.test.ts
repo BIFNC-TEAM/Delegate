@@ -43,6 +43,7 @@ describe("Account/AppSession v2 authority", () => {
       ),
     ).resolves.toMatchObject({
       actor: "audience",
+      appSessionId: "session-1",
       audienceIdentityId: "audience-1",
       audienceId: "aud_device_1",
       accountId: "account-1",

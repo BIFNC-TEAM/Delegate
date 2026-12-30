@@ -10,6 +10,7 @@ import {
   listWorkbenchDownloads,
   getPublicRepresentativeRuntime,
   hasRegisteredServiceVisitor,
+  getPurchasedHandoffEntitlementSummary,
   listPublicCommerceProducts,
   prisma,
   preflightWeChatPayRuntime,
@@ -152,6 +153,14 @@ export default async function RepresentativePage({
   }
   const serviceAccountMissing = visitor && !!audienceSession
     && !await hasRegisteredServiceVisitor(audiencePrincipalIdentityId);
+  const offersHandoff = representative.humanInLoop
+    && representative.knowledgeSettings?.boundaries.find(b => b.id === "human")?.action !== "decline";
+  // A pending order can settle after the owner stops offering new handoffs.
+  const purchasedHandoff = visitor && !offersHandoff && audiencePrincipalIdentityId && !serviceAccountMissing
+    ? await getPurchasedHandoffEntitlementSummary({
+        representativeId: representative.id, audienceIdentityId: audiencePrincipalIdentityId,
+      })
+    : null;
   const audienceLoginHref = buildPublicAudienceLoginHref(
     representative.slug,
     locale,
@@ -210,7 +219,7 @@ export default async function RepresentativePage({
       : {}),
   };
   const profileResources = [
-    ...workbenchDownloads.map(item=>({id:item.id,title:item.title,kind:"material" as const,href:item.url})),
+    ...workbenchDownloads.map(item => ({ id: item.id, title: item.title, kind: "original" as const, href: item.url })),
     ...representative.knowledgePack.materials.map((item) => ({
       id: item.id,
       title: item.title,
@@ -309,10 +318,12 @@ export default async function RepresentativePage({
           {...(visitor ? { service: {
             zh, slug, name: representative.name, owner: representative.ownerName,
             intro: representative.tagline, avatar: representative.avatarUrl ?? null,
-            handoff: representative.humanInLoop && representative.knowledgeSettings?.boundaries.find(b => b.id === "human")?.action !== "decline",
+            handoff: offersHandoff || !!purchasedHandoff?.hasUnlimited || (purchasedHandoff?.limitedRemainingUses ?? 0) > 0
+              || !!purchasedHandoff?.activeGrants.some(grant => grant.reservedUses > 0),
             offers: visibleCommerceProducts.filter(o => o.kind === "SERVICE_PACKAGE"),
           }} : {})}
           audienceAuthenticated={Boolean(audienceSession)}
+          checkoutScope={checkoutScope}
           serviceAccountMissing={serviceAccountMissing}
           computeEnabled={representative.compute.enabled}
           accessMode={runtime.accessMode}

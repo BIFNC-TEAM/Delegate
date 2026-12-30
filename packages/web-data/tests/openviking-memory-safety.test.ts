@@ -158,37 +158,44 @@ describe("OpenViking memory safety", () => {
       new URL("../src/conversation-platform.ts", import.meta.url),
       "utf8",
     );
-    const publishStart = source.indexOf("export async function publishRepresentativeVersion");
+    const publishStart = source.indexOf("async function prepareRepresentativePublication");
     const activateStart = source.indexOf(
-      "export async function activateRepresentativeVersion",
+      "export { activateRepresentativeVersion,",
       publishStart,
     );
     const snapshotStart = source.indexOf("function buildRepresentativeSnapshot", activateStart);
     const publishSource = source.slice(publishStart, activateStart);
-    const activateSource = source.slice(activateStart, snapshotStart);
+    const activateSource = readFileSync(new URL("../src/workspace/restore.ts", import.meta.url), "utf8");
     const snapshotSource = source.slice(snapshotStart);
 
-    expect(publishSource).toContain(
-      "reviewStatus: KnowledgeAssetReviewStatus.APPROVED",
-    );
-    expect(publishSource).toContain("status: KnowledgeAssetStatus.READY");
-    expect(publishSource).toContain("archivedAt: null");
-    expect(publishSource).toContain("checksum: { not: null }");
-    expect(publishSource).toContain("checksum: true");
-    expect(publishSource).toContain("processingVersion: true");
+    const gate = source.slice(source.indexOf("const releaseAssetFields"), source.indexOf("export async function getRepresentativeOperationsSnapshot"));
+    expect(publishSource).toContain("await unavailableKnowledge(tx, input.ownerId, representative.knowledgeAssetLinks)");
+    expect(publishSource).toContain("asset: { select: { ...releaseAssetFields, sourceObjectKey: true, sourceObjectBucket: true, sourceObjectChecksum: true } }");
+    expect(gate).toContain("visibility: true");
+    expect(gate).toContain("!publishedAssetVisibilities.includes(asset.visibility)");
+    expect(gate).toContain("reviewStatus !== KnowledgeAssetReviewStatus.APPROVED");
+    expect(gate).toContain("asset.status !== KnowledgeAssetStatus.READY");
+    expect(gate).toContain("asset.archivedAt");
+    expect(gate).toContain("!asset.checksum || !valid.has(assetId)");
+    expect(gate).toContain("asset.ownerId !== ownerId");
+    expect(gate).toContain("checksum: true");
+    expect(gate).toContain("processingVersion: true");
     expect(publishSource).toContain("await tx.representativeContextSync.create");
     expect(publishSource).not.toContain("maybeSyncRepresentativeOpenVikingResources");
     expect(publishSource).toContain("requestedVersionId: version.id");
-    expect(publishSource).toContain('trigger: "publish"');
+    expect(publishSource).toContain("isWorkbench && input.authorizeKnowledgeSync === true");
+    expect(publishSource).toContain("isWorkbench && !authorizedSync ? null : await tx.representativeContextSync.create");
+    expect(publishSource).toContain('trigger: authorizedSync ? ownerVersionTrigger : "publish"');
     expect(activateSource).toContain("await tx.representativeContextSync.create");
     expect(activateSource).not.toContain("maybeSyncRepresentativeOpenVikingResources");
-    expect(activateSource).toContain("requestedVersionId: version.id");
+    expect(activateSource).toContain("requestedVersionId: versionId");
     expect(activateSource).toContain('trigger: "activate"');
     expect(snapshotSource).toContain(
       "knowledgeAssets: representative.knowledgeAssetLinks.map",
     );
-    expect(publishSource).toContain("openvikingLastSyncJobId: syncJob.id");
-    expect(activateSource).toContain("openvikingLastSyncJobId: syncJob.id");
+    expect(activateSource).toContain("p.workbench ? null : await tx.representativeContextSync.create");
+    expect(publishSource).toContain("openvikingLastSyncJobId: syncJob?.id ?? null");
+    expect(activateSource).toContain("openvikingLastSyncJobId: syncJob?.id ?? null");
   });
 
   it("gates cross-channel recall on canonical identity, current consent, and the current channel disclosure", () => {

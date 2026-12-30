@@ -7,7 +7,7 @@ import {
 } from "@delegate/workflows";
 import { Prisma } from "@prisma/client";
 import { prisma } from "./prisma";
-import { parkV2Approval } from "./v2-approval";
+import { parkV2Approval, type McpApprovalBinding } from "./v2-approval";
 import { SessionError } from "./session-error";
 
 const approvalTimeoutMinutes = parseInt(
@@ -33,6 +33,7 @@ type ApprovalRequestContext = {
 
 type ApprovalRequestParams = {
   webLease?: { outboxId: string; leaseAttempt: number };
+  mcpApproval?: McpApprovalBinding;
   representativeId: string;
   contactId?: string | null;
   conversationId?: string | null;
@@ -109,7 +110,7 @@ export async function createApprovalRequestForExecution(
       });
 
       if (params.webLease) {
-        approval = await parkV2Approval(tx, approval, params.webLease);
+        approval = await parkV2Approval(tx, approval, params.webLease, params.mcpApproval);
         scheduledAt = approval.expiresAt!;
       }
 

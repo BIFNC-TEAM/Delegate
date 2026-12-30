@@ -11,6 +11,22 @@ const reply = (suggestions: unknown[]) => ({ replyText: JSON.stringify({ suggest
 function setup() { vi.stubEnv("DELEGATE_MODEL_PROVIDER", "agicto"); vi.stubEnv("DELEGATE_AGICTO_API_KEY", "test"); vi.stubEnv("DELEGATE_MODEL_FALLBACK_PROVIDER", "bailian"); vi.stubEnv("DELEGATE_BAILIAN_API_KEY", "test"); }
 afterEach(() => { vi.unstubAllEnvs(); vi.resetAllMocks(); });
 describe("FAQ suggestions", () => {
+  it("C018 rejects representative citations when only a file was provided", async () => {
+    setup();
+    mocks.agicto.mockResolvedValue(reply([{ ...qa, sourceIds: ["a", "representative"] }, qa]));
+    const result = await generateFaqSuggestions({ sources: input.sources }, { reviewMode: true, requireSourceCitation: true });
+    expect(result.suggestions).toEqual([qa]);
+    expect(result.filteredCount).toBe(1);
+  });
+  it("C018 rejects fabricated file references in a description-only review", async () => {
+    setup();
+    mocks.agicto.mockResolvedValue(reply([qa, { ...qa, sourceIds: ["representative", "a"] }]));
+    const result = await generateFaqSuggestions({ ...input, sources: [] }, { reviewMode: true });
+    expect(result).toMatchObject({ status: "no_valid_suggestions", filteredCount: 2, suggestions: [] });
+    expect(JSON.parse(mocks.agicto.mock.calls[0]![0].prompt.input)).toMatchObject({
+      representative: input.representative, sources: [],
+    });
+  });
   it("generates review candidates from representative information without files", async () => {
     setup(); mocks.agicto.mockResolvedValue(reply([{...qa, sourceIds:["representative"]}]));
     const result = await generateFaqSuggestions({...input, sources:[]}, {reviewMode:true});

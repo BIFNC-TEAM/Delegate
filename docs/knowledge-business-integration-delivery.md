@@ -47,4 +47,3 @@ Agent接入时应消费发布快照的knowledgeSettings.boundaries：id为预设
 - apps/reps/app/reps/[slug]/page.tsx、representative-chat-panel.tsx：资料入口和Top3。
 
 下一次联调需要同事提供的是服务边界执行改动和原文问答提取的实际位置，而不是另写一套发布/下载系统。
-

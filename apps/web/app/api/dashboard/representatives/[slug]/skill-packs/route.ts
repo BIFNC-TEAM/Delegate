@@ -1,9 +1,10 @@
+import { workspaceSkillApiErrorResponse } from "../../../skills/errors";
 import { NextResponse } from "next/server";
 
 import {
   assertOwnerCanManageSkills,
   getRepresentativeSkillPackSnapshot,
-  installClawHubSkillPackForRepresentative,
+  installClawHubSkillForWorkspace,
 } from "@delegate/web-data";
 import {
   dashboardAuthErrorResponse,
@@ -56,6 +57,8 @@ export async function POST(
     if (session?.ownerId) await assertOwnerCanManageSkills(session.ownerId);
     const body = (await request.json().catch(() => null)) as {
       skillPackSlug?: unknown;
+      version?: unknown;
+      contentDigest?: unknown;
     } | null;
     const skillPackSlug = typeof body?.skillPackSlug === "string"
       ? body.skillPackSlug.trim()
@@ -64,24 +67,15 @@ export async function POST(
       return NextResponse.json({ error: "skillPackSlug is required." }, { status: 400 });
     }
 
-    const skillPack = await installClawHubSkillPackForRepresentative({
-      representativeSlug: slug,
+    const install = await installClawHubSkillForWorkspace({
+      activeRepresentativeSlug: slug,
+      ...(session?.ownerId ? { ownerId: session.ownerId, installedBy: session.ownerId } : {}),
       skillPackSlug,
+      version: typeof body?.version === "string" ? body.version : "",
+      contentDigest: typeof body?.contentDigest === "string" ? body.contentDigest : "",
     });
-
-    return NextResponse.json({ skillPack });
+    return NextResponse.json({ install }, { status: 201 });
   } catch (error) {
-    const authResponse = dashboardAuthErrorResponse(error);
-    if (authResponse) {
-      return authResponse;
-    }
-
-    return NextResponse.json(
-      {
-        error:
-          error instanceof Error ? error.message : "Failed to install representative skill pack.",
-      },
-      { status: 500 },
-    );
+    return dashboardAuthErrorResponse(error) ?? workspaceSkillApiErrorResponse(error, "Failed to install workspace skill.");
   }
 }

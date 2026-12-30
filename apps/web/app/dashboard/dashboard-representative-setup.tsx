@@ -1,13 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import type { RepresentativeOperationsSnapshot } from "@delegate/web-data";
 import { OwnerDialog, type OwnerConversation, type OwnerEntry } from "./representative-owner-dialog";
 import type { Suggestion } from "./representative-owner-commands";
 import { RepresentativeId } from "./representative-id";
 import { DraftStatus, WorkbenchIcon, WorkbenchNotice } from "./representative-workbench";
 import { RepresentativeAvatar } from "./representative-avatar-editor";
+import { ToneField, useWorkspaceTone } from "./workspace-tone";
 import { RepresentativeBasicFields } from "./representative-basic-fields";
 import { RepresentativePublication } from "./representative-publication";
 import { RepresentativePricing } from "./representative-pricing";
@@ -15,7 +16,7 @@ import { RepresentativeKnowledgeRules } from "./representative-knowledge-rules";
 import { defaultKnowledgeSettings, ownerChangeMatches, type KnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import "./representative-basic-info.css";
 import type { FormEvent } from "react";
-import { useEffect, useState, useTransition } from "react";
+import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 
 import {
   DashboardSurface,
@@ -26,11 +27,13 @@ import {
 
 import { DashboardRepresentativeBillingProducts } from "./dashboard-representative-billing-products";
 import { DashboardRepresentativeMemorySettings } from "./dashboard-representative-memory-settings";
-import { saveRepresentativeSetupRequests, withDraftChannels } from "./representative-setup-save";
+import { captureUnsavedSetup, resolveDraftKnowledgeSettings, sameStringSet, saveRepresentativeSetupRequests, shouldPatchKnowledgeBindings, withDraftChannels } from "./representative-setup-save";
 import { WorkbenchLeave } from "./workbench-leave";
 import {useAccountNickname} from "./workbench-profile";
 import {RepresentativeAdvanced} from "./representative-advanced";
 import { ComputePolicyStatus } from "./compute-policy-status";
+import { WorkspaceEditor } from "./workspace-editor";
+import { WorkspaceSkillSetupEditor } from "./workspace-skill-setup";
 import { AgentBehaviorFields } from "./agent-behavior-fields";
 import type { AgentBehavior } from "@delegate/domain";
 
@@ -249,7 +252,7 @@ const setupSections: Array<{
     id: "basics",
     step: "01",
     label: "Basics",
-    blurb: "先定义代表身份、语气和群组触发规则。",
+    blurb: "分别保存工作指令与公开资料。",
   },
   {
     id: "pricing",
@@ -287,7 +290,7 @@ const setupSectionsEn: Array<{
     id: "basics",
     step: "01",
     label: "Basics",
-    blurb: "Define identity, voice, and group activation rules first.",
+    blurb: "Save instructions and the public profile separately.",
   },
   {
     id: "pricing",
@@ -320,6 +323,10 @@ export function DashboardRepresentativeSetup({
   ownerSessions,
   representativeBaseUrl,
   initialSection = "basics",
+  releaseEpoch = 0,
+  onSaved,
+  onPublished,
+  onReviewHistory,
   activeVersion,
   representativeSlug,
   locale,
@@ -328,6 +335,10 @@ export function DashboardRepresentativeSetup({
   operations: RepresentativeOperationsSnapshot;
   representativeBaseUrl: string;
   initialSection?: RepresentativeSetupSectionId;
+  releaseEpoch?: number;
+  onSaved?: () => void;
+  onPublished: () => void;
+  onReviewHistory: () => void;
   activeVersion?: number | null | undefined;
   representativeSlug: string;
   locale: Locale;
@@ -341,6 +352,15 @@ export function DashboardRepresentativeSetup({
   const materialKindOptions = getMaterialKindOptions(locale);
   const [snapshot, setSnapshot] = useState<RepresentativeSetupSnapshot | null>(null);
   const [draft, setDraft] = useState<RepresentativeSetupSnapshot | null>(null);
+  const [conflict, setConflict] = useState<RepresentativeSetupSnapshot | null>(null);
+  const [unsaved, setUnsaved] = useState<{draft: RepresentativeSetupSnapshot; knowledgeAssetIds: string[]} | null>(null);
+  const pendingSetup = useRef<{ key: string; id: string } | null>(null);
+  const [incompleteSlug, setIncompleteSlug] = useState<string | null>(null);
+  const initializing = incompleteSlug === representativeSlug;
+  const tone = useWorkspaceTone(
+    !initializing && snapshot?.id.startsWith("onboarding-") && snapshot.slug === representativeSlug ? representativeSlug : null,
+    snapshot?.knowledgePackRevision, releaseEpoch,
+  );
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [knowledgeAssets, setKnowledgeAssets] = useState<RepresentativeKnowledgeAsset[]>([]);
@@ -357,8 +377,7 @@ export function DashboardRepresentativeSetup({
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [copiedId, setCopiedId] = useState<{ slug: string; ok: boolean } | null>(null);
   const [basicSaving, setBasicSaving] = useState(false);
-  const router = useRouter(),
-    search = useSearchParams();
+  const search = useSearchParams();
   const [entry, setEntry] = useState<OwnerEntry | null>(null);
   const [ownerPreview, setOwnerPreview] = useState(false);
   const accountNickname=useAccountNickname();
@@ -393,10 +412,14 @@ export function DashboardRepresentativeSetup({
     window.history.replaceState(null, "", url);
     setActiveSection(section);
   }
+  const knowledgeSettings = draft ? resolveDraftKnowledgeSettings(draft, knowledgeAssetIds, {
+    loading: knowledgeAssetsLoading, readError: assetReadError,
+  }) : undefined;
   const canOwnerPublish =
     !!activeVersion &&
+    !tone.edit && !tone.saving &&
     !knowledgeAssetsLoading &&
-    !assetReadError &&
+    assetReadError === null &&
     sameStringSet(knowledgeAssetIds, savedKnowledgeAssetIds) &&
     operations.publicationRestriction === null &&
     operations.publishedDraftRevision === snapshot?.knowledgePackRevision &&
@@ -421,6 +444,9 @@ export function DashboardRepresentativeSetup({
       "/api/dashboard/representatives/" +
       encodeURIComponent(representativeSlug);
     const change = proposal.change;
+    if (change.kind === "tone") throw new Error("请重新核对工作指令后再修改语气。");
+    if (knowledgeSettings === null && change.kind !== "intro")
+      throw new Error("关联资料尚未核对完成，请稍后再试。如读取失败，请先点击「重新读取关联资料」。");
     const response = await fetch(base + "/setup", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -462,11 +488,8 @@ export function DashboardRepresentativeSetup({
       else if (change.kind === "handoffHours")
         next.contract = { ...current.contract, handoffWindowHours: saved.contract.handoffWindowHours };
       else if (change.kind === "intro") next.tagline = saved.tagline;
-      else if (change.kind === "tone") next.tone = saved.tone;
-      else {
-        const settings =
-          current.knowledgeSettings ??
-          defaultKnowledgeSettings(knowledgeAssetIds);
+      else if (knowledgeSettings) {
+        const settings = current.knowledgeSettings ?? knowledgeSettings;
         if (change.kind === "boundary")
           next.knowledgeSettings = {
             ...settings,
@@ -498,38 +521,13 @@ export function DashboardRepresentativeSetup({
       }
       return next;
     });
-    if (!publish) return { published: false };
-    try {
-      const res = await fetch(base + "/versions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          expectedRevision: saved.knowledgePackRevision,
-          expectedActiveVersion: proposal.version,
-          expectedLatestVersion: operations.versions[0]?.versionNumber ?? 0,
-          changeSummary: proposal.title,
-        }),
-      });
-      if (!res.ok && res.status < 500)
-        return {
-          published: false,
-          warning: "草稿已保存。" + (await extractError(res)),
-        };
-      if (res.ok) {
-        const receipt = await res.json();
-        if (Number.isSafeInteger(receipt.version?.versionNumber)) {
-          router.refresh();
-          return { published: true };
-        }
-      }
-    } catch {
-      // The server may have committed before the connection was lost.
+    onSaved?.();
+    if (publish) {
+      setEntry(null);
+      navigateSetup("publication");
+      setMessage("修改已保存到草稿。请在发布检查中预览并确认正式版本。");
     }
-    return {
-      published: null,
-      warning:
-        "草稿已保存。请到发布与渠道查看发布记录，确认本次修改是否已经上线。",
-    };
+    return { published: false };
   }
   const [focusField, setFocusField] = useState<Suggestion["change"]["kind"] | null>(null);
   useEffect(() => {
@@ -553,22 +551,29 @@ export function DashboardRepresentativeSetup({
   }
   const localizedSetupSections = locale === "zh" ? setupSections : setupSectionsEn;
 
-  useEffect(() => {
+  const bindingRead = useRef<AbortController | null>(null);
+  const bindingsOnly = operations.representative.id.startsWith("onboarding-");
+  const reloadKnowledgeAssets = useCallback(() => {
+    bindingRead.current?.abort();
+    const controller = new AbortController();
+    bindingRead.current = controller;
+    // Local choices from a superseded setup belong only in the comparison.
+    setKnowledgePickerOpen(false);
+    setKnowledgeAssets([]);
+    setKnowledgeAssetIds([]);
+    setSavedKnowledgeAssetIds([]);
     setAssetReadError(null);
-    void Promise.all([
-      refreshSetup(representativeSlug, setSnapshot, setDraft, setError).catch(() =>
-        setError("配置请求未能完成，请刷新页面重试。"),
-      ),
-      refreshRepresentativeKnowledgeAssets(
-        representativeSlug,
-        setKnowledgeAssets,
-        setKnowledgeAssetIds,
-        setSavedKnowledgeAssetIds,
-        setKnowledgeAssetsLoading,
-        failure => { setAssetReadError(failure); setError(failure); },
-      ),
-    ]);
-  }, [representativeSlug]);
+    return refreshRepresentativeKnowledgeAssets(representativeSlug, bindingsOnly, setKnowledgeAssets,
+      setKnowledgeAssetIds, setSavedKnowledgeAssetIds, setKnowledgeAssetsLoading, setAssetReadError, controller.signal);
+  }, [representativeSlug, bindingsOnly]);
+
+  useEffect(() => {
+    void refreshSetup(representativeSlug, setSnapshot, setDraft, setError).catch(() =>
+      setError("配置请求未能完成，请刷新页面重试。"),
+    );
+    void reloadKnowledgeAssets();
+    return () => bindingRead.current?.abort();
+  }, [representativeSlug, reloadKnowledgeAssets]);
 
   useEffect(() => {
     setActiveSection(initialSection);
@@ -591,24 +596,37 @@ export function DashboardRepresentativeSetup({
   }
 
   async function persistRepresentativeSetup(showSuccess = true): Promise<boolean> {
-    if (!draft) {
+    if (tone.edit || tone.saving) {
+      setError("请先在基本信息中单独保存语气草稿，或放弃这次语气输入。");
+      return false;
+    }
+    if (!draft || draft.slug !== representativeSlug) {
       return false;
     }
 
     setMessage(null);
     setError(null);
     try {
-      const settings = draft.knowledgeSettings ?? (draft.id.startsWith("onboarding-") && activeSection === "knowledge" ? defaultKnowledgeSettings(knowledgeAssetIds) : undefined);
+      if (activeSection === "knowledge" && knowledgeSettings === null) return false;
+      const settings = activeSection === "knowledge" ? knowledgeSettings : draft.knowledgeSettings;
       const channelEditOnly = activeSection === "publication" && snapshot && settings?.channels &&
         JSON.stringify(draft) === JSON.stringify({
           ...snapshot,
           knowledgeSettings: {...(snapshot.knowledgeSettings ?? defaultKnowledgeSettings(savedKnowledgeAssetIds)), channels: settings.channels},
         });
-      const bindingChanged = !settings && !sameStringSet(knowledgeAssetIds, savedKnowledgeAssetIds);
+      const setup = channelEditOnly
+        ? { section: "publication", knowledgePackRevision: draft.knowledgePackRevision, channels: settings.channels }
+        : settings ? { ...draft, knowledgeSettings: settings } : draft;
+      const key = JSON.stringify([representativeSlug, setup]);
+      if (pendingSetup.current?.key !== key) pendingSetup.current = { key, id: crypto.randomUUID() };
+      const bindingChanged = !settings && shouldPatchKnowledgeBindings({
+        selected: knowledgeAssetIds, saved: savedKnowledgeAssetIds,
+        loading: knowledgeAssetsLoading, readError: assetReadError,
+      });
       const { setupResponse: response, bindingResponse, bindingError } =
         await saveRepresentativeSetupRequests({
           representativeSlug,
-          setup: channelEditOnly ? {section: "publication", knowledgePackRevision: draft.knowledgePackRevision, channels: settings.channels} : settings ? {...draft, knowledgeSettings:settings} : draft,
+          setup: { ...setup, operationId: pendingSetup.current.id },
           knowledgeAssetIds,
           bindingChanged,
         });
@@ -619,11 +637,7 @@ export function DashboardRepresentativeSetup({
           response.status === 409
           && failure.code === "KNOWLEDGE_PACK_CONFLICT"
         ) {
-          const refreshed = await refreshSetupAfterConflict(
-            representativeSlug,
-            setSnapshot,
-            setDraft,
-          );
+          const refreshed = await refreshSetupAfterConflict(representativeSlug, setConflict);
           if (!refreshed) {
             throw new Error(t.setupConflictReloadError);
           }
@@ -637,8 +651,20 @@ export function DashboardRepresentativeSetup({
       // revision before reporting a later binding failure, otherwise the
       // next save would retry with a stale revision and always conflict.
       const nextSnapshot = (await response.json()) as RepresentativeSetupSnapshot;
+      pendingSetup.current = null;
+      setConflict(null);
+      if (!knowledgeAssetsLoading && assetReadError === null) setUnsaved(null);
       setSnapshot(nextSnapshot);
       setDraft(cloneSnapshot(nextSnapshot));
+      if (initializing) setIncompleteSlug(null);
+      onSaved?.();
+      if (response.headers.has("X-Setup-Replayed-Revision")) {
+        setUnsaved(captureUnsavedSetup(draft, knowledgeAssetIds));
+        await reloadKnowledgeAssets();
+        setMessage(locale === "zh" ? "上次保存已成功。此后有新修改，已载入最新草稿，请核对关联资料。"
+          : "Your earlier save succeeded. A later edit is shown. Check the linked assets.");
+        return false;
+      }
 
       if (bindingError) {
         throw bindingError;
@@ -675,12 +701,12 @@ export function DashboardRepresentativeSetup({
       return;
     }
 
-    startTransition(() => {
-      void persistRepresentativeSetup();
+    startTransition(async () => {
+      await persistRepresentativeSetup();
     });
   }
 
-  if (!draft) {
+  if (!draft || draft.slug !== representativeSlug) {
     return (
       <section className="section">
         <div className="section-heading">
@@ -696,13 +722,58 @@ export function DashboardRepresentativeSetup({
     );
   }
 
+  const draftComparison = (
+    <>
+      {assetReadError !== null && <section className="representative-config-form">
+        <p role="alert">{locale === "zh" ? "暂时无法核对文件关联。保存其他设置不会更改文件授权。" :
+          "File links could not be verified. Saving other settings will leave access unchanged."}</p>
+        <button className="button-secondary" type="button" disabled={knowledgeAssetsLoading}
+          onClick={() => void reloadKnowledgeAssets()}>
+          {locale === "zh" ? "重新读取关联资料" : "Retry loading linked files"}
+        </button>
+      </section>}
+      {conflict?.slug === representativeSlug && <section className="representative-config-form">
+        <p>{t.setupConflictMessage}</p>
+        <details><summary>{locale === "zh" ? "对照服务器上的草稿" : "Compare the saved draft"}</summary>
+          <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{setupComparison(conflict)}</pre>
+        </details>
+        <button className="button-secondary" type="button" disabled={isPending || basicSaving || avatarBusy} onClick={() => {
+          setUnsaved(captureUnsavedSetup(draft, knowledgeAssetIds));
+          setSnapshot(conflict);
+          setDraft(cloneSnapshot(conflict));
+          setConflict(null);
+          setError(null);
+          void reloadKnowledgeAssets();
+        }}>{locale === "zh" ? "载入最新草稿，保留当前输入供对照" : "Load latest and keep my input for comparison"}</button>
+      </section>}
+      {unsaved?.draft.slug === representativeSlug && <details>
+        <summary>{locale === "zh" ? "查看此前未保存的输入" : "Show my unsaved input"}</summary>
+        <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{setupComparison(unsaved.draft, unsaved.knowledgeAssetIds)}</pre>
+      </details>}
+    </>
+  );
+  const workspaceSection = draft.id.startsWith("onboarding-") ? "compute" : "basics";
+  const workspaceEditors = (
+    <>
+      {!initializing && snapshot?.slug === representativeSlug && (
+        <div hidden={activeSection !== workspaceSection}>
+          <WorkspaceEditor releaseEpoch={releaseEpoch} key={JSON.stringify([representativeSlug, tone.editorEpoch])}
+            slug={representativeSlug} locale={locale} onIncomplete={setIncompleteSlug}
+            onEditing={tone.setEditorBusy} onSaved={tone.reload} toneSaving={tone.saving} />
+        </div>
+      )}
+      {snapshot?.slug === representativeSlug && <div hidden={activeSection !== workspaceSection}>
+        <WorkspaceSkillSetupEditor releaseEpoch={releaseEpoch} key={representativeSlug} slug={representativeSlug} locale={locale} initializing={initializing} />
+      </div>}
+    </>
+  );
   if (draft.id.startsWith("onboarding-")) {
     const advanced = activeSection === "compute" || activeSection === "memory";
-    const draftDirty = JSON.stringify(draft) !== JSON.stringify(snapshot);
+    const draftDirty = !!tone.edit || JSON.stringify(draft) !== JSON.stringify(snapshot);
     return (
       <section className="d-basic-setup">
         <WorkbenchLeave slug={representativeSlug} dirty={draftDirty || !sameStringSet(knowledgeAssetIds, savedKnowledgeAssetIds)}
-          price={pricePending.dirty} busy={pricePending.busy || basicSaving || avatarBusy} />
+          price={pricePending.dirty} busy={pricePending.busy || basicSaving || avatarBusy || tone.saving} />
         <OwnerDialog
           key={draft.id}
           sessions={ownerSessions}
@@ -710,6 +781,7 @@ export function DashboardRepresentativeSetup({
           draft={draft}
           version={activeVersion ?? 0}
           canPublish={canOwnerPublish}
+          tone={tone}
           onClose={() => setEntry(null)}
           onApply={applyOwnerChange}
           onTest={() => {
@@ -726,6 +798,7 @@ export function DashboardRepresentativeSetup({
           <div className="d-agent-heading"><RepresentativeAvatar url={draft.avatarUrl} name={draft.name} className="d-agent-portrait"/><div className="d-agent-heading-body"><div className="d-agent-title-line"><h1>{draft.name}</h1><span className={`d-badge${activeVersion ? " teal" : ""}`}>{activeVersion ? `已发布 v${activeVersion}` : "未发布"}</span></div><RepresentativeId slug={representativeSlug} name={draft.name} result={copiedId?.slug === representativeSlug ? copiedId.ok : null} onCopy={ok => setCopiedId({slug: representativeSlug, ok})}/><p className="d-agent-description">{draft.tagline}</p><div className="d-agent-metadata"><span><WorkbenchIcon name="files"/>知识文件 {draft.knowledgeSettings?.files.length ?? knowledgeAssetIds.length} 份</span>{draft.accessMode && <span><WorkbenchIcon name="wallet"/>{{FREE:"免费使用",TRIAL_THEN_CREDITS:"免费试用后购买额度",CREDITS_ONLY:"购买额度后使用"}[draft.accessMode]}</span>}</div></div><div className="d-agent-heading-action"><button type="button" disabled={basicSaving || avatarBusy} data-memory-leave className="d-button d-owner-entry" onClick={()=>setEntry({})}><WorkbenchIcon name="inbox"/> 与我的对外代理对话</button><Link className="d-button" href={`/dashboard?rep=${representativeSlug}&view=representatives&repSection=setup&setupSection=${activeSection === "publication" ? "basics" : "publication"}&lang=${locale}`}>{activeSection === "publication" ? <><WorkbenchIcon name="back"/> 返回配置</> : <>发布与渠道 <WorkbenchIcon name="external"/></>}</Link></div></div>
           {advanced ? <div className="d-workflow-location">高级设置</div> : activeSection === "publication" ? <div className="d-workflow-location">发布与渠道</div> : <nav className="d-workflow-steps" aria-label="配置步骤">{([{id:"basics",label:"基本信息"},{id:"knowledge",label:"知识与规则"},{id:"pricing",label:"价格"}] as const).map((step,index) => <button className={step.id === activeSection ? "active" : ""} type="button" disabled={basicSaving || avatarBusy} key={step.id} aria-current={step.id === activeSection ? "step" : undefined} onClick={() => setActiveSection(step.id)}><span className="d-workflow-number">0{index+1}</span>{step.label}</button>)}</nav>}
         </header>
+        {draftComparison}
         {error && <WorkbenchNotice kind="error">{error}</WorkbenchNotice>}
         {message ? <div className="d-draft-feedback" role="status"><span aria-hidden="true">✓</span>{message}</div> : null}
         <div hidden={activeSection !== "pricing"}><RepresentativePricing onPending={setPricePending} visible={activeSection === "pricing"} draftDirty={draftDirty} key={representativeSlug} slug={representativeSlug} locale={locale} onBack={() => setActiveSection("knowledge")} onSaved={settings => {
@@ -738,10 +811,12 @@ export function DashboardRepresentativeSetup({
           key={representativeSlug}
           slug={representativeSlug}
           saved={snapshot}
-          draft={draft}
+          onPublished={onPublished}
+          onReviewHistory={onReviewHistory}
+          draft={{ ...draft, tone: tone.current?.value ?? "" }}
           linkedIds={savedKnowledgeAssetIds}
-
-          saving={basicSaving}
+          waitingForLinks={knowledgeSettings === null}
+          saving={basicSaving || tone.saving}
           dirty={draftDirty}
           onNavigate={section => {
             const url = new URL(window.location.href);
@@ -753,6 +828,7 @@ export function DashboardRepresentativeSetup({
           onReturnToOwner={()=>{setOwnerPreview(false);navigateSetup(previewOrigin);setEntry({})}}
           onAdoptFaq={(question,answer,fingerprint)=>{if(ownerPreview)navigateSetup(previewOrigin);setOwnerPreview(false);setEntry({faq:{question,answer,fingerprint}})}}
           onChange={channels => updateDraft(current => {
+            if (knowledgeSettings === null) return current;
             const settings = withDraftChannels(current.knowledgeSettings, snapshot, savedKnowledgeAssetIds, channels);
             if (settings) current.knowledgeSettings = settings;
             else delete current.knowledgeSettings;
@@ -760,6 +836,7 @@ export function DashboardRepresentativeSetup({
           })}
           onSave={() => { setBasicSaving(true); void persistRepresentativeSetup().finally(() => setBasicSaving(false)); }}
         />}
+        {workspaceEditors}
         {advanced && <RepresentativeAdvanced key={representativeSlug} slug={representativeSlug} manager={activeSection==="memory"} task={draft.compute} dirty={draftDirty} busy={basicSaving} navigate={navigateSetup}
           update={compute=>updateDraft(value=>({...value,compute}))}
           save={()=>{setBasicSaving(true);void persistRepresentativeSetup().finally(()=>setBasicSaving(false))}}/>}
@@ -769,17 +846,21 @@ export function DashboardRepresentativeSetup({
           setBasicSaving(true);
           void persistRepresentativeSetup().finally(() => setBasicSaving(false));
         }}>
-          <fieldset disabled={basicSaving} className="d-basic-fieldset">
-            {activeSection === "knowledge" ? <RepresentativeKnowledgeRules hasPublishedVersion={Boolean(activeVersion)}
+          <fieldset disabled={basicSaving || tone.saving} className="d-basic-fieldset">
+            {activeSection === "knowledge" ? !knowledgeSettings
+              ? <p role="status">{knowledgeAssetsLoading ? "正在核对关联资料…" : "核对关联资料后才能编辑知识设置。"}</p>
+              : <RepresentativeKnowledgeRules hasPublishedVersion={Boolean(activeVersion)}
               initialTab={knowledgeView.tab} key={representativeSlug+":"+knowledgeView.sequence}
               representativeSlug={representativeSlug}
               name={draft.name} description={draft.tagline} initialSetup={!activeVersion && draft.knowledgePackRevision === 0}
-              settings={draft.knowledgeSettings ?? defaultKnowledgeSettings(knowledgeAssetIds)}
+              settings={knowledgeSettings}
               faq={draft.knowledgePack.faq} handoffPrompt={draft.handoffPrompt} hours={draft.contract.handoffWindowHours}
-              onChange={(patch) => updateDraft(value => ({...value, ...patch, knowledgeSettings:patch.knowledgeSettings ?? value.knowledgeSettings ?? defaultKnowledgeSettings(knowledgeAssetIds), ...(patch.faq ? {knowledgePack:{...value.knowledgePack,faq:patch.faq}} : {}), ...(patch.hours !== undefined ? {contract:{...value.contract,handoffWindowHours:patch.hours}} : {})}))}
+              onChange={(patch) => updateDraft(value => ({...value, ...patch, knowledgeSettings:patch.knowledgeSettings ?? value.knowledgeSettings ?? knowledgeSettings, ...(patch.faq ? {knowledgePack:{...value.knowledgePack,faq:patch.faq}} : {}), ...(patch.hours !== undefined ? {contract:{...value.contract,handoffWindowHours:patch.hours}} : {})}))}
               onBusy={setAvatarBusy} onSkip={() => setActiveSection("pricing")}
             /> : <RepresentativeBasicFields
               draft={draft}
+              savedAgentBehavior={snapshot?.agentBehavior}
+              toneField={initializing ? undefined : <ToneField control={tone} />}
               onAvatarBusy={setAvatarBusy}
               onChange={({ identitySummary, ...patch }) => updateDraft(value => ({
                 ...value, ...patch,
@@ -793,7 +874,7 @@ export function DashboardRepresentativeSetup({
           <footer className="d-footer">
             <DraftStatus dirty={draftDirty} />
             <div className="d-row"><button type="button" className="d-button" disabled={activeSection === "basics" || basicSaving || avatarBusy} onClick={() => setActiveSection("basics")}>上一步</button>
-              <button type="submit" className="d-button" disabled={basicSaving || avatarBusy}>
+              <button type="submit" className="d-button" disabled={basicSaving || avatarBusy || (activeSection === "knowledge" && knowledgeSettings === null)}>
                 {basicSaving ? "正在保存…" : "保存草稿"}
               </button>
               <button type="button" className="d-button d-primary" disabled={basicSaving || avatarBusy} onClick={() => {
@@ -882,6 +963,7 @@ export function DashboardRepresentativeSetup({
 
   return (
     <section className="representative-config-workspace" id="setup">
+      {draftComparison}
       {notification ? (
         <div
           aria-live={notification.kind === "error" ? "assertive" : "polite"}
@@ -960,6 +1042,7 @@ export function DashboardRepresentativeSetup({
 
       <div className="representative-config-layout">
       <div className="representative-config-main">
+      {workspaceEditors}
       <form className="setup-stack representative-config-form" onSubmit={handleSubmit}>
         {activeSection === "basics" ? (
           <DashboardSurfaceGrid columns={1}>
@@ -975,6 +1058,9 @@ export function DashboardRepresentativeSetup({
                 title={t.basicsTitle}
                 tone="accent"
               >
+                {initializing && <p className="field-hint">{locale === "zh"
+                  ? "请先核对名称、职责、语气、回复语言和转人工用语。保存后可编辑工作指令，后续修改公开介绍不会改写工作指令。"
+                  : "Check the name, responsibilities, tone, reply languages and handoff wording. Save to unlock instructions. Later profile edits stay separate."}</p>}
                 <div className="setup-grid">
                   <label className="field-stack">
                     <span>{t.ownerName}</span>
@@ -1012,30 +1098,31 @@ export function DashboardRepresentativeSetup({
                 />
               </label>
 
-              <label className="field-stack field-span-full">
-                <span>{t.tone}</span>
-                <textarea
-                  className="text-input textarea-input"
-                  onChange={(event) =>
-                    updateDraft((value) => ({ ...value, tone: event.target.value }))
-                  }
-                  rows={3}
-                  value={draft.tone}
-                />
-              </label>
+              {initializing && <>
+                <label className="field-stack field-span-full">
+                  <span>{t.tone}</span>
+                  <textarea className="text-input textarea-input" rows={3} value={draft.tone}
+                    onChange={event => updateDraft(value => ({ ...value, tone: event.target.value }))} />
+                </label>
+                <label className="field-stack field-span-full">
+                  <span>{locale === "zh" ? "转人工用语" : "Handoff wording"}</span>
+                  <textarea className="text-input textarea-input" rows={3} value={draft.handoffPrompt}
+                    onChange={event => updateDraft(value => ({ ...value, handoffPrompt: event.target.value }))} />
+                </label>
+              </>}
               <AgentBehaviorFields value={draft.agentBehavior} locale={locale} onChange={agentBehavior => updateDraft(value => ({ ...value, agentBehavior }))} />
 
               <label className="field-stack">
-                <span>{t.languages}</span>
+                <span>{initializing ? t.languages : locale === "zh" ? "公开介绍中的语言" : "Public profile languages"}</span>
                 <input
                   className="text-input"
                   onChange={(event) =>
                     updateDraft((value) => ({
                       ...value,
-                      languages: parseCommaSeparatedList(event.target.value),
+                      languages: event.target.value.split(/[,，]/u),
                     }))
                   }
-                  value={draft.languages.join(", ")}
+                  value={draft.languages.join(",")}
                 />
               </label>
 
@@ -1106,9 +1193,9 @@ export function DashboardRepresentativeSetup({
                 />
               </label>
 
-              <RepresentativeKnowledgeAssetPicker
+              {knowledgeAssetsLoading ? <p role="status">{locale === "zh" ? "正在核对关联资料…" : "Checking linked files…"}</p>
+                : assetReadError === null && <RepresentativeKnowledgeAssetPicker
                 assets={filteredKnowledgeAssets}
-                loading={knowledgeAssetsLoading}
                 locale={locale}
                 onQueryChange={setKnowledgeQuery}
                 onSelectedIdsChange={setKnowledgeAssetIds}
@@ -1117,7 +1204,7 @@ export function DashboardRepresentativeSetup({
                 query={knowledgeQuery}
                 selectedAssets={selectedKnowledgeAssets}
                 selectedIds={knowledgeAssetIds}
-              />
+              />}
 
               <KnowledgeDocumentEditor
                 documents={draft.knowledgePack.faq}
@@ -1637,7 +1724,7 @@ const setupCopy = {
     savedMessage: "草稿已保存，发布新版本后对访客生效。",
     saveError: "保存代表配置失败。",
     setupConflictMessage:
-      "代表配置草稿已被其他操作更新。已加载最新版本，请确认后重新应用并保存你的修改。",
+      "草稿已在别处更新。你的输入已保留，请对照最新草稿后重新编辑。",
     setupConflictReloadError:
       "代表配置草稿已发生冲突，但无法加载最新版本。请刷新页面后重试。",
     successNotificationTitle: "保存成功",
@@ -1667,12 +1754,12 @@ const setupCopy = {
     stepPreviewTitle: (label: string) => `${label} 应该看起来可发布`,
     stepPreviewCopy: "每一步都不是后台参数页，而是在定义一个对外关系接口该如何被理解、收费和接手。",
     basicsEyebrow: "Basics",
-    basicsTitle: "代表是谁、代表谁、说话风格和群组激活规则。",
+    basicsTitle: "公开资料、回答规则与群组激活",
     ownerName: "Owner name",
-    representativeName: "Representative name",
-    tagline: "Tagline",
-    tone: "Tone",
-    languages: "Languages",
+    representativeName: "代表名称",
+    tagline: "职责简介",
+    tone: "语气",
+    languages: "回复语言（用逗号分隔）",
     groupActivation: "Group activation",
     mode: "Mode",
     publicMode: "Public mode",
@@ -1720,7 +1807,7 @@ const setupCopy = {
     savedMessage: "Representative setup saved as a draft. Changes affect public replies only after a new version is published.",
     saveError: "Failed to save representative setup.",
     setupConflictMessage:
-      "Another action changed the representative configuration draft. The latest version is loaded; review it, reapply your edits, and save again.",
+      "The draft changed elsewhere. Your input is preserved. Compare the saved draft before reapplying edits.",
     setupConflictReloadError:
       "The representative configuration draft changed, but the latest version could not be loaded. Refresh the page and try again.",
     successNotificationTitle: "Saved successfully",
@@ -1750,7 +1837,7 @@ const setupCopy = {
     stepPreviewTitle: (label: string) => `${label} should feel publishable`,
     stepPreviewCopy: "Each step defines how an external relationship interface should be understood, priced, and escalated.",
     basicsEyebrow: "Basics",
-    basicsTitle: "Define identity, voice, and group activation rules.",
+    basicsTitle: "Public profile, answer policy and group activation",
     ownerName: "Owner name",
     representativeName: "Representative name",
     tagline: "Tagline",
@@ -1984,7 +2071,6 @@ function RepresentativeKnowledgeAssetPicker({
   assets,
   selectedAssets,
   selectedIds,
-  loading,
   open,
   query,
   locale,
@@ -1995,7 +2081,6 @@ function RepresentativeKnowledgeAssetPicker({
   assets: RepresentativeKnowledgeAsset[];
   selectedAssets: RepresentativeKnowledgeAsset[];
   selectedIds: string[];
-  loading: boolean;
   open: boolean;
   query: string;
   locale: Locale;
@@ -2092,9 +2177,7 @@ function RepresentativeKnowledgeAssetPicker({
               ? "选择即授权该代表访问。仅 Owner 文件会自动调整为“指定代表可见”；取消最后一个关联后恢复为仅 Owner。"
               : "Selection grants representative access. Owner-only assets become representative-scoped and return to owner-only after their final link is removed."}
           </p>
-          {loading ? (
-            <div className="representative-knowledge-picker-empty">{zh ? "正在加载知识库…" : "Loading knowledge assets…"}</div>
-          ) : assets.length ? (
+          {assets.length ? (
             <div className="representative-knowledge-picker-list">
               {assets.map((asset) => {
                 const selected = selectedSet.has(asset.id);
@@ -2307,65 +2390,76 @@ async function refreshSetup(
   setError(null);
 }
 
+function setupComparison(value: RepresentativeSetupSnapshot, selectedIds?: string[]) {
+  const { name, tagline, tone, languages, agentBehavior, groupActivation, publicMode, handoffPrompt, contract, knowledgePack, knowledgeSettings, avatarUrl, compute } = value;
+  return JSON.stringify({ name, tagline, tone, languages, agentBehavior, groupActivation, publicMode, handoffPrompt, contract, knowledgePack, knowledgeSettings,
+    knowledgeAssetIds: knowledgeSettings ? undefined : selectedIds, avatarUrl, compute }, null, 2);
+}
+
 async function refreshSetupAfterConflict(
   representativeSlug: string,
-  setSnapshot: (value: RepresentativeSetupSnapshot) => void,
-  setDraft: (value: RepresentativeSetupSnapshot) => void,
+  setConflict: (value: RepresentativeSetupSnapshot) => void,
 ): Promise<boolean> {
   const response = await fetch(
     `/api/dashboard/representatives/${representativeSlug}/setup`,
     { cache: "no-store" },
   );
-  if (!response.ok) {
-    return false;
-  }
-
-  const nextSnapshot = (await response.json()) as RepresentativeSetupSnapshot;
-  setSnapshot(nextSnapshot);
-  setDraft(cloneSnapshot(nextSnapshot));
+  if (!response.ok) return false;
+  const latest = (await response.json()) as RepresentativeSetupSnapshot;
+  if (latest.slug !== representativeSlug) return false;
+  setConflict(latest);
   return true;
 }
 
 async function refreshRepresentativeKnowledgeAssets(
   representativeSlug: string,
+  bindingsOnly: boolean,
   setAssets: (value: RepresentativeKnowledgeAsset[]) => void,
   setSelectedIds: (value: string[]) => void,
   setSavedIds: (value: string[]) => void,
   setLoading: (value: boolean) => void,
   setError: (value: string | null) => void,
+  signal: AbortSignal,
 ) {
   setLoading(true);
   try {
     const response = await fetch(
-      `/api/dashboard/representatives/${representativeSlug}/knowledge-assets`,
+      `/api/dashboard/representatives/${encodeURIComponent(representativeSlug)}/knowledge-assets${bindingsOnly ? "?view=bindings" : ""}`,
+      { signal, cache: "no-store" },
     );
     if (!response.ok) throw new Error(await extractError(response));
-    const payload = (await response.json()) as { assets: RepresentativeKnowledgeAsset[] };
-    const selectedIds = payload.assets
+    const payload = await response.json();
+    if (signal.aborted) return;
+    if (bindingsOnly) {
+      // A missing or malformed response must not clear the draft's file links.
+      if (!Array.isArray(payload.selectedAssetIds) || !payload.selectedAssetIds.every((id: unknown) => typeof id === "string" && id)) {
+        throw new Error("无法核对当前关联资料，请重试。");
+      }
+      setSelectedIds(payload.selectedAssetIds);
+      setSavedIds(payload.selectedAssetIds);
+      return;
+    }
+    const assets = payload.assets as RepresentativeKnowledgeAsset[];
+    const selectedIds = assets
       .filter((asset) =>
         asset.representativeLinks.some(
           (link) => link.representativeSlug === representativeSlug && link.enabled,
         ),
       )
       .map((asset) => asset.id);
-    setAssets(payload.assets);
+    setAssets(assets);
     setSelectedIds(selectedIds);
     setSavedIds(selectedIds);
   } catch (nextError) {
+    if (signal.aborted) return;
     setError(
       nextError instanceof Error
         ? nextError.message
         : "Failed to load representative knowledge assets.",
     );
   } finally {
-    setLoading(false);
+    if (!signal.aborted) setLoading(false);
   }
-}
-
-function sameStringSet(left: string[], right: string[]) {
-  if (left.length !== right.length) return false;
-  const values = new Set(left);
-  return right.every((value) => values.has(value));
 }
 
 function knowledgeAssetKindLabel(kind: RepresentativeKnowledgeAsset["kind"]) {
@@ -2394,13 +2488,6 @@ function cloneSnapshot(snapshot: RepresentativeSetupSnapshot): RepresentativeSet
       capabilityModes: { ...snapshot.compute.capabilityModes },
     },
   };
-}
-
-function parseCommaSeparatedList(value: string): string[] {
-  return value
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
 }
 
 async function extractError(response: Response): Promise<string> {

@@ -1,3 +1,4 @@
+import { FileSessionLogoutLink } from "../file-session-link";
 import { cookies, headers } from "next/headers";
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
@@ -165,9 +166,9 @@ export default async function RepresentativeAccountSettingsPage({
                       {t.editProfile}
                       <small>{t.comingSoon}</small>
                     </span>
-                    <a className="representative-settings-logout" href={logoutHref}>
+                    <FileSessionLogoutLink className="representative-settings-logout" href={logoutHref}>
                       {t.logout}
-                    </a>
+                    </FileSessionLogoutLink>
                   </div>
                 </>
               ) : (

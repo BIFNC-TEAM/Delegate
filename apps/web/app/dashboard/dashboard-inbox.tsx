@@ -135,7 +135,7 @@ export function DashboardInbox({
         {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action }),
+          body: JSON.stringify({ action, handoffId: detail.activeHandoffId }),
         },
         );
         const payload = (await response.json()) as { error?: string };
@@ -187,7 +187,7 @@ export function DashboardInbox({
           {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ action: resolved ? "resolve" : "reopen" }),
+            body: JSON.stringify({ action: resolved ? "resolve" : "reopen", handoffId: detail.activeHandoffId }),
           },
         );
         const payload = (await response.json()) as { error?: string };

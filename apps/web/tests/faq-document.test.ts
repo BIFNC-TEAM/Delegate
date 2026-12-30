@@ -23,6 +23,21 @@ it("recognizes two-column tables and does not invent questions for plain prose",
   expect(readFaqPairs("Question\tAnswer\nCost\tUSD 4")).toEqual([{ title: "Cost", summary: "USD 4" }]);
   expect(() => readFaqPairs("本公司从事照明设备销售。")).toThrow("未识别到原文问答");
 });
+it("keeps an empty table answer separate from the next question and skips rows with no title", () => {
+  expect(readFaqPairs("问题\t答案\n运费？\t\n付款方式\t现金")).toEqual([
+    { title: "运费？", summary: "" }, { title: "付款方式", summary: "现金" },
+  ]);
+  expect(readFaqPairs("问题\t答案\n运费\t五元\n价格\t\n\t孤立答案\n付款方式\t现金")).toEqual([
+    { title: "运费", summary: "五元" }, { title: "价格", summary: "" }, { title: "付款方式", summary: "现金" },
+  ]);
+});
+
+it.each(["", "\t"])("recognizes tab-indented Markdown rows under a %j indented header", indent => {
+  expect(readFaqPairs(indent + "|问题|答案|\n\t|--|--|\n\t|运费|五元|\n|付款|现金|")).toEqual([
+    { title: "运费", summary: "五元" }, { title: "付款", summary: "现金" },
+  ]);
+});
+
 it("requires splitting over the limit instead of silently cutting off the last entry", () => {
   expect(readFaqPairs("Q: A?\nA: B\n".repeat(50))).toHaveLength(50);
   expect(() => readFaqPairs("Q: A?\nA: B\n".repeat(51))).toThrow("50");

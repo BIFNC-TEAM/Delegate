@@ -77,6 +77,8 @@ export function DashboardKnowledgeLibrary({ activeSlug, locale, canManageKnowled
   const [kind, setKind] = useState("");
   const [visibility, setVisibility] = useState("");
   const [includeArchived, setIncludeArchived] = useState(false);
+  const trigger = useRef<HTMLElement | null>(null);
+  const changedDuringImport = useRef(false);
   const [importOpen, setImportOpen] = useState(false);
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -122,10 +124,12 @@ export function DashboardKnowledgeLibrary({ activeSlug, locale, canManageKnowled
   }, [loadLibrary, query]);
 
   useEffect(() => {
-    if (!assets.some((asset) => asset.status === "processing")) return;
+    // The dialog polls individual files. A second list poll races those
+    // updates and downloads the entire filtered library behind the modal.
+    if (importOpen || !assets.some((asset) => asset.status === "processing")) return;
     const timer = window.setInterval(() => void loadLibrary({ silent: true }), 2_000);
     return () => window.clearInterval(timer);
-  }, [assets, loadLibrary]);
+  }, [assets, importOpen, loadLibrary]);
 
   useEffect(() => {
     if (!notice) return;
@@ -134,6 +138,24 @@ export function DashboardKnowledgeLibrary({ activeSlug, locale, canManageKnowled
   }, [notice]);
 
   const selected = assets.find((asset) => asset.id === selectedId) ?? null;
+  const dialogOpen = importOpen || Boolean(selected);
+  useEffect(() => {
+    if (dialogOpen) return;
+    trigger.current?.focus({ preventScroll: true });
+    trigger.current = null;
+  }, [dialogOpen]);
+
+  function openImport() {
+    trigger.current = document.activeElement as HTMLElement;
+    setImportOpen(true);
+  }
+
+  function closeImport() {
+    setImportOpen(false);
+    setCaptureAsset(null);
+    if (changedDuringImport.current) void loadLibrary({ silent: true });
+    changedDuringImport.current = false;
+  }
   const metrics = useMemo(() => ({
     total: assets.length,
     ready: assets.filter((asset) => asset.status === "ready").length,
@@ -185,14 +207,14 @@ export function DashboardKnowledgeLibrary({ activeSlug, locale, canManageKnowled
           <h1>{zh ? "把每份资料变成可控、可复用的知识。" : "Turn every source into controlled, reusable knowledge."}</h1>
           <span>{zh ? "统一管理文件、网页和手工知识，并明确哪些对外代理可以在什么场景下使用。" : "Manage files, webpages, and authored knowledge with explicit representative permissions."}</span>
         </div>
-        <button className="knowledge-primary-button" onClick={() => setImportOpen(true)} type="button">
+        <button className="knowledge-primary-button" onClick={openImport} type="button">
           <span>＋</span>{zh ? "导入知识" : "Import knowledge"}
         </button>
       </header>
 
       <section className="knowledge-metrics" aria-label={zh ? "知识库摘要" : "Knowledge summary"}>
         <Metric label={zh ? "当前知识" : "Active knowledge"} value={String(metrics.total).padStart(2, "0")} detail={zh ? "当前筛选范围" : "Current filtered view"} />
-        <Metric label={zh ? "处理完成" : "Ready"} value={String(metrics.ready).padStart(2, "0")} detail={zh ? "可以被代表使用" : "Available to representatives"} tone="ready" />
+        <Metric label={zh ? "处理完成" : "Ready"} value={String(metrics.ready).padStart(2, "0")} detail={zh ? "库内处理完成" : "Processed in library"} tone="ready" />
         <Metric label={zh ? "处理中" : "Processing"} value={String(metrics.processing).padStart(2, "0")} detail={zh ? "正在提取或索引" : "Extracting or indexing"} tone="processing" />
         <Metric label={zh ? "异常" : "Failed"} value={String(metrics.failed).padStart(2, "0")} detail={zh ? "需要检查或重试" : "Needs review or retry"} tone={metrics.failed ? "failed" : undefined} />
         <Metric label={zh ? "已关联代表" : "Linked"} value={String(metrics.linked).padStart(2, "0")} detail={zh ? "至少授权给一个代表" : "Linked to at least one rep"} />
@@ -217,21 +239,21 @@ export function DashboardKnowledgeLibrary({ activeSlug, locale, canManageKnowled
           <FilterSelect label={zh ? "权限" : "Visibility"} onChange={setVisibility} value={visibility} options={[["", zh ? "全部权限" : "All visibility"], ...visibilityOptions.map((option) => [option.value, zh ? option.zh : option.en] as [string, string])]} />
         </div>
 
-        <div className="knowledge-table-wrap">
+        <div className="knowledge-table-wrap" role="region" aria-label={zh ? "知识文件" : "Knowledge assets"} tabIndex={0}>
           <table className="knowledge-table">
             <thead><tr><th>{zh ? "知识" : "Knowledge"}</th><th>{zh ? "类型 / 标签" : "Type / tags"}</th><th>{zh ? "处理状态" : "Status"}</th><th>{zh ? "权限" : "Visibility"}</th><th>{zh ? "关联代表" : "Representatives"}</th><th>{zh ? "更新时间" : "Updated"}</th><th><span className="sr-only">Actions</span></th></tr></thead>
             <tbody>
               {loading ? <LoadingRows /> : assets.length ? assets.map((asset) => (
-                <tr className={selectedId === asset.id ? "is-selected" : undefined} key={asset.id} onClick={() => setSelectedId(asset.id)}>
-                  <td><div className={`knowledge-file-icon is-${asset.kind}`}>{fileMark(asset.kind)}</div><div className="knowledge-file-name"><strong>{asset.title}</strong><span>{asset.originalFileName ?? asset.sourceUrl ?? (zh ? "手工录入" : "Manual entry")}</span></div></td>
+                <tr className={selectedId === asset.id ? "is-selected" : undefined} key={asset.id} onClick={event => { trigger.current = event.currentTarget.querySelector("button"); setSelectedId(asset.id); }}>
+                  <td><div className={`knowledge-file-icon is-${asset.kind}`}>{fileMark(asset.kind)}</div><div className="knowledge-file-name"><strong title={asset.title}>{asset.title}</strong><span>v{asset.processingVersion} · {asset.originalFileName ?? asset.sourceUrl ?? (zh ? "手工录入" : "Manual entry")}</span></div></td>
                   <td><div className="knowledge-tag-cell"><span className="knowledge-type-pill">{kindLabel(asset.kind)}</span>{asset.tags.slice(0, 2).map((tag) => <em key={tag}>{tag}</em>)}{asset.tags.length > 2 ? <small>+{asset.tags.length - 2}</small> : null}</div></td>
                   <td><StatusBadge status={asset.status} zh={zh} /></td>
                   <td><span className="knowledge-visibility"><i>{visibilityIcon(asset.visibility)}</i>{visibilityLabel(asset.visibility, zh)}</span></td>
                   <td><RepresentativeStack links={asset.representativeLinks} zh={zh} /></td>
                   <td><time>{formatDate(asset.updatedAt, locale)}</time></td>
-                  <td><button aria-label={zh ? "查看详情" : "View details"} className="knowledge-row-open" onClick={(event) => { event.stopPropagation(); setSelectedId(asset.id); }} type="button">→</button></td>
+                  <td><button aria-label={(zh ? "查看详情" : "View details") + " · " + asset.title + " · v" + asset.processingVersion} className="knowledge-row-open" onClick={(event) => { event.stopPropagation(); trigger.current = event.currentTarget; setSelectedId(asset.id); }} type="button">→</button></td>
                 </tr>
-              )) : <tr className="knowledge-empty-row"><td className="knowledge-empty-cell" colSpan={7}><EmptyState hasFilters={Boolean(query || status || kind || visibility)} onImport={() => setImportOpen(true)} zh={zh} /></td></tr>}
+              )) : <tr className="knowledge-empty-row"><td className="knowledge-empty-cell" colSpan={7}><EmptyState hasFilters={Boolean(query || status || kind || visibility)} onImport={openImport} zh={zh} /></td></tr>}
             </tbody>
           </table>
         </div>
@@ -239,7 +261,7 @@ export function DashboardKnowledgeLibrary({ activeSlug, locale, canManageKnowled
       </section>
 
       </div>
-      {importOpen ? <KnowledgeImportDialog repairAsset={captureAsset ?? undefined} activeSlug={activeSlug} locale={locale} onClose={() => { setImportOpen(false); setCaptureAsset(null); }} onCreated={(asset) => { setAssets((current) => sortKnowledgeAssets(current.some((item) => item.id === asset.id) ? current.map((item) => item.id === asset.id ? asset : item) : [...current, asset])); }} representatives={representatives} /> : null}
+      {importOpen ? <KnowledgeImportDialog repairAsset={captureAsset ?? undefined} activeSlug={activeSlug} locale={locale} onClose={closeImport} onCreated={() => { changedDuringImport.current = true; }} representatives={representatives} /> : null}
       {selected ? (
         <KnowledgeDetailDrawer
           activeSlug={activeSlug}
@@ -297,6 +319,13 @@ function KnowledgeImportDialog({ activeSlug, locale, representatives, onClose, o
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const queueRef = useRef<HTMLElement>(null);
+  const polling = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    polling.current = controller;
+    return () => controller.abort();
+  }, []);
   const isUploading = queue.some((item) => item.status === "uploading");
   const queueProgress = queue.length
     ? Math.round(queue.reduce((total, item) => total + item.progress, 0) / queue.length)
@@ -369,11 +398,14 @@ function KnowledgeImportDialog({ activeSlug, locale, representatives, onClose, o
   }
 
   async function watchProcessing(itemId: string, assetId: string, replacement = false) {
+    const signal = polling.current?.signal;
+    if (!signal || signal.aborted) return;
     let transientFailures = 0;
     for (let attempt = 0; attempt < PROCESSING_POLL_ATTEMPTS; attempt += 1) {
       await waitFor(PROCESSING_POLL_INTERVAL_MS);
+      if (signal.aborted) return;
       try {
-        const response = await knowledgeFetch(activeSlug, `/api/dashboard/knowledge-assets/${assetId}?progress=true`, { cache: "no-store", signal: AbortSignal.timeout(15_000) });
+        const response = await knowledgeFetch(activeSlug, `/api/dashboard/knowledge-assets/${assetId}?progress=true`, { cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
         const { asset } = await readResponse<{ asset: KnowledgeAssetRecord }>(response);
         transientFailures = 0;
         if (!replacement || asset.status === "ready") onCreated(asset);
@@ -393,6 +425,7 @@ function KnowledgeImportDialog({ activeSlug, locale, representatives, onClose, o
             : `File uploaded; ${indexing ? "building search index" : "processing content"}`,
         });
       } catch (pollError) {
+        if (signal.aborted) return;
         transientFailures += 1;
         if (transientFailures >= 4) {
           updateQueueItem(itemId, { status: "processing", assetId, message: zh ? "暂时无法获取进度，可稍后在知识列表查看。" : "Progress temporarily unavailable. Check the library later." });
@@ -419,7 +452,7 @@ function KnowledgeImportDialog({ activeSlug, locale, representatives, onClose, o
       const payload = await uploadKnowledgeFile(activeSlug, form, (progress) => {
         updateQueueItem(item.id, { status: "uploading", progress, message: zh ? `正在上传 ${progress}%` : `Uploading ${progress}%` });
       });
-      if (payload.upload.outcome !== "replaced") onCreated(payload.asset);
+      onCreated(payload.asset);
       updateQueueItem(item.id, { displayName: payload.asset.originalFileName ?? item.file.name });
       if (payload.upload.outcome === "skipped_duplicate") {
         updateQueueItem(item.id, { status: "skipped", progress: 100, assetId: payload.asset.id, message: zh ? "内容完全相同，已跳过" : "Identical content skipped" });
@@ -444,6 +477,7 @@ function KnowledgeImportDialog({ activeSlug, locale, representatives, onClose, o
 
   async function runUploads(items: UploadQueueItem[], policy = conflictPolicy) {
     if (!items.length) return;
+    queueRef.current?.focus();
     setSubmitting(true);
     setError(null);
     try {
@@ -477,6 +511,7 @@ function KnowledgeImportDialog({ activeSlug, locale, representatives, onClose, o
   }
 
   async function runWithRetry(item: UploadQueueItem) {
+    queueRef.current?.focus({ preventScroll: true });
     setSubmitting(true);
     try { await retryQueueItem(item); } finally { setSubmitting(false); }
   }
@@ -532,24 +567,24 @@ function KnowledgeImportDialog({ activeSlug, locale, representatives, onClose, o
         {!repairAsset ? <div hidden={mode !== "obsidian"}><KnowledgeObsidianImport key={obsidianBatch} initialSource={obsidianSource} onSourceChange={setObsidianSource} activeSlug={activeSlug} zh={zh} disabled={submitting || obsidianQueue.some((item) => item.status === "uploading" || item.status === "processing")} onPrepared={preparedObsidian} onNotionPrepared={preparedNotion} onBusyChange={setPreparing} /></div> : null}
         {fileMode ? <>
           {mode === "file" ? <>
-          <div className={`knowledge-dropzone${queue.length ? " has-file" : ""}`} onClick={() => { if (!submitting) fileRef.current?.click(); }} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); if (!submitting) addFiles(Array.from(event.dataTransfer.files)); }}>
-            <input accept=".pdf,.docx,.pptx,.xlsx,.png,.jpg,.jpeg,.txt,.md,.markdown" multiple onChange={(event) => { addFiles(Array.from(event.target.files ?? [])); event.currentTarget.value = ""; }} ref={fileRef} type="file" />
+          <input hidden accept=".pdf,.docx,.pptx,.xlsx,.png,.jpg,.jpeg,.txt,.md,.markdown" multiple onChange={(event) => { addFiles(Array.from(event.target.files ?? [])); event.currentTarget.value = ""; }} ref={fileRef} type="file" />
+          <button type="button" disabled={submitting} className={`knowledge-dropzone${queue.length ? " has-file" : ""}`} onClick={() => { if (!submitting) fileRef.current?.click(); }} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); if (!submitting) addFiles(Array.from(event.dataTransfer.files)); }}>
             <span>{queue.length ? String(queue.length).padStart(2, "0") : "↑"}</span>
             <strong>{queue.length ? (zh ? `${queue.length} 个文件已加入上传队列` : `${queue.length} files in the upload queue`) : (zh ? "拖入多个文件，或点击选择" : "Drop files, or click to browse")}</strong>
             <small>{queue.length ? `${formatBytes(queue.reduce((total, item) => total + item.file.size, 0))} · ${zh ? `单批最多 ${MAX_BATCH_FILES} 个` : `${MAX_BATCH_FILES} files max per batch`}` : (zh ? "PDF、Office、PNG/JPG、TXT、Markdown · 单文件最大 150 MB" : "PDF, Office, PNG/JPG, TXT, Markdown · 150 MB per file")}</small>
-          </div>
+          </button>
           <label className="knowledge-conflict-policy"><div><span>{zh ? "重复文件处理" : "Duplicate handling"}</span><small>{conflictPolicyDescription(conflictPolicy, zh)}</small></div><select disabled={submitting || isUploading || preparing} onChange={(event) => setConflictPolicy(event.target.value as UploadConflictPolicy)} value={conflictPolicy}><option value="skip_duplicates">{zh ? "跳过完全重复内容" : "Skip identical content"}</option><option value="keep_both">{zh ? "始终保留为新副本" : "Always keep a new copy"}</option><option value="replace_existing">{zh ? "覆盖已有文件" : "Replace existing file"}</option></select></label>
           </> : null}
           {mode === "obsidian" && (obsidianSource === "notion" || queue.some(item => item.notionImport)) ? <label className="knowledge-conflict-policy"><div><span>{zh ? "重复文件处理" : "Duplicate handling"}</span><small>{conflictPolicyDescription(conflictPolicy, zh)}</small></div><select disabled={submitting || isUploading || preparing} value={conflictPolicy} onChange={event => setConflictPolicy(event.target.value as UploadConflictPolicy)}><option value="skip_duplicates">{zh ? "跳过完全重复内容" : "Skip identical content"}</option><option value="keep_both">{zh ? "始终保留为新副本" : "Always keep a new copy"}</option><option value="replace_existing">{zh ? "覆盖已有文件" : "Replace existing file"}</option></select></label> : null}
-          {queue.length ? <section className="knowledge-upload-queue" aria-label={zh ? "上传队列" : "Upload queue"}>
-            <header><div><span>{zh ? "上传队列" : "Upload queue"}</span><small>{completedCount}/{queue.length} {zh ? "已完成" : "complete"}{failedCount ? ` · ${failedCount} ${zh ? "失败" : "failed"}` : ""}</small></div><strong>{queueProgress}%</strong></header>
+          {queue.length ? <section ref={queueRef} tabIndex={-1} className="knowledge-upload-queue" aria-label={zh ? "上传队列" : "Upload queue"}>
+            <header><div role="status"><span>{zh ? "上传队列" : "Upload queue"}</span><small>{completedCount}/{queue.length} {zh ? "已完成" : "complete"}{failedCount ? ` · ${failedCount} ${zh ? "失败" : "failed"}` : ""}</small></div><strong>{queueProgress}%</strong></header>
             <div className="knowledge-upload-overall"><i style={{ width: `${queueProgress}%` }} /></div>
             <div className="knowledge-upload-list">{queue.map((item) => <article className={`is-${item.status}`} key={item.id}>
               <span className="knowledge-upload-file-icon">{fileMark(uploadFileKind(item.file.name))}</span>
-              <div className="knowledge-upload-item-main"><header><strong title={item.obsidianImport?.sourcePath ?? item.file.name}>{item.displayName ?? item.file.name}</strong><span>{uploadStatusLabel(item.status, zh)}</span></header><small>{formatBytes(item.file.size)}{item.message ? ` · ${processingErrorText(item.message, zh)}` : ""}</small><div className="knowledge-upload-progress"><i style={{ width: `${item.progress}%` }} /></div></div>
+              <div className="knowledge-upload-item-main"><header><strong title={item.obsidianImport?.sourcePath ?? item.file.name}>{item.displayName ?? item.file.name}</strong><span>{uploadStatusLabel(item.status, zh)}</span></header><small role={item.status === "failed" ? "alert" : undefined}>{formatBytes(item.file.size)}{item.message ? ` · ${processingErrorText(item.message, zh)}` : ""}</small><div className="knowledge-upload-progress"><i style={{ width: `${item.progress}%` }} /></div></div>
               <div className="knowledge-upload-actions">
                 {item.previewText !== undefined ? <button type="button" disabled={preparing} aria-label={zh ? `预览 ${item.file.name}` : `Preview ${item.file.name}`} aria-haspopup="dialog" onClick={() => setPreviewingId(item.id)}>{zh ? "预览" : "Preview"}</button> : null}
-                {item.status === "failed" && !requiresKnowledgeSourceChange(item.message) ? <button disabled={submitting || preparing} onClick={() => void runWithRetry(item)} type="button">↻ {item.assetId ? (zh ? "重新处理" : "Reprocess") : (zh ? "重传" : "Retry")}</button> : null}
+                {item.status === "failed" && !requiresKnowledgeSourceChange(item.message) ? <button disabled={submitting || preparing} aria-label={[(item.assetId ? zh ? "重新处理" : "Reprocess" : zh ? "重传" : "Retry"), item.file.name].join(" · ")} onClick={() => void runWithRetry(item)} type="button">↻ {item.assetId ? (zh ? "重新处理" : "Reprocess") : (zh ? "重传" : "Retry")}</button> : null}
                 {item.status === "skipped" ? <button onClick={() => void runUploads([item], "replace_existing")} type="button">↻ {zh ? "覆盖重传" : "Replace"}</button> : null}
                 {!(["uploading", "processing"] as UploadQueueStatus[]).includes(item.status) ? <button aria-label={zh ? `移除 ${item.file.name}` : `Remove ${item.file.name}`} className="is-remove" disabled={submitting || preparing} onClick={() => removeQueueItem(item)} type="button">×</button> : null}
               </div>
@@ -604,7 +639,7 @@ function KnowledgeDetailDrawer({ activeSlug, asset, canManageKnowledgeTasks, loc
   }
 
   return <div className="knowledge-drawer-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) onClose(); }} role="presentation"><aside aria-label={zh ? "知识详情" : "Knowledge details"} aria-modal="true" className="knowledge-detail-drawer" role="dialog">
-    <header><div className={`knowledge-detail-icon is-${asset.kind}`}>{fileMark(asset.kind)}</div><div><span>{kindLabel(asset.kind)} · {asset.originalFileName ?? (asset.kind === "url" ? "URL" : (zh ? "手工文本" : "Manual text"))}</span><h2>{asset.title}</h2><StatusBadge status={asset.status} zh={zh} /></div><button aria-label={zh ? "关闭" : "Close"} onClick={onClose} type="button">×</button></header>
+    <header><div className={`knowledge-detail-icon is-${asset.kind}`}>{fileMark(asset.kind)}</div><div><span>{kindLabel(asset.kind)} · {asset.originalFileName ?? (asset.kind === "url" ? "URL" : (zh ? "手工文本" : "Manual text"))}</span><h2>{asset.title} · v{asset.processingVersion}</h2><StatusBadge status={asset.status} zh={zh} /></div><button aria-label={zh ? "关闭" : "Close"} onClick={onClose} type="button">×</button></header>
     <nav>{(["overview", "content", "access", "logs"] as const).map((item) => <button className={tab === item ? "is-active" : undefined} key={item} onClick={() => setTab(item)} type="button">{item === "overview" ? (zh ? "概览" : "Overview") : item === "content" ? (zh ? "提取正文" : "Extracted text") : item === "access" ? (zh ? "权限与代表" : "Access & reps") : (zh ? "处理日志" : "Processing logs")}{item === "logs" ? <span>{asset.processingLogs.length}</span> : null}</button>)}</nav>
     <div className="knowledge-detail-body">
       {tab === "overview" ? <><section className="knowledge-summary-card"><span>{zh ? "自动摘要" : "Generated summary"}</span><p>{asset.summary ?? (zh ? "处理完成后会在这里生成摘要。" : "A summary will appear after processing.")}</p></section>{asset.processingError ? <div className="knowledge-processing-error"><strong>{zh ? "处理失败" : "Processing failed"}</strong><p>{processingErrorText(asset.processingError, zh)}</p>{!asset.extractedText && !requiresKnowledgeSourceChange(asset.processingError) ? <button onClick={() => void onAction(asset.id, "reprocess")} type="button">↻ {zh ? "重新处理" : "Reprocess"}</button> : null}{asset.kind === "url" && asset.status === "failed" ? <button onClick={onBrowserCapture} type="button">{zh ? "浏览器采集" : "Capture in browser"} ↗</button> : null}</div> : null}<DetailFacts asset={asset} locale={locale} /><section className="knowledge-tag-section"><div><span>{zh ? "手工标签" : "Manual tags"}</span>{asset.tags.length ? asset.tags.map((tag) => <em key={tag}>{tag}</em>) : <small>{zh ? "暂无" : "None"}</small>}</div><div><span>{zh ? "自动标签" : "Generated tags"}</span>{asset.autoTags.length ? asset.autoTags.map((tag) => <em className="is-auto" key={tag}>✦ {tag}</em>) : <small>{zh ? "暂无" : "None"}</small>}</div></section><section className="knowledge-linked-summary"><div><span>{zh ? "正在使用这条知识" : "Representatives using this"}</span><strong>{asset.representativeLinks.filter((link) => link.enabled).length}</strong></div><RepresentativeStack links={asset.representativeLinks} zh={zh} /><button onClick={() => setTab("access")} type="button">{zh ? "管理权限" : "Manage access"} →</button></section></> : null}
@@ -835,10 +870,21 @@ function useModalBehavior(onClose: () => void, selector: string) {
       region.element.inert = true;
       region.element.setAttribute("aria-hidden", "true");
     }
-    const firstButton = document.querySelector<HTMLElement>(`${selector} button`);
-    firstButton?.focus();
+    const dialog = document.querySelector<HTMLElement>(selector);
+    dialog?.querySelector<HTMLElement>("button:not(:disabled)")?.focus();
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") onCloseRef.current();
+      if (event.key !== "Tab" || !dialog) return;
+      const controls = [...dialog.querySelectorAll<HTMLElement>(
+        'button, a[href], input, textarea, select, [tabindex="0"]',
+      )].filter(el => !el.matches(":disabled") && el.tabIndex >= 0 && el.getClientRects().length && !el.closest("[inert]"));
+      const first = controls[0], last = controls.at(-1);
+      if (!first || !last) return;
+      const active = document.activeElement;
+      if (!dialog.contains(active) || (event.shiftKey ? active === first : active === last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => {

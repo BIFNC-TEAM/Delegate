@@ -2,6 +2,7 @@ import { localTraceEvent } from "@delegate/runtime/local-trace";
 import type { PiModelBinding } from "../pi/types";
 import { createPiModelBindingFromEnv } from "../pi/provider";
 import { resolveV2Budget } from "./config";
+import { isSkillToolName } from "./skill-tools";
 import { z } from "zod";
 
 /** Same installed PI provider client, with no hidden infrastructure retries. */
@@ -12,9 +13,12 @@ export function createV2ModelBindingFromEnv(env: NodeJS.ProcessEnv = process.env
   const modelEnv = resolveV2ModelEnv(env);
   const configuredContextWindow = env.DELEGATE_PI_CONTEXT_WINDOW_TOKENS?.trim();
   const contextWindow = z.coerce.number().int().positive().parse(configuredContextWindow || 32_768);
+  // Direct worker/evaluation processes do not inherit compose.yml's default.
+  const responseHeaderTimeoutMs = z.coerce.number().int().positive().max(2_147_483_647)
+    .catch(30_000).parse(modelEnv.DELEGATE_MODEL_TIMEOUT_MS);
   const created = createPiModelBindingFromEnv({
     ...modelEnv, DELEGATE_PI_MODEL_MAX_RETRIES: "0", DELEGATE_PI_MAX_OUTPUT_TOKENS: String(budget.outputTokens),
-  }, undefined, contextWindow);
+  }, undefined, contextWindow, responseHeaderTimeoutMs);
   if (!created.ok) return created;
   const result = { ...created, binding: withV2TransportCompatibility(created.binding) };
   const model = result.binding.model;
@@ -72,7 +76,10 @@ function withV2TransportCompatibility(binding: PiModelBinding): PiModelBinding {
           result = rest;
         }
       }
-      localTraceEvent("provider.request_payload", { api: model.api, model: model.id, payload: result });
+      const hasSkillContext = context.messages.some(message => message.role === "toolResult" && isSkillToolName(message.toolName)
+        || message.role === "assistant" && message.content.some(item => item.type === "toolCall" && isSkillToolName(item.name)));
+      localTraceEvent("provider.request_payload", { api: model.api, model: model.id,
+        ...(hasSkillContext ? { skillContentRedacted: true } : context.systemPrompt ? { systemPromptRedacted: true } : { payload: result }) });
       return result;
     },
   });

@@ -1,12 +1,14 @@
 import { resolvePublicChatClientAddress } from "../public-client-address";
-import { publicDraftScope } from "../public-checkout-scope";
-import { withLocalTrace, localTraceEvent, localTraceEventLazy } from "@delegate/runtime/local-trace";
+import { publicCheckoutScope, publicDraftScope } from "../public-checkout-scope";
+import { isCsv } from "../csv-file";
+import { withLocalTrace, localTraceEvent, localTraceEventLazy, markLocalTraceSensitive } from "@delegate/runtime/local-trace";
 import { createHash, randomUUID } from "node:crypto";
 
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 
 import { demoRepresentative } from "@delegate/domain";
+import { publicSkillSelectionPrefix } from "@delegate/web-data/public-skill-selection";
 import { parseTaskControlCommand } from "@delegate/runtime";
 import {
   createV2ModelBindingFromEnv,
@@ -16,17 +18,19 @@ import {
   acceptInboundConversationMessage,
   controlPublicAudienceTask,
   AgentWalletReconciliationError,
-  buildRepresentativeRuntimeProfile,
   buildWebAudienceExternalUserId,
+  checkPublicClawHubSkillSelection,
   ConversationIngressValidationError,
   getUserAgentWalletBalance,
   getPublicConversationHistory,
+  getPublicRepresentativeAccess,
   getPublicRepresentativeRuntime,
   resolvePublicAudienceWalletExternalUserId,
   enforcePublicChatNetworkAdmission,
   enforcePublicChatPrincipalAdmission,
   deleteArtifactObject,
   PublicChatRateLimitError,
+  findWebAttachmentReplay,
   resolveWebAudienceContact,
   resolveWebAudienceConversation,
   ServiceCreditRequiredError,
@@ -44,6 +48,7 @@ import {
 import {
   assertPublicAudienceResourceOwner,
   publicAudiencePrincipalErrorStatus,
+  type PublicAudienceRequestPrincipal,
   resolvePublicAudienceRequestPrincipal,
   setPublicAudienceSessionCookie,
 } from "../public-principal";
@@ -53,7 +58,7 @@ export async function GET(
   { params }: { params: Promise<{ slug: string }> },
 ) {
   const { slug } = await params;
-  const runtime = await getPublicRepresentativeRuntime(slug);
+  const runtime = await getPublicRepresentativeAccess(slug);
   if (runtime.status !== "available") return publicRuntimeError(runtime.status);
 
   try {
@@ -62,6 +67,8 @@ export async function GET(
       cookieStore: await cookies(),
     });
     const { principal, sessionState } = audienceRequest;
+    const changed = checkChatScope(request, slug, audienceRequest, false);
+    if (changed) return changed;
     let history = { state: "new", humanActive: false, freeRepliesUsed: 0, messages: [] as Array<unknown> };
     try {
       history = await getPublicConversationHistory({
@@ -137,26 +144,49 @@ async function postChat(
       });
     }
     const { body, attachmentFiles } = await readPublicChatRequest(request);
+    if (body.message.startsWith("$@")) markLocalTraceSensitive();
     localTraceEvent("http.parsed", { body, attachments: attachmentFiles.map(file => ({ name: file.name, size: file.size, type: file.type })) });
-    // The conversation store and task runner require a non-empty turn. Keep
-    // attachment-only turns neutral, without inventing instructions for the agent.
-    if (/^\d{7}$/.test(slug)) {
-      if (body.message.length > 2000) return privateJson({ error: "单条消息不能超过 2000 字。", code: "message_too_long" }, 400);
-      if (!body.message && attachmentFiles.length) body.message = "[附件]";
+    const numericSlug = /^\d{7}$/.test(slug);
+    if (numericSlug) {
+      // Exempt only the skill selector and one delimiter. Extra whitespace
+      // counts against the prompt limit, and admission still checks the full wire message.
+      const prefix = publicSkillSelectionPrefix.exec(body.message)?.[0];
+      const prefixLength = prefix ? prefix.trimEnd().length + (prefix.endsWith("\r\n") ? 2 : 1) : 0;
+      if (body.message.length - prefixLength > 2000) {
+        return privateJson({ error: "单条消息不能超过 2000 字。", code: "message_too_long" }, 400);
+      }
     }
-    if (!body.message) return privateJson({ error: "Message is required." }, 400);
+    if (!body.message && (!numericSlug || !attachmentFiles.length)) {
+      return privateJson({ error: "Message is required." }, 400);
+    }
     const control = parseTaskControlCommand(body.message);
     if (control) {
       if (attachmentFiles.length) return privateJson({ error: "Task controls do not accept attachments.", code: "task_control_attachments_not_allowed" }, 400);
       const audienceRequest = await resolvePublicAudienceRequestPrincipal({ representativeSlug: slug, cookieStore: await cookies() });
+      const changed = checkChatScope(request, slug, audienceRequest, false);
+      if (changed) return changed;
       await audienceRequest.revalidate();
       const result = await controlPublicAudienceTask({ representativeSlug: slug, audienceIdentityId: audienceRequest.principal.audienceIdentityId, audienceId: audienceRequest.principal.audienceId, ...control });
-      const response = privateJson({ status: "completed", reply: { role: "assistant", text: result.text }, taskControl: { outcome: result.outcome, tasks: result.tasks } }, 200);
+      const response = privateJson({
+        status: "completed",
+        reply: { role: "assistant", text: result.text,
+          ...("attachments" in result ? { attachments: result.attachments } : {}) },
+        taskControl: { outcome: result.outcome, tasks: result.tasks },
+      }, 200);
       setPublicAudienceSessionCookie(response, request, slug, audienceRequest.sessionState);
       return response;
     }
     const runtime = await getPublicRepresentativeRuntime(slug);
     if (runtime.status !== "available") return publicRuntimeError(runtime.status);
+    const workbench = numericSlug && runtime.setup.id.startsWith("onboarding-");
+    if (workbench && attachmentFiles.some(isCsv)) {
+      return privateJson({ error: "请登录后使用 CSV 文件任务入口单独上传。", code: "csv_requires_file_task" }, 400);
+    }
+    if (!body.message) {
+      if (!workbench) return privateJson({ error: "Message is required." }, 400);
+      // The conversation store requires text. Keep attachment-only turns neutral.
+      body.message = "[附件]";
+    }
     if (!publicMemoryDisclosureMatches(
       body.memoryDisclosure,
       runtime.governedMemoryDisclosure,
@@ -171,11 +201,14 @@ async function postChat(
       );
     }
 
-    const { principal, sessionState } =
+    const { principal, sessionState, v2ApprovalAuth } =
       await resolvePublicAudienceRequestPrincipal({
       representativeSlug: slug,
       cookieStore: await cookies(),
     });
+
+    const changed = checkChatScope(request, slug, { principal, sessionState }, attachmentFiles.length > 0);
+    if (changed) return changed;
 
     if (process.env.DATABASE_URL?.trim()) {
       await enforcePublicChatPrincipalAdmission({
@@ -184,8 +217,34 @@ async function postChat(
       });
     }
 
+    let replayOnly = false;
+    if (body.message.startsWith("$@")) {
+      const validSelection = await checkPublicClawHubSkillSelection({
+        representativeSlug: slug,
+        audienceIdentityId: principal.audienceIdentityId,
+        audienceId: principal.audienceId,
+      }, body.message).catch(() => false);
+      // A committed attachment can outlive the catalog that signed its selector.
+      // Compare its bytes under the conversation lock without writing another object.
+      replayOnly = !validSelection && workbench && attachmentFiles.length > 0 && !!body.clientMessageId;
+      if (!validSelection && !replayOnly) {
+        const unavailable = privateJson({ error: "The selected skill is unavailable.", code: "skill_selection_unavailable" }, 409);
+        setPublicAudienceSessionCookie(unavailable, request, slug, sessionState);
+        return unavailable;
+      }
+    }
+
     try {
-      const contact = await resolveWebAudienceContact({
+      const prior = replayOnly && body.clientMessageId ? await findWebAttachmentReplay({
+        representativeId: runtime.setup.id,
+        audienceId: principal.audienceId,
+        audienceIdentityId: principal.audienceIdentityId,
+        clientMessageId: body.clientMessageId,
+      }) : null;
+      if (replayOnly && !prior?.contact) {
+        throw new ConversationIngressValidationError("skill_selection_unavailable", 409);
+      }
+      const contact = prior?.contact ?? await resolveWebAudienceContact({
         representativeId: runtime.setup.id,
         representativeSlug: slug,
         audienceId: principal.audienceId,
@@ -194,7 +253,7 @@ async function postChat(
         principal,
         contact.audienceIdentityId,
       );
-      const conversation = await resolveWebAudienceConversation({
+      const conversation = prior ?? await resolveWebAudienceConversation({
         representativeId: runtime.setup.id,
         contactId: contact.id,
         audienceId: principal.audienceId,
@@ -219,9 +278,10 @@ async function postChat(
         representativeSlug: slug,
       });
       let accepted: Awaited<ReturnType<typeof acceptInboundConversationMessage>>;
-      let uploadedAttachments: Awaited<ReturnType<typeof uploadPublicChatAttachments>> = [];
+      let uploadedAttachments: Awaited<ReturnType<typeof preparePublicChatAttachments>> = [];
       try {
-        uploadedAttachments = await uploadPublicChatAttachments({
+        uploadedAttachments = await preparePublicChatAttachments({
+          replayOnly,
           representativeId: runtime.setup.id,
           audienceIdentityId: principal.audienceIdentityId,
           clientMessageId,
@@ -231,10 +291,11 @@ async function postChat(
         accepted = await acceptInboundConversationMessage({
           representativeSlug: slug,
           conversationId: conversation.id,
+          ...(replayOnly ? { replayOnly: true } : {}),
           text: body.message,
           senderId: principal.audienceId,
           ...(principal.sourceIdentityLinkId
-            ? { sourceIdentityLinkId: principal.sourceIdentityLinkId }
+            ? { sourceIdentityLinkId: principal.sourceIdentityLinkId, ...(v2ApprovalAuth ? { v2ApprovalAuth } : {}) }
             : {}),
           senderDisplayName:
             contact.displayName || contact.username || "Web visitor",
@@ -252,9 +313,9 @@ async function postChat(
             idempotencyKey: `public_chat:${conversation.id}:${clientMessageId}:reserve`,
           },
         });
-        if (accepted.replayed) await cleanupPublicChatAttachments(uploadedAttachments);
+        if (accepted.replayed && !replayOnly) await cleanupPublicChatAttachments(uploadedAttachments);
       } catch (acceptError) {
-        await cleanupPublicChatAttachments(uploadedAttachments);
+        if (!replayOnly) await cleanupPublicChatAttachments(uploadedAttachments);
         if (acceptError instanceof ServiceCreditRequiredError) {
           const usage = await derivePublicWalletUsage({
             representativeId: runtime.setup.id,
@@ -312,10 +373,10 @@ async function postChat(
       if (!shouldUseNonPersistentDemoChat(error, slug)) throw error;
     }
 
-    const representative = buildRepresentativeRuntimeProfile(runtime.setup);
+    // The offline demo has no published workspace. A profile is display data.
     const usage = deriveTierUsage({
       freeRepliesUsed: 0,
-      freeReplyLimit: representative.contract.freeReplyLimit,
+      freeReplyLimit: runtime.setup.contract.freeReplyLimit,
     });
     const modelBinding = createV2ModelBindingFromEnv();
     if (!modelBinding.ok) {
@@ -333,7 +394,7 @@ async function postChat(
       requestId, sessionId: principal.audienceId, scope: requestId, userText: body.message, timezone,
       model: modelBinding.binding, tools: [], authorize: async () => undefined,
       context: { traceId: requestId, runId: requestId, sessionId: principal.audienceId, timezone, attachments: [], idempotencyKey: requestId },
-      instructions: `Representative: ${representative.name}. Role: ${representative.tagline}. Tone: ${representative.tone}. This nonpersistent demo has no knowledge or execution tools. Explain unavailable capabilities; do not imply a real lookup or action.`,
+      instructions: "This nonpersistent demo has no knowledge or execution tools. Explain unavailable capabilities and never imply a real lookup or action.",
       budget: { activeMs: 30000, finalReserveMs: 5000, modelTurns: 2 },
     });
     if (piResult.status === "failed" || piResult.status === "cancelled") {
@@ -359,6 +420,9 @@ async function postChat(
     localTraceEvent("http.error", { error });
     if (error instanceof Error && error.message === "public_task_control_conflict") return privateJson({ error: "Task state changed. Check its current state before trying again.", code: "task_control_conflict" }, 409);
     if (error instanceof ConversationIngressValidationError) {
+      if (error.message === "skill_selection_unavailable") {
+        return privateJson({ error: "The selected skill is unavailable. Refresh the skill list.", code: error.message }, 409);
+      }
       return privateJson(
         {
           error: error.message,
@@ -425,7 +489,8 @@ async function readPublicChatRequest(request: Request) {
   };
 }
 
-async function uploadPublicChatAttachments(input: {
+async function preparePublicChatAttachments(input: {
+  replayOnly: boolean;
   representativeId: string;
   audienceIdentityId: string;
   clientMessageId: string;
@@ -469,7 +534,7 @@ async function uploadPublicChatAttachments(input: {
     for (const [index, attachment] of attachmentDrafts.entries()) {
       const checksum = createHash("sha256").update(attachment.body).digest("hex");
       const objectKey = `${validated[index]!.objectKey}-${checksum}`;
-      await writeArtifactObject({
+      if (!input.replayOnly) await writeArtifactObject({
         objectKey,
         body: attachment.body,
         contentType: attachment.mimeType,
@@ -485,7 +550,7 @@ async function uploadPublicChatAttachments(input: {
     return uploaded;
   } catch (error) {
     localTraceEvent("http.error", { error });
-    await cleanupPublicChatAttachments(uploaded);
+    if (!input.replayOnly) await cleanupPublicChatAttachments(uploaded);
     throw error;
   }
 }
@@ -570,6 +635,24 @@ async function resolvePublicWalletExternalUserId(input: {
   });
 }
 
+// Comparison markers bind a browser draft to the page that displayed it.
+// They never replace authentication. Older clients supplied neither marker.
+function checkChatScope(
+  request: Request, slug: string,
+  { principal, sessionState }: Pick<PublicAudienceRequestPrincipal, "principal" | "sessionState">,
+  hasFiles: boolean,
+) {
+  const draft = request.headers.get("X-Delegate-Draft-Scope");
+  const account = request.headers.get("X-Delegate-Checkout-Scope");
+  if (draft === null && account === null) return null;
+  const expectedAccount = principal.mode === "authenticated"
+    ? publicCheckoutScope(slug, principal.audienceIdentityId) : "anonymous";
+  if (draft === publicDraftScope(slug, sessionState.audienceId) && account === expectedAccount) return null;
+  return privateJson(hasFiles
+    ? { error: "访客身份已变化，请刷新页面并重新选择附件。", code: "attachment_scope_changed" }
+    : { error: "访客身份已变化，请刷新页面后再操作。", code: "chat_scope_changed" }, 409);
+}
+
 function privateJson(body: unknown, status: number) {
   return NextResponse.json(body, {
     status,
@@ -610,6 +693,7 @@ function walletReconciliationErrorResponse(error: unknown) {
 
 function shouldUseNonPersistentDemoChat(error: unknown, representativeSlug: string): boolean {
   return process.env.NODE_ENV !== "production"
+    && !process.env.DATABASE_URL?.trim()
     && representativeSlug === demoRepresentative.slug
     && isPrismaUnavailableError(error);
 }

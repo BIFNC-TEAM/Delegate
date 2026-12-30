@@ -19,6 +19,14 @@ describe("public citation Markdown source-to-render mapping", () => {
     expect(html).not.toContain("href="); expect(html).not.toContain("https://example.com");
     expect(html).not.toContain("reference source");
   });
+  it("keeps the cited words as the button name and describes the action separately", () => {
+    const html = annotated('<reference source="1">放映开始前 10 分钟开放检票。</reference>');
+    expect(html).toContain('aria-description="查看来源"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain(">放映开始前 10 分钟开放检票。</button>");
+    expect(html).not.toContain('aria-label="查看来源"');
+    expect(html).not.toContain("aria-controls=");
+  });
   it("supports per-cell ranges and independent source reuse", () => {
     const html = annotated('| A | B |\n| - | - |\n| <reference source="1">甲</reference> | <reference source="1,2">**乙**</reference> |');
     expect(html).toContain("<table>"); expect(html).toContain('data-citation-range="range-0"'); expect(html).toContain('data-citation-range="range-1"');

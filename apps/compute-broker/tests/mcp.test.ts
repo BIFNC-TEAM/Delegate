@@ -11,6 +11,9 @@ import { z } from "zod";
 process.env.COMPUTE_BROKER_INTERNAL_TOKEN ??= "test-internal-token";
 process.env.DELEGATE_ALLOW_PRIVATE_MCP_TEST_ENDPOINTS = "true";
 
+// Load broker configuration after setting the test environment, before any fetch stub or test timer.
+const { callRemoteMcpTool, listRemoteMcpTools, McpTransportError } = await import("../src/mcp");
+
 type TestServer = {
   url: string;
   close: () => Promise<void>;
@@ -30,12 +33,15 @@ afterAll(async () => {
 });
 
 describe("callRemoteMcpTool", () => {
-  it("authenticates discovery only at the official search endpoint using the server-held key", async () => {
+  it("authenticates discovery only at the official search endpoint using the server-held key", async ({ onTestFinished }) => {
     const endpoint = "https://dashscope.aliyuncs.com/api/v1/mcps/EnhancedSearch/mcp";
     const calls: Array<{ url: string; authorization: string | null; body: any }> = [];
-    const original = global.fetch;
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    });
     vi.stubEnv("DELEGATE_BAILIAN_API_KEY", "SYNTHETIC_SEARCH_KEY_ONLY");
-    global.fetch = (async (url, init) => {
+    vi.stubGlobal("fetch", (async (url, init) => {
       const body = init?.body ? JSON.parse(String(init.body)) : {};
       calls.push({ url: String(url), authorization: new Headers(init?.headers).get("authorization"), body });
       if (body.id === undefined) return new Response(null, { status: 202 });
@@ -43,17 +49,15 @@ describe("callRemoteMcpTool", () => {
         ? { protocolVersion: body.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "synthetic", version: "1" } }
         : { tools: [{ name: "search_pro", inputSchema: { type: "object", properties: { query: { type: "string" } } } }] };
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }), { headers: { "content-type": "application/json" } });
-    }) as typeof fetch;
-    try {
-      const { listRemoteMcpTools } = await import("../src/mcp");
-      await listRemoteMcpTools({ binding: { serverUrl: endpoint, transportKind: "streamable_http" } });
-      expect(calls.some(c => c.body.method === "tools/list")).toBe(true);
-      expect(calls.every(c => c.url === endpoint && c.authorization === "Bearer SYNTHETIC_SEARCH_KEY_ONLY")).toBe(true);
-      expect(JSON.stringify(calls.map(c => c.body))).not.toContain("SYNTHETIC_SEARCH_KEY_ONLY");
-    } finally { global.fetch = original; vi.unstubAllEnvs(); }
+    }) satisfies typeof fetch);
+
+    await listRemoteMcpTools({ binding: { serverUrl: endpoint, transportKind: "streamable_http" } });
+    expect(calls.some(c => c.body.method === "tools/list")).toBe(true);
+    expect(calls.every(c => c.url === endpoint && c.authorization === "Bearer SYNTHETIC_SEARCH_KEY_ONLY")).toBe(true);
+    expect(JSON.stringify(calls.map(c => c.body))).not.toContain("SYNTHETIC_SEARCH_KEY_ONLY");
   });
+
   it("calls an MCP tool over streamable HTTP and returns a summarized result", async () => {
-    const { callRemoteMcpTool } = await import("../src/mcp");
     const onBeforeToolCall = vi.fn().mockResolvedValue(undefined);
     const result = await callRemoteMcpTool({
       binding: {
@@ -82,7 +86,6 @@ describe("callRemoteMcpTool", () => {
   });
 
   it("supports the legacy SSE transport when a binding requests it", async () => {
-    const { callRemoteMcpTool } = await import("../src/mcp");
     const result = await callRemoteMcpTool({
       binding: {
         id: "binding_weather_sse",
@@ -106,7 +109,6 @@ describe("callRemoteMcpTool", () => {
   });
 
   it("rejects non-JSON-safe tool arguments before any remote request", async () => {
-    const { callRemoteMcpTool } = await import("../src/mcp");
     const originalFetch = global.fetch;
     let fetchCount = 0;
     global.fetch = (async () => {
@@ -143,7 +145,6 @@ describe("callRemoteMcpTool", () => {
   });
 
   it("does not retry an MCP invocation after an uncertain transport failure", async () => {
-    const { callRemoteMcpTool, McpTransportError } = await import("../src/mcp");
     const originalFetch = global.fetch;
     let fetchCount = 0;
     const onBeforeToolCall = vi.fn().mockResolvedValue(undefined);
@@ -186,7 +187,6 @@ describe("callRemoteMcpTool", () => {
   });
 
   it("retries one transient failure for a server-verified idempotent read", async () => {
-    const { callRemoteMcpTool } = await import("../src/mcp");
     const originalFetch = global.fetch;
     const retryServer = await startStreamableServer();
     let fetchCount = 0;
@@ -235,7 +235,6 @@ describe("callRemoteMcpTool", () => {
   });
 
   it("classifies a nested fetch timeout without leaking private details", async () => {
-    const { callRemoteMcpTool, McpTransportError } = await import("../src/mcp");
     const originalFetch = global.fetch;
     const timeout = Object.assign(new Error("private upstream detail"), {
       name: "TimeoutError",

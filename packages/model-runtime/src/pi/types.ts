@@ -2,6 +2,7 @@ import type {
   StreamFn
 } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
+import type { TransportTiming } from "./transport-timing";
 
 
 
@@ -46,10 +47,12 @@ export type PiSpan = {
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
+  platformSystemRevision?: string;
   cacheHit?: boolean;
   coldStart?: boolean;
   resultRef?: string;
   error?: string;
+  transport?: TransportTiming;
 };
 
 export type PiRuntimeEvent = {
@@ -121,7 +124,9 @@ export type PiCapabilityResult = {
   details?: Record<string, unknown>;
   sources?: PiSource[];
   /** Host-authored per-source bodies keep source lists and truncation aligned. */
-  sourceContents?: Array<{ sourceId: string; text: string }>;
+  sourceContents?: Array<{ sourceId: string; text: string; leadingContext?: { start: number; end: number } }>;
+  /** Internal authorization coordinates for discovery. They never become evidence or citation sources. */
+  knowledgeCandidates?: Array<{ candidateId: string; title: string; heading?: string; memoryUseItemId: string }>;
   artifacts?: PiArtifact[];
   resultRef?: string;
   contextSourceRef?: string;
@@ -166,6 +171,11 @@ export type PiKnowledgeAdapter = {
     context: PiToolContext;
     signal: AbortSignal;
   }): Promise<PiKnowledgeResult>;
+};
+
+type PiPublicKnowledgeAdapter = {
+  search: (input: Omit<Parameters<PiKnowledgeAdapter["retrieve"]>[0], "maximumResults">) => Promise<PiCapabilityResult>;
+  read(input: { candidateId: string; query: string; context: PiToolContext; signal: AbortSignal }): Promise<PiKnowledgeResult>;
 };
 
 export type PiWebAdapter = {
@@ -253,6 +263,8 @@ export type PiSandboxAdapter = {
     signal: AbortSignal;
     onProgress?: (message: string) => void;
   }): Promise<PiCapabilityResult & {
+    /** A terminal host receipt. It permits summarizing the timeout, never another dispatch. */
+    confirmedCommandTimeout?: true;
     /** Host-verified only: never infer from stdout or accept from remote MCP data.
      * Program/output recovery requires a terminal receipt from the isolated no-egress
      * Python profile, with no deliverable file published. */
@@ -262,6 +274,7 @@ export type PiSandboxAdapter = {
 
 export type PiCapabilityAdapters = {
   knowledge?: PiKnowledgeAdapter;
+  publicKnowledge?: PiPublicKnowledgeAdapter;
   web?: PiWebAdapter;
   mcp?: PiMcpAdapter;
   skills?: PiSkillAdapter;
@@ -282,6 +295,8 @@ export type PiModelAttemptEvent = {
   attempt: number;
   status?: "ok" | "error" | "cancelled";
   httpStatus?: number;
+  timeoutMs?: number;
+  httpTimedOut?: true;
   error?: string;
   willRetry?: boolean;
 };

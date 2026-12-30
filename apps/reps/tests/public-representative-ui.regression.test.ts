@@ -25,6 +25,10 @@ const globalStyles = readFileSync(
 );
 
 describe("public representative product shell", () => {
+  it("keeps the chat grid and rails static even with marketing motion enabled", () => {
+    expect(globalStyles).toMatch(/\.representative-shell\.representative-profile-page::before,\s*\.representative-shell\.representative-profile-page::after\s*\{\s*animation: none;/);
+  });
+
   it("routes account settings to an extensible second-level page", () => {
     expect(pageSource).toContain("<RepresentativeAccountMenu");
     expect(accountMenuSource).toContain('className={`representative-account-menu');

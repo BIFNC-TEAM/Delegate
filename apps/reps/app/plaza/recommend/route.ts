@@ -2,6 +2,7 @@ import { listPublicWorkbenchRepresentatives } from "@delegate/web-data";
 import { recommendServices } from "../recommendation";
 
 export const runtime = "nodejs";
+const MAX_BODY_BYTES = 5_000;
 const windows = new Map<string, {until: number; hits: number}>();
 let active = 0;
 
@@ -14,16 +15,42 @@ function allow(key: string) {
   return ++w.hits <= 10;
 }
 
+async function readTask(request: Request): Promise<string | null> {
+  if (!request.body) return null;
+  if (Number(request.headers.get("content-length")) > MAX_BODY_BYTES) {
+    void request.body.cancel().catch(() => {});
+    return null;
+  }
+  const reader = request.body.getReader();
+  const bytes = new Uint8Array(MAX_BODY_BYTES);
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (size + value.byteLength > MAX_BODY_BYTES) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      bytes.set(value, size);
+      size += value.byteLength;
+    }
+    const input: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(0, size)));
+    if (!input || typeof input !== "object" || !("task" in input)) return null;
+    return typeof input.task === "string" ? input.task.trim() : null;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export async function POST(request: Request) {
   const h = request.headers;
   const origin = h.get("origin") ?? "";
   const fail = (status: number) => Response.json({error:true},{status});
   if (!["http://","https://"].some(s => origin === s + h.get("host")) ||
       (h.has("sec-fetch-site") && h.get("sec-fetch-site") !== "same-origin")) return fail(403);
-  if (h.get("content-type")?.split(";")[0] !== "application/json" || Number(h.get("content-length")) > 5000)
-    return fail(400);
-  const input = await request.json().catch(() => null);
-  const task = typeof input?.task === "string" && input.task.trim();
+  if (h.get("content-type")?.split(";")[0] !== "application/json") return fail(400);
+  const task = await readTask(request).catch(() => null);
   if (!task || task.length > 600) return fail(400);
   if (!allow(h.get("x-forwarded-for")?.split(",").at(-1)?.trim() || "local")) return fail(429);
   active++;

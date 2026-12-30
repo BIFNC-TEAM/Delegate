@@ -1,10 +1,7 @@
 import { createElement } from "react";
-import { createRequire } from "node:module";
-import { readFileSync } from "node:fs";
-import ts from "typescript";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-const { ComputePolicySummary } = loadPolicyModule();
+import { ComputePolicySummary } from "../app/dashboard/compute-policy-status";
 import type { RepresentativeComputePolicyView } from "@delegate/web-data";
 
 const view: RepresentativeComputePolicyView = { asOf: "2026-09-28T00:00:00Z", state: "ready", publishedVersion: { id: "version", number: 3, publishedAt: "2026-09-28T00:00:00Z" }, runtimeCeiling: {
@@ -32,13 +29,3 @@ describe("published compute policy summary markup", () => {
     expect(html).toContain("当前通用代码执行不可用"); expect(html).toContain("受限 Python 需通过会话预检"); expect(html).toContain("公开浏览器仍按单独授权运行");
   });
 });
-
-// Same TSX loader used by the existing memory-settings behavior suite: Next's
-// JSX-preserve config is not a runnable transform in the default Vitest setup.
-function loadPolicyModule(): typeof import("../app/dashboard/compute-policy-status") {
-  const source = readFileSync(new URL("../app/dashboard/compute-policy-status.tsx", import.meta.url), "utf8");
-  const compiled = ts.transpileModule(source, { compilerOptions: { esModuleInterop: true, jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }, fileName: "compute-policy-status.tsx" }).outputText;
-  const loaded = { exports: {} };
-  new Function("require", "module", "exports", compiled)(createRequire(import.meta.url), loaded, loaded.exports);
-  return loaded.exports as typeof import("../app/dashboard/compute-policy-status");
-}

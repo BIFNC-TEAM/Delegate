@@ -7,6 +7,7 @@ import {
   createOrReuseHandoffRequestInTransaction,
   fulfillServicePaymentOrder,
   resolveChannelAudienceIdentity,
+  resolveChannelAvailability,
 } from "@delegate/web-data";
 import {
   handoffFollowUpDedupeKey,
@@ -524,40 +525,105 @@ export async function getActiveRepresentativeSlugForChat(
   return session?.representative.slug ?? null;
 }
 
-export async function getDefaultRepresentativeSlugForTelegramBot():
-Promise<string | null> {
+function defaultTelegramBindingFilter(): Prisma.RepresentativeChannelBindingWhereInput {
   const telegramRuntime = requireTelegramRuntimeContext();
+  return {
+    kind: RepresentativeChannelKind.TELEGRAM,
+    connectionId: telegramRuntime.botId,
+    desiredState: ChannelDesiredState.ACTIVE,
+    ...(telegramRuntime.internalConnectionId.startsWith("legacy:")
+      ? {
+          OR: [
+            { telegramBotConnectionId: null },
+            {
+              telegramBotConnectionId:
+                telegramRuntime.internalConnectionId,
+            },
+          ],
+        }
+      : {
+          telegramBotConnectionId:
+            telegramRuntime.internalConnectionId,
+        }),
+  };
+}
+
+export async function findDefaultTelegramBinding() {
   const bindings = await prisma.representativeChannelBinding.findMany({
-    where: {
-      kind: RepresentativeChannelKind.TELEGRAM,
-      connectionId: telegramRuntime.botId,
-      desiredState: ChannelDesiredState.ACTIVE,
-      ...(telegramRuntime.internalConnectionId.startsWith("legacy:")
-        ? {
-            OR: [
-              { telegramBotConnectionId: null },
-              {
-                telegramBotConnectionId:
-                  telegramRuntime.internalConnectionId,
-              },
-            ],
-          }
-        : {
-            telegramBotConnectionId:
-              telegramRuntime.internalConnectionId,
-          }),
-    },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    where: defaultTelegramBindingFilter(),
     take: 2,
     select: {
-      representative: {
-        select: { slug: true },
-      },
+      id: true, representativeId: true, endpointAssignmentRevision: true, endpointLifecycleRevision: true,
+      representative: { select: { slug: true, activeVersionId: true } },
     },
   });
-  return bindings.length === 1
-    ? bindings[0]?.representative.slug ?? null
-    : null;
+  return bindings.length === 1 ? bindings[0] : undefined;
+}
+
+export async function getDefaultRepresentativeSlugForTelegramBot(): Promise<string | null> {
+  return (await findDefaultTelegramBinding())?.representative.slug ?? null;
+}
+
+// An unsupported group chat has no private conversation. Never create one just
+// to send the DM redirect, or a second group member can move the first binding.
+export async function sendTelegramGroupNotice(
+  target: NonNullable<Awaited<ReturnType<typeof findDefaultTelegramBinding>>>,
+  credentialRevision: number,
+  send: () => Promise<unknown>,
+) {
+  const runtime = requireTelegramRuntimeContext();
+  await prisma.$transaction(async tx => {
+    // Use the same lock order as withActiveTelegramRepresentativeChannelFence.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`telegram-bot-channel:${target.representativeId}`}))`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`telegram-bot-connection:${runtime.botId}`}))`;
+    const candidates = await tx.representativeChannelBinding.findMany({
+      where: defaultTelegramBindingFilter(),
+      take: 2,
+      select: {
+        id: true, representativeId: true, status: true, desiredState: true, healthStatus: true,
+        transport: true, sourceProvider: true,
+        endpointAssignmentRevision: true, endpointLifecycleRevision: true, connectionId: true,
+        telegramBotConnectionId: true,
+        telegramBotConnection: { select: { id: true, botId: true, status: true, credentialRevision: true } },
+        representative: { select: {
+          activeVersionId: true, lifecycleState: true, publicMode: true,
+          runtimePolicyOverlays: {
+            where: { enabled: true },
+            select: { enabled: true, priority: true, startsAt: true, expiresAt: true, payload: true },
+          },
+        } },
+      },
+    });
+    const current = candidates[0];
+    if (candidates.length !== 1 || !current || current.id !== target.id
+      || current.representativeId !== target.representativeId
+      || current.transport !== ChannelTransport.TELEGRAM || current.sourceProvider !== ChannelSourceProvider.TELEGRAM
+      || current.endpointLifecycleRevision !== target.endpointLifecycleRevision
+      || current.representative.activeVersionId !== target.representative.activeVersionId
+      || (current.telegramBotConnection && current.telegramBotConnection.credentialRevision !== credentialRevision)) return;
+    const { representative } = current;
+    const availability = resolveChannelAvailability({
+      channel: "telegram",
+      lifecycleState: representative.lifecycleState,
+      activeVersionId: representative.activeVersionId,
+      publicMode: representative.publicMode,
+      binding: { legacyStatus: current.status, desiredState: current.desiredState, healthStatus: current.healthStatus },
+      telegramEndpoint: {
+        conversationConnectionId: runtime.botId,
+        conversationRepresentativeAssignmentRevision: target.endpointAssignmentRevision,
+        representativeConnectionId: current.connectionId,
+        representativeAssignmentRevision: current.endpointAssignmentRevision,
+        representativeTelegramBotConnectionId: current.telegramBotConnectionId,
+        representativeTelegramBot: current.telegramBotConnection,
+      },
+      overlays: representative.runtimePolicyOverlays.map(overlay => ({
+        ...overlay,
+        payload: overlay.payload && typeof overlay.payload === "object" && !Array.isArray(overlay.payload)
+          ? overlay.payload : {},
+      })),
+    });
+    if (availability.available) await send();
+  }, { timeout: 30_000 });
 }
 
 export async function setActiveRepresentativeForChat(params: {

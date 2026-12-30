@@ -1,4 +1,5 @@
 "use client";
+import { buildCreatorLoginPathForReturnTo } from "../../auth-guard";
 import { useEffect, useRef, useState } from "react";
 import {
   expressionStyles,
@@ -36,6 +37,8 @@ export function RepresentativeOnboarding({
   onCreated: (slug: string) => void;
 }) {
   const [error, setError] = useState("");
+  const [needsLogin, setNeedsLogin] = useState(false);
+  const [conflictingRequest, setConflictingRequest] = useState(false);
   const [busy, setBusy] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [suggesting, setSuggesting] = useState(false);
@@ -138,6 +141,8 @@ export function RepresentativeOnboarding({
     }
     if (submitting.current) return;
     submitting.current = true;
+    setNeedsLogin(false);
+    setConflictingRequest(false);
     setBusy(true);
     setError("");
     try {
@@ -148,10 +153,20 @@ export function RepresentativeOnboarding({
           ownerName,
           representativeName: draft.name,
           onboarding: draft,
+          operationId: draft.requestId,
         }),
       });
+      if (response.status === 401) {
+        setNeedsLogin(true);
+        return;
+      }
+      if (response.status === 403) throw new Error("创建代表需要组织策略管理权限。请保留输入，获得授权后重试。");
+      if (response.status === 409) {
+        setConflictingRequest(true);
+        throw new Error("创建编号已用于其他内容。输入已保留，请先核对目录，确认要另建对外代理时再换用新编号。");
+      }
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "创建失败，请重试。");
+      if (!response.ok || !data?.id || !data?.slug) throw new Error(data?.error || "未收到创建回执，可保留当前输入重试。");
       onCreated(data.slug);
     } catch (e) {
       setError(e instanceof Error ? e.message : "创建失败，请重试。");
@@ -376,11 +391,21 @@ export function RepresentativeOnboarding({
               </>
             ) : null}
           </fieldset>
+          {needsLogin && <a href={buildCreatorLoginPathForReturnTo("/dashboard?view=representatives&repSection=directory&create=1&lang=" + locale)}>
+            登录后继续创建
+          </a>}
           {error ? (
             <p className="d-error" role="alert">
               {error}
             </p>
           ) : null}
+          {conflictingRequest && <div className="d-row">
+            <button type="button" className="d-button" disabled={busy || avatarBusy} onClick={onExit}>返回目录核对</button>
+            <button type="button" className="d-button" disabled={busy || avatarBusy} onClick={() => {
+              change({ requestId: crypto.randomUUID() });
+              setConflictingRequest(false);
+            }}>保留输入，换用新编号</button>
+          </div>}
           <footer className="d-onboard-footer">
             <button
               className="d-button"

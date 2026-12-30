@@ -3,7 +3,7 @@ import { S3Client } from "@aws-sdk/client-s3";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { enqueueKnowledgeIngestion, enqueueKnowledgeIndexRecovery, runKnowledgeIndexReconciliationTick, runKnowledgeIngestionTick } from "../src/knowledge-ingestion";
-import { deleteKnowledgeAsset, setRepresentativeKnowledgeAssetBindings, updateKnowledgeAsset } from "../src/knowledge-library";
+import { deleteKnowledgeAsset, listWorkbenchKnowledgeFiles, setRepresentativeKnowledgeAssetBindings, updateKnowledgeAsset } from "../src/knowledge-library";
 import { getKnowledgeTaskDetails, runKnowledgeMemoryTick } from "../src/knowledge-memory-attempts";
 import { knowledgeBindingKey } from "../src/knowledge-scoped-index";
 import { runKnowledgeSourceCleanupTick } from "../src/knowledge-source-cleanup";
@@ -130,7 +130,7 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       await verificationStarted;
       await enqueueKnowledgeIngestion(owner.id, b.id);
       await tick(b.id);
-      await tick(b.id);
+      // A verified provider receipt should not wait for another 10 s foreground poll.
       expect((await getAsset(b.id)).status).toBe("READY");
       expect((await getAsset(a.id)).status).toBe("PROCESSING");
 
@@ -138,8 +138,7 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       verificationHeld = false;
       finishVerification();
       await blockedReconciliation;
-      await tick(a.id);
-      await tick(a.id);
+      // The same applies to the 30 s recovery lane.
       expect((await getAsset(a.id)).status).toBe("READY");
       expect(await prisma.knowledgeMemoryAttempt.count({
         where: { indexScope: { assetId: a.id } },
@@ -211,10 +210,12 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
         throw new Error(`Unexpected Provider fixture request: ${path}`);
       }));
 
+      expect(await listWorkbenchKnowledgeFiles(owner.id)).toMatchObject([{ id: asset.id, retryAction: "retry_index" }]);
       await Promise.all([
         enqueueKnowledgeIndexRecovery(owner.id, asset.id),
         enqueueKnowledgeIndexRecovery(owner.id, asset.id),
       ]);
+      expect(await listWorkbenchKnowledgeFiles(owner.id)).toMatchObject([{ id: asset.id, status: "processing", stage: "vectorize" }]);
       const tick = async () => {
         await prisma.knowledgeIngestionJob.updateMany({ where: { assetId: asset.id }, data: { availableAt: new Date(0) } });
         await prisma.knowledgeIndexScope.updateMany({ where: { assetId: asset.id }, data: { availableAt: new Date(0) } });
@@ -495,6 +496,7 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
         status: "FAILED", extractedText: asset.sourceText,
       });
       expect(await prisma.knowledgeIndexScope.count({ where: { assetId: asset.id } })).toBe(0);
+      expect(await listWorkbenchKnowledgeFiles(owner.id)).toMatchObject([{ id: asset.id, retryAction: "retry_index" }]);
 
       vi.stubEnv("OPENVIKING_ENABLED", "true");
       const submissions: Array<{ target_uri: string; retry_of_task_id?: string }> = [];

@@ -98,8 +98,8 @@ describePostgres("representative memory settings PostgreSQL concurrency", () => 
     })).toEqual({
       revision: 1,
       shortTermMemoryEnabled: true,
-      // Owner policy can offer sharing. Actual use requires the visitor's
-      // independently verified sharing grant and the exact message identity.
+      // This derived capability still requires the visitor's independently
+      // verified sharing grant and the exact message identity before use.
       contactMemoryCrossChannelEnabled: true,
     });
     expect(await prisma.eventAudit.count({

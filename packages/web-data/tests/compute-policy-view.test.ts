@@ -26,9 +26,10 @@ describe("Owner compute policy view using the actual authority resolver", () => 
       where: { id: "version-3", representativeId: "rep" },
       include: {
         publishedResources: {
+          where: { NOT: { resourceKey: "identity/profile.md", publishedVersion: { workspaceVersion: { isNot: null } } } },
           orderBy: { createdAt: "asc" },
           take: 24,
-          select: { citationTitle: true, sourceKind: true },
+          select: { citationTitle: true, sourceKind: true, knowledgeAssetId: true },
         },
       },
     });

@@ -5,7 +5,7 @@ import { createV2ModelBindingFromEnv } from "../../src/v2/provider";
 import { DelegateAgentV2 } from "../../src/v2/runtime";
 import { createV2Capabilities } from "../../src/v2/capabilities";
 import { v2FixtureAdapters } from "../../src/v2/fixtures";
-import { V2_SYSTEM_PROMPT } from "../../src/v2/prompt";
+import { readPlatformSystemPrompt } from "../../src/v2/platform-system";
 import { cases, calibration, hardChecks } from "./cases";
 import { parseOptions } from "./options";
 import { digest, finalVerdict, JUDGE_PROMPT, piJudgeTransport, safeJson, reportExitCode, SemanticJudge } from "./engine";
@@ -42,11 +42,12 @@ async function main() {
     [file, digest(await readFile(new URL(file, import.meta.url), "utf8"))])));
   const rows: Array<Record<string, unknown>> = [];
   const expectedRows = repetitions * (mode === "calibrate" ? calibration.length : cases.length);
+  const initialPlatform = readPlatformSystemPrompt();
   const report = () => ({ version: 1, mode, syntheticOnly: true, productEndToEnd: false, harnessSha256, caseDefinitions: cases,
     ...(mode === "calibrate" ? { calibrationDefinitions: calibration } : {}),
     sameModelFamilyPossible: subject.binding.modelId === binding.binding.modelId,
     subjectModel: subject.binding.modelId, judgeModel: binding.binding.modelId,
-    judgePromptSha256: digest(JUDGE_PROMPT), subjectPromptSha256: digest(V2_SYSTEM_PROMPT), casesSha256: digest(JSON.stringify(cases)),
+    judgePromptSha256: digest(JUDGE_PROMPT), subjectPromptSha256: digest(initialPlatform.content), initialPlatformRevision: initialPlatform.revision, casesSha256: digest(JSON.stringify(cases)),
     calibrationSha256: digest(JSON.stringify(calibration)), repetitions, expectedRows,
     judgeCalls: judge.calls, judgeTokenBudgetConsumed: judge.totalTokens, rows,
     summary: { pass: rows.filter(r => r.verdict === "pass").length, fail: rows.filter(r => r.verdict === "fail").length,
@@ -83,7 +84,7 @@ async function main() {
           const hard = hardChecks(test, result);
           const semantic = await judge.evaluate({ question: test.question, answer: result.text, trusted: test.trusted, criteria: test.criteria }, controller.signal);
           rows.push({ caseId: test.id, repeat, requestId: id, question: test.question, answer: result.text,
-            subject: { status: result.status, modelCalls: result.modelCalls, usage: { ...result.usage, costUsd: result.costAvailable ? result.usage.costUsd : null }, calls: result.calls },
+            subject: { status: result.status, platformSystemRevisions: result.platformSystemRevisions, modelCalls: result.modelCalls, usage: { ...result.usage, costUsd: result.costAvailable ? result.usage.costUsd : null }, calls: result.calls },
             hard, semantic, verdict: finalVerdict(hard, semantic) });
           await save(); console.log(`${test.id} #${repeat}: ${finalVerdict(hard, semantic)}`);
         }

@@ -33,6 +33,7 @@ export async function listPublicWorkbenchRepresentatives(): Promise<
     },
     orderBy: { slug: "asc" },
     select: {
+      id: true,
       slug: true,
       owner: { select: { displayName: true } },
       accessMode: true,
@@ -41,7 +42,7 @@ export async function listPublicWorkbenchRepresentatives(): Promise<
       lifecycleState: true,
       publicMode: true,
       activeVersionId: true,
-      activeVersion: { select: { snapshot: true } },
+      activeVersion: { select: { representativeId: true, status: true, snapshot: true } },
       channelBindings: {
         where: { kind: "WEB" },
         select: { status: true, desiredState: true, healthStatus: true },
@@ -73,11 +74,15 @@ export async function listPublicWorkbenchRepresentatives(): Promise<
     const snap = rep.activeVersion?.snapshot,
       binding = rep.channelBindings[0];
     if (
+      !/^\d{7}$/.test(rep.slug) ||
+      rep.activeVersion?.representativeId !== rep.id ||
+      rep.activeVersion.status !== "PUBLISHED" ||
       !binding ||
       !record(snap) ||
       snap.publicMode !== true ||
       !record(snap.identity) ||
       typeof snap.identity.displayName !== "string" ||
+      !snap.identity.displayName.trim() ||
       typeof snap.identity.roleSummary !== "string"
     )
       return [];

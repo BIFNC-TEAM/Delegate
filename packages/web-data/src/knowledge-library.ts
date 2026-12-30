@@ -1,10 +1,13 @@
+import { originalChecksum } from "./workbench-original-pins";
 import { knowledgeIngestionContext, KnowledgeProcessingPending, KNOWLEDGE_INGESTION_FOREGROUND_ATTEMPTS, lockKnowledgeAssetRows, type IngestionCheckpoint } from "./knowledge-ingestion-context";
-import { readKnowledgeResponse } from "./knowledge-response";
+import { KnowledgeResponseLimitError, readKnowledgeResponse } from "./knowledge-response";
 import { KNOWLEDGE_FILE_BYTES, KNOWLEDGE_TEXT_CHARACTERS, knowledgeTextLimitMessage, requiresKnowledgeSourceChange } from "@delegate/domain/knowledge-limits";
 import { knowledgeTitleSchema, knowledgeOriginalFileNameSchema } from "./knowledge-filenames";
 import { createHash, randomUUID } from "node:crypto";
-import { isIP } from "node:net";
+import { BlockList, isIP } from "node:net";
+import type { LookupAddress } from "node:dns";
 import { lookup } from "node:dns/promises";
+import { Agent } from "undici";
 
 import JSZip from "jszip";
 import { PDFParse } from "pdf-parse";
@@ -254,27 +257,114 @@ export async function resolveKnowledgeLibraryOwnerId(
   return representative.ownerId;
 }
 
+// Setup needs the saved links, not the owner's document bodies or storage coordinates.
+export async function listWorkbenchKnowledgeBindingIds(ownerId: string | null | undefined, slug: string) {
+  if (shouldUseDemoKnowledge(ownerId)) {
+    return (await listKnowledgeAssets(ownerId)).filter(asset =>
+      asset.representativeLinks.some(link => link.enabled && link.representativeSlug === slug),
+    ).map(asset => asset.id);
+  }
+  const owner = requireOwnerId(ownerId);
+  const rows = await prisma.knowledgeAsset.findMany({
+    where: {
+      ownerId: owner, archivedAt: null, status: { not: KnowledgeAssetStatus.ARCHIVED },
+      representativeLinks: { some: { enabled: true, representative: { slug, ownerId: owner } } },
+    },
+    select: { id: true },
+    orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }],
+  });
+  return rows.map(row => row.id);
+}
+
+type FileRecovery = { id: string; processingVersion: number; busy: boolean; indexOnly: boolean };
+
+// Old extracted text can survive a later failed extraction. Only the current
+// checkpoint or a matching failed index proves that extraction can be skipped.
+async function failedFileRecovery(ownerId: string, db: Prisma.TransactionClient = prisma, assetId: string | null = null) {
+  const evidence = await db.$queryRaw<FileRecovery[]>`
+    SELECT a.id, a."processingVersion",
+           coalesce(j.status IN ('pending', 'running', 'reconciling'), false) AS busy,
+           (coalesce(a."extractedText" <> '', false) AND coalesce(a.checksum <> '', false)
+             AND (coalesce(j.status = 'failed' AND j.checkpoint->>'extracted' = 'yes', false)
+               OR EXISTS (SELECT 1 FROM "KnowledgeIndexScope" s
+                          WHERE s."assetId" = a.id AND s.version = a."processingVersion"
+                            AND s.checksum = a.checksum AND s.status = 'failed'))) AS "indexOnly"
+      FROM "KnowledgeAsset" a
+      LEFT JOIN "KnowledgeIngestionJob" j ON j."assetId" = a.id AND j."ownerId" = a."ownerId"
+     WHERE a."ownerId" = ${ownerId} AND a.status = 'FAILED' AND a."archivedAt" IS NULL
+       AND (${assetId}::text IS NULL OR a.id = ${assetId})
+  `;
+  return new Map(evidence.map(row => [row.id, row]));
+}
+
+function fileRetryAction(match: FileRecovery | undefined, message: string | null) {
+  if (!match || match.busy || requiresKnowledgeSourceChange(message)) return undefined;
+  return match.indexOnly ? "retry_index" as const : "reprocess" as const;
+}
+
+// Caller holds the ingestion and asset locks. Reuse the projection's evidence
+// even if the client sends a different action or a previous panel stayed open.
+export async function currentWorkbenchFileRetry(tx: Prisma.TransactionClient, asset: {
+  id: string; ownerId: string; processingVersion: number; processingError: string | null;
+}) {
+  const current = (await failedFileRecovery(asset.ownerId, tx, asset.id)).get(asset.id);
+  return fileRetryAction(current?.processingVersion === asset.processingVersion ? current : undefined, asset.processingError);
+}
+
+// Persisted diagnostics may contain paths, source keys or raw provider errors.
+// Classify them before serialization. Never include the original text in a badge.
+function workbenchProcessingError(message: string | null, indexing = false) {
+  if (!message) return null;
+  if (requiresKnowledgeSourceChange(message)) {
+    return /文件不能超过\s*\d+\s*MB/i.test(message)
+      ? "文件不能超过 150 MB，请拆分后重新上传。"
+      : "正文超过字符上限，请拆分后重新导入。";
+  }
+  if (/OpenViking is disabled; knowledge cannot be marked ready|OpenViking embedding credentials are not configured/.test(message)) {
+    return "知识检索服务尚未配置完成，请联系管理员，待服务可用后重试。";
+  }
+  if (message.includes("提取内容过短")) return "提取内容过短，请提供至少 20 个字符的有效正文。";
+  if (/network|ECONNRESET|ETIMEDOUT|超时|fetch failed/i.test(message)) return "处理文件时网络中断或超时，请稍后重试。";
+  return indexing ? "建立检索索引失败，请稍后重试索引。" : "文件处理失败，请检查源文件后重试。";
+}
+
 // Poll only the file badges and the last completed processing milestone.
 // File contents, storage keys and the full processing history stay on the server.
 export async function listWorkbenchKnowledgeFiles(ownerId?: string | null) {
   if (shouldUseDemoKnowledge(ownerId)) {
     return (await listKnowledgeAssets(ownerId)).map(({id, title, originalFileName, kind, status, processingError, processingLogs}) =>
-      ({id, title, originalFileName, kind, status, processingError, stage: processingLogs.at(-1)?.stage}));
+      ({id, title, originalFileName, kind, status, processingError: workbenchProcessingError(processingError),
+        originalAvailable: false, stage: processingLogs.at(-1)?.stage,
+        retryAction: status === "failed" && !requiresKnowledgeSourceChange(processingError) ? "reprocess" as const : undefined }));
   }
+  const owner = requireOwnerId(ownerId);
   const rows = await prisma.knowledgeAsset.findMany({
-    where: { ownerId: requireOwnerId(ownerId), archivedAt: null, status: { not: KnowledgeAssetStatus.ARCHIVED } },
+    where: { ownerId: owner, archivedAt: null, status: { not: KnowledgeAssetStatus.ARCHIVED } },
     orderBy: [{createdAt: "desc"}, {id: "asc"}],
     select: {
       id: true, title: true, originalFileName: true, kind: true, status: true, processingError: true,
+      sourceObjectKey: true, sourceObjectBucket: true, sourceObjectChecksum: true, processingVersion: true,
       processingLogs: { orderBy: {createdAt: "desc"}, take: 1, select: {stage: true, createdAt: true} },
     },
   });
-  return rows.map(({processingLogs, kind, status, ...file}) => ({
-    ...file, kind: fromAssetKind(kind), status: fromAssetStatus(status), stage: processingLogs[0]?.stage,
-    ...(status === KnowledgeAssetStatus.PROCESSING && processingLogs[0] ? {
-      stageMinutes: Math.max(0, Math.floor((Date.now() - processingLogs[0].createdAt.getTime()) / 60_000)),
-    } : {}),
-  }));
+  const recovery = rows.some(row => row.status === KnowledgeAssetStatus.FAILED) ? await failedFileRecovery(owner) : undefined;
+  return rows.map(({processingLogs, processingVersion, kind, status, sourceObjectKey, sourceObjectBucket, sourceObjectChecksum, ...file}) => {
+    const current = status === KnowledgeAssetStatus.FAILED ? recovery?.get(file.id) : undefined;
+    const match = current?.processingVersion === processingVersion ? current : undefined;
+    const retryAction = fileRetryAction(match, file.processingError);
+    return {
+      ...file,
+      originalAvailable: !!originalChecksum({ sourceObjectKey, sourceObjectBucket, sourceObjectChecksum }),
+      kind: fromAssetKind(kind),
+      status: match?.busy ? "processing" as const : fromAssetStatus(status),
+      processingError: match?.busy ? null : workbenchProcessingError(file.processingError, match?.indexOnly),
+      stage: match?.busy ? "vectorize" : processingLogs[0]?.stage,
+      retryAction,
+      ...(status === KnowledgeAssetStatus.PROCESSING && processingLogs[0] ? {
+        stageMinutes: Math.max(0, Math.floor((Date.now() - processingLogs[0].createdAt.getTime()) / 60_000)),
+      } : {}),
+    };
+  });
 }
 
 export async function listKnowledgeAssets(
@@ -1571,23 +1661,114 @@ function extractionBackendLabel(backend: KnowledgeExtractionBackend) {
   return labels[backend];
 }
 
+const knowledgeRedirectStatuses = new Set([301, 302, 303, 307, 308]);
+const maxKnowledgeRedirects = 3;
+const nonPublicIPv4 = new BlockList();
+for (const [prefix, length] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
+  ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24],
+  ["203.0.113.0", 24], ["224.0.0.0", 3],
+] as const) nonPublicIPv4.addSubnet(prefix, length, "ipv4");
+const globalUnicastIPv6 = new BlockList();
+globalUnicastIPv6.addSubnet("2000::", 3, "ipv6");
+const nonPublicIPv6 = new BlockList();
+for (const [prefix, length] of [
+  ["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["3fff::", 20],
+] as const) nonPublicIPv6.addSubnet(prefix, length, "ipv6");
+
 async function fetchKnowledgeUrl(rawUrl: string): Promise<string> {
-  const url = await assertSafePublicUrl(rawUrl);
+  let url = parseKnowledgeUrl(rawUrl);
+  const visited = new Set<string>();
+  for (let hop = 0; ; hop++) {
+    if (visited.has(url.href)) throw new KnowledgeLibraryError("网址存在循环跳转。", 422);
+    visited.add(url.href);
+    const result = await readKnowledgeUrlHop(url, hop);
+    if (typeof result === "string") return result;
+    url = result;
+  }
+}
+
+const knowledgeUrlRetryDelays = [2_000, 4_000, 8_000] as const;
+
+class KnowledgeUrlConnectionReset extends KnowledgeLibraryError {
+  constructor() {
+    super("无法读取网址：服务器中断了连接。请稍后重试。", 422);
+  }
+}
+
+async function readKnowledgeUrlHop(url: URL, hop: number): Promise<string | URL> {
+  for (let retry = 0; ; retry++) {
+    try {
+      return await readKnowledgeUrlAttempt(url, hop);
+    } catch (error) {
+      const delayMs = knowledgeUrlRetryDelays[retry];
+      if (!(error instanceof KnowledgeUrlConnectionReset) || delayMs === undefined) throw error;
+      await new Promise<void>(resolve => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+async function readKnowledgeUrlAttempt(url: URL, hop: number): Promise<string | URL> {
   const controller = new AbortController();
+  const { signal } = controller;
   const timer = setTimeout(() => controller.abort(), URL_TIMEOUT_MS);
+  let dispatcher: Agent | undefined;
   try {
-    const response = await fetch(url, {
-      redirect: "error",
-      signal: controller.signal,
-      headers: { "User-Agent": "Delegate-Knowledge-Ingest/1.0", Accept: "text/html,text/plain" },
+    const addresses = await resolveKnowledgeAddresses(url, signal);
+    signal.throwIfAborted();
+    // A fresh dispatcher keeps the socket on this hop's validated address set.
+    // Preserving the URL hostname also preserves Host, SNI, and certificate checks.
+    dispatcher = new Agent({
+      connect: {
+        rejectUnauthorized: true,
+        lookup: (_hostname, options, callback) => {
+          const candidates = options.family ? addresses.filter(item => item.family === options.family) : addresses;
+          const first = candidates[0];
+          if (signal.aborted || !first) {
+            callback(new Error("已验证地址不可用。"), "", 0);
+          } else if (options.all) {
+            callback(null, candidates);
+          } else {
+            callback(null, first.address, first.family);
+          }
+        },
+      },
     });
+    const init = {
+      redirect: "manual" as const,
+      signal,
+      dispatcher,
+      headers: { "User-Agent": "Delegate-Knowledge-Ingest/1.0", Accept: "text/html,text/plain" },
+    };
+    const response = await untilKnowledgeAbort(fetch(url, init), signal).catch((error: unknown) => {
+      if (!signal.aborted && knowledgeNetworkErrorCode(error) === "ECONNRESET") {
+        throw new KnowledgeUrlConnectionReset();
+      }
+      throw error;
+    });
+    if (knowledgeRedirectStatuses.has(response.status)) {
+      const location = response.headers.get("location");
+      if (response.body) await untilKnowledgeAbort(response.body.cancel(), signal);
+      if (!location?.trim()) throw new KnowledgeLibraryError("网址跳转缺少有效目标。", 422);
+      if (hop >= maxKnowledgeRedirects) throw new KnowledgeLibraryError("网址跳转超过 3 次，请核对最终地址后重新导入。", 422);
+      const next = parseKnowledgeUrl(location, url);
+      if (next.hostname !== url.hostname) {
+        throw new KnowledgeLibraryError("网址跳转到了其他主机，请核对最终地址后重新导入。", 422);
+      }
+      const sameProtocolAndPort = next.protocol === url.protocol && next.port === url.port;
+      // URL canonicalizes explicitly specified default ports to an empty string.
+      const standardUpgrade = url.protocol === "http:" && next.protocol === "https:" && !url.port && !next.port;
+      if (!sameProtocolAndPort && !standardUpgrade) {
+        throw new KnowledgeLibraryError("网址跳转更改了协议或端口，请核对最终地址后重新导入。", 422);
+      }
+      return next;
+    }
     if (!response.ok) throw new KnowledgeLibraryError(
       `无法读取网址（HTTP ${response.status}）。${[401, 403, 429].includes(response.status) ? " 请使用浏览器采集，完成登录或验证后导入正文。" : ""}`,
       422,
     );
-    const contentLength = Number(response.headers.get("content-length") || 0);
-    if (contentLength > MAX_FILE_BYTES) throw new KnowledgeLibraryError("网址内容超过 150 MB 限制。", 413);
-    const body = await readKnowledgeResponse(response, MAX_FILE_BYTES);
+    const body = await untilKnowledgeAbort(readKnowledgeResponse(response, MAX_FILE_BYTES), signal);
     if (body.length > MAX_SOURCE_CHARACTERS * 2) {
       throw new KnowledgeLibraryError("网址正文过长，请拆分后导入。", 413);
     }
@@ -1597,56 +1778,94 @@ async function fetchKnowledgeUrl(rawUrl: string): Promise<string> {
     }
     return htmlToText(body);
   } catch (error) {
+    if (signal.aborted) throw new KnowledgeLibraryError("读取网址超时，请稍后重试。", 422);
     if (error instanceof KnowledgeLibraryError) throw error;
-    if (error instanceof Error && error.name === "AbortError") {
-      throw new KnowledgeLibraryError("读取网址超时，请稍后重试。", 422);
+    if (error instanceof KnowledgeResponseLimitError) {
+      throw new KnowledgeLibraryError("网址内容超过 150 MB 限制。", 413);
     }
-    throw new KnowledgeLibraryError(error instanceof Error ? `无法读取网址：${error.message}` : "无法读取网址。", 422);
+    throw new KnowledgeLibraryError(describeKnowledgeNetworkError(error), 422);
   } finally {
     clearTimeout(timer);
+    // Tear down the request-scoped sockets without delaying failure or the next hop.
+    void dispatcher?.destroy().catch(() => undefined);
   }
 }
 
-async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+const knowledgeNetworkErrors = new Map([
+  ["ECONNREFUSED", "无法读取网址：服务器拒绝连接。"],
+  ["ECONNRESET", "无法读取网址：服务器中断了连接。"],
+  ["ERR_TLS_CERT_ALTNAME_INVALID", "无法读取网址：HTTPS 证书校验失败。"],
+  ["CERT_HAS_EXPIRED", "无法读取网址：HTTPS 证书已过期。"],
+  ["DEPTH_ZERO_SELF_SIGNED_CERT", "无法读取网址：HTTPS 证书校验失败。"],
+  ["SELF_SIGNED_CERT_IN_CHAIN", "无法读取网址：HTTPS 证书校验失败。"],
+  ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "无法读取网址：HTTPS 证书校验失败。"],
+]);
+
+function knowledgeNetworkErrorCode(error: unknown): string | undefined {
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+  return cause instanceof Error && "code" in cause && typeof cause.code === "string" ? cause.code : undefined;
+}
+
+function describeKnowledgeNetworkError(error: unknown): string {
+  const code = knowledgeNetworkErrorCode(error);
+  const message = code === undefined ? undefined : knowledgeNetworkErrors.get(code);
+  return message ?? "无法读取网址，请检查地址或稍后重试。";
+}
+
+function parseKnowledgeUrl(input: string, base?: URL): URL {
   let url: URL;
   try {
-    url = new URL(rawUrl);
+    url = new URL(input, base);
   } catch {
-    throw new KnowledgeLibraryError("网址格式无效。", 422);
+    throw new KnowledgeLibraryError(base ? "网址跳转缺少有效目标。" : "网址格式无效。", 422);
   }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
     throw new KnowledgeLibraryError("仅支持不包含账号信息的 HTTP/HTTPS 公网网址。", 422);
   }
-  const hostname = url.hostname.toLowerCase();
-  if (hostname === "localhost" || hostname.endsWith(".local") || isPrivateAddress(hostname)) {
-    throw new KnowledgeLibraryError("不能导入本机或私有网络地址。", 422);
-  }
-  try {
-    const resolved = await lookup(hostname, { all: true });
-    if (!resolved.length || resolved.some((item) => isPrivateAddress(item.address))) {
-      throw new KnowledgeLibraryError("不能导入解析到私有网络的地址。", 422);
-    }
-  } catch (error) {
-    if (error instanceof KnowledgeLibraryError) throw error;
-    throw new KnowledgeLibraryError("网址域名无法解析。", 422);
-  }
+  // Fragments are never sent to the server and must not hide a redirect loop.
+  url.hash = "";
   return url;
 }
 
-function isPrivateAddress(address: string): boolean {
-  if (!isIP(address)) return false;
-  const value = address.toLowerCase();
-  if (value === "::1" || value === "::" || value.startsWith("fe80:") || value.startsWith("fc") || value.startsWith("fd")) return true;
-  if (value.startsWith("::ffff:")) return isPrivateAddress(value.slice(7));
-  const parts = value.split(".").map(Number);
-  if (parts.length !== 4) return false;
-  return parts[0] === 10 || parts[0] === 127 || parts[0] === 0 ||
-    (parts[0] === 169 && parts[1] === 254) ||
-    (parts[0] === 172 && parts[1]! >= 16 && parts[1]! <= 31) ||
-    (parts[0] === 192 && parts[1] === 168) ||
-    (parts[0] === 100 && parts[1]! >= 64 && parts[1]! <= 127) ||
-    (parts[0] === 198 && (parts[1] === 18 || parts[1] === 19)) ||
-    (parts[0]! >= 224);
+async function resolveKnowledgeAddresses(url: URL, signal: AbortSignal): Promise<LookupAddress[]> {
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  const family = isIP(hostname);
+  if (hostname === "localhost" || hostname.endsWith(".local") || (family !== 0 && !isPublicKnowledgeAddress({ address: hostname, family }))) {
+    throw new KnowledgeLibraryError("不能导入本机或私有网络地址。", 422);
+  }
+  if (family) return [{ address: hostname, family }];
+
+  let addresses: LookupAddress[];
+  try {
+    addresses = await untilKnowledgeAbort(lookup(hostname, { all: true }), signal);
+  } catch {
+    signal.throwIfAborted();
+    throw new KnowledgeLibraryError("网址域名无法解析。", 422);
+  }
+  if (!addresses.length || addresses.some(address => !isPublicKnowledgeAddress(address))) {
+    throw new KnowledgeLibraryError("不能导入解析到私有网络的地址。", 422);
+  }
+  return addresses;
+}
+
+function isPublicKnowledgeAddress({ address, family }: LookupAddress): boolean {
+  if (isIP(address) !== family) return false;
+  if (family === 4) return !nonPublicIPv4.check(address);
+  return family === 6 && globalUnicastIPv6.check(address, "ipv6") && !nonPublicIPv6.check(address, "ipv6");
+}
+
+async function untilKnowledgeAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let onAbort!: () => void;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
 function htmlToText(html: string): string {

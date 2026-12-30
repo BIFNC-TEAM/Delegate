@@ -43,7 +43,7 @@ describe("public chat presentation", () => {
     expect(panelSource).toContain("usage.serviceCreditsReserved");
     expect(panelSource).toContain("t.remainingAllowance(remainingAllowance, totalAllowance)");
     expect(panelSource).toContain('purchasedServiceCreditsLabel: "已购服务额度"');
-    expect(panelSource).toContain('freeAllowanceLabel: "免费剩余额度"');
+    expect(panelSource).toContain('freeAllowanceLabel: "本次会话免费剩余额度"');
     expect(panelSource).toContain("value: t.allowanceValue(");
     expect(panelSource).not.toContain('accessModeLabel: "访问方式"');
     expect(panelSource).toContain("remainingPurchasedCredits,");
@@ -53,7 +53,7 @@ describe("public chat presentation", () => {
     expect(panelSource).toContain('openProfileSection("services", event.currentTarget)');
     expect(panelSource).toContain('className="representative-session-row is-purchased-credits"');
     expect(panelSource).toContain('className="representative-session-actions"');
-    expect(panelSource).toContain("免费剩余额度 ${remaining}/${limit}");
+    expect(panelSource).toContain("本次会话免费剩余额度 ${remaining}/${limit}");
     expect(panelSource).not.toContain('className={`representative-session-handoff');
     expect(panelSource).not.toContain("t.privacyAction");
   });
@@ -102,7 +102,15 @@ describe("public chat presentation", () => {
     );
     expect(panelSource).toContain('className={service ? undefined : "representative-chat-composer-body"}');
     expect(panelSource).toContain("event.nativeEvent.isComposing");
-    expect(panelSource).toContain("if ((!text && !submittedAttachments.length) || busy || hydrating) return");
+    expect(panelSource).toContain("const attachmentsOnly = service ? submittedAttachments.length > 0 : csvPending");
+    expect(panelSource).toContain("if ((!text && !attachmentsOnly) || busy || hydrating || files.busy || requestingHandoff.current || handoffControlBusy) return");
+    expect(panelSource).toContain("const submittedAttachments = shortcut ? [] : [...pendingAttachments]");
+    expect(panelSource).toContain("if (!shortcut && props.audienceAuthenticated)");
+    expect(panelSource).toContain("(!input.trim() && !csvPending)");
+    expect(panelSource.indexOf("files.compose(text, pendingAttachments)")).toBeGreaterThan(0);
+    expect(panelSource.indexOf("files.compose(text, pendingAttachments)")).toBeLessThan(
+      panelSource.indexOf("requestPromptRef.current.confirmText(text"),
+    );
     expect(panelSource).toContain("|| hydrating");
     expect(panelSource).toContain("event.currentTarget.form?.requestSubmit()");
     expect(panelSource).toContain("aria-label={t.inputLabel}");

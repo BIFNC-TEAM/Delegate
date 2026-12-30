@@ -1,3 +1,4 @@
+import { defaultKnowledgeSettings } from "@delegate/domain/representative-knowledge-settings";
 import { createHash, randomUUID } from "node:crypto";
 import { expect } from "vitest";
 import { prisma } from "../src/prisma";
@@ -6,8 +7,8 @@ import { recordMemoryUseSearchHits, startOrReuseMemoryUseRun } from "../src/memo
 export const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 export const canary = "SYNTHETIC_CITATION_SOURCE";
 
-export async function prepared(asset = false) {
-  const f = await fixture();
+export async function prepared(asset = false, original?: string) {
+  const f = await fixture("web", original);
   const guard = await createAgentContextAuthorization(f.input);
   const knowledge = await addKnowledge(f, asset);
   await guard.registerKnowledge(knowledge.runId, [knowledge.itemId]);
@@ -32,14 +33,28 @@ export async function webObservation(f: Awaited<ReturnType<typeof fixture>>, gua
   return { reference: reference!, source: { id: artifact.id, title: "Web fixture", channel: "web" as const, url: "https://example.invalid/same-url" } };
 }
 
-export async function fixture(sourceChannel: "web" | "telegram" | "matrix" = "web") {
+export async function fixture(sourceChannel: "web" | "telegram" | "matrix" = "web", original?: string) {
   const id = randomUUID(); const owner = await prisma.owner.create({ data: { displayName: "Synthetic source owner" } });
   const rep = await prisma.representative.create({ data: { ownerId: owner.id, slug: `context-${id}`, displayName: "Synthetic", roleSummary: "Assistant", tone: "neutral", languages: ["zh"], freeScope: [], paywalledIntents: [], handoffPrompt: "Help", allowedSkills: [], actionGate: {}, computeEnabled: true, computeDefaultPolicyMode: "ASK", computeNetworkMode: "FULL", computeFilesystemMode: "EPHEMERAL_FULL", computeAutoApproveTokenLimit: 10000 } });
   await prisma.capabilityPolicyProfile.create({ data: { representativeId: rep.id, name: "Synthetic", isDefault: true, defaultDecision: "ASK", networkMode: "FULL", filesystemMode: "EPHEMERAL_FULL" } });
-  const asset = await prisma.knowledgeAsset.create({ data: { ownerId: owner.id, kind: "TEXT", status: "READY", title: "Synthetic source", extractedText: canary, checksum: digest(canary) } });
+  const asset = await prisma.knowledgeAsset.create({ data: { ownerId: owner.id, kind: "TEXT", status: "READY", visibility: "SELECTED_REPRESENTATIVES", title: "Synthetic source", extractedText: canary, checksum: digest(canary),
+    ...(original ? { sourceObjectChecksum: digest(original),
+      sourceObjectBucket: "synthetic", sourceObjectKey: "test-document" } : {}) } });
   await prisma.knowledgeAssetRepresentative.create({ data: { assetId: asset.id, representativeId: rep.id, enabled: true, reviewStatus: "APPROVED" } });
-  const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1, status: "PUBLISHED", snapshot: { knowledgeAssets: [{ assetId: asset.id, checksum: digest(canary), processingVersion: 1 }], compute: { enabled: true, defaultPolicyMode: "ask", baseImage: rep.computeBaseImage, maxSessionMinutes: 15, autoApproveTokenLimit: 10000, artifactRetentionDays: 14, networkMode: "full", networkAllowlist: [], filesystemMode: "ephemeral_full", capabilityModes: { exec: "ask", read: "allow", write: "ask", process: "deny", browser: "allow", mcp: "ask" } } } } });
+  const version = await prisma.representativeVersion.create({ data: { representativeId: rep.id, versionNumber: 1, status: "PUBLISHED", snapshot: {
+    ...(original ? { identity: {displayName: "Synthetic"}, publicMode: true,
+      knowledgeSettings: defaultKnowledgeSettings([asset.id]) } : {}),
+    knowledgeAssets: [{ assetId: asset.id, checksum: digest(canary), processingVersion: 1,
+      ...(original ? {sourceObjectChecksum: digest(original)} : {}) }], compute: { enabled: true, defaultPolicyMode: "ask", baseImage: rep.computeBaseImage, maxSessionMinutes: 15, autoApproveTokenLimit: 10000, artifactRetentionDays: 14, networkMode: "full", networkAllowlist: [], filesystemMode: "ephemeral_full", capabilityModes: { exec: "ask", read: "allow", write: "ask", process: "deny", browser: "allow", mcp: "ask" } } } } });
   await prisma.representative.update({ where: { id: rep.id }, data: { activeVersionId: version.id } });
+  if (original) {
+    await prisma.representative.update({ where: { id: rep.id }, data: {
+      publicMode: true, lifecycleState: "PUBLISHED",
+      channelBindings: { create: { kind: "WEB", status: "CONNECTED", externalUserId: "/reps/" + rep.slug } },
+    } });
+    await prisma.workbenchDownloadGrant.create({ data: { ownerId: owner.id, representativeId: rep.id,
+      versionId: version.id, assetId: asset.id, processingVersion: 1, checksum: digest(canary), sourceObjectChecksum: digest(original) } });
+  }
   const audience = await prisma.audienceIdentity.create({ data: { audienceKey: id, status: "REGISTERED" } });
   const contact = await prisma.contact.create({ data: { representativeId: rep.id, audienceIdentityId: audience.id, sourceChannel } });
   const conversation = await prisma.conversation.create({ data: { representativeId: rep.id, contactId: contact.id, audienceIdentityId: audience.id, channel: "PRIVATE_CHAT", sourceChannel } });

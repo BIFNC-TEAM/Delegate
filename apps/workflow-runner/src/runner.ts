@@ -668,13 +668,22 @@ async function processHandoffFollowUp(workflow: NonNullable<WorkflowRunRecord>) 
     // Cancellation resolves the handoff before canceling its workflows.
     // Acquire locks in that order and do not trust the pre-claim snapshot.
     const [handoff] = workflow.handoffRequestId
-      ? await tx.$queryRaw<Array<{ id: string; status: HandoffStatus }>>`
-          SELECT id, status FROM "HandoffRequest"
+      ? await tx.$queryRaw<Array<{
+          id: string; status: HandoffStatus; inboxCompleted: boolean | null;
+          representativeId: string; contactId: string; conversationId: string | null;
+        }>>`
+          SELECT id, status, "inboxCompleted", "representativeId", "contactId", "conversationId"
+          FROM "HandoffRequest"
           WHERE id = ${workflow.handoffRequestId}
           FOR UPDATE
         `
       : [];
-    const due = handoff && deriveHandoffFollowUpOutcome(handoff.status) === "follow_up";
+    const due = handoff && !handoff.inboxCompleted
+      && handoff.id === input.handoffId
+      && handoff.representativeId === workflow.representativeId
+      && handoff.contactId === workflow.contactId
+      && handoff.conversationId === workflow.conversationId
+      && deriveHandoffFollowUpOutcome(handoff.status) === "follow_up";
     const output = handoff
       ? {
           outcome: due ? "handoff_follow_up_due" : "skipped_handoff_resolved",

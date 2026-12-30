@@ -162,7 +162,7 @@ export async function assertOwnerCanResolveApproval(input: {
   return "compute" as const;
 }
 
-function hasOwnerOrganizationPermission(
+export function hasOwnerOrganizationPermission(
   owner: OwnerPermissionRecord | null,
   permission: "canApproveCompute" | "canManageBilling" | "canManagePolicies",
 ) {
@@ -172,22 +172,24 @@ function hasOwnerOrganizationPermission(
     && owner.organizationMember[permission];
 }
 
+export const ownerPermissionSelect = {
+  organizationId: true,
+  organizationMember: {
+    select: {
+      organizationId: true,
+      canApproveCompute: true,
+      canManageBilling: true,
+      canManagePolicies: true,
+    },
+  },
+} as const;
+
 async function loadPersistedOwnerPermissions(
   ownerId: string,
 ): Promise<OwnerPermissionRecord | null> {
   return prisma.owner.findUnique({
     where: { id: ownerId },
-    select: {
-      organizationId: true,
-      organizationMember: {
-        select: {
-          organizationId: true,
-          canApproveCompute: true,
-          canManageBilling: true,
-          canManagePolicies: true,
-        },
-      },
-    },
+    select: ownerPermissionSelect,
   });
 }
 

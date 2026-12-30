@@ -631,9 +631,12 @@ CORRECTIVE_MIGRATION_COUNT_BEFORE="$(
 )"
 
 printf 'phase=deploy_only_additive_corrective_migration\n'
+# Keep this upgrade exactly one migration wide even as the main history grows.
+cp -R "$REPO_ROOT/prisma/migrations/20260723224000_workspace_skill_legacy_ambiguity_corrective" \
+  "$FIXTURE_ROOT/legacy/prisma/migrations/"
 DATABASE_URL="$CORRECTIVE_DATABASE_URL" \
   pnpm --dir "$REPO_ROOT" exec prisma migrate deploy \
-  --schema "$FIXTURE_ROOT/full/prisma/schema.prisma" >/dev/null
+  --schema "$FIXTURE_ROOT/legacy/prisma/schema.prisma" >/dev/null
 
 CORRECTIVE_MIGRATION_COUNT_AFTER="$(
   docker exec "$FIXTURE_CONTAINER" \
@@ -781,6 +784,11 @@ CORRECTIVE_PREFLIGHT_AFTER_ROWS="$(
   printf 'Corrective postflight must return zero ambiguity groups.\n' >&2
   exit 9
 }
+
+printf 'phase=upgrade_corrected_fixture_to_head\n'
+DATABASE_URL="$CORRECTIVE_DATABASE_URL" \
+  pnpm --dir "$REPO_ROOT" exec prisma migrate deploy \
+  --schema "$FIXTURE_ROOT/full/prisma/schema.prisma" >/dev/null
 
 printf 'workspace_skill_legacy_pg16_fixture=passed\n'
 printf 'applied_migrations=%s\n' "$DATABASE_MIGRATION_COUNT"

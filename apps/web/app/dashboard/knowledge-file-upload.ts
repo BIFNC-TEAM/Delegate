@@ -1,6 +1,7 @@
 import type { KnowledgeAssetRecord } from "@delegate/web-data";
-export type FileUploadResponse = {
-  asset: KnowledgeAssetRecord;
+type UploadSummary = Pick<KnowledgeAssetRecord, "id" | "title" | "kind" | "status" | "originalFileName">;
+export type FileUploadResponse<T extends UploadSummary = KnowledgeAssetRecord> = {
+  asset: T;
   upload: {
     outcome: "created" | "replaced" | "skipped_duplicate";
     conflictType?: "exact" | "same_name";
@@ -9,14 +10,21 @@ export type FileUploadResponse = {
 };
 
 export function uploadKnowledgeFile(
+  activeSlug: string, form: FormData, onProgress: (progress: number) => void, uploadScale: number, view: "files",
+): Promise<FileUploadResponse<UploadSummary>>;
+export function uploadKnowledgeFile(
+  activeSlug: string, form: FormData, onProgress: (progress: number) => void, uploadScale?: number,
+): Promise<FileUploadResponse>;
+export function uploadKnowledgeFile(
   activeSlug: string,
   form: FormData,
   onProgress: (progress: number) => void,
   uploadScale = 78,
-): Promise<FileUploadResponse> {
+  view?: "files",
+): Promise<FileUploadResponse<UploadSummary>> {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
-    request.open("POST", "/api/dashboard/knowledge-assets");
+    request.open("POST", "/api/dashboard/knowledge-assets" + (view === "files" ? "?view=files" : ""));
     request.setRequestHeader("X-Delegate-Representative", activeSlug);
     request.upload.addEventListener("progress", (event) => {
       if (!event.lengthComputable) return;
@@ -28,11 +36,9 @@ export function uploadKnowledgeFile(
       );
     });
     request.addEventListener("load", () => {
-      let payload: (FileUploadResponse & { error?: string }) | null = null;
+      let payload: FileUploadResponse<UploadSummary> & { error?: string };
       try {
-        payload = JSON.parse(request.responseText) as FileUploadResponse & {
-          error?: string;
-        };
+        payload = JSON.parse(request.responseText);
       } catch {
         reject(new Error(`Request failed (${request.status || 0})`));
         return;

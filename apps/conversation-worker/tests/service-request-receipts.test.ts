@@ -1,6 +1,20 @@
 import { expect, it } from "vitest";
 import { createServiceRequestReceiptGuard } from "../src/service-request-receipts";
 import { publishedServiceRequestText } from "../src/service-request-publication";
+it.each(["目前已发布的资料没有签到时间。", "按已经发布的说明，无法确认签到卡的样式。", "我在已发布的公开材料中没有查到。",
+  "按已发布的说明，包场需提前三天提交申请。", "根据已发布的资料，签到处可以现场登记。", "已发布的说明没有提到申请截止时间。",
+  "我查阅了已发布的《青屿夜场执行手册》，这两个问题依照已发布说明无法确认。",
+  "我查过已发布的三份资料，没有找到签到桌的开放时间。", "已发布的《执行手册》中没有写明。"])(
+  "allows factual references to published material without a submission receipt: %s", text => {
+    expect(createServiceRequestReceiptGuard().permits(text)).toBe(true);
+  });
+it.each(["申请已发布。", "已发布的申请请查看详情。", "你委托发布的资料已发布。", "已发布的资料里没有地址，已为你发起申请。", "按已发布的说明，申请已批准。",
+  "下面是我已发布的资料申请，编号 001。", "你的申请属于我已发布的内容。", "这是我已发布的资料。", "代您已发布的说明见下方。",
+  "我已发布的《场地申请》已经获批。", "已发布的《联办申请》见下方。", "已发布的《说明》里没有写，我已发布你的申请。",
+  "你的申请处理好了，已发布《周六包场》，请在申请记录查看。", "已发布《周六包场》，申请编号 001。", "现在已发布《周六包场》，申请编号001。"])(
+  "still checks independent unverified claims: %s", text => {
+    expect(createServiceRequestReceiptGuard().permits(text)).toBe(false);
+  });
 it("requires a persisted preparation before claiming an editable draft is ready", () => {
   const guard = createServiceRequestReceiptGuard();
   const text = "已为您准备好「预约开会」申请草稿，信息如下。请您确认草稿内容。";
@@ -120,6 +134,7 @@ it.each([
   "提交人工请求仅表示进入受理流程，不等于维修已获批准。",
   "提交申请不代表报修申请已经获批，费用需人工核实。",
   "如果您已提交申请，请勿重复申请。",
+  "根据已发布的资料，如果您已提交申请，请耐心等待。提交不代表维修已获批。",
   "提交成功后，请等待人工接待。",
 ])("permits conditional guidance without a status receipt: %s", text => {
   expect(createServiceRequestReceiptGuard().permits(text)).toBe(true);
@@ -131,6 +146,7 @@ it.each([
   "不代表维修已获批准，但您的申请已获批。",
   "如果您已提交申请，请勿重复提交。我已为您登记。",
   "提交成功后，真人已经加入。",
+  "按已发布的说明，提交不等于维修已获批。但您的申请已经批准。",
   "我已提交成功后才通知您。",
   "申请已批准，提交不等于维修已获批。",
 ])("still checks each affirmative status claim: %s", text => {

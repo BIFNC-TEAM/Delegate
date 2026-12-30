@@ -8,7 +8,7 @@ export function readFaqPairs(text: string) {
   const rows: DocumentPair[] = [];
   let title = "";
   let lines: string[] = [];
-  let table = false;
+  let table: "markdown" | "tsv" | null = null;
   function add(pair: DocumentPair) {
     if (rows.length >= 50) throw new Error("问答超过 50 条，请按每份最多 50 条拆分后导入。");
     rows.push(pair);
@@ -24,21 +24,27 @@ export function readFaqPairs(text: string) {
       if (title && lines.length && lines.at(-1)) lines.push("");
       continue;
     }
-    if (line.includes("|") || line.includes("\t")) {
-      const cells = line.replace(/^\||\|$/g, "").split(/\||\t/).map(c => c.trim());
+    // Trimming a TSV line first would drop an empty question or answer and
+    // let the next row become the previous question's answer.
+    const markdown = line.includes("|");
+    const tsv = raw.includes("\t");
+    if (markdown || tsv) {
+      // A tab can also indent a Markdown row. Use the header's delimiter when both are present.
+      const format: "markdown" | "tsv" = markdown && (!tsv || table !== "tsv") ? "markdown" : "tsv";
+      const cells = (format === "tsv" ? raw.split("\t") : line.replace(/^\||\|$/g, "").split("|")).map(c => c.trim());
       if (/^(?:问|问题|Q|Question)$/i.test(cells[0]!) && /^(?:答|答案|A|Answer)$/i.test(cells[1] ?? "")) {
         finish();
-        table = true;
+        table = format;
         continue;
       }
-      if (table) {
+      if (table === format) {
         if (cells[0] && !/^:?-+:?$/.test(cells[0])) {
           add({ title: cells[0], summary: cells.slice(1).join(" | ") });
         }
         continue;
       }
     }
-    table = false;
+    table = null;
     const clean = line.replace(/^(?:#{1,6}\s*|[-*+]\s+)?(?:\d{1,4}[.、)）]\s*)?/, "")
       .replace(/^\*\*(.+)\*\*$/, "$1");
     const question = /^(?:\*\*)?(?:问题?|提问|Q(?:uestion)?)(?:\s*\d{1,4})?(?:\*\*)?\s*[:：](?:\*\*)?\s*/i;

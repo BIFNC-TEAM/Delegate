@@ -13,6 +13,7 @@ import {
   contactMemorySharingConsentContractVersion,
   createContactMemorySharingChallenge,
   editConversationMessage,
+  withSkillSelectionRefresh,
   grantContactMemorySharingConsent,
   privateChannelIdentityProviders,
   readContactMemorySharingChallengeToken,
@@ -37,7 +38,9 @@ import {
   findTelegramInboundMessageEditTarget,
   getActiveRepresentativeSlugForChat,
   getConversationContext,
+  findDefaultTelegramBinding,
   getDefaultRepresentativeSlugForTelegramBot,
+  sendTelegramGroupNotice,
   persistAndProcessTelegramSuccessfulPayment,
   retryPendingTelegramSuccessfulPayments,
   setActiveRepresentativeForChat,
@@ -180,13 +183,44 @@ bot.use((_ctx, next) =>
   runWithTelegramRuntimeContext(runtimeContext, next),
 );
 bot.use(async (ctx, next) => {
-  const synthesizedCommandEntity = normalizeTelegramCommandEntity(
-    ctx.message,
-  );
+  const synthesizedCommandEntity = ctx.message?.chat.type === "private"
+    && normalizeTelegramCommandEntity(ctx.message);
   await logTelegramUpdateExecution(
     buildTelegramUpdateMetadata(ctx.update, synthesizedCommandEntity),
     next,
   );
+});
+
+// grammY commands also match group messages and channel posts. Handle those
+// before any command can resolve a payload slug or use a private chat session.
+bot.on(":text", async (ctx, next) => {
+  if (ctx.chat.type === "private") return next();
+  const message = ctx.message;
+  if (!message?.text) return;
+
+  let addressed = false;
+  if (message.text.trimStart().startsWith("/")) {
+    const command = message.entities?.find(entity => entity.type === "bot_command" && entity.offset === 0);
+    const token = message.text.match(/^\/[a-z0-9_]+(?:@([a-z0-9_]+))?(?=\s|$)/i);
+    if (!command || !token || command.length !== token[0].length) return;
+    if (token[1]) {
+      if (token[1].toLowerCase() !== me.username?.toLowerCase()) return;
+      addressed = true;
+    }
+  }
+
+  const target = await findDefaultTelegramBinding();
+  if (!target?.representative.activeVersionId) return;
+  const representative = await getRepresentativeRuntimeConfig(target.representative.slug);
+  if (resolveTelegramGroupHandling({
+    chatType: ctx.chat.type,
+    activation: representative.groupActivation,
+    wasMentioned: addressed || readBotMention(message, me).matched,
+    isReplyToRepresentative: message.reply_to_message?.from?.id === me.id,
+  }).shouldHandle) {
+    await sendTelegramGroupNotice(target, config.credentialRevision, () =>
+      ctx.reply("当前统一会话版本仅支持 Telegram 私聊，请在私聊中继续。"));
+  }
 });
 
 bot.command("start", async (ctx) => {
@@ -659,9 +693,10 @@ bot.command("compute", async (ctx) => {
 
 bot.callbackQuery("plans:show", async (ctx) => {
   await ctx.answerCallbackQuery();
+  if (ctx.chat?.type !== "private") return;
   const representativeSlug = await resolveRepresentativeSlugForChat(
-    ctx.chat?.type ?? "private",
-    ctx.chat?.id ?? ctx.from.id,
+    ctx.chat.type,
+    ctx.chat.id,
   );
   const representative = await getRepresentativeRuntimeConfig(representativeSlug);
   await sendPlansMessage(ctx, representative);
@@ -779,33 +814,15 @@ bot.on("edited_message:text", async (ctx) => {
 
 bot.on("message:text", async (ctx) => {
   const rawText = ctx.message.text.trim();
-
-  if (rawText.startsWith("/")) {
-    return;
-  }
-
   const isPrivate = ctx.chat.type === "private";
-  const isReplyToBot = ctx.message.reply_to_message?.from?.id === me.id;
+  if (!isPrivate || rawText.startsWith("/")) return;
   const mention = readBotMention(ctx.message, me);
-  const representativeSlug = await resolveRepresentativeSlugForChat(
-    ctx.chat.type,
-    ctx.chat.id,
-  );
-  const representative = await getRepresentativeRuntimeConfig(representativeSlug);
 
-  const groupHandling = resolveTelegramGroupHandling({
-    chatType: ctx.chat.type,
-    activation: representative.groupActivation,
-    wasMentioned: mention.matched,
-    isReplyToRepresentative: isReplyToBot,
-  });
-
-  if (!groupHandling.shouldHandle) {
-    return;
-  }
-
+  const representativeSlug = await resolveRepresentativeSlugForChat(ctx.chat.type, ctx.chat.id);
+  // Validate the active published profile before creating a private conversation.
+  await getRepresentativeRuntimeConfig(representativeSlug);
   const text = mention.text;
-  const channel = mapMessageToChannel(ctx.chat.type, isReplyToBot);
+  const channel = Channel.PRIVATE_CHAT;
   const normalizedText = text.length > 0 ? text : rawText;
 
   let conversationContext:
@@ -837,11 +854,6 @@ bot.on("message:text", async (ctx) => {
   } catch (error) {
     console.warn("Telegram channel availability check failed:", error);
     await ctx.reply("当前渠道已暂停或暂时不可用，请稍后再试。");
-    return;
-  }
-
-  if (!isPrivate) {
-    await ctx.reply("当前统一会话版本仅支持 Telegram 私聊，请在私聊中继续。");
     return;
   }
 
@@ -1016,7 +1028,7 @@ async function applyTelegramMessageEdit(
   }
   const runtime = requireTelegramRuntimeContext();
   try {
-    return await prisma.$transaction(async (tx) => {
+    return await withSkillSelectionRefresh(allowRefresh => prisma.$transaction(async (tx) => {
       await lockTelegramMessageEditLease(tx, lease);
       const result = await editConversationMessage(
         {
@@ -1034,7 +1046,7 @@ async function applyTelegramMessageEdit(
             editedAt: event.editedAt,
           },
         },
-        tx,
+        tx, allowRefresh,
       );
       return {
         conversationId: target.conversationId,
@@ -1043,7 +1055,7 @@ async function applyTelegramMessageEdit(
             ? "superseded" as const
             : "applied" as const,
       };
-    });
+    }));
   } catch (error) {
     if (error instanceof TelegramMessageEditLeaseLostError) throw error;
     if (error instanceof Error) {
@@ -1220,14 +1232,6 @@ function readRepresentativeSlugFromIdentityBinding(
     }
   }
   return null;
-}
-
-function mapMessageToChannel(chatType: string, isReplyToBot: boolean): Channel {
-  if (chatType === "private") {
-    return Channel.PRIVATE_CHAT;
-  }
-
-  return isReplyToBot ? Channel.GROUP_REPLY : Channel.GROUP_MENTION;
 }
 
 function buildDisplayName(

@@ -418,7 +418,7 @@ describePostgres("service entitlement PostgreSQL 16 concurrency", () => {
     }
   });
 
-  it("lets a message edit replace claimed work before the stale completion commits", async () => {
+  it("keeps claimed work and its lease when an edit arrives before completion", async () => {
     const fixture = await createFixture();
     try {
       const claimed = await createClaimedGenerationRun(
@@ -426,14 +426,13 @@ describePostgres("service entitlement PostgreSQL 16 concurrency", () => {
         "message-edit-first",
       );
 
-      const edited = await editConversationMessage({
+      await expect(editConversationMessage({
         representativeSlug: fixture.representativeSlug,
         conversationId: fixture.conversationId,
         messageId: claimed.inputMessageId,
         text: "PostgreSQL entitlement input message-edit-first, revised",
         editedBy: fixture.ownerId,
-      });
-      expect(edited.action).toBe("cancel_and_requeue");
+      })).rejects.toMatchObject({ statusCode: 409, message: "generation_already_claimed" });
 
       await expect(
         completeInlineGenerationRun({
@@ -441,12 +440,11 @@ describePostgres("service entitlement PostgreSQL 16 concurrency", () => {
           runId: claimed.runId,
           outboxId: claimed.outboxId,
           leaseAttempt: claimed.leaseAttempt,
-          replyText: "This reply belongs to the stale pre-edit input.",
+          replyText: "Original input remains valid.",
           senderDisplayName: "Entitlement concurrency probe",
-          completeOutbox: false,
           countUsage: false,
         }),
-      ).rejects.toBeInstanceOf(GenerationWorkLeaseLostError);
+      ).resolves.toMatchObject({ message: { text: "Original input remains valid." } });
 
       const [runs, oldOutbox, aiReplyCount] = await Promise.all([
         prisma.generationRun.findMany({
@@ -465,18 +463,12 @@ describePostgres("service entitlement PostgreSQL 16 concurrency", () => {
           },
         }),
       ]);
-      expect(runs).toHaveLength(2);
-      expect(runs.find((run) => run.id === claimed.runId)?.status).toBe(
-        GenerationRunStatus.CANCELED,
-      );
-      expect(
-        runs.find((run) => run.id !== claimed.runId)?.status,
-      ).toBe(GenerationRunStatus.QUEUED);
+      expect(runs).toEqual([{ id: claimed.runId, status: GenerationRunStatus.COMPLETED }]);
       expect(oldOutbox).toMatchObject({
         status: ReliableEventStatus.PROCESSED,
         processedAt: expect.any(Date),
       });
-      expect(aiReplyCount).toBe(0);
+      expect(aiReplyCount).toBe(1);
     } finally {
       await deleteFixture(fixture);
     }
@@ -522,7 +514,7 @@ describePostgres("service entitlement PostgreSQL 16 concurrency", () => {
     }
   });
 
-  it("cancels a completed but undelivered reply when takeover wins the channel fence", async () => {
+  it.each([true, false])("cancels a completed but undelivered reply when takeover wins the channel fence (countUsage %s)", async countUsage => {
     const fixture = await createFixture();
     try {
       const claimed = await createClaimedGenerationRun(
@@ -537,7 +529,7 @@ describePostgres("service entitlement PostgreSQL 16 concurrency", () => {
         replyText: "This reply must stay behind the takeover fence.",
         senderDisplayName: "Entitlement concurrency probe",
         completeOutbox: false,
-        countUsage: false,
+        countUsage,
       });
 
       await assignConversationOperator({
@@ -564,7 +556,7 @@ describePostgres("service entitlement PostgreSQL 16 concurrency", () => {
         }),
         prisma.generationRun.findUniqueOrThrow({
           where: { id: claimed.runId },
-          select: { status: true },
+          select: { status: true, contextSnapshot: true },
         }),
         prisma.outboxEvent.findUniqueOrThrow({
           where: { id: claimed.outboxId },
@@ -580,6 +572,7 @@ describePostgres("service entitlement PostgreSQL 16 concurrency", () => {
       ]);
       expect(conversation.state).toBe("HUMAN_ACTIVE");
       expect(run.status).toBe(GenerationRunStatus.COMPLETED);
+      if (countUsage) expect(run.contextSnapshot).toMatchObject({ deliveryBilling: { status: "released" } });
       expect(outbox.status).toBe(ReliableEventStatus.PROCESSED);
       expect(outputMessage).toEqual({
         deliveryStatus: MessageDeliveryStatus.CANCELED,

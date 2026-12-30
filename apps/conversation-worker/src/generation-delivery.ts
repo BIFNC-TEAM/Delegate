@@ -1,4 +1,7 @@
 import {
+  checkFollowUpBeforeDispatch,
+  FollowUpDispatchSkippedError,
+  type FollowUpLease,
   GenerationMemoryDeliveryBlockedError,
   GenerationPlanDeliverySupersededError,
   admitGenerationMessageProviderDelivery,
@@ -15,6 +18,7 @@ import {
   withGenerationMessageProviderDeliveryFence,
   type GenerationMessageDeliveryAdmission
 } from "@delegate/web-data";
+import { containsToolProtocol } from "@delegate/model-runtime/tool-protocol";
 import { publicKnowledgeIncompleteMessage } from "@delegate/runtime";
 
 import type { ConversationWorkerConfig } from "./config";
@@ -22,12 +26,17 @@ import type { ConversationWorkerConfig } from "./config";
 import { sendMatrixRepresentativeMessage } from "./matrix-outbound";
 
 import type { GenerationItem } from "./generation-lease";
+export class BlockedToolProtocolError extends Error {
+  constructor() { super("tool_protocol_output_blocked"); }
+}
+
 export async function deliverGenerationOutput(input: {
   config: ConversationWorkerConfig;
   item: GenerationItem;
   text: string;
   outputMessageId: string;
 }) {
+  if (containsToolProtocol(input.text)) throw new BlockedToolProtocolError();
   const preparation = await prepareGenerationMessageChannelDelivery({
     conversationId: input.item.conversationId,
     runId: input.item.runId,
@@ -35,12 +44,16 @@ export async function deliverGenerationOutput(input: {
     leaseAttempt: input.item.leaseAttempt,
     outputMessageId: input.outputMessageId,
   });
-  await assertConversationChannelDeliveryAvailable({
-    conversationId: input.item.conversationId,
-    channel: input.item.channel,
-    senderMode: "ai",
-    allowNeedsHumanDelivery: preparation.allowNeedsHumanDelivery,
-  });
+  // The scoped Web check in preparation and at SENT permits a prior
+  // operation during takeover or a pause on accepting new work.
+  if (!(input.item.channel === "web" && preparation.technicalResult)) {
+    await assertConversationChannelDeliveryAvailable({
+      conversationId: input.item.conversationId,
+      channel: input.item.channel,
+      senderMode: "ai",
+      allowNeedsHumanDelivery: preparation.allowNeedsHumanDelivery,
+    });
+  }
   let deliveryText = input.text;
   const isMemoryDeleteConfirmation = (input.item.channel === "matrix" || input.item.channel === "telegram")
     && isDeterministicContactMemoryDeleteCommand(input.item.userText);
@@ -58,6 +71,7 @@ export async function deliverGenerationOutput(input: {
       deliveryText = privateChannelSourceVerificationUnavailableStatement;
     }
   }
+  if (containsToolProtocol(deliveryText)) throw new BlockedToolProtocolError();
   let externalMessageId: string | undefined;
   const providerDeliveryFence = {
     runId: input.item.runId,
@@ -156,7 +170,9 @@ export async function sendTelegramMessage(input: {
     outputMessageId: string;
     deliveryAdmission: GenerationMessageDeliveryAdmission;
   };
+  followUp?: FollowUpLease;
   onProviderRequestStart?: () => void;
+  onProviderAccepted?: (externalMessageId: string) => void;
   text: string;
 }) {
   if(input.config.telegramConversationPlatformMode !== "worker") {
@@ -219,14 +235,18 @@ export async function sendTelegramMessage(input: {
           new Error("Telegram accepted the request without returning a message id."),
         );
       }
-      if (input.generationDelivery &&
-        (!Number.isSafeInteger(payload.result.chat?.id) || String(payload.result.chat?.id) !== input.chatId)) {
+      if (!Number.isSafeInteger(payload.result.chat?.id) || String(payload.result.chat?.id) !== input.chatId) {
         throw new TelegramProviderOutcomeUnknownError(
           new Error("Telegram returned a message for a different or missing chat."),
         );
       }
-      return String(payload.result.message_id);
+      const messageId = String(payload.result.message_id);
+      input.onProviderAccepted?.(messageId);
+      return messageId;
     };
+    if (input.followUp && !await checkFollowUpBeforeDispatch(input.followUp, tx)) {
+      return { executed: false as const, reason: "follow_up_skipped" as const };
+    }
     if(!input.generationDelivery) return { executed: true as const, value: await send() };
     return withGenerationMessageProviderDeliveryFence(tx, {
       conversationId: input.conversationId,
@@ -235,7 +255,9 @@ export async function sendTelegramMessage(input: {
   });
   if(!fenced.executed) throw new Error("Telegram channel assignment changed before outbound delivery.");
   const providerDelivery = fenced.value;
-  if(!providerDelivery.executed) {
+  if (!providerDelivery.executed) {
+    // Let the channel transaction commit any obsolete reminder cancellation.
+    if (providerDelivery.reason === "follow_up_skipped") throw new FollowUpDispatchSkippedError();
     if(providerDelivery.reason === "turn_plan_superseded_before_delivery") {
       throw new GenerationPlanDeliverySupersededError();
     }

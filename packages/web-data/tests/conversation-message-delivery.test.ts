@@ -4,6 +4,7 @@ const { prisma, tx } = vi.hoisted(() => {
   const transactionClient = {
     $queryRaw: vi.fn(),
     conversation: { findUnique: vi.fn() },
+    serviceRequestNotification: { findUnique: vi.fn().mockResolvedValue(null) },
     message: {
       findUnique: vi.fn(),
       update: vi.fn(),
@@ -293,6 +294,29 @@ describe("conversation message delivery outbox", () => {
         failureCode: "telegram_provider_outcome_unknown",
       }),
     });
+  });
+
+  it.each([
+    [90_000, true, 90_000],
+    [500, true, 2_000],
+    [90_000, false, 2_000],
+    [-1, true, 2_000],
+    [3_500.5, true, 2_000],
+    [Number.MAX_SAFE_INTEGER, true, 2_000],
+  ] as const)("C018 schedules an operator retry for delay %s and rejection %s", async (providerRetryAfterMs, providerRejected, delay) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      expect(await retryOperatorMessageDelivery({
+        outboxId: "operator-outbox-1", leaseAttempt: 1, messageId: "operator-message-1",
+        errorMessage: "rate limit", providerRejected, providerRetryAfterMs,
+      })).toBe(true);
+      expect(tx.outboxEvent.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ status: "FAILED", availableAt: new Date(now + delay) }),
+      }));
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("dead-letters the first provider-unknown operator attempt", async () => {

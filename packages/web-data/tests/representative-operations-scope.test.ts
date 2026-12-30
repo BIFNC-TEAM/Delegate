@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   findLocalOwner: vi.fn(),
   findRepresentativeOperations: vi.fn(),
   findRepresentativeSetup: vi.fn(),
+  findVersion: vi.fn(),
 }));
 
 vi.mock("../src/prisma", () => ({
@@ -13,6 +14,7 @@ vi.mock("../src/prisma", () => ({
     owner: {
       findFirst: mocks.findLocalOwner,
     },
+    representativeVersion: { findFirst: mocks.findVersion },
     representative: {
       findFirst: mocks.findRepresentativeOperations,
       findUnique: mocks.findRepresentativeSetup,
@@ -81,6 +83,13 @@ describe("owner-scoped representative dashboard reads", () => {
               timezone: true,
               displayName: true,
               accountDisplayName: true,
+              organizationId: true,
+              organizationMember: { select: {
+                organizationId: true,
+                canApproveCompute: true,
+                canManageBilling: true,
+                canManagePolicies: true,
+              } },
             },
           },
         }),
@@ -152,15 +161,23 @@ describe("owner-scoped representative dashboard reads", () => {
   });
 
   it("selects only the Owner field used by public representative runtime reads", async () => {
+    mocks.findVersion.mockResolvedValueOnce({
+      representativeId: "rep-a", snapshot: { identity: { displayName: "Support" }, skills: [] },
+    });
     mocks.findRepresentativeSetup.mockResolvedValueOnce(null);
 
     await expect(
       getRepresentativeRuntimeSetupSnapshot("owner-a-representative"),
     ).resolves.toBeNull();
 
+    expect(mocks.findVersion).toHaveBeenCalledWith({
+      where: { representative: { slug: "owner-a-representative" }, status: "PUBLISHED",
+        activeForRepresentatives: { some: { slug: "owner-a-representative" } } },
+      select: { representativeId: true, snapshot: true },
+    });
     expect(mocks.findRepresentativeSetup).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { slug: "owner-a-representative" },
+        where: { id: "rep-a", slug: "owner-a-representative" },
         include: expect.objectContaining({
           owner: {
             select: {

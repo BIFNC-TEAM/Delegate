@@ -35,6 +35,8 @@ import {
   type FeedbackView,
 } from "./workbench-inbox-feedback";
 
+export type ReplyDraft = { text: string; key: string };
+
 type Props = {
   contact: Inbox["conversations"][number];
   initial: Detail | null;
@@ -44,7 +46,9 @@ type Props = {
   ownerId: string;
   revision: number;
   refresh: () => void;
-  drafts: Map<string, { text: string; key: string }>;
+  draft: ReplyDraft | undefined;
+  onEdit: (text: string) => void;
+  onSent: (key: string) => void;
   pending: Inbox["pending"];
   handled: Inbox["pending"];
   lead: Inbox["leads"][number] | undefined;
@@ -65,7 +69,9 @@ export function InboxThread({
   ownerId,
   revision,
   refresh,
-  drafts,
+  draft,
+  onEdit,
+  onSent,
   pending,
   handled,
   lead,
@@ -79,8 +85,8 @@ export function InboxThread({
   const [detail, setDetail] = useState(initial),
     [error, setError] = useState(""),
     [readError, setReadError] = useState("");
-  const [text, setText] = useState(drafts.get(contact.id)?.text ?? ""),
-    [busy, setBusy] = useState(false);
+  const text = draft?.text ?? "";
+  const [busy, setBusy] = useState(false);
   const [expanded, expand] = useState<string[]>([]);
   useEffect(() => {
     if (selectedTask) expand([selectedTask]);
@@ -346,24 +352,28 @@ export function InboxThread({
       if (mounted.current) setPaging(false);
     }
   }
-  function edit(value: string) {
-    setText(value);
-    drafts.set(contact.id, { text: value, key: crypto.randomUUID() });
+  // The list and detail poll independently. A selected handoff identifies
+  // its own request, even if the detail now describes a newer application.
+  function handoffReceipt(task?: Inbox["pending"][number]) {
+    if (task?.kind === "handoff") return task.directHandoff ? task.id : undefined;
+    return detail?.activeHandoffId;
   }
+  const selectedRequest = pending.find(task => task.id === selectedTask)
+    ?? handled.find(task => task.id === selectedTask);
   async function act(
     action: "assign" | "return_to_ai" | "reply" | "complete_handoff",
     handoffId?: string,
   ) {
+    const sending = action === "reply" ? draft : undefined;
     if (
       lock.current ||
       !detail ||
-      (action === "reply" && (!mine || !text.trim()))
+      (action === "reply" && (!mine || !sending?.text.trim()))
     )
       return;
     lock.current = true;
     setBusy(true);
     setError("");
-    const sending = action === "reply";
     try {
       await inboxRequest(url, {
         method: sending ? "POST" : "PATCH",
@@ -372,16 +382,13 @@ export function InboxThread({
           sending
             ? {
                 kind: "reply",
-                text: text.trim(),
-                clientMessageId: drafts.get(contact.id)?.key,
+                text: sending.text.trim(),
+                clientMessageId: sending.key,
               }
             : { action, handoffId },
         ),
       });
-      if (sending) {
-        drafts.delete(contact.id);
-        if (mounted.current) setText("");
-      }
+      if (sending) onSent(sending.key);
       refresh();
       if (mounted.current) setDetail(await inboxRequest<Detail>(url));
     } catch (e) {
@@ -449,7 +456,7 @@ export function InboxThread({
             <button
               className="d-button"
               disabled={busy || !detail || (human && !mine)}
-              onClick={() => act(human ? "return_to_ai" : "assign")}
+              onClick={() => act(human ? "return_to_ai" : "assign", handoffReceipt(selectedRequest))}
             >
               {human ? <Bot /> : <UserRound />}
               {human ? "交还对外代理" : "人工接管"}
@@ -669,7 +676,7 @@ export function InboxThread({
                               <button
                                 className="d-button d-ghost"
                                 disabled={busy}
-                                onClick={() => act("assign")}
+                                onClick={() => act("assign", handoffReceipt(r))}
                               >
                                 先接管沟通
                               </button>
@@ -702,7 +709,7 @@ export function InboxThread({
                             <button
                               className="d-button d-primary"
                               disabled={busy || human || !detail}
-                              onClick={() => act("assign")}
+                              onClick={() => act("assign", handoffReceipt(r))}
                             >
                               <UserRound /> 接管会话
                             </button>
@@ -959,7 +966,7 @@ export function InboxThread({
                 : "对外代理正在接待；接管后可直接回复用户。"
             }
             value={text}
-            onChange={(e) => edit(e.target.value)}
+            onChange={(e) => onEdit(e.target.value)}
           />
           <div className="d-inbox-compose-footer">
             <span>

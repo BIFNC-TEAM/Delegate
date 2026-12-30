@@ -346,8 +346,10 @@ export async function createOrReuseHandoffRequestInTransaction(
         activeRequestId: existing.id,
       };
     }
-    const refreshed = existing.status === HandoffStatus.OPEN
-      || existing.status === HandoffStatus.REVIEWING
+    // A late service-boundary run must not replace a direct request's
+    // original episode, priority or cancellation target.
+    const refreshed = existing.reason !== "web_direct"
+      && (existing.status === HandoffStatus.OPEN || existing.status === HandoffStatus.REVIEWING)
       ? await tx.handoffRequest.update({
           where: { id: existing.id },
           data: {

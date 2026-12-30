@@ -9,6 +9,7 @@ const MAX_IDS = 20, MAX_SOURCES = 5, SOURCE_CHARS = 2000, TOTAL_FAQS = 50;
 const schema = z.object({
   assetIds: z.array(z.string().trim().min(1).max(100)).max(MAX_IDS),
   count: z.number().int().min(1).default(3),
+  generateFromDescription: z.boolean().default(false),
   representative: z.object({ name: z.string().trim().max(180).optional(), description: z.string().refine(s => Array.from(s).length <= 2000) }).optional(),
 }).strict().refine(x => new Set(x.assetIds).size === x.assetIds.length);
 
@@ -18,7 +19,7 @@ export async function POST(request: Request) {
     if (!session?.ownerId?.trim()) return reply({ error: "Authentication required." }, 401);
     const parsed = schema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return reply({ error: "Invalid request." }, 400);
-    const { assetIds, count, representative } = parsed.data;
+    const { assetIds, count, representative, generateFromDescription } = parsed.data;
     let assets;
     try { assets = await getFaqKnowledgeAssets(session.ownerId, assetIds, MAX_SOURCES); }
     catch (error) {
@@ -32,7 +33,11 @@ export async function POST(request: Request) {
     const description = representative?.description.trim() ?? "";
     const shortDescription = Array.from(description).slice(0, 500).join("");
     const context = representative && (representative.name?.trim() || shortDescription) ? { name: representative.name?.trim() || "代表", description: shortDescription } : undefined;
-    const results = await mapLimited(selected, async (asset) => {
+    // Never turn a rejected selection into a description-only request. A usable
+    // document still requires its own citation, regardless of the opt-in.
+    const descriptionOnly = generateFromDescription && !usable.length;
+    if (descriptionOnly && !shortDescription) return reply({ error: "请先填写代表简介。" }, 400);
+    const documents = await mapLimited(selected, async (asset) => {
       const text = asset.extractedText?.trim() ?? "";
       const base = { id: asset.id, title: asset.title, updatedAt: asset.updatedAt.toISOString(), processingVersion: asset.processingVersion };
       if (!text) return { ...base, status: "no_usable_sources", usage: "skipped", suggestions: [] };
@@ -41,19 +46,14 @@ export async function POST(request: Request) {
       return { ...base, status: result.status, usage: result.sources[0]?.status, suggestions: result.suggestions, ...(result.reason ? { reason: result.reason } : {}) };
       } catch (error) { return { ...base, status: error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name) ? "timeout" : "model_failure", suggestions: [], reason: "模型请求失败。" }; }
     });
-    if (!usable.length && shortDescription && context) {
-      try {
-        const result = await generateFaqSuggestions({ sources: [], count, representative: context }, { reviewMode: true });
-        results.push({ id: "representative", title: "基本信息", updatedAt: new Date().toISOString(), processingVersion: 0, status: result.status, usage: "complete", suggestions: result.suggestions, ...(result.reason ? { reason: result.reason } : {}) });
-      } catch {
-        results.push({ id: "representative", title: "基本信息", updatedAt: new Date().toISOString(), processingVersion: 0, status: "model_failure", usage: "unused", suggestions: [], reason: "基本信息生成失败，请重试。" });
-      }
-    }
+    const results = descriptionOnly && context
+      ? [...documents, await generateIntroduction(context, count)]
+      : documents;
     const good = results.filter(r => r.status === "success" || r.status === "insufficient_material").length;
     const attempted = results.filter(r => r.status !== "no_usable_sources").length;
     const status = attempted === 0 ? "no_usable_sources" : good === attempted ? "success" : good ? "partial_success" : "failed";
     const suggestions = results.flatMap(r => r.suggestions);
-    if (shortDescription && usable.length) suggestions.unshift({ question: "当前代表有什么功能或作用？", answer: shortDescription, sourceIds: ["representative"] });
+    if (shortDescription && !descriptionOnly) suggestions.unshift({ question: "当前代表有什么功能或作用？", answer: shortDescription, sourceIds: ["representative"] });
     return reply({ status, suggestions, results, ignoredAssetIds: assetIds.slice(MAX_SOURCES), descriptionTruncated: Array.from(description).length > 500 });
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
@@ -63,6 +63,18 @@ export async function POST(request: Request) {
   }
 }
 function reply(body: unknown, status = 200) { return withPrivateNoStore(NextResponse.json(body, { status })); }
+
+async function generateIntroduction(representative: { name: string; description: string }, count: number) {
+  const source = { id: "representative", title: "代表简介" };
+  try {
+    const result = await generateFaqSuggestions({ sources: [], count, representative }, { reviewMode: true });
+    return { ...source, status: result.status, usage: "complete", suggestions: result.suggestions, reason: result.reason };
+  } catch (error) {
+    const timeout = error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name);
+    return { ...source, status: timeout ? "timeout" : "model_failure", usage: "unused", suggestions: [],
+      reason: timeout ? "模型请求超时。" : "根据代表简介生成失败，请重试。" };
+  }
+}
 
 async function mapLimited<T, R>(items: T[], fn: (item: T) => Promise<R>): Promise<R[]> {
   const configured = Number(process.env.FAQ_GENERATION_CONCURRENCY ?? MAX_SOURCES);

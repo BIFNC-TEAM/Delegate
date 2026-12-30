@@ -112,13 +112,13 @@ function generationItem(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
-async function capabilitiesFixture() {
+async function capabilitiesFixture(overrides: Partial<Parameters<typeof buildAgentCapabilities>[0]> = {}) {
   return buildAgentCapabilities({ config, item: generationItem({ audienceIdentityId: "audience-pi" }) as any,
     setup: await mocks.getSetup(), authority: await mocks.getAuthority(),
     leaseGuard: { assertOwned() {}, confirmOwned: async () => undefined } as any,
     workLease: { outboxId: "outbox-pi", leaseAttempt: 1 }, computeAttachments: [],
     onMemoryUse() {}, registerKnowledgeSources: mocks.registerKnowledge, registerToolSource: mocks.registerToolResult,
-    onPendingApproval() {},
+    onPendingApproval() {}, ...overrides,
   });
 }
 
@@ -167,6 +167,51 @@ describe("governed V2 host capabilities", () => {
     mocks.recallContext.mockResolvedValue({ items: [], citations: [] });
     mocks.getArtifactDetail.mockResolvedValue({
       contentText: "# 欢迎使用示例服务\n示例服务帮助访客整理公开资料。",
+    });
+  });
+
+  it("keeps old ClawHub metadata out of both method loaders without changing builtins", async () => {
+    const setup = await mocks.getSetup();
+    const metadata = { slug: "writer", source: "clawhub", displayName: "Writer", summary: "Never load this", enabled: true, capabilityTags: [] };
+    const builtin = { ...metadata, slug: "builtin", source: "builtin", instructions: "Existing method" };
+    const onlyOld = await capabilitiesFixture({ setup: { ...setup, skillPacks: [metadata] } });
+    expect(onlyOld.skills).toBeUndefined();
+    expect(onlyOld.fixedSkills).toBeUndefined();
+    const mixed = await capabilitiesFixture({ setup: { ...setup, skillPacks: [metadata, builtin] } });
+    const input = { context: toolContext, signal: new AbortController().signal };
+    await expect(mixed.skills!.load({ ...input, id: metadata.slug })).rejects.toThrow("not installed");
+    expect((await mixed.skills!.load({ ...input, id: builtin.slug })).instructions).toContain("Existing method");
+  });
+
+  it("keeps candidate handles stable for the same evidence within a turn", async () => {
+    mocks.recallContext.mockResolvedValue({ items: [], citations: [], memoryUseRunId: "use-run",
+      publicKnowledgeCandidates: [{ projectionId: "published", contentHash: "a".repeat(64), memoryUseItemId: "ledger-entry", title: "Refund policy" }] });
+    const overrides = { admitPublicKnowledge: vi.fn(), readPublicKnowledgeCandidate: vi.fn() };
+    const firstTurn = (await capabilitiesFixture(overrides)).publicKnowledge!;
+    const secondTurn = (await capabilitiesFixture(overrides)).publicKnowledge!;
+    const args = { query: "refunds", context: toolContext, signal: new AbortController().signal };
+    const first = (await firstTurn.search(args)).knowledgeCandidates![0]!;
+    expect((await firstTurn.search(args)).knowledgeCandidates).toEqual([first]);
+    expect((await secondTurn.search(args)).knowledgeCandidates?.[0]?.candidateId).not.toBe(first.candidateId);
+    expect(await secondTurn.read({ ...args, candidateId: first.candidateId })).toMatchObject({ status: "not_found" });
+    expect(overrides.readPublicKnowledgeCandidate).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes preparing, unavailable, and no matches while retaining usable candidates", async () => {
+    const { publicKnowledge } = await capabilitiesFixture({ admitPublicKnowledge: vi.fn(), readPublicKnowledgeCandidate: vi.fn() });
+    const search = () => publicKnowledge!.search({ query: "场次", context: toolContext, signal: new AbortController().signal });
+    const empty = { items: [], citations: [] };
+    mocks.recallContext.mockResolvedValueOnce({ ...empty, publicKnowledgeStatus: "preparing" });
+    expect(await search()).toMatchObject({ status: "unavailable", text: expect.stringContaining("准备中") });
+    mocks.recallContext.mockResolvedValueOnce({ ...empty, publicKnowledgeStatus: "failed", memoryUseRunId: "run" });
+    expect(await search()).toMatchObject({ status: "unavailable", text: expect.stringContaining("暂不可用") });
+    mocks.recallContext.mockResolvedValueOnce({ ...empty, publicKnowledgeStatus: "ready" });
+    expect(await search()).toMatchObject({ status: "not_found" });
+    mocks.recallContext.mockResolvedValueOnce({ ...empty, publicKnowledgeStatus: "preparing", memoryUseRunId: "run",
+      publicKnowledgeCandidates: [{ projectionId: "published", contentHash: "a".repeat(64), memoryUseItemId: "item", title: "活动" }] });
+    expect(await search()).toMatchObject({
+      status: "completed", details: { searchIncomplete: true, publicKnowledgeStatus: "preparing" },
+      knowledgeCandidates: [expect.objectContaining({ title: "活动" })],
     });
   });
 
@@ -314,6 +359,55 @@ describe("governed V2 host capabilities", () => {
     expect(mocks.executeTool).toHaveBeenCalledOnce(); expect(mocks.publicArtifactDownload).not.toHaveBeenCalled();
   });
 
+  it("C018 sends the original ordinal and discards a direct receipt arriving after abort", async () => {
+    const controller = new AbortController();
+    const expired = new Error("worker wait expired");
+    const logicalAction = { version: 1 as const, ordinal: 2 };
+    const compute = { enabled: true, baseImage: "synthetic", capabilityModes: { exec: "allow", write: "allow" } };
+    mocks.getSetup.mockResolvedValue({ ...await mocks.getSetup(), compute });
+    mocks.createSession.mockResolvedValue({ session: { id: "sandbox-session" } });
+    mocks.executeTool.mockImplementationOnce(async () => {
+      controller.abort(expired);
+      return { outcome: "failed", session: { failureReason: "isolated_python_command_timeout" },
+        execution: { id: "late", capability: "exec", requestedCommand: "isolated_python", status: "failed",
+          exitCode: 124, transportOutcome: "response_received", semanticOutcome: "failed", finishedAt: "2026-10-20T01:00:00Z" },
+        artifacts: [{ kind: "stderr", summary: "PRIVATE_STDERR" }] };
+    });
+    const onPendingApproval = vi.fn();
+    const adapter = (await capabilitiesFixture({ onPendingApproval })).sandbox!;
+    await expect(adapter.execute({
+      language: "python", code: "print(123)", attachmentIds: [], expectedOutputs: [], timeoutMs: 1000,
+      context: { ...toolContext, logicalAction }, signal: controller.signal,
+    })).rejects.toBe(expired);
+    expect(mocks.executeTool).toHaveBeenCalledExactlyOnceWith("sandbox-session", expect.objectContaining({
+      logicalAction, capability: "exec", generationWorkLease: { outboxId: "outbox-pi", leaseAttempt: 1 },
+    }));
+    expect(onPendingApproval).not.toHaveBeenCalled();
+    expect(mocks.registerToolResult).not.toHaveBeenCalled();
+    expect(mocks.publicArtifactDownload).not.toHaveBeenCalled();
+  });
+
+  it.each(["confirmed", "missing-finish", "lost", "cancelled", "exit-124", "file"])(
+    "C018 only exposes a confirmed command timeout to V2 (%s)", async state => {
+      const execute = await sandboxFixture("synthetic");
+      mocks.executeTool.mockResolvedValueOnce({ outcome: "failed", session: {
+        failureReason: state === "exit-124" ? "isolated_python_program_failed" : "isolated_python_command_timeout",
+      }, execution: { id: "timeout", capability: "exec", requestedCommand: "isolated_python",
+        status: state === "cancelled" ? "canceled" : "failed", exitCode: 124, semanticOutcome: "failed",
+        transportOutcome: state === "lost" ? "outcome_unknown" : "response_received",
+        finishedAt: state === "missing-finish" ? null : "2026-10-20T01:00:00Z" },
+        artifacts: [{ kind: state === "file" ? "file" : "stderr", summary: "PRIVATE_STDERR" }] });
+      const result = await execute(["result.txt"]);
+      if (state === "confirmed") {
+        expect(result).toMatchObject({ status: "failed", confirmedCommandTimeout: true, artifacts: [] });
+        expect(result.text).toContain("超时");
+        expect(result).not.toHaveProperty("recovery");
+      } else expect(result).not.toHaveProperty("confirmedCommandTimeout");
+      expect(JSON.stringify(result)).not.toContain("PRIVATE_STDERR");
+      expect(mocks.executeTool).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each(["confirmed", "missing-finish", "unknown-transport", "unknown-semantics", "zero-exit", "published-file"])("only permits isolated program correction with a conclusive receipt: %s", async state => {
     const execute = await sandboxFixture("synthetic");
     mocks.executeTool.mockResolvedValueOnce({ outcome: "failed", session: { failureReason: "isolated_python_program_failed" },
@@ -406,6 +500,60 @@ describe("governed V2 host capabilities", () => {
       .toBe("print('ok')\nprint('done')");
   });
 
+
+  describe("C018 browser and MCP approval scope at the worker boundary", () => {
+    it.each([
+      ["browser", true], ["mcp", true], ["browser", false], ["mcp", false],
+    ] as const)("binds %s ASK to the original action when waiting is enabled=%s", async (capability, v2Approval) => {
+      const capabilityModes = {
+        browser: capability === "browser" ? "ask" : "deny",
+        mcp: capability === "mcp" ? "ask" : "deny",
+      };
+      const compute = { enabled: true, baseImage: "synthetic", capabilityModes };
+      mocks.getSetup.mockResolvedValue({ ...await mocks.getSetup(), compute });
+      mocks.getAuthority.mockResolvedValue({ compute, mcpBindings: [{
+        id: "binding", slug: "catalog", serverUrl: "https://example.invalid/mcp",
+        transportKind: "streamable_http", allowedToolNames: ["lookup"], approvalRequired: false,
+        estimatedTokensPerCall: 1, toolDefinitions: [{ exactToolName: "lookup", inputSchema: {}, toolSchemaHash: "a".repeat(64) }],
+      }] });
+      mocks.capabilityPolicy.mockReturnValue({ effect: { mutation: "none" }, idempotency: "naturally_idempotent" });
+      mocks.createSession.mockResolvedValue({ session: { id: "session" } });
+      mocks.executeTool.mockResolvedValue(v2Approval
+        ? { outcome: "pending_approval", approvalRequest: { id: "pending-" + capability } }
+        : { outcome: "blocked" });
+      const onPendingApproval = vi.fn();
+      const adapters = await capabilitiesFixture({ v2Approval, onPendingApproval });
+      const logicalAction = { version: 1 as const, ordinal: 2 };
+      const context = { ...toolContext, logicalAction };
+      const signal = new AbortController().signal;
+      if (capability === "mcp") await adapters.mcp!.listTools({ context, signal });
+      expect(mocks.executeTool).not.toHaveBeenCalled();
+      expect(onPendingApproval).not.toHaveBeenCalled();
+      const result = capability === "browser"
+        ? await adapters.sandbox!.browse!({ url: "https://example.invalid/item", context, signal })
+        : await adapters.mcp!.callTool({
+            server: "catalog", tool: "lookup", arguments: { id: "item" }, idempotencyKey: "lookup", context, signal,
+          });
+      expect(mocks.executeTool).toHaveBeenCalledOnce();
+      const request = mocks.executeTool.mock.calls[0]![1];
+      expect(request).toMatchObject({
+        capability, logicalAction, generationWorkLease: { outboxId: "outbox-pi", leaseAttempt: 1 },
+        ...(capability === "browser" ? { url: "https://example.invalid/item" }
+          : { bindingId: "binding", toolName: "lookup", toolArguments: { id: "item" } }),
+      });
+      if (v2Approval) {
+        expect(request.v2Approval).toBe("required");
+        expect(result.status).toBe("pending_approval");
+        expect(onPendingApproval).toHaveBeenCalledExactlyOnceWith("pending-" + capability);
+      } else {
+        expect(request.rejectApprovalWait).toBe(true);
+        expect(request.v2Approval).toBeUndefined();
+        expect(result.status).toBe("denied");
+        expect(onPendingApproval).not.toHaveBeenCalled();
+      }
+      expect(mocks.publicArtifactDownload).not.toHaveBeenCalled();
+    });
+  });
 
   it.each(["completed", "pending_approval", "unclassified"])("tags search evidence from host policy only: %s", async state => {
     mocks.claimGeneration.mockResolvedValueOnce(generationItem({ audienceIdentityId: "audience-pi" }));

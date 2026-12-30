@@ -9,6 +9,7 @@ import {
   onboardingDraftSchema,
   type OnboardingDraft,
 } from "@delegate/domain/representative-onboarding";
+import { useAccountNickname } from "./workbench-profile";
 import { RepresentativeOnboarding } from "./representative-onboarding";
 import { RepresentativeAvatar } from "./representative-avatar-editor";
 import {
@@ -16,6 +17,22 @@ import {
   WorkbenchPanelHeading,
 } from "./representative-workbench";
 import "./representative-basic-info.css";
+
+type CreationFields = { ownerName: string; representativeName: string; slug: string; tagline: string };
+type CreationRequest = CreationFields & { operationId: string };
+
+export function prepareRepresentativeCreation(fields: CreationFields, previous?: CreationRequest): CreationRequest {
+  const input = {
+    ownerName: fields.ownerName.trim(),
+    representativeName: fields.representativeName.trim(),
+    slug: fields.slug.trim(),
+    tagline: fields.tagline.trim(),
+  };
+  // The Owner label is display-only. Session identity scopes the operation on the server.
+  const sameRequest = previous && previous.representativeName === input.representativeName
+    && previous.slug === input.slug && previous.tagline === input.tagline;
+  return { ...input, operationId: sameRequest ? previous.operationId : crypto.randomUUID() };
+}
 
 export function DashboardRepresentativeDirectory({
   ownerId,
@@ -33,6 +50,7 @@ export function DashboardRepresentativeDirectory({
   representativeBaseUrl: string;
 }) {
   const router = useRouter();
+  const ownerName = useAccountNickname()?.trim() || initialOwnerName;
   const searchParams = useSearchParams();
   const key = `delegate:onboarding:v1:${ownerId}`;
   const [draft, setDraft] = useState<OnboardingDraft | null>(null);
@@ -62,18 +80,25 @@ export function DashboardRepresentativeDirectory({
     }
   }
   function start() {
-    if (!draft)
+    if (!draft) {
+      const initial = prepareRepresentativeCreation({
+        ownerName,
+        representativeName: Array.from(`${ownerName}的对外代理`).slice(0, 60).join(""),
+        slug: "",
+        tagline: "",
+      });
       change({
         version: 1,
-        requestId: crypto.randomUUID(),
+        requestId: initial.operationId,
         step: 0,
         fields: [],
         customField: "",
-        name: Array.from(`${initialOwnerName}的对外代理`).slice(0, 60).join(""),
+        name: initial.representativeName,
         services: "",
         tone: 0,
         avatarUrl: "",
       });
+    }
     setOpen(true);
   }
   useEffect(() => {
@@ -106,10 +131,13 @@ export function DashboardRepresentativeDirectory({
         </div>
         <RepresentativeOnboarding
           draft={draft}
-          ownerName={initialOwnerName}
+          ownerName={ownerName}
           locale={locale}
           onChange={change}
-          onExit={() => setOpen(false)}
+          onExit={() => {
+            setOpen(false);
+            router.refresh();
+          }}
           onCreated={created}
         />
       </>

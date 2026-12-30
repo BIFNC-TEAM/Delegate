@@ -27,6 +27,8 @@ function statusClaims(text: string) {
     .replace(/提交成功(?:之|以)?后/gu, "提交后");
 }
 
+const publishedReference = /((?:^|[。！？；，\n]|目前|当前|现在|现有|在|从)(?=已(?:经)?发布的)|根据|依据|依照|按照?|仅凭|对照|(?:查阅|查找|查看|查|阅读|参考|检索|核对|翻阅|搜索|核查)(?:过|了)?|查到的|可查的)已(?:经)?发布(?=的?(?:[一二三四五六七八九十\d]{1,3}份)?(?:公开)?(?:资料|说明|材料|文档|知识库|《(?![^》\n]{0,64}申请)[^《》\n]{1,64}》)(?!申请|代办|代发))/gu;
+
 /** Inspect only host-produced status fields, never prose returned in content/reply. */
 export function createServiceRequestReceiptGuard() {
   let submitted = false;
@@ -64,7 +66,9 @@ export function createServiceRequestReceiptGuard() {
     },
     permits(text: string, linkedApplication = false) {
       if (this.needsPreparation(text, linkedApplication)) return false;
-      const claims = statusClaims(text);
+      // In ordinary Q&A “已发布的资料” qualifies the evidence, not an
+      // application action. Still scan every other clause for receipt claims.
+      const claims = statusClaims(linkedApplication ? text : text.replace(publishedReference, "$1"));
       if (/已(?:经|成功)?(?:为您|为你|帮您|帮你)?(?:提交|登记|发布|发起)|(?:提交|登记|发布|发起)(?:了|成功)|已更新(?:申请|为)|申请已(?:经)?更新|(?:request|application) (?:has been |was )?(?:submitted|published|created)/i.test(claims) && !submitted) return false;
       if (/已(?:经)?(?:批准|获批)|申请已(?:经)?接受|owner已(?:经)?接受|(?:request|application) (?:has been |was )?approved/i.test(claims) && !approved) return false;
       // A handoff registration is never proof that a person has joined.

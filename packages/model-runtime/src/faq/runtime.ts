@@ -53,7 +53,8 @@ export async function generateFaqSuggestions(
       if (!envelope.success) {
         return result("invalid_output", { ...base, attempts, reason: "模型输出结构无效。" });
       }
-      const validIds = new Set(["representative", ...used.map(s => s.id)]);
+      const validIds = new Set(used.map(s => s.id));
+      if (parsed.data.representative) validIds.add("representative");
       const candidates = envelope.data.suggestions;
       const valid = candidates.flatMap((item) => {
         const candidate = (options.reviewMode ? faqReviewSuggestionSchema : faqSuggestionSchema).safeParse(item);

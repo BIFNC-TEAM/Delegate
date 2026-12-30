@@ -46,7 +46,7 @@ describe("zero-representative dashboard", () => {
       '&& props.activeView !== "knowledge"',
     );
     expect(dashboardFramework).toMatch(
-      /<DashboardKnowledgeLibrary\s+activeSlug=\{props\.activeSlug\}\s+locale=\{props\.locale\}\s+canManageKnowledgeTasks=\{Boolean\(props\.logoutHref\)\}\s*\/>/,
+      /<DashboardKnowledgeLibrary\s+key=\{props\.activeSlug\}\s+activeSlug=\{props\.activeSlug\}\s+locale=\{props\.locale\}\s+canManageKnowledgeTasks=\{Boolean\(props\.logoutHref\)\}\s*\/>/,
     );
   });
 

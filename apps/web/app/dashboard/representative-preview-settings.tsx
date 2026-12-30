@@ -14,8 +14,7 @@ export type PreviewAsset = {
   id: string;
   title: string;
   originalFileName: string | null;
-  sourceObjectKey?: string | null;
-  sourceObjectBucket?: string | null;
+  originalAvailable?: boolean;
   status: string;
 };
 const labels: Record<string, string> = {
@@ -82,19 +81,21 @@ export function PreviewSettings({
         ? (current.fileIds ?? [])
         : []
       : linkedIds);
-  const files = ids.map((id) => {
-    const asset = assets.find((a) => a.id === id);
-    return {
-      id,
-      name: asset?.originalFileName || asset?.title || id,
-      ready: asset?.status === "ready",
-      allow: published
-        ? "downloadableIds" in current && current.downloadableIds?.includes(id)
-        : !!asset?.sourceObjectKey && !!asset.sourceObjectBucket &&
-          settings?.files.some((f) => f.id === id && f.allowDownload),
-    };
+  const files = ids.map(id => {
+    const asset = assets.find(a => a.id === id);
+    const original = published && "originals" in current ? current.originals?.find(f => f.id === id) : undefined;
+    const name = original?.title || asset?.originalFileName || asset?.title || id;
+    if (published) {
+      const allow = "downloadableIds" in current && !!current.downloadableIds?.includes(id);
+      const reason = original?.reason || (original?.allowed ? "公开页面暂未开放" : "未开放下载");
+      return {id, name, allow, note: allow ? "仅登录访客可下载" : reason};
+    }
+    const selected = settings?.files.some(f => f.id === id && f.allowDownload);
+    const reason = asset?.status !== "ready" ? "文件尚未就绪" : !asset.originalAvailable ? "原件不可用" : null;
+    const allow = !reason && !!selected;
+    return {id, name, allow, note: reason || (allow ? "草稿已勾选下载" : "草稿未开放下载")};
   });
-  const downloads = files.filter((f) => f.allow && f.ready);
+  const downloads = files.filter(f => f.allow);
   const faq = current.knowledgePack.faq,
     featured = settings?.featuredFaqIds ?? [];
   const channels = published ? current : (settings?.channels ?? current);
@@ -116,15 +117,16 @@ export function PreviewSettings({
     <>
       {downloads.length > 0 && (
         <div className="d-download-preview">
-          <strong>访客可下载的文件</strong>
+          <strong>{published ? "仅登录访客可下载的文件" : "草稿中勾选的原件"}</strong>
           {downloads.map((f) => (
             <div key={f.id}>
               <FileDown size={15} />
               <span>{f.name}</span>
-              <small>允许下载</small>
+              <small>{f.note}</small>
             </div>
           ))}
-          <p>下载权限展示，预览不提供文件正文下载。</p>
+          <p>{published ? "预览不提供原件下载。" :
+            "仅登录访客可下载已授权的原件。更换原件或撤销权限后，须对已发布的原件单独授权。"}</p>
         </div>
       )}
       <details className="d-preview-settings">
@@ -153,7 +155,7 @@ export function PreviewSettings({
           {files.map((f) => (
             <div key={f.id} className="d-between">
               <span>{f.name}</span>
-              <small>{f.allow ? "允许下载原文件" : "不提供下载"}</small>
+              <small>{f.note}</small>
             </div>
           ))}
           {current.knowledgePack.materials?.map((m, i) => (

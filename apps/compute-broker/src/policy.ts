@@ -223,6 +223,20 @@ export async function getCodeExecutionPreflight(sessionId: string) {
 
 export async function evaluateExecutionRequest(sessionId: string, rawInput: unknown, trusted?: { approvedExecutionId: string }) {
   const input = toolExecutionRequestSchema.parse(rawInput);
+  if (input.capability === "browser") {
+    // The command form is still accepted by older deterministic clients.
+    // Authorize the host that the browser will actually open.
+    const target = input.url ?? input.command;
+    if (target) {
+      let url: URL;
+      try { url = new URL(target); } catch { throw new SessionError(400, "invalid_browser_url"); }
+      if (!["https:", "http:"].includes(url.protocol) || !url.hostname || url.hostname.endsWith(".")
+        || url.username || url.password) {
+        throw new SessionError(400, "invalid_browser_url");
+      }
+      input.domain = url.hostname;
+    }
+  }
   const normalizedPath =
     (input.capability === "read" || input.capability === "write") && input.path
       ? normalizeContainerPath(input.path)
@@ -239,7 +253,7 @@ export async function evaluateExecutionRequest(sessionId: string, rawInput: unkn
       const lease = input.generationWorkLease;
       const current = lease ? await prisma.outboxEvent.findFirst({ where: {
         id: lease.outboxId, aggregateType: "generation_run", aggregateId: context.session.generationRunId,
-        eventType: "generation.requested", status: "PROCESSING", attemptCount: lease.leaseAttempt, availableAt: { gt: new Date() },
+        eventType: { in: ["generation.requested", "generation.workspace.requested"] }, status: "PROCESSING", attemptCount: lease.leaseAttempt, availableAt: { gt: new Date() },
       }, select: { id: true } }) : null;
       if (!current) throw new SessionError(409, "isolated_python_work_lease_lost");
     }

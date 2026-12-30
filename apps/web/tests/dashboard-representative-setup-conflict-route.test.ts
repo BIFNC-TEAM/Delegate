@@ -1,12 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => {
   class RepresentativeSetupConflictError extends Error {
-    readonly code = "KNOWLEDGE_PACK_CONFLICT";
     readonly statusCode = 409;
 
-    constructor() {
-      super("The representative knowledge draft changed.");
+    constructor(readonly code = "KNOWLEDGE_PACK_CONFLICT") {
+      super(code === "WORKSPACE_CONFLICT" ? "请重新打开语气编辑器。" : "The representative knowledge draft changed.");
     }
   }
 
@@ -14,6 +13,7 @@ const mocks = vi.hoisted(() => {
     RepresentativeSetupConflictError,
     assertOwnerCanManageSkills: vi.fn(),
     applyOwnerDialogChange: vi.fn(),
+    saveRepresentativeChannelDraft: vi.fn(),
     requireDashboardRepresentativeAccess: vi.fn(),
     dashboardAuthErrorResponse: vi.fn(),
     updateRepresentativeSetup: vi.fn(),
@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => {
 
 vi.mock("@delegate/web-data", () => ({
   applyOwnerDialogChange: mocks.applyOwnerDialogChange,
+  saveRepresentativeChannelDraft: mocks.saveRepresentativeChannelDraft,
   RepresentativeSetupConflictError: mocks.RepresentativeSetupConflictError,
   assertOwnerCanManageSkills: mocks.assertOwnerCanManageSkills,
   getRepresentativeSetupSnapshot: vi.fn(),
@@ -39,6 +40,47 @@ vi.mock("../app/api/dashboard/auth", () => ({
 import { PATCH } from "../app/api/dashboard/representatives/[slug]/setup/route";
 
 describe("representative setup optimistic concurrency route", () => {
+  beforeEach(() => { vi.resetAllMocks(); });
+
+  it("C018 rejects old dialog tone confirmations without saving a knowledge draft", async () => {
+    mocks.requireDashboardRepresentativeAccess.mockResolvedValue({ ownerId: "creator" });
+    mocks.applyOwnerDialogChange.mockResolvedValue({ tone: "更正式", knowledgePackRevision: 8 });
+    const response = await PATCH(new Request("http://localhost/api/dashboard/representatives/1234567/setup", {
+      method: "PATCH", body: JSON.stringify({
+        section: "owner-dialog", change: { kind: "tone", value: "更正式" }, knowledgePackRevision: 7, activeVersion: 1,
+      }),
+    }), { params: Promise.resolve({ slug: "1234567" }) });
+    expect(response.status).toBe(409);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(await response.json()).toMatchObject({ code: "WORKSPACE_CONFLICT", error: expect.stringContaining("重新打开") });
+    expect(mocks.applyOwnerDialogChange).not.toHaveBeenCalled();
+    expect(mocks.updateRepresentativeSetup).not.toHaveBeenCalled();
+  });
+
+  it("rejects a form belonging to another representative before writing", async () => {
+    mocks.requireDashboardRepresentativeAccess.mockResolvedValue({ ownerId: "owner" });
+    const response = await PATCH(new Request("http://localhost/api/dashboard/representatives/lin/setup", {
+      method: "PATCH", body: JSON.stringify({ slug: "other", operationId: crypto.randomUUID(),
+        knowledgePackRevision: 7, publicMode: true, compute: { enabled: false } }),
+    }), { params: Promise.resolve({ slug: "lin" }) });
+    expect(response.status).toBe(400);
+    expect(mocks.updateRepresentativeSetup).not.toHaveBeenCalled();
+  });
+
+  it("saves channel changes under the session owner and the reviewed revision", async () => {
+    mocks.requireDashboardRepresentativeAccess.mockResolvedValue({ ownerId: "creator" });
+    mocks.saveRepresentativeChannelDraft.mockResolvedValue({ knowledgePackRevision: 8 });
+    const channels = { publicMode: true, groupActivation: "always" };
+    const response = await PATCH(new Request("http://localhost/api/dashboard/representatives/lin/setup", {
+      method: "PATCH", body: JSON.stringify({
+        section: "publication", knowledgePackRevision: 7, channels, ownerId: "wrong",
+      }),
+    }), { params: Promise.resolve({ slug: "lin" }) });
+    expect(response.status).toBe(200);
+    expect(mocks.saveRepresentativeChannelDraft).toHaveBeenCalledExactlyOnceWith("lin", 7, channels, "creator");
+    expect(mocks.updateRepresentativeSetup).not.toHaveBeenCalled();
+  });
+
   it("forwards the client baseline and maps a stale KnowledgePack to 409", async () => {
     mocks.requireDashboardRepresentativeAccess.mockResolvedValue({
       ownerId: "owner-1",
@@ -53,6 +95,7 @@ describe("representative setup optimistic concurrency route", () => {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          operationId: crypto.randomUUID(), publicMode: true, compute: { enabled: false },
           knowledgePackRevision: 7,
         }),
       }),

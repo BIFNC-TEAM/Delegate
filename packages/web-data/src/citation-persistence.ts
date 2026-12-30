@@ -170,24 +170,42 @@ export async function persistCitationRangesInTransaction(tx: Tx, input: { runId:
   if (!message || message.text !== input.text) return reject();
   const current = bindings(authority.snapshot);
   const bodyHash = citationBodyHash(input.text);
-  for (const [index, range] of input.ranges.entries()) {
-    const sources: Array<{ sourceId: string; acquisition: CitationAcquisition }> = [];
-    for (const number of range.sourceIds) {
+  if (input.ranges.length) {
+    const episodeId = authority.scope.episodeId;
+    if (!episodeId) return reject();
+    const numbers = new Set(input.ranges.flatMap(range => range.sourceIds));
+    const sources = new Map<string, { sourceId: string; acquisition: CitationAcquisition }>();
+    for (const number of numbers) {
       const binding = current[number];
       if (!binding || binding.identityScopeHash !== scopeHash) return reject();
       const acquisition = binding.acquisition;
       if (acquisition.kind === "memory") {
         if (!authority.memory.some(memory => memory.useRunId === acquisition.useRunId && memory.itemIds.includes(acquisition.itemId))) return reject();
       } else if (!authority.remote.some(remote => remote.executionId === acquisition.executionId && remote.revision === acquisition.revision && remote.toolName === acquisition.toolName)) return reject();
-      const source = await tx.episodeCitationSource.findFirst({ where: { id: binding.sourceId, episodeId: authority.scope.episodeId!, ordinal: Number(number), identityScopeHash: scopeHash } });
-      if (!source) return reject();
-      sources.push(binding);
+      sources.set(number, binding);
     }
-    const stored = await tx.messageCitationRange.create({ data: { messageId: input.messageId, episodeId: authority.scope.episodeId!, ordinal: index + 1,
-      start: range.start, end: range.end, bodyHash } });
-    await tx.messageCitationRangeSource.createMany({ data: sources.map(source => ({
-      rangeId: stored.id, episodeId: authority.scope.episodeId!, episodeSourceId: source.sourceId, acquisition: source.acquisition,
-    })) });
+    const registry = await tx.episodeCitationSource.findMany({
+      where: { episodeId, identityScopeHash: scopeHash, id: { in: [...sources.values()].map(source => source.sourceId) } },
+      select: { id: true, ordinal: true },
+    });
+    if (registry.length !== sources.size || registry.some(row => sources.get(String(row.ordinal))?.sourceId !== row.id)) return reject();
+
+    const stored = await tx.messageCitationRange.createManyAndReturn({
+      data: input.ranges.map(({ start, end }, index) => ({
+        messageId: input.messageId, episodeId, ordinal: index + 1, start, end, bodyHash,
+      })),
+      select: { id: true, ordinal: true },
+    });
+    // PostgreSQL does not guarantee RETURNING order. Bind by persisted ordinal.
+    const rangeIds = new Map(stored.map(row => [row.ordinal, row.id]));
+    await tx.messageCitationRangeSource.createMany({ data: input.ranges.flatMap((range, index) => {
+      const rangeId = rangeIds.get(index + 1);
+      if (!rangeId) return reject();
+      return range.sourceIds.map(number => {
+        const source = sources.get(number)!;
+        return { rangeId, episodeId, episodeSourceId: source.sourceId, acquisition: source.acquisition };
+      });
+    }) });
   }
   const content = message.content && typeof message.content === "object" && !Array.isArray(message.content) ? message.content : {};
   return tx.message.update({ where: { id: input.messageId }, data: { content: { ...content,

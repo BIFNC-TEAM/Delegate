@@ -3,8 +3,9 @@ import { localVersionSyncAllowed, workbenchRetrieval } from "../src/workbench-re
 
 const mocks = vi.hoisted(() => ({
   findFirst: vi.fn(), updateMany: vi.fn(), update: vi.fn(), create: vi.fn(),
-  env: vi.fn(), completedJob: vi.fn(),
+  env: vi.fn(), completedJob: vi.fn(), lockWorkspace: vi.fn(),
 }));
+vi.mock("../src/workspace/scope", () => ({lockManagedWorkspace: mocks.lockWorkspace}));
 vi.mock("../src/prisma", () => ({prisma: {
   $transaction: (callback: (db: unknown) => Promise<unknown>) => callback({
     representative: mocks,
@@ -15,7 +16,7 @@ vi.mock("@delegate/openviking", () => ({resolveOpenVikingEnv: mocks.env}));
 
 describe("owner-confirmed local version indexing", () => {
   const rep = {
-    id:"onboarding-example", activeVersion:{id:"version", status:"PUBLISHED", versionNumber:3},
+    id:"onboarding-example", owner: { organizationId: null }, activeVersion:{id:"version", status:"PUBLISHED", versionNumber:3},
     openvikingEnabled:true, openvikingAutoRecall:false, openvikingLastSyncStatus:"disabled",
     openvikingLastSyncJobId:"previous", openvikingLastSyncItemCount:0,
   };
@@ -56,6 +57,7 @@ describe("owner-confirmed local version indexing", () => {
   it("does not enqueue on a read, stale confirmation or a race with another publication", async () => {
     expect(await workbenchRetrieval("sample","owner")).toMatchObject({canSync:true, indexed:false, recall:false});
     expect(await workbenchRetrieval("sample","owner",2)).toBeNull();
+    expect(mocks.lockWorkspace).not.toHaveBeenCalled();
     expect(mocks.updateMany).not.toHaveBeenCalled();
     mocks.updateMany.mockResolvedValue({count:0});
     expect(await workbenchRetrieval("sample","owner",3)).toBeNull();
@@ -63,6 +65,9 @@ describe("owner-confirmed local version indexing", () => {
   });
   it("binds a job to the owner, current published version and previous job", async () => {
     expect(await workbenchRetrieval("sample","owner",3)).toMatchObject({busy:true, indexed:false, canSync:false});
+    expect(mocks.lockWorkspace).toHaveBeenCalledWith(expect.objectContaining({representative: mocks}), "owner", rep.id);
+    expect(mocks.lockWorkspace).toHaveBeenCalledBefore(mocks.updateMany);
+    expect(mocks.updateMany).toHaveBeenCalledBefore(mocks.create);
     expect(mocks.updateMany).toHaveBeenCalledWith(expect.objectContaining({where: expect.objectContaining({
       ownerId:"owner", activeVersionId:"version", openvikingLastSyncJobId:"previous",
     })}));

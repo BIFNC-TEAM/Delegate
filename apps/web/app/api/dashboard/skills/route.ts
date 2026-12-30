@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import {
   assertOwnerCanManageSkills,
   getWorkspaceSkillSnapshot,
+  checkClawHubSkillUpdateForWorkspace,
   installClawHubSkillForWorkspace,
   recordWorkspaceCapabilityOperationFailure,
 } from "@delegate/web-data";
@@ -50,6 +51,9 @@ export async function POST(request: Request) {
   const body = (await request.json().catch(() => null)) as {
     representativeSlug?: unknown;
     skillPackSlug?: unknown;
+    version?: unknown;
+    operation?: unknown;
+    contentDigest?: unknown;
   } | null;
   const representativeSlug = typeof body?.representativeSlug === "string"
     ? body.representativeSlug.trim()
@@ -67,13 +71,21 @@ export async function POST(request: Request) {
     const session = await requireDashboardRepresentativeAccess(representativeSlug);
     metricOwnerId = session?.ownerId ?? null;
     if (session?.ownerId) await assertOwnerCanManageSkills(session.ownerId);
-    const install = await installClawHubSkillForWorkspace({
+    const target = {
       ...(session?.ownerId ? { ownerId: session.ownerId } : {}),
       activeRepresentativeSlug: representativeSlug,
       skillPackSlug,
       installedBy: session?.ownerId ?? "local-owner",
-    });
-    return NextResponse.json({ install }, { status: 201 });
+    };
+    const install = body?.operation === "check_update"
+      ? await checkClawHubSkillUpdateForWorkspace(target)
+      : await installClawHubSkillForWorkspace({
+        ...target,
+        version: typeof body?.version === "string" ? body.version : "",
+        contentDigest: typeof body?.contentDigest === "string" ? body.contentDigest : "",
+        operation: body?.operation === "complete" ? "complete" : "install",
+      });
+    return withPrivateNoStore(NextResponse.json({ install }, { status: body?.operation === "check_update" ? 200 : 201 }));
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) return authResponse;

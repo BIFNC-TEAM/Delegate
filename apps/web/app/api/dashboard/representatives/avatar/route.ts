@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { assertOwnerCanManageSkills, RepresentativeAccessError } from "@delegate/web-data";
 import {
   AvatarUploadError,
   MAX_AVATAR_FILE_BYTES,
@@ -10,12 +11,21 @@ import {
 } from "../../auth";
 import { withPrivateNoStore } from "../../../private-response";
 
+async function requireAvatarManager(expectedOwnerId?: string) {
+  const ownerId = (await requireDashboardApiOwnerSession())?.ownerId?.trim();
+  if (!ownerId) throw new RepresentativeAccessError("请先登录后上传头像。", 401);
+  if (expectedOwnerId && ownerId !== expectedOwnerId)
+    throw new RepresentativeAccessError("登录账号已变更，请重新选择头像。", 403);
+  // Same canManagePolicies grant as representative creation and setup.
+  await assertOwnerCanManageSkills(ownerId);
+  return ownerId;
+}
+
 export async function POST(request: Request) {
   const reply = (body: unknown, status = 200) =>
     withPrivateNoStore(NextResponse.json(body, { status }));
   try {
-    const session = await requireDashboardApiOwnerSession();
-    if (!session?.ownerId) return reply({ error: "请先登录后上传头像。" }, 401);
+    const ownerId = await requireAvatarManager();
     if (Number(request.headers.get("content-length")) > MAX_AVATAR_FILE_BYTES)
       return reply({ error: "头像不能超过 5 MB。" }, 413);
     const reader = request.body?.getReader();
@@ -37,8 +47,9 @@ export async function POST(request: Request) {
       reader.releaseLock();
     }
     const stored = await storeOwnerAvatar(
-      session.ownerId,
+      ownerId,
       Buffer.concat(parts),
+      async () => { await requireAvatarManager(ownerId); },
     );
     return reply({ url: stored.url });
   } catch (error) {

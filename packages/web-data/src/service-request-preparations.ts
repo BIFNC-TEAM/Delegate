@@ -1,3 +1,4 @@
+import { generationRequests, versionMapping, pinForGeneration } from "./workspace/generation";
 import { runServiceRequestTransaction } from "./service-request-transaction";
 import { createHash } from "node:crypto";
 import { normalizeRepresentativeHandoffPrompt } from "@delegate/domain";
@@ -130,7 +131,7 @@ async function readClarificationProgress(
   const runsByKey = new Map(runs.map(run => [run.idempotencyKey, run]));
   const failedRunIds = runs.filter(run => run.status === "FAILED").map(run => run.id);
   const retryEvents = failedRunIds.length ? await tx.outboxEvent.findMany({
-    where: { conversationId, aggregateType: "generation_run", aggregateId: { in: failedRunIds }, eventType: "generation.requested",
+    where: { conversationId, aggregateType: "generation_run", aggregateId: { in: failedRunIds }, eventType: generationRequests,
       OR: [{ status: "PROCESSING" }, { status: { in: ["PENDING", "FAILED"] }, attemptCount: { lt: GENERATION_WORK_MAX_ATTEMPTS } }] },
     select: { aggregateId: true },
   }) : [];
@@ -227,14 +228,24 @@ export async function prepareWebServiceRequestContext(input: { slug: string; aud
     const fresh = await tx.conversation.findUniqueOrThrow({ where: { id: conversation.id } });
     if (fresh.activeEpisodeId) return tx.conversationEpisode.findUnique({ where: { id: fresh.activeEpisodeId } });
     const latest = await tx.conversationEpisode.findFirst({ where: { conversationId: conversation.id }, orderBy: { sequence: "desc" } });
-    const created = await tx.conversationEpisode.create({ data: { conversationId: conversation.id, sequence: (latest?.sequence ?? 0) + 1, representativeVersionId: representative.activeVersionId } });
+    const live = await tx.representative.findUniqueOrThrow({
+      where: { id: representative.id }, select: { activeVersionId: true, activeVersion: versionMapping },
+    });
+    if (!live.activeVersionId) throw new ServiceRequestError("representative_unavailable", 404);
+    const workspaceSnapshotId = await pinForGeneration(tx, {
+      representativeId: representative.id, versionId: live.activeVersionId, mapping: live.activeVersion,
+    });
+    const created = await tx.conversationEpisode.create({ data: {
+      conversationId: conversation.id, sequence: (latest?.sequence ?? 0) + 1,
+      representativeVersionId: live.activeVersionId, ...(workspaceSnapshotId ? { workspaceSnapshotId } : {}),
+    } });
     await tx.conversation.update({ where: { id: conversation.id }, data: { activeEpisodeId: created.id } });
     return created;
   });
   return { actor: { role: "visitor" as const, representativeId: representative.id, contactId: contact.id, audienceIdentityId: input.audienceIdentityId }, conversationId: conversation.id,
     representativeVersionId: episode?.representativeVersionId ?? representative.activeVersionId };
 }
-async function ensureSource(tx: Tx, context: PreparationContext, text: string, clientMessageId: string, queueGeneration = false) {
+async function ensureSource(tx: Tx, context: PreparationContext, text: string, clientMessageId: string, queueGeneration = false, controlAction?: "clarification_answer") {
   {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${context.conversationId}))`;
     const existing = await tx.message.findUnique({ where: { conversationId_clientMessageId: { conversationId: context.conversationId, clientMessageId } } });
@@ -246,7 +257,11 @@ async function ensureSource(tx: Tx, context: PreparationContext, text: string, c
     }
   }
   const representative = await tx.representative.findUniqueOrThrow({ where: { id: context.actor.representativeId }, select: { slug: true } });
-  return acceptInboundConversationMessage({ representativeSlug: representative.slug, conversationId: context.conversationId, text, clientMessageId, channel: "web", queueGeneration, ...(context.sourceIdentityLinkId ? { sourceIdentityLinkId: context.sourceIdentityLinkId } : {}) }, tx);
+  return acceptInboundConversationMessage({
+    representativeSlug: representative.slug, conversationId: context.conversationId, text, clientMessageId,
+    channel: "web", queueGeneration, ...(controlAction ? { controlAction } : {}),
+    ...(context.sourceIdentityLinkId ? { sourceIdentityLinkId: context.sourceIdentityLinkId } : {}),
+  }, tx);
 }
 export async function beginRequestIntake(context: PreparationContext, input: { text: string; key: string }) {
   return prisma.$transaction(async tx => {
@@ -353,6 +368,16 @@ function publishedHandoffReview(snapshot: unknown) {
 
 // Use the same follow-up as the existing bot. Its only due action for an
 // open request is an internal owner audit. It does not accept or expire it.
+export async function schedulePublishedWebHandoffReview(
+  tx: Tx,
+  conversation: { id: string; contactId: string; representativeId: string; representative: { slug: string } },
+  request: { id: string; createdAt: Date },
+  snapshot: unknown,
+) {
+  const { handoffWindowHours } = publishedHandoffReview(snapshot);
+  if (handoffWindowHours) await scheduleWebReview(tx, conversation, request, handoffWindowHours);
+}
+
 async function scheduleWebReview(
   tx: Tx,
   conversation: { id: string; contactId: string; representativeId: string; representative: { slug: string } },
@@ -498,7 +523,7 @@ export async function answerClarification(context: PreparationContext, input: { 
     if (choice?.requiresText && !input.text?.trim()) throw new ServiceRequestError("additional_information_required", 400);
     const answer = [choice?.label, input.text?.trim()].filter(Boolean).join("；");
     if (!answer || answer.length > 8000) throw new ServiceRequestError("invalid_answer", 400);
-    const result = await ensureSource(tx, context, `对于“${payload.question}”的回答：${answer}`, sourceKey, true);
+    const result = await ensureSource(tx, context, `对于“${payload.question}”的回答：${answer}`, sourceKey, true, "clarification_answer");
     const interaction = { version: 1, type: "clarification_answer", preparationId: row.id, revision: row.revision + 1, text: answer };
     await tx.message.update({ where: { id: result.message.id }, data: { content: { ...(result.message.content as object ?? {}), serviceRequest: interaction, serviceRequestAnswerHash: inputHash } } });
     const answers = [...(payload.answers ?? []), { question: payload.question!, answer }];

@@ -8,6 +8,7 @@ import {
   type PrismaClient,
 } from "@prisma/client";
 import { describe, expect, it } from "vitest";
+import { pricingIssue } from "../src/workbench-price-check";
 
 import {
   OwnerBillingProductError,
@@ -540,14 +541,53 @@ describe("owner billing products", () => {
     ).rejects.toMatchObject({ code: "billing_product_conflict" });
   });
 
+  it("switches handoff back on with one explicitly selected price, preserving its AI terms", async () => {
+    const client = new MemoryOwnerBillingClient();
+    client.representatives[0]!.id = "onboarding-test";
+    const db = client.asPrisma();
+    const product = await createAndPublishOwnerBillingProduct({ ...metadata("create"), product: packageInput() }, db);
+    const current = product.activePriceVersion!;
+    const addHandoffTo = {
+      productId: product.id, expectedRevision: product.revision, expectedActivePriceVersionId: current.id, expectedHumanInLoop: true,
+      handoffAllowance: "LIMITED", handoffUnits: 2, handoffServiceLevel: "PRIORITY", handoffValidityDays: 14,
+    };
+    const settings = { handoffAccessMode: "PACKAGE_REQUIRED", addHandoffTo };
+    const confirm = (patch = settings) => updateOwnerRepresentativeCommerceSettings({
+      ...metadata("restore-paid"), settings: patch,
+    }, db);
+    await expect(updateOwnerRepresentativeCommerceSettings({
+      ...metadata("unlimited"), settings: {
+        ...settings, addHandoffTo: { ...addHandoffTo, handoffAllowance: "UNLIMITED", handoffUnits: null },
+      },
+    }, db)).rejects.toMatchObject({ code: "billing_product_invalid" });
+    await expect(confirm({ ...settings, addHandoffTo: { ...addHandoffTo, expectedActivePriceVersionId: "obsolete" } }))
+      .rejects.toMatchObject({ code: "billing_product_conflict" });
+    await expect(confirm()).resolves.toMatchObject({ handoffAccessMode: "PACKAGE_REQUIRED" });
+    await expect(confirm()).resolves.toMatchObject({ handoffAccessMode: "PACKAGE_REQUIRED" });
+    expect(client.prices).toHaveLength(2);
+    expect(client.prices[0]).toMatchObject({ id: current.id, status: "RETIRED", handoffAllowance: "NONE" });
+    expect(client.prices[1]).toMatchObject({
+      status: "ACTIVE", amountMinor: current.amountMinor, entitlementUnits: current.entitlementUnits,
+      creatorRevenueShareBps: current.creatorRevenueShareBps, handoffAllowance: "LIMITED",
+      handoffUnits: 2, handoffValidityDays: 14, handoffServiceLevel: "PRIORITY",
+    });
+    const issue = async () => pricingIssue(await getOwnerRepresentativeBillingCatalog(metadata("read"), db));
+    expect(await issue()).toBe("");
+    client.prices[1]!.currency = "USD";
+    expect(await issue()).toContain("人工");
+    client.prices[1]!.currency = "CNY";
+    client.prices[1]!.creatorRevenueShareBps += 1;
+    expect(await issue()).toContain("人工");
+  });
+
   it("requires an exact confirmation and versions all paid handoff offers once", async () => {
     const client = new MemoryOwnerBillingClient();
     const rep = client.representatives[0]!;
     rep.id = "onboarding-test";
     const db = client.asPrisma();
-    await updateOwnerRepresentativeCommerceSettings({
-      ...metadata("enable-handoff"), settings: { handoffAccessMode: "PACKAGE_REQUIRED" },
-    }, db);
+    // Match the initial onboarding transaction. An empty catalog may no longer switch to paid handoff.
+    await client.representative.update({ where: { id: rep.id },
+      data: { handoffAccessMode: RepresentativeHandoffAccessMode.PACKAGE_REQUIRED } });
     const products = [];
     for (const number of [1, 2]) {
       products.push(await createAndPublishOwnerBillingProduct({

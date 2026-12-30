@@ -11,6 +11,7 @@ import type { Locale } from "@delegate/web-ui";
 import {
   commerceSettingsPatch,
   defaultPriceTerms,
+  isCatalogConflict,
   localizedError,
   PriceFields,
   pricePayload,
@@ -79,6 +80,89 @@ function Panel({
     </section>
   );
 }
+type PaidHandoff = {
+  productId: string;
+  expectedRevision: number;
+  expectedActivePriceVersionId: string;
+  expectedHumanInLoop: boolean;
+  handoffAllowance: "LIMITED";
+  handoffUnits: number;
+  handoffValidityDays: number;
+  handoffServiceLevel: "STANDARD" | "PRIORITY";
+};
+
+function PaidHandoffModal({ packages, current, busy, feedback, cancel, confirm }: {
+  packages: Product[];
+  current: Settings;
+  busy: boolean;
+  feedback: ReactNode;
+  cancel: () => void;
+  confirm: (terms: PaidHandoff) => void;
+}) {
+  const [choice, setChoice] = useState<Product | null>(null);
+  const [units, setUnits] = useState("");
+  const [days, setDays] = useState("");
+  const [level, setLevel] = useState("");
+  const [enable, setEnable] = useState(false);
+  const eligible = packages.filter(p => p.activePriceVersion && p.activePriceVersion.handoffAllowance === "NONE");
+  const selected = eligible.find(p => p.id === choice?.id && p.revision === choice.revision
+    && p.activePriceVersion?.id === choice.activePriceVersion?.id);
+  const price = selected?.activePriceVersion;
+  const ready = selected && price && current.accessMode !== "FREE" && current.handoffAccessMode === "FREE"
+    && (current.humanInLoop || enable) && Number.isInteger(+units) && +units >= 1 && +units <= 1_000_000
+    && Number.isInteger(+days) && +days >= 1 && +days <= 3650 && (level === "STANDARD" || level === "PRIORITY");
+
+  function save() {
+    if (!ready || !selected || !price || (level !== "STANDARD" && level !== "PRIORITY")) return;
+    confirm({
+      productId: selected.id, expectedRevision: selected.revision, expectedActivePriceVersionId: price.id,
+      expectedHumanInLoop: current.humanInLoop,
+      handoffAllowance: "LIMITED", handoffUnits: +units, handoffValidityDays: +days, handoffServiceLevel: level,
+    });
+  }
+
+  return <Modal title="切换为凭套餐申请人工接待" busy={busy} onClose={cancel} footer={<>
+    <button type="button" className="d-button" disabled={busy} onClick={cancel}>取消</button>
+    <button type="button" className="d-button d-primary" disabled={busy || !ready} onClick={save}>
+      {busy ? "正在切换…" : "确认切换并发布"}
+    </button>
+  </>}>
+    <p>切换后，新访客须持有套餐人工权益才能申请人工接待。选择一款在售套餐，为新订单设置人工权益。</p>
+    <Field name="在售套餐">
+      <select disabled={busy} value={selected?.id ?? ""}
+        onChange={e => setChoice(eligible.find(p => p.id === e.target.value) ?? null)}>
+        <option value="">请选择套餐</option>
+        {eligible.map(p => <option key={p.id} value={p.id}>{p.name} · {money(p.activePriceVersion!.amountMinor)}</option>)}
+      </select>
+    </Field>
+    {choice && !selected && <WorkbenchNotice kind="warning">所选套餐已变动，请重新选择。</WorkbenchNotice>}
+    <div className="d-grid2">
+      <Field name="人工接管次数">
+        <input type="number" min={1} max={1_000_000} disabled={busy} value={units} onChange={e => setUnits(e.target.value)} />
+      </Field>
+      <Field name="人工权益有效期（天）">
+        <input type="number" min={1} max={3650} disabled={busy} value={days} onChange={e => setDays(e.target.value)} />
+      </Field>
+      <Field name="人工服务级别">
+        <select value={level} disabled={busy} onChange={e => setLevel(e.target.value)}>
+          <option value="">请选择服务级别</option>
+          <option value="STANDARD">标准</option>
+          <option value="PRIORITY">优先</option>
+        </select>
+      </Field>
+    </div>
+    {!current.humanInLoop && <label>
+      <input type="checkbox" checked={enable} disabled={busy} onChange={e => setEnable(e.target.checked)} />
+      同时开启人工接待
+    </label>}
+    {selected && price && <WorkbenchNotice>
+      确认后立即切换并为「{selected.name}」（当前价格版本 {price.version}）发布新版本。金额 {money(price.amountMinor)} 和
+      AI 额度 {price.entitlementUnits.toLocaleString()} 保持不变，历史订单和已购权益不受影响。
+    </WorkbenchNotice>}
+    {feedback}
+  </Modal>;
+}
+
 export function RepresentativePricing({
   visible,
   draftDirty,
@@ -104,46 +188,55 @@ export function RepresentativePricing({
   const [settings, setSettings] = useState<Settings | null>(null);
   const [view, setView] = useState<View>(null);
   const [staged, setStaged] = useState<Extract<ProductEditor,{mode:"create"}>[]>([]);
-  const [confirmFree, setConfirmFree] = useState(false);
-  const freeRequest = useRef<{body: string; key: string} | null>(null);
+  const [switchMode, setSwitchMode] = useState<Settings["handoffAccessMode"] | null>(null);
+  const handoffRequest = useRef<{body: string; key: string} | null>(null);
   const pendingSave = useRef<{key:string; body:string} | null>(null);
   const [editor, setEditor] = useState<ProductEditor | null>(null);
   const [item, setItem] = useState<Product | null>(null);
   const [error, setError] = useState("");
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
   const inFlight = useRef(false);
   const pendingEdits = useRef<Partial<Settings>>({});
-  const previousVisible = useRef(visible);
+  // Keep edits in this mounted editor, but never render a previous catalog
+  // until the billing endpoint reauthorizes the member on each visit.
+  const [access, setAccess] = useState<"checking" | "verified" | "denied">("checking");
+  function readBilling<T>(response: Response) {
+    if (response.status === 401 || response.status === 403) setAccess("denied");
+    return readResponse<T>(response);
+  }
   useEffect(() => {
-    if (visible && !previousVisible.current && error && !catalog) {
-      setReload((n) => n + 1);
-    }
-    previousVisible.current = visible;
-  }, [visible, error, catalog]);
-  useEffect(() => {
-    const abort = new AbortController();
+    setAccess("checking");
     setError("");
+    if (!visible) return;
+    const abort = new AbortController();
+    const pending = catalog && settings ? commerceSettingsPatch(catalog.representative, settings) : pendingEdits.current;
     fetch(base, { cache: "no-store", signal: abort.signal })
-      .then(readResponse<OwnerBillingCatalog>)
+      .then(response => {
+        abort.signal.throwIfAborted();
+        return readBilling<OwnerBillingCatalog>(response);
+      })
       .then((data) => {
         if (!abort.signal.aborted) {
           setCatalog(data);
-          setSettings({...data.representative, ...pendingEdits.current});
+          setSettings({...data.representative, ...pending});
           pendingEdits.current = {};
+          setAccess("verified");
         }
       })
       .catch((e) => {
         if (!abort.signal.aborted) setError(localizedError(e, true));
       });
     return () => abort.abort();
-  }, [base, reload]);
+  }, [base, reload, visible]);
   const dirty = staged.length > 0 || (!!settings && !!catalog && Object.keys(commerceSettingsPatch(catalog.representative, settings)).length > 0);
   useEffect(() => { onPending({dirty, busy}); }, [dirty, busy, onPending]);
-  if (!settings || !catalog)
-    return error ? (
+  if (!visible) return null;
+  if (access !== "verified" || !settings || !catalog)
+    return error || access === "denied" ? (
       <WorkbenchNotice kind="error">
-        {error}{" "}
+        {access === "denied" ? "请确认登录状态和账务管理权限。" : error}{" "}
         <button className="d-price-link" onClick={() => setReload((n) => n + 1)}>重试</button>
       </WorkbenchNotice>
     ) : <p role="status">正在读取价格配置…</p>;
@@ -153,18 +246,25 @@ export function RepresentativePricing({
   );
   const tips = products.filter((p) => p.kind === "TIP");
   const activeTips = tips.filter((tip) => tip.status === "ACTIVE");
+  // The settings API accepts pendingTips only while switching tips on.
+  const needsTipReview = staged.length > 0 && catalog.representative.tipsEnabled;
+  const reviewingTip = editor?.mode === "create" && staged.includes(editor);
+  const reviewBlocked = reviewingTip && (!needsTipReview || !settings.tipsEnabled ||
+    activeTips.some(t => t.name === editor.name.trim()));
   const conflictingPackages = packages.filter(({activePriceVersion: price}) =>
     price && price.handoffAllowance !== "NONE");
   const archived = products.filter(
     (p) => p.kind === "SERVICE_PACKAGE" && p.status === "ARCHIVED",
   );
   const patch = commerceSettingsPatch(catalog.representative, settings);
+  const staleItem = item && products.find(product => product.id === item.id)?.revision !== item.revision;
 
   const change = (values: Partial<Settings>) =>
     setSettings({ ...settings, ...values });
   const open = (v: View, p: Product | null = null) => {
     setItem(p);
     setView(v);
+    setRefreshFailed(false);
     setError("");
   };
   const link = (label: string, fn: () => void) => (
@@ -187,15 +287,36 @@ export function RepresentativePricing({
       {label}
     </button>
   );
+  async function refreshConflict(message: string) {
+    if (!catalog) return;
+    const previous = catalog.representative;
+    try {
+      const fresh = await readBilling<OwnerBillingCatalog>(await fetch(base, { cache: "no-store" }));
+      setCatalog(fresh);
+      // Keep unsaved settings, staged tips and editor fields. Never retarget
+      // a pending archive or price change to another version automatically.
+      setSettings(current => current ? {
+        ...fresh.representative, ...commerceSettingsPatch(previous, current),
+      } : fresh.representative);
+      setRefreshFailed(false);
+      setError(message + " 已更新在售套餐，请核对后再操作。");
+    } catch {
+      setRefreshFailed(true);
+      setError(message);
+    }
+  }
   async function run(fn: () => Promise<void>) {
     if (inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
+    setRefreshFailed(false);
     setError("");
     try {
       await fn();
     } catch (e) {
-      setError(localizedError(e, true));
+      const message = localizedError(e, true);
+      if (isCatalogConflict(e)) await refreshConflict(message);
+      else setError(message);
     } finally {
       setBusy(false);
       inFlight.current = false;
@@ -207,7 +328,7 @@ export function RepresentativePricing({
     body: unknown,
     key: string,
   ) {
-    return readResponse<T>(
+    return readBilling<T>(
       await fetch(base + suffix, {
         method,
         headers: { "Content-Type": "application/json", "Idempotency-Key": key },
@@ -215,37 +336,45 @@ export function RepresentativePricing({
       }),
     );
   }
+  function closeSwitch() {
+    setSwitchMode(null);
+    setError("");
+    setRefreshFailed(false);
+  }
   function switchToFree() {
     if (!settings || !catalog || !conflictingPackages.length) return;
     const payload = {handoffAccessMode: "FREE", removeHandoffFrom: conflictingPackages.map(pkg => ({
       productId: pkg.id, expectedRevision: pkg.revision, expectedActivePriceVersionId: pkg.activePriceVersion!.id,
     }))};
+    applyHandoff(payload);
+  }
+  function applyHandoff(payload: Record<string, unknown>) {
     const body = JSON.stringify(payload);
-    if (freeRequest.current?.body !== body) freeRequest.current = {body, key: crypto.randomUUID()};
-    const key = freeRequest.current.key;
+    if (handoffRequest.current?.body !== body) handoffRequest.current = {body, key: crypto.randomUUID()};
+    const key = handoffRequest.current.key;
     void run(async () => {
       const {representative} = await request<{representative: Settings}>("", "PATCH", payload, key);
       // Preserve unrelated edits (including pending tips). Only the switch was confirmed.
       onSaved(representative);
       let next: OwnerBillingCatalog;
       try {
-        next = await readResponse<OwnerBillingCatalog>(await fetch(base, {cache:"no-store"}));
+        next = await readBilling<OwnerBillingCatalog>(await fetch(base, {cache:"no-store"}));
       } catch {
         // The mutation is already committed. Never present the previous paid catalog as current.
         pendingEdits.current = {...patch, handoffAccessMode: representative.handoffAccessMode};
-        setConfirmFree(false);
+        closeSwitch();
         setCatalog(null);
         setReload(n => n + 1);
         return;
       }
       setCatalog(next);
       setSettings({...next.representative, ...patch, handoffAccessMode: next.representative.handoffAccessMode});
-      freeRequest.current = null;
-      setConfirmFree(false);
+      handoffRequest.current = null;
+      closeSwitch();
     });
   }
   function saveSettings() {
-    if (!settings || !catalog) return;
+    if (!settings || !catalog || needsTipReview) return;
     if (
       settings.accessMode === "TRIAL_THEN_CREDITS" &&
       (!Number.isSafeInteger(settings.freeReplyLimit) ||
@@ -332,7 +461,7 @@ export function RepresentativePricing({
     open("edit", p ?? null);
   }
   function commit() {
-    if (!editor || !catalog) return;
+    if (!editor || !catalog || reviewBlocked) return;
     if (editor.mode === "create" && editor.productKind === "TIP" && !catalog.representative.tipsEnabled) {
       if (!settings?.tipsEnabled) return setError("请先开启允许访客打赏。");
       if (staged.some(t => t.name.trim() === editor.name.trim())) return setError("已有同名待保存档位。");
@@ -373,6 +502,7 @@ export function RepresentativePricing({
         editor.idempotencyKey,
       );
       merge(result.product);
+      if (reviewingTip) setStaged(list => list.filter(t => t !== editor));
       open(editor.productKind === "TIP" ? "tips" : null);
     });
   }
@@ -435,7 +565,11 @@ export function RepresentativePricing({
       open(item.kind === "TIP" ? "tips" : action === "restore" ? "archived" : null);
     });
   }
-  const alert = error && <WorkbenchNotice kind="error">{error}</WorkbenchNotice>;
+  const alert = error && <WorkbenchNotice kind="error">
+    {error}
+    {refreshFailed && <> 最新目录读取失败。{link("重新读取套餐", () => void run(() => refreshConflict(error)))}</>}
+    {staleItem && <> 本商品已有变动，请关闭窗口后重新选择。</>}
+  </WorkbenchNotice>;
   const oldPrice = item?.activePriceVersion;
   const name = editor?.mode === "price" ? editor.productName : editor?.name;
   const isTip = editor?.productKind === "TIP";
@@ -510,9 +644,16 @@ export function RepresentativePricing({
               disabled={busy}
               onChange={e => {
                 const mode = e.target.value as Settings["handoffAccessMode"];
+                setError("");
+                setRefreshFailed(false);
                 if (mode === "FREE" && conflictingPackages.length) {
-                  setError("");
-                  setConfirmFree(true);
+                  setSwitchMode("FREE");
+                } else if (mode === "PACKAGE_REQUIRED" && catalog.representative.handoffAccessMode === "FREE") {
+                  if (catalog.representative.accessMode === "FREE" || settings.accessMode === "FREE") {
+                    setError("AI 免费时访客无法购买套餐。请先选择收费或试用方式并保存，再切换人工接待。");
+                  } else if (!packages.some(p => p.activePriceVersion?.handoffAllowance === "NONE")) {
+                    setError("请先添加或重新启用一款在售套餐，再为它设置人工权益。");
+                  } else setSwitchMode("PACKAGE_REQUIRED");
                 } else change({handoffAccessMode: mode});
               }}
             >
@@ -542,14 +683,26 @@ export function RepresentativePricing({
             </div>
           </div>
         </div>
-        {confirmFree && <Modal title="切换为免费人工服务？" busy={busy}
-          onClose={() => {setConfirmFree(false);setError("")}}
+        {switchMode === "PACKAGE_REQUIRED" && <PaidHandoffModal
+          packages={packages} current={catalog.representative} busy={busy} feedback={alert} cancel={closeSwitch}
+          confirm={addHandoffTo => applyHandoff({
+            handoffAccessMode: "PACKAGE_REQUIRED", addHandoffTo,
+            ...(!catalog.representative.humanInLoop ? { humanInLoop: true } : {}),
+          })}
+        />}
+        {switchMode === "FREE" && <Modal title="切换为免费人工服务？" busy={busy}
+          onClose={closeSwitch}
           footer={<>
-            {btn("取消", () => {setConfirmFree(false);setError("")})}
-            {btn(busy ? "正在切换…" : "确认切换", switchToFree, false, true)}
+            {btn("取消", closeSwitch)}
+            {btn(busy ? "正在切换…" : "确认切换", switchToFree, !conflictingPackages.length, true)}
           </>}>
-          <p>确认后，所有访客都可以免费申请人工服务。</p>
-          <p>将为{conflictingPackages.map(pkg => "「" + pkg.name + "」").join("、")}发布不含人工接管权益的新价格版本。金额、服务额度和历史订单不变。</p>
+          {conflictingPackages.length ? <>
+            <p>确认后，所有访客都可以免费申请人工服务。</p>
+            <p>下列套餐将发布不含人工接管权益的新价格版本。金额、服务额度和历史订单不变。</p>
+            <ul>{conflictingPackages.map(pkg => <li key={pkg.id}>
+              {pkg.name} · 价格版本 {pkg.activePriceVersion!.version} · {rights(pkg.activePriceVersion!)}
+            </li>)}</ul>
+          </> : <p>在售套餐已变化，请关闭窗口后核对当前设置。</p>}
           {alert}
         </Modal>}
         {!settings.tipsEnabled && activeTips.length > 0 && (
@@ -557,7 +710,12 @@ export function RepresentativePricing({
             仍有在售打赏档位。请先在“管理打赏档位”中归档全部在售档位，再保存关闭打赏。
           </WorkbenchNotice>
         )}
-        {!view && !confirmFree && alert}
+        {needsTipReview && <WorkbenchNotice kind="warning">
+          打赏已在其他操作中开启。请先在“管理打赏档位”中逐一核对并发布或移除待保存档位，再保存其他设置。
+        </WorkbenchNotice>}
+        {settings.accessMode === "FREE" && settings.humanInLoop && settings.handoffAccessMode === "PACKAGE_REQUIRED" &&
+          <WorkbenchNotice kind="warning">AI 免费后访客无法购买套餐。请保留收费或试用方式，或先调整人工接待设置。</WorkbenchNotice>}
+        {!view && !switchMode && alert}
         <hr />
         <div className="d-between">
           <small>{dirty ? "有未保存的实时设置" : "当前设置已生效"}</small>
@@ -571,7 +729,7 @@ export function RepresentativePricing({
               },
               !dirty,
             )}
-            {btn(busy && !view ? "正在保存…" : "保存并立即生效", saveSettings, !dirty, true)}
+            {btn(busy && !view ? "正在保存…" : "保存并立即生效", saveSettings, !dirty || needsTipReview, true)}
           </div>
         </div>
       </Panel>
@@ -694,12 +852,12 @@ export function RepresentativePricing({
                         ? "查看并确认新版本"
                         : "查看并确认套餐",
                   review,
-                  false,
+                  !!staleItem,
                   true,
                 )}
               {view === "confirm" && (
                 <>
-                  {btn("返回修改", () => setView("edit"))}
+                  {reviewingTip ? btn("取消", () => open("tips")) : btn("返回修改", () => setView("edit"))}
                   {btn(
                     busy ? (stageTip ? "正在添加…" : "正在发布…") : stageTip ? "添加至待保存档位" : isTip
                       ? "确认发布"
@@ -707,13 +865,13 @@ export function RepresentativePricing({
                         ? "确认添加并发布"
                         : "确认发布价格版本",
                     commit,
-                    false,
+                    !!staleItem || !!reviewBlocked,
                     true,
                   )}
                 </>
               )}
               {view === "archive" && item &&
-                btn("确认归档", () => availability(item, "archive"), false, true)}
+                btn("确认归档", () => availability(item, "archive"), !!staleItem, true)}
             </>
           }
         >
@@ -726,10 +884,18 @@ export function RepresentativePricing({
                 <div className="d-inset d-row d-between" key={t.idempotencyKey}>
                   <strong>{t.name.trim()} · {money(t.price.amountMinor)}</strong>
                   <span className="d-badge">待保存</span>
+                  {needsTipReview && settings.tipsEnabled && (
+                    activeTips.some(tip => tip.name === t.name.trim())
+                      ? <span>已有同名在售档位，请核对后移除暂存项。</span>
+                      : link("核对并发布", () => { setEditor(t); open("confirm"); })
+                  )}
                   {link("移除", () => setStaged(list => list.filter(x => x !== t)))}
                 </div>
               ))}
-              {view === "tips" && staged.length > 0 && <WorkbenchNotice>关闭此窗口后，点击“保存并立即生效”，开关与新增档位将一起生效。</WorkbenchNotice>}
+              {view === "tips" && staged.length > 0 && settings.tipsEnabled && <WorkbenchNotice>
+                {needsTipReview ? "打赏已开启，待保存档位尚未发布。请逐一核对并发布，或移除不需要的档位。"
+                  : "关闭此窗口后，点击“保存并立即生效”，开关与新增档位将一起生效。"}
+              </WorkbenchNotice>}
               {(view === "tips" ? tips.length + staged.length : archived.length) === 0 && (
                 <WorkbenchNotice>暂无{view === "tips" ? "打赏档位" : "已归档套餐"}。</WorkbenchNotice>
               )}
@@ -910,7 +1076,8 @@ export function RepresentativePricing({
                     {money(editor.price.amountMinor)}
                   </p>
                 )}
-                <WorkbenchNotice>{stageTip ? "先加入待保存档位，保存价格设置后与打赏开关一起生效。" : "确认后为该档位发布新的价格快照。"}</WorkbenchNotice>
+                {reviewBlocked ? <WorkbenchNotice kind="warning">打赏设置或在售档位已变更，请取消后重新核对。</WorkbenchNotice>
+                  : <WorkbenchNotice>{stageTip ? "先加入待保存档位，保存价格设置后与打赏开关一起生效。" : "确认后为该档位发布新的价格快照。"}</WorkbenchNotice>}
               </div>
             ) : (
               <>
@@ -924,7 +1091,7 @@ export function RepresentativePricing({
                     <thead>
                       <tr>
                         <th>项目</th>
-                        {oldPrice && <th>当前版本</th>}
+                        {oldPrice && <th>{staleItem ? "原版本" : "当前版本"}</th>}
                         <th>本次发布</th>
                       </tr>
                     </thead>
@@ -962,11 +1129,7 @@ export function RepresentativePricing({
                   ? "历史打赏订单和价格记录保留。"
                   : "已购订单及其价格快照保留；可在“已归档”中重新启用套餐。"}
               </WorkbenchNotice>
-              {error && (
-                <p role="alert" className="d-error">
-                  {error}
-                </p>
-              )}
+              {alert}
             </div>
           )}
         </Modal>

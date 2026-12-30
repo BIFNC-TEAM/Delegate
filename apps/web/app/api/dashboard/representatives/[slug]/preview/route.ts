@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { ownerDialogInput, runOwnerDialog } from "@delegate/model-runtime";
-import { readPreviewContext } from "@delegate/web-data";
+import { readDraftPreviewContext, runPublishedPreview } from "@delegate/web-data";
 import { dashboardAuthErrorResponse, requireDashboardRepresentativeAccess } from "../../../auth";
 import { readBody } from "../../../read-bounded-json";
 import { withPrivateNoStore } from "../../../../private-response";
@@ -14,7 +14,11 @@ const input = z.object({
       type: z.literal("draft"), profile: ownerDialogInput.shape.draft,
       fileIds: z.array(z.string().min(1).max(100)).max(200),
     }).strict(),
-    z.object({ type: z.literal("published"), version: z.number().int().positive() }).strict(),
+    z.object({
+      type: z.literal("published"), version: z.number().int().positive(),
+      basis: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      historyProof: z.string().max(2048).regex(/^[0-9a-f]{64}(?:\.\d{1,5})*$/).optional(),
+    }).strict(),
   ]),
 }).strict();
 
@@ -32,9 +36,13 @@ export async function POST(request: Request, { params }: { params: Promise<{ slu
     const parsed = input.safeParse(body.value);
     if (!parsed.success) return reply({ error: "请检查问题和测试配置。" }, 400);
     const { question, history, source } = parsed.data;
-    const context = await readPreviewContext(session.ownerId, slug, source, question);
-    const draft = source.type === "draft" ? source.profile : context?.profile;
-    if (!context || !draft) return reply({ error: "测试版本已变化，请重新打开预览。" }, 409);
+    if (source.type === "published") {
+      const result = await runPublishedPreview({ ownerId: session.ownerId, slug, source, question, history }, request.signal);
+      return result ? reply(result) : reply({ error: "无法核验当前正式版快照，请重新打开预览。" }, 409);
+    }
+    const context = await readDraftPreviewContext(session.ownerId, slug, source.fileIds, question);
+    const draft = source.profile;
+    if (!context) return reply({ error: "测试版本已变化，请重新打开预览。" }, 409);
     const result = await runOwnerDialog({ question, history, draft }, request.signal, { documents: context.documents });
     if (result.type === "reply") return reply({ text: result.text });
     return reply({ error: "未收到有效回复，请重试。" }, 502);

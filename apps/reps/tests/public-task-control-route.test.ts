@@ -6,6 +6,7 @@ vi.mock("@delegate/web-data", async (original) => ({
   ...(await original<typeof import("@delegate/web-data")>()),
   controlPublicAudienceTask: mocks.control,
   getPublicRepresentativeRuntime: mocks.runtime,
+  getPublicRepresentativeAccess: mocks.runtime,
   getPublicGenerationRunSnapshot: mocks.fullSnapshot,
   getPublicGenerationRunControlSnapshot: mocks.minimalSnapshot,
   acceptInboundConversationMessage: mocks.accept,

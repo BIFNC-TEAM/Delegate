@@ -9,11 +9,30 @@ export type Recommendation = {
 };
 
 function budget(task: string) {
-  const text = task.normalize("NFKC").replace(/(?<=\d),(?=\d{3})/g, "");
-  if (/(?:只要|只找|必须|仅限|只想要|希望是)免费|不要收费|不花钱|免费(?:的|使用|服务)|^免费/.test(text)) return 0;
-  const value = text.match(/(?:预算|不超过|不高于|至多|最多|上限)\s*(?:不超过|不高于|最多|上限|大概|约|为|是|:)?\s*¥?\s*(\d+(?:\.\d{1,2})?)/)
-    ?? text.match(/(\d+(?:\.\d{1,2})?)\s*(?:元|块)\s*(?:以内|以下|内)/);
-  return value ? Math.round(Number(value[1]) * 100) : null;
+  // A comma can introduce a different quantity ("预算 5，100 字以内").
+  // Collapse thousands groups only at the end of a monetary expression.
+  const text = task.normalize("NFKC").replace(
+    /(?<![\d.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?=\s*(?:元|块|以内|以下|内|[,。!?、;]|$))/g,
+    amount => amount.replaceAll(",", ""),
+  );
+  const requirements = text.replace(/(?:不要求|不需要|不用|无需|不必|不一定要|不是必须)\s*是?\s*免费|免费\s*试用/g, "");
+  if (/(?:只要|只找|必须|仅限|只想要|希望是)\s*是?\s*免费|不要收费|不花钱|免费(?:的|使用|服务)|^免费/.test(requirements)) return 0;
+
+  // Apply every explicit ceiling before disclosing candidates. A bare count
+  // such as “最多 2 个问题” describes the task, not a package price.
+  let limit: number | null = null;
+  for (const match of text.matchAll(/(人民币|¥)?\s*(\d+(?:\.\d+)?)\s*(元|块)?/g)) {
+    const [amount, currency, value, unit] = match;
+    const before = text.slice(0, match.index);
+    const after = text.slice(match.index + amount.length).trimStart();
+    const monetary = currency || unit;
+    const ceiling = /(?:预算|(?:预算\s*)?(?:不超过|不高于|至多|最多|上限))\s*(?:大概|约|为|是)?\s*:?\s*$/.exec(before);
+    if (!ceiling && !(monetary && /^(?:以内|以下|内)/.test(after))) continue;
+    if (!monetary && !ceiling?.[0].startsWith("预算") && after && !/^[,。!?、;]/.test(after)) continue;
+    const cents = Math.round(Number(value) * 100);
+    limit = limit === null ? cents : Math.min(limit, cents);
+  }
+  return limit;
 }
 
 function quote(value: unknown, sources: string[], max: number): value is string {
@@ -32,9 +51,12 @@ export async function recommendServices(cards: PublicDirectoryCard[], task: stri
     return searchCards(cards, task, origin).map(card => ({card, reasons: ["ID 精确匹配"], missing: []}));
   }
   const ceiling = budget(task);
+  const trialRequest = task.normalize("NFKC").replace(/(?:不要求|不需要|不用|无需|不必|不一定要|不是必须)\s*(?:有|能|提供)?\s*免费\s*试用/g, "");
+  const trialRequired = /(?:只要|只找|必须|仅限|只想要|希望是)\s*(?:能|可|可以|有|提供)?\s*免费\s*试用/.test(trialRequest);
   const eligible = cards.flatMap(card => {
+    if (trialRequired && card.mode !== "FREE" && !(card.mode === "TRIAL_THEN_CREDITS" && card.freeReplies > 0)) return [];
     const price = card.mode === "FREE" ? 0 : Math.min(...card.offers.map(p => p.amountCents));
-    if (ceiling !== null && !(price <= ceiling)) return [];
+    if (ceiling !== null && (!Number.isFinite(price) || price > ceiling)) return [];
     const text = [card.name, card.intro, ...card.publicQuestions,
       ...card.offers.flatMap(p => [p.name, p.description ?? ""])].filter(Boolean);
     return [{card, price, text}];

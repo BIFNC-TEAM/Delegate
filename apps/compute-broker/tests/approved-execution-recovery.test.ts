@@ -64,6 +64,7 @@ describe("approved execution recovery", () => {
         id: true,
         sessionId: true,
         executionLeaseToken: true,
+        transportOutcome: true,
       },
       take: 20,
     });
@@ -76,6 +77,7 @@ describe("approved execution recovery", () => {
         id: "execution-1",
         sessionId: "session-1",
         executionLeaseToken: "lease-token-1",
+        transportOutcome: null,
       },
     ]);
     const { recoverInterruptedApprovedExecutions } = await import(
@@ -89,6 +91,7 @@ describe("approved execution recovery", () => {
         id: "execution-1",
         status: "RUNNING",
         executionLeaseToken: "lease-token-1",
+        transportOutcome: null,
       },
       data: {
         status: "FAILED",
@@ -106,5 +109,28 @@ describe("approved execution recovery", () => {
         lastHeartbeatAt: expect.any(Date),
       },
     });
+  });
+
+  it.each(["confirmed_not_sent", "outcome_unknown"] as const)("fences stale approval without losing its %s marker", async transportOutcome => {
+    mockPrisma.toolExecution.findMany.mockResolvedValue([{
+      id: "execution", sessionId: "session", executionLeaseToken: "lease", transportOutcome,
+    }]);
+    const { recoverInterruptedApprovedExecutions } = await import("../src/approved-execution-loop");
+    await recoverInterruptedApprovedExecutions();
+    expect(mockPrisma.toolExecution.updateMany).toHaveBeenCalledWith({
+      where: { id: "execution", status: "RUNNING", executionLeaseToken: "lease", transportOutcome },
+      data: expect.objectContaining({ status: "FAILED", executionLeaseToken: null, transportOutcome,
+        semanticOutcome: transportOutcome === "confirmed_not_sent" ? "failed" : "unknown" }),
+    });
+  });
+
+  it("does not close the session if dispatch overtakes the stale scan", async () => {
+    mockPrisma.toolExecution.findMany.mockResolvedValue([{
+      id: "execution", sessionId: "session", executionLeaseToken: "lease", transportOutcome: "confirmed_not_sent",
+    }]);
+    mockPrisma.toolExecution.updateMany.mockResolvedValueOnce({ count: 0 });
+    const { recoverInterruptedApprovedExecutions } = await import("../src/approved-execution-loop");
+    await recoverInterruptedApprovedExecutions();
+    expect(mockPrisma.computeSession.updateMany).not.toHaveBeenCalled();
   });
 });

@@ -77,7 +77,7 @@ export async function requireOwnerAuthSession(
   returnTo = "/dashboard",
 ): Promise<OwnerAuthSession | null> {
   const session = await getOwnerAuthSession();
-  if (session || !shouldRequireCreatorDashboardAuth()) {
+  if (session?.ownerId?.trim() || !shouldRequireCreatorDashboardAuth()) {
     return session;
   }
 

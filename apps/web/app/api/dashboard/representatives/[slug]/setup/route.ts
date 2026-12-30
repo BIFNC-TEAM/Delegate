@@ -1,4 +1,4 @@
-import { after, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { agentBehaviorSchema } from "@delegate/domain";
 import { ownerChangeSchema, channelDraftSchema, knowledgeSettingsSchema } from "@delegate/domain/representative-knowledge-settings";
 import { z } from "zod";
@@ -7,7 +7,6 @@ import {
   applyOwnerDialogChange,
   assertOwnerCanManageSkills,
   getRepresentativeSetupSnapshot,
-  maybeSyncRepresentativeOpenVikingResources,
   RepresentativeSetupConflictError,
   saveRepresentativeChannelDraft,
   updateRepresentativeSetup,
@@ -35,7 +34,7 @@ export async function GET(
       return NextResponse.json({ error: "Representative not found." }, { status: 404 });
     }
 
-    return NextResponse.json(snapshot);
+    return NextResponse.json(snapshot, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) {
@@ -60,19 +59,20 @@ export async function PATCH(
 
   try {
     const session = await requireDashboardRepresentativeAccess(slug);
-    if (session?.ownerId) await assertOwnerCanManageSkills(session.ownerId);
+    if (!session?.ownerId) return NextResponse.json({ error: "Sign in to save setup." }, { status: 401 });
+    await assertOwnerCanManageSkills(session.ownerId);
     const body = (await request.json()) as Record<string, unknown>;
+    if (!body || Array.isArray(body) || typeof body !== "object" || (body.slug !== undefined && body.slug !== slug)) {
+      return NextResponse.json({ error: "Reload the saved draft and review your edits before saving.", code: "setup_invalid" }, { status: 400 });
+    }
     if (body.section === "owner-dialog") {
-      if (!session?.ownerId)
-        return NextResponse.json(
-          { error: "请先登录创建者账号，再应用到草稿。" },
-          { status: 401 },
-        );
+      const change = ownerChangeSchema.parse(body.change);
+      if (change.kind === "tone") throw new RepresentativeSetupConflictError("WORKSPACE_CONFLICT");
       return NextResponse.json(
         await applyOwnerDialogChange({
           slug,
           ownerId: session.ownerId,
-          change: ownerChangeSchema.parse(body.change),
+          change,
           revision: z
             .number()
             .int()
@@ -88,12 +88,18 @@ export async function PATCH(
     }
     if (body.section === "publication") {
       const revision = z.number().int().nonnegative().parse(body.knowledgePackRevision);
-      return NextResponse.json(await saveRepresentativeChannelDraft(slug, revision, channelDraftSchema.parse(body.channels)));
+      return NextResponse.json(await saveRepresentativeChannelDraft(slug, revision, channelDraftSchema.parse(body.channels), session.ownerId));
     }
-    const snapshot = await updateRepresentativeSetup({
+    if (typeof body.operationId !== "string" || !Number.isSafeInteger(body.knowledgePackRevision)
+      || typeof body.publicMode !== "boolean" || !body.compute || typeof body.compute !== "object"
+      || typeof (body.compute as Record<string, unknown>).enabled !== "boolean") {
+      return NextResponse.json({ error: "Reload the saved draft and review your edits before saving.", code: "setup_invalid" }, { status: 400 });
+    }
+    const { replayedRevision, ...snapshot } = await updateRepresentativeSetup({
+      operationId: body.operationId,
       representativeSlug: slug,
       syncOpenViking: false,
-      changedBy: session?.ownerId ?? "local-owner",
+      changedBy: session.ownerId,
       input: {
         ...(body.knowledgeSettings !== undefined ? {knowledgeSettings:knowledgeSettingsSchema.parse(body.knowledgeSettings)} : {}),
         ...(body.avatarUrl !== undefined ? {avatarUrl:z.string().max(2048).nullable().parse(body.avatarUrl)} : {}),
@@ -223,15 +229,10 @@ export async function PATCH(
       },
     });
 
-    after(async () => {
-      await maybeSyncRepresentativeOpenVikingResources({
-        representativeSlug: snapshot.slug,
-        trigger: "setup_update",
-        ...(session?.ownerId ? { ownerId: session.ownerId } : {}),
-      });
-    });
-
-    return NextResponse.json(snapshot);
+    return NextResponse.json(snapshot, { headers: {
+      "Cache-Control": "private, no-store",
+      ...(replayedRevision !== undefined ? { "X-Setup-Replayed-Revision": String(replayedRevision) } : {}),
+    } });
   } catch (error) {
     const authResponse = dashboardAuthErrorResponse(error);
     if (authResponse) {
@@ -243,7 +244,7 @@ export async function PATCH(
           error: error.message,
           code: error.code,
         },
-        { status: error.statusCode },
+        { status: error.statusCode, headers: { "Cache-Control": "private, no-store" } },
       );
     }
 

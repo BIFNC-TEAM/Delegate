@@ -21,3 +21,15 @@ body:has(.sr-workbench){background:#f7f8fa}
 .sr-main[hidden] {
   display: none;
 }
+
+/* Conversation replies reuse inline citations, not the form's action buttons. */
+.sr-message .representative-chat-rich-text strong { color: inherit; font-size: inherit; }
+.sr-message .representative-chat-rich-text input[type="checkbox"] { width: auto; padding: 0; }
+.sr-message .representative-citation-text {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: inherit;
+}

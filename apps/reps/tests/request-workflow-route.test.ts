@@ -2,7 +2,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 const m = vi.hoisted(() => ({ runtime: vi.fn(), principal: vi.fn(), read: vi.fn(), prepare: vi.fn(), list: vi.fn(), query: vi.fn(), execute: vi.fn(), network: vi.fn(), admission: vi.fn(), representative: vi.fn(), catalog: vi.fn() }));
 vi.mock("next/headers", () => ({ cookies: async () => ({}) }));
 vi.mock("../app/reps/[slug]/public-principal", () => ({ resolvePublicAudienceRequestPrincipal: m.principal, publicAudiencePrincipalErrorStatus: () => null, setPublicAudienceSessionCookie: () => undefined }));
-vi.mock("@delegate/model-runtime", () => ({ generateServiceRequestOptions: vi.fn(), summarizeServiceRequest: vi.fn() }));
+vi.mock("@delegate/model-runtime", () => ({ generateServiceRequestOptions: vi.fn(), summarizeServiceRequest: vi.fn(), ServiceRequestSummaryTimeoutError: class extends Error {} }));
 vi.mock("@delegate/web-data", async () => ({
   getPublicRepresentativeRuntime: m.runtime, readWebServiceRequestContext: m.read, prepareWebServiceRequestContext: m.prepare,
   listPreparations: m.list, queryWorkflowRequests: m.query, executeParsedConversationRequestOperation: m.execute,
@@ -14,6 +14,7 @@ vi.mock("@delegate/web-data", async () => ({
   ServiceRequestError: (await import("../../../packages/web-data/src/service-request-contract")).ServiceRequestError,
   PublicChatRateLimitError: (await import("../../../packages/web-data/src/public-chat-rate-limit")).PublicChatRateLimitError,
 }));
+import { summarizeServiceRequest, ServiceRequestSummaryTimeoutError } from "@delegate/model-runtime";
 import { GET, POST } from "../app/reps/[slug]/request-workflow/route";
 import { PublicChatRateLimitError } from "../../../packages/web-data/src/public-chat-rate-limit";
 const context = { actor: { role: "visitor", representativeId: "rep", audienceIdentityId: "visitor", contactId: "contact" }, conversationId: "conversation", representativeVersionId: "v1" };
@@ -145,4 +146,21 @@ it("short-circuits network-limited POSTs before looking up the representative or
   expect(m.principal).not.toHaveBeenCalled();
   expect(m.admission).not.toHaveBeenCalled();
   expect(m.prepare).not.toHaveBeenCalled();
+});
+
+it("only distinguishes a timeout from the visitor summary step, not an uncertain write", async () => {
+  const preview = () => POST(new Request("http://local/reps/test/request-workflow", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ operation: "preview", parentId: "follow-up", text: "周六晚上", key: "stable-key" }),
+  }), { params: Promise.resolve({ slug: "test" }) });
+  vi.mocked(summarizeServiceRequest).mockRejectedValueOnce(new ServiceRequestSummaryTimeoutError());
+  m.execute.mockImplementationOnce(({ summarize }) => summarize({ chain: [], question: "时间？", reply: "周六晚上" }));
+  const timeout = await preview();
+  expect(timeout.status).toBe(503);
+  expect(await timeout.json()).toEqual({ error: "request_summary_timeout" });
+  expect(m.execute).toHaveBeenCalledTimes(1);
+  m.execute.mockRejectedValueOnce(new DOMException("unknown outcome", "TimeoutError"));
+  const unavailable = await preview();
+  expect(unavailable.status).toBe(503);
+  expect(await unavailable.json()).toEqual({ error: "request_workflow_unavailable" });
 });

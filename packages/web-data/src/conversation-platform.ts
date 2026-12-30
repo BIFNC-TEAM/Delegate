@@ -4072,17 +4072,35 @@ export async function updateGenerationPiProgress(input: {
   const now = new Date().toISOString();
   const frame = readPublicAgentProgress({ ...input, startedAt: now, updatedAt: now });
   if (!frame) throw new Error("Invalid public progress frame.");
-  return runConversationWriteTransaction(async tx => {
-    await fenceGenerationWorkLease(tx, input);
-    const run = await tx.generationRun.findUnique({ where: { id: input.runId }, select: { contextSnapshot: true, createdAt: true } });
-    if (!run) throw new GenerationWorkLeaseLostError(input.outboxId, input.leaseAttempt);
+  if (!input.outboxId || !Number.isSafeInteger(input.leaseAttempt) || input.leaseAttempt < 1) {
+    throw new GenerationWorkLeaseLostError(input.outboxId, input.leaseAttempt);
+  }
+  // Progress can overlap usage recording, tool authorization and lease renewal.
+  // Lock in business-write order, but do not create a new OutboxEvent version
+  // for a presentation-only update. Read the latest snapshot after waiting.
+  async function persist(tx: Prisma.TransactionClient) {
+    const [lease] = await tx.$queryRaw<Array<{ availableAt: Date }>>`
+      SELECT "availableAt" FROM "OutboxEvent"
+      WHERE id = ${input.outboxId} AND "aggregateType" = 'generation_run'
+        AND "aggregateId" = ${input.runId} AND "eventType" IN (${Prisma.join(generationRequests.in)})
+        AND status = 'PROCESSING' AND "attemptCount" = ${input.leaseAttempt}
+      FOR UPDATE`;
+    if (!lease || lease.availableAt.getTime() <= Date.now()) {
+      throw new GenerationWorkLeaseLostError(input.outboxId, input.leaseAttempt);
+    }
+    const [run] = await tx.$queryRaw<Array<{ contextSnapshot: Prisma.JsonValue; createdAt: Date }>>`
+      SELECT "contextSnapshot", "createdAt" FROM "GenerationRun" WHERE id = ${input.runId} FOR UPDATE`;
+    if (!run || lease.availableAt.getTime() <= Date.now()) throw new GenerationWorkLeaseLostError(input.outboxId, input.leaseAttempt);
     const snapshot = isJsonRecord(run.contextSnapshot) ? run.contextSnapshot : {};
     const previous = isJsonRecord(snapshot.piProgress) ? snapshot.piProgress : {};
     if (previous.leaseAttempt === input.leaseAttempt && Number(previous.sequence) >= input.sequence) return;
     await tx.generationRun.update({ where: { id: input.runId }, data: { contextSnapshot: {
       ...snapshot, piProgress: { ...frame, startedAt: run.createdAt.toISOString(), leaseAttempt: input.leaseAttempt },
     } } });
-  });
+  }
+  return runWithPrismaWriteConflictRetry(() =>
+    prisma.$transaction(persist, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }),
+  );
 }
 
 export async function updateGenerationPiStream(input: {

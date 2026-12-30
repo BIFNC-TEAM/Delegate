@@ -1,10 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import "./service-request-workbench.css";
 import { buildLocalizedHref, formatHtmlLang, type Locale } from "./locale";
-import { PreparationEditor, RequestDetail, type Preparation, type RequestRow, type Perform, requestStatusLabel, requestOperationKey, acknowledgeOperationKeys } from "./service-request-controls";
-import { requestWorkflowErrorMessage } from "./service-request-errors";
+import { PreparationEditor, RequestDetail, type Preparation, type RequestRow, type Perform, preparationStatusLabel, requestStatusLabel, requestOperationKey, acknowledgeOperationKeys } from "./service-request-controls";
+import { requestErrorsAfterRefresh, requestWorkflowErrorMessage } from "./service-request-errors";
 
 const copy = {
   zh: {
@@ -13,7 +13,7 @@ const copy = {
     backRepresentative: "← 返回代表主页",
     workspace: "申请工作区",
     messages: "对话消息",
-    example: "例如：我想申请商品 a 的八折优惠",
+    example: "请说明你想申请的服务和具体需求",
     records: "申请记录",
     option: "普通选项",
     unavailable: "服务暂时不可用，请刷新后重试。",
@@ -36,8 +36,8 @@ const copy = {
     signIn: " 前往登录 →",
     loading: "正在读取服务端状态…",
     conversation: "对话",
-    conversationHint: "在消息中补充信息、修改草稿并确认发送；草稿尚未提交审批。",
-    start: "从一句话开始，例如“我想申请八折”。",
+    conversationHint: "你可以补充信息、修改草稿。确认发送后，申请才会提交审批。",
+    start: "先说说你需要什么帮助。",
     describe: "向代表说明你的申请",
     draftRequest: "让代表准备申请",
     noRequests: "还没有正式提交的申请。",
@@ -81,7 +81,7 @@ const copy = {
     backRepresentative: "← Back to representative",
     workspace: "Request workspace",
     messages: "Conversation messages",
-    example: "For example: I’d like to request a 20% discount on item A",
+    example: "Describe the service you need and any specific requirements",
     records: "Requests",
     option: "Option",
     unavailable: "The request service is temporarily unavailable. Refresh and try again.",
@@ -104,8 +104,8 @@ const copy = {
     signIn: " Sign in →",
     loading: "Loading requests…",
     conversation: "Conversation",
-    conversationHint: "Add details, edit the draft, and confirm when ready. Drafts are not submitted for review.",
-    start: "Start with a message such as “I’d like to request 20% off.”",
+    conversationHint: "Add details and edit your draft here. Confirm and send it to submit your request for review.",
+    start: "Start by describing the help you need.",
     describe: "Describe your request to the representative",
     draftRequest: "Have the representative prepare a draft",
     noRequests: "No requests have been submitted yet.",
@@ -145,7 +145,7 @@ const copy = {
   },
 };
 
-type Message = { id: string; text: string; senderType?: string; role?: string; serviceRequest?: { type: string; preparationId?: string; requestId?: string } | null };
+type Message = { id: string; text: string; citationRanges?: { id: string; start: number; end: number }[]; senderType?: string; role?: string; serviceRequest?: { type: string; preparationId?: string; requestId?: string } | null };
 type RequestView = "conversation" | "applications";
 type Snapshot = { conversationId?: string; preparations: Preparation[]; requests: { items: RequestRow[]; nextCursor?: string | null }; catalog?: { items: { id: string; label: string; action: string; canApply: boolean }[] } };
 const empty: Snapshot = { preparations: [], requests: { items: [] } };
@@ -171,17 +171,60 @@ export function requestNoticeText(notice: RequestNotice | undefined, currentId: 
 }
 
 function key() { return crypto.randomUUID(); }
-async function read(url: string, body?: unknown, signal?: AbortSignal) {
+
+function hasRequestReceipt(body: Record<string, unknown>, value: Record<string, unknown>) {
+  const { status, messageId, results } = value;
+  switch (body.operation) {
+    case "form":
+      return Array.isArray(body.items) && Array.isArray(results) && results.length > 0 && results.length === body.items.length
+        && results.every(item => item?.status === "created" && typeof item.request?.id === "string" && item.request.id.trim());
+    case "intake":
+    case "clarify":
+      return status === "accepted" && typeof messageId === "string" && messageId.trim().length > 0;
+    case "preview":
+    case "edit": return status === "draft";
+    case "confirm": return status === "draft" || status === "published" || status === "pending";
+    case "cancel": return status === "canceled";
+    case "select": return status === "completed" || status === "rejected";
+    case "retry_clarification": return status === "clarifying" || status === "draft" || status === "published";
+    default: return false;
+  }
+}
+
+async function read(url: string, body?: Record<string, unknown>, signal?: AbortSignal) {
   const response = await fetch(url, { method: body ? "POST" : "GET", credentials: "same-origin", cache: "no-store", ...(signal ? { signal } : {}), headers: body ? { "Content-Type": "application/json" } : {}, ...(body ? { body: JSON.stringify(body) } : {}) });
-  const value = await response.json().catch(() => ({ error: "invalid_response" }));
-  if (!response.ok) throw Object.assign(new Error(value.error ?? "request_failed"), { status: response.status });
+  const value = await response.json().catch(() => null);
+  if (!response.ok) throw Object.assign(new Error(value?.error ?? "request_failed"), { status: response.status });
+  // A malformed 2xx may follow a committed write. Keep the key and ask the user to check its status.
+  if (!value || typeof value !== "object" || Array.isArray(value) || "error" in value || (body && !hasRequestReceipt(body, value))) {
+    throw new Error("request_workflow_unavailable");
+  }
   return value;
 }
-export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memoryDisclosure, locale = "zh" }: { slug: string; role: "visitor" | "owner"; endpoint: string; backHref: string; memoryDisclosure?: string; locale?: Locale }) {
+
+export async function readRequestSnapshot(endpoint: string, signal?: AbortSignal): Promise<Snapshot> {
+  const result = await read(endpoint, undefined, signal);
+  if (!Array.isArray(result.preparations) || !Array.isArray(result.requests?.items)) {
+    throw new Error("request_workflow_unavailable");
+  }
+  return result;
+}
+
+export async function postRequestOperation(endpoint: string, body: Record<string, unknown>, keys: Map<string, string>) {
+  const keyed = ["form", "preview", "clarify"].includes(String(body.operation));
+  const result = await read(endpoint, keyed ? { ...body, key: requestOperationKey(keys, body) } : body);
+  acknowledgeOperationKeys(keys, body);
+  return result;
+}
+
+type ReplyRenderer = { renderReply?: ((message: Message) => ReactNode) | undefined };
+
+export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memoryDisclosure, locale = "zh", renderReply }: ReplyRenderer & { slug: string; role: "visitor" | "owner"; endpoint: string; backHref: string; memoryDisclosure?: string; locale?: Locale }) {
   const t = copy[locale];
   const [snapshot, setSnapshot] = useState<Snapshot>(empty);
   const [messages, setMessages] = useState<Message[]>([]);
-  const [error, setError] = useState("");
+  const [errors, setErrors] = useState({ operation: "", refresh: "" });
+  function setError(operation: string) { setErrors({ operation, refresh: "" }); }
   const [feedback, setNotice] = useState<RequestNotice>();
   const [login, setLogin] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -200,22 +243,22 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   const chatSubmission = useRef<{ text: string; id: string } | null>(null);
   const timeline = useRef<HTMLDivElement>(null);
   const followTimeline = useRef(true);
-  const reload = useCallback(async (signal?: AbortSignal) => {
+  const reload = useCallback(async (source: "manual" | "background" = "background", signal?: AbortSignal) => {
     const generation = ++epoch.current;
     try {
-      const result = await read(endpoint, undefined, signal) as Snapshot;
+      const result = await readRequestSnapshot(endpoint, signal);
       let cursor = result.requests.nextCursor;
       const seen = new Set<string>();
       for (let page = 1; page < loadedPages.current && cursor; page++) {
         if (seen.has(cursor)) throw new Error("invalid_cursor");
         seen.add(cursor);
-        const next = await read(`${endpoint}?${new URLSearchParams({ cursor })}`, undefined, signal) as Snapshot;
+        const next = await readRequestSnapshot(`${endpoint}?${new URLSearchParams({ cursor })}`, signal);
         result.requests.items.push(...next.requests.items);
         cursor = next.requests.nextCursor;
       }
       result.requests.nextCursor = cursor ?? null;
       if (selectedId.current) {
-        const detail = await read(`${endpoint}?${new URLSearchParams({ id: selectedId.current })}`, undefined, signal) as Snapshot;
+        const detail = await readRequestSnapshot(`${endpoint}?${new URLSearchParams({ id: selectedId.current })}`, signal);
         const merged = new Map(result.requests.items.map(row => [row.id, row]));
         detail.requests.items.forEach(row => merged.set(row.id, row));
         result.requests.items = [...merged.values()];
@@ -224,27 +267,37 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
       setSnapshot(result); setLogin(false); setLoaded(true);
       if (role === "visitor") {
         const history = await read(`/reps/${encodeURIComponent(slug)}/chat`, undefined, signal);
-        if (generation === epoch.current) setMessages(history.messages ?? []);
+        if (generation !== epoch.current) return;
+        if (!Array.isArray(history?.messages)) throw new Error("invalid_response");
+        setMessages(history.messages);
       }
+      setErrors(previous => requestErrorsAfterRefresh(previous, source));
     } catch (cause) {
       if (signal?.aborted || generation !== epoch.current) return;
       const e = cause as Error & { status?: number };
       if (e.status === 401 || e.status === 403) { setSnapshot(empty); setMessages([]); setLogin(e.status === 401); }
-      setError(requestWorkflowErrorMessage(cause, locale, t.unavailable)); setLoaded(true);
+      const failure = requestWorkflowErrorMessage(cause, locale, t.unavailable);
+      setErrors(previous => requestErrorsAfterRefresh(previous, source, failure)); setLoaded(true);
     }
   }, [endpoint, role, slug, locale, t.unavailable]);
   useEffect(() => {
-    const controller = new AbortController(); void reload(controller.signal);
-    const timer = setInterval(() => { if (document.visibilityState === "visible" && !busyRef.current) void reload(controller.signal); }, 2500);
+    const controller = new AbortController();
+    if (!busyRef.current) void reload("background", controller.signal);
+    const timer = setInterval(() => { if (document.visibilityState === "visible" && !busyRef.current) void reload("background", controller.signal); }, 2500);
     return () => { controller.abort(); clearInterval(timer); ++epoch.current; };
   }, [reload]);
   async function perform(body: Record<string, unknown>) {
     if (busyRef.current) return;
     busyRef.current = true; ++epoch.current; followTimeline.current = true; setBusy(true); setError(""); setNotice(undefined);
-    const operationKey = requestOperationKey(operationKeys.current, body);
     try {
-      const result = await read(endpoint, ["form", "preview", "clarify"].includes(String(body.operation)) ? { ...body, key: operationKey } : body);
-      acknowledgeOperationKeys(operationKeys.current, body);
+      // Only an authoritative workflow read may re-enable the old draft.
+      // This also covers a lost receipt followed by an unsuccessful refresh.
+      if (body.operation === "confirm") setSnapshot(previous => ({
+        ...previous,
+        preparations: previous.preparations.map(p => p.id === body.id && p.revision === body.revision
+          ? { ...p, checkingConfirmation: true } : p),
+      }));
+      const result = await postRequestOperation(endpoint, body, operationKeys.current);
       const requestId = current?.id;
       if (body.operation === "confirm" && result.status === "draft") {
         setNotice({ requestId, text: t.submitting, confirmationId: String(body.id) });
@@ -265,7 +318,6 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     if (!chatSubmission.current || chatSubmission.current.text !== text) chatSubmission.current = { text, id: key() };
     try {
       const response = await read(endpoint, { operation: "intake", text, key: chatSubmission.current.id });
-      if (response.error) throw new Error(response.error);
       setChatText(""); chatSubmission.current = null;
       setNotice({ requestId: current?.id, intakeMessageId: response.messageId, text: response.heldForOperator ? t.intakeHeld : t.intakeReceived });
       await reload();
@@ -284,7 +336,10 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   }, [timelineVersion, tab]);
   function selectRequest(id: string) {
     if (id !== current?.id) { setNotice(undefined); setError(""); }
-    selectedId.current = id; setSelected(id); void reload();
+    selectedId.current = id; setSelected(id);
+    // A read ahead of an in-flight confirmation could restore the old draft.
+    // The operation's own refresh picks up this selection after its response.
+    if (!busyRef.current) void reload();
   }
   function switchView(view: RequestView) {
     setTab(view);
@@ -299,11 +354,14 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
     else switchView(view === "conversation" ? "applications" : "conversation");
   }
   function viewRequest(id: string) { selectRequest(id); switchView("applications"); }
-  async function loadMore() {
+  async function refreshRecords(action: "refresh" | "load-more") {
     if (busyRef.current) return;
-    busyRef.current = true; setBusy(true); loadedPages.current++;
-    try { await reload(); } finally { busyRef.current = false; setBusy(false); }
+    busyRef.current = true; setBusy(true);
+    if (action === "load-more") loadedPages.current++;
+    try { await reload(action === "refresh" ? "manual" : "background"); }
+    finally { busyRef.current = false; setBusy(false); }
   }
+  const error = [...new Set([errors.operation, errors.refresh])].filter(Boolean).join(" ");
   const pending = rows.filter(canReceive).length;
   const loginHref = role === "visitor" ? buildLocalizedHref(`/reps/${encodeURIComponent(slug)}/auth/login?returnTo=${encodeURIComponent(buildLocalizedHref(`/reps/${encodeURIComponent(slug)}/requests`, locale))}`, locale) : `/auth/login?returnTo=${encodeURIComponent(`/dashboard/representatives/${slug}/requests`)}`;
   return <main className="sr-workbench localized-shell" data-locale={locale} lang={formatHtmlLang(locale)}>
@@ -325,7 +383,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
           {t.records} <span>{rows.length}</span>
         </button>
       </div> : <strong className="sr-view-title">{t.records} <span>{rows.length}</span></strong>}
-      <span className="sr-muted">{t.pending(pending)}</span><button onClick={() => void reload()} disabled={busy}>{t.refresh}</button>
+      <span className="sr-muted">{t.pending(pending)}</span><button onClick={() => void refreshRecords("refresh")} disabled={busy}>{t.refresh}</button>
     </div>
     {error && <div role="alert" className="sr-feedback sr-error">{error}{login && <a href={loginHref}>{t.signIn}</a>}</div>}
     {notice && <div role="status" className="sr-feedback">{notice}</div>}
@@ -336,7 +394,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
       {!login && loaded && tab === "conversation" && (
         <section className="sr-panel sr-conversation"><h2>{t.conversation}</h2><p className="sr-muted">{t.conversationHint}</p><div ref={timeline} className="sr-timeline" aria-label={t.messages} onScroll={e => { const el = e.currentTarget; followTimeline.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
           {!messages.length && <p className="sr-empty">{t.start}</p>}
-          <ServiceRequestConversation messages={messages} preparations={snapshot.preparations} rows={rows} busy={busy} perform={perform} select={viewRequest} locale={locale} />
+          <ServiceRequestConversation renderReply={renderReply} messages={messages} preparations={snapshot.preparations} rows={rows} busy={busy} perform={perform} select={viewRequest} locale={locale} />
         </div><form onSubmit={sendChat} className="sr-composer"><label htmlFor="sr-chat">{t.describe}</label><textarea id="sr-chat" value={chatText} onChange={e => setChatText(e.target.value)} maxLength={8000} placeholder={t.example} required /><button className="sr-primary" disabled={busy || !chatText.trim()}>{t.draftRequest}</button></form></section>
       )}</section>}
       <section className="sr-main" role={role === "visitor" ? "tabpanel" : undefined}
@@ -344,7 +402,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
         aria-labelledby={role === "visitor" ? `${viewId}-applications-tab` : undefined}
         hidden={tab !== "applications"} tabIndex={role === "visitor" ? 0 : undefined}>
       {!login && loaded && tab === "applications" && <section className="sr-panel"><h2>{t.records}</h2>{!rows.length && <p className="sr-empty">{t.noRequests}</p>}<div className="sr-request-list">{rows.map(row => <button key={row.id} onClick={() => selectRequest(row.id)} aria-pressed={current?.id === row.id}><span><strong>{row.displaySummary ?? row.summary}</strong><small>{row.direction === "visitor_to_owner" ? t.visitorToOwner : t.ownerToVisitor}</small></span><span className={`sr-status sr-${row.status}`}>{requestStatusLabel(row.status, locale)}</span></button>)}</div>
-        {snapshot.requests.nextCursor && <button disabled={busy} onClick={() => void loadMore()}>{t.loadMore}</button>}
+        {snapshot.requests.nextCursor && <button disabled={busy} onClick={() => void refreshRecords("load-more")}>{t.loadMore}</button>}
         {role === "visitor" && preparations.length > 0 && <button onClick={() => switchView("conversation")}>{t.returnToDraft}</button>}
         {current && <RequestDetail key={current.id} row={current} canAct={canReceive(current) && !(role === "visitor" && replyDraft)} role={role} busy={busy} perform={perform} rows={rows} select={selectRequest} locale={locale} preparations={role === "owner" ? preparations.filter(p => p.parentId === current.id) : []} />}
       </section>}
@@ -354,7 +412,7 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
   </main>;
 }
 
-export function ServiceRequestConversation({ messages, preparations, rows, busy, perform, select, locale = "zh" }: { messages: Message[]; preparations: Preparation[]; rows: RequestRow[]; busy: boolean; perform: Perform; select: (id: string) => void; locale?: Locale }) {
+export function ServiceRequestConversation({ messages, preparations, rows, busy, perform, select, locale = "zh", renderReply }: ReplyRenderer & { messages: Message[]; preparations: Preparation[]; rows: RequestRow[]; busy: boolean; perform: Perform; select: (id: string) => void; locale?: Locale }) {
   const t = copy[locale];
   const active = preparations.filter(p => ["draft", "clarifying"].includes(p.status));
   // Replies and confirmations reference the preparation but never own its editor.
@@ -374,7 +432,9 @@ export function ServiceRequestConversation({ messages, preparations, rows, busy,
               <strong className="sr-message-author">{visitor ? t.you : request?.direction === "owner_to_visitor" && interaction?.type === "request" ? t.ownerFollowUp : message.senderType === "operator" ? t.operator : message.senderType === "system" ? t.system : t.representative}</strong>
               {editable ? <PreparationEditor key={`${preparation.id}:${preparation.revision}:${preparation.visitorName}:${preparation.ownerName}`} preparation={preparation} busy={busy} perform={perform} locale={locale} embedded />
                 : request && interaction?.type === "request" ? <RequestDetail row={request} canAct={request.status === "pending" && request.direction === "owner_to_visitor" && !active.some(p => p.parentId === request.id)} role="visitor" busy={busy} perform={perform} rows={rows} select={select} locale={locale} embedded />
-                : <><p>{message.text}</p>{preparation && ["draft", "clarification"].includes(interaction?.type ?? "") && <span className="sr-status">{requestStatusLabel(preparation.status, locale)}{["draft", "clarifying"].includes(preparation.status) ? t.laterMessage : ""}</span>}{request && <><span className={`sr-status sr-${request.status}`}>{requestStatusLabel(request.status, locale)}</span><button onClick={() => select(request.id)}>{t.viewChain}</button></>}</>}
+                : <>{renderReply && !visitor && !interaction && message.senderType === "representative"
+                  ? renderReply(message)
+                  : <p>{message.text}</p>}{preparation && ["draft", "clarification"].includes(interaction?.type ?? "") && <span className="sr-status">{preparationStatusLabel(preparation, locale)}{["draft", "clarifying"].includes(preparation.status) ? t.laterMessage : ""}</span>}{request && <><span className={`sr-status sr-${request.status}`}>{requestStatusLabel(request.status, locale)}</span><button onClick={() => select(request.id)}>{t.viewChain}</button></>}</>}
             </article>;
           })}
           {active.filter(p => !preparationAnchors.has(p.id)).map(p => <article className="sr-message sr-interaction-message" key={p.id}><strong className="sr-message-author">{t.openDraft}</strong><PreparationEditor key={`${p.id}:${p.revision}:${p.visitorName}:${p.ownerName}`} preparation={p} busy={busy} perform={perform} locale={locale} embedded /></article>)}

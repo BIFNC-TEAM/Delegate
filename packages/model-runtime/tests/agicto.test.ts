@@ -95,6 +95,28 @@ describe("AGICTO OpenAI-compatible transport", () => {
     await expect(generateAgictoResponse({ env: buildEnv(), prompt: { instructions: "", input: "" } })).rejects.toMatchObject({ status });
   });
 
+  it.each([
+    ["qwen3.8-max", "https://api.agicto.cn/v1", true, false],
+    ["qwen3.8-max", "https://api.agicto.cn/v1/", true, false],
+    ["qwen3.8-max", "https://api.agicto.cn/v1", false, undefined],
+    ["qwen3.8-max", "https://gateway.example.org/v1", true, undefined],
+    ["qwen-plus", "https://api.agicto.cn/v1", true, undefined],
+  ] as const)("bounds the structured extraction option to the verified transport %s %s (opt in %s)", async (model, baseUrl, optIn, expected) => {
+    const env = buildEnv();
+    await generateAgictoResponse({
+      env: { ...env, agicto: { ...env.agicto, model, baseUrl } },
+      prompt: {
+        instructions: "Extract the terms.", input: "Three people.",
+        strictJsonSchema: { name: "terms", schema: { type: "object" } },
+        ...(optIn ? { disableThinking: true as const } : {}),
+      },
+    });
+    const body = JSON.parse(String(mocks.fetch.mock.calls[0]![1].body));
+    expect(body.enable_thinking).toBe(expected);
+    expect(body.response_format.json_schema.strict).toBe(true);
+    expect(body).not.toHaveProperty("max_tokens");
+  });
+
   it("sends native strict JSON Schema without a truncating token ceiling", async () => {
     await expect(generateAgictoResponse({
       env: buildEnv(),

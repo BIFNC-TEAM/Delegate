@@ -2,7 +2,7 @@ import { notFound } from "next/navigation";
 import { headers } from "next/headers";
 import { getPublicRepresentativeRuntime } from "@delegate/web-data";
 import { buildLocalizedHref, extractCountryHint, resolveLocale } from "@delegate/web-ui";
-import { ServiceRequestWorkbench } from "@delegate/web-ui/service-request-workbench";
+import { VisitorRequests } from "./visitor-requests";
 import { getGovernedContextDisclosure } from "../governed-context-disclosure";
 
 export default async function VisitorRequestsPage({ params, searchParams }: {
@@ -19,5 +19,5 @@ export default async function VisitorRequestsPage({ params, searchParams }: {
   });
   const path = `/reps/${encodeURIComponent(slug)}`;
   const memoryDisclosure = getGovernedContextDisclosure(locale, runtime.governedMemoryDisclosure);
-  return <ServiceRequestWorkbench slug={slug} role="visitor" locale={locale} endpoint={`${path}/request-workflow`} backHref={buildLocalizedHref(path, locale)} memoryDisclosure={memoryDisclosure} />;
+  return <VisitorRequests slug={slug} locale={locale} endpoint={`${path}/request-workflow`} backHref={buildLocalizedHref(path, locale)} memoryDisclosure={memoryDisclosure} />;
 }

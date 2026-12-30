@@ -37,6 +37,12 @@ export async function generateAgictoResponse(params: {
     },
     body: JSON.stringify({
       model: params.env.agicto.model,
+      // This setting is provider-specific. Other compatible gateways and
+      // ordinary requests retain their existing payload and reasoning defaults.
+      ...(params.prompt.disableThinking && params.prompt.strictJsonSchema
+        && params.env.agicto.model === "qwen3.8-max"
+        && endpoint.href === "https://api.agicto.cn/v1/chat/completions"
+        ? { enable_thinking: false } : {}),
       messages: [
         { role: "system", content: params.prompt.instructions },
         { role: "user", content: params.prompt.input },

@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
-import { generateServiceRequestOptions, summarizeServiceRequest } from "@delegate/model-runtime";
+import { generateServiceRequestOptions, summarizeServiceRequest, ServiceRequestSummaryTimeoutError } from "@delegate/model-runtime";
 import { getPublicRepresentativeRuntime, prepareWebServiceRequestContext, readWebServiceRequestContext, publishedRequestCatalog, listPreparations, queryWorkflowRequests, prisma,
   enforcePublicChatNetworkAdmission, enforcePublicChatPrincipalAdmission, PublicChatRateLimitError,
   executeParsedConversationRequestOperation, parseConversationRequestOperation, parseRequestWorkflowJson, serviceRequestPublicResult, ServiceRequestError } from "@delegate/web-data";
@@ -41,7 +41,16 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
       const context = { ...await prepareWebServiceRequestContext(identity),
         ...(principal.principal.sourceIdentityLinkId ? { sourceIdentityLinkId: principal.principal.sourceIdentityLinkId } : {}) };
       result = await executeParsedConversationRequestOperation({ actor: context.actor, context, generateOptions: generateServiceRequestOptions,
-        summarize: async input => { const summary = await summarizeServiceRequest(input); await principal.revalidate(); return summary; } }, operation);
+        summarize: async input => {
+          // Only this model step precedes the draft write. An unrelated timeout
+          // during persistence or confirmation may have an unknown outcome.
+          const summary = await summarizeServiceRequest(input).catch(error => {
+            if (error instanceof ServiceRequestSummaryTimeoutError) throw new ServiceRequestError("request_summary_timeout", 503);
+            throw error;
+          });
+          await principal.revalidate();
+          return summary;
+        } }, operation);
     }
     await principal.revalidate();
     const output = response(result);

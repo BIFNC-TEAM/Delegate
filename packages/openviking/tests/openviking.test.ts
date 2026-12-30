@@ -1273,3 +1273,47 @@ function okResponse(result: unknown): Response {
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
+
+describe("published resource scope", () => {
+  const rootUri = buildRepresentativeVersionResourceRootUri("demo", "v1");
+  const documents = ["a", "b"].map(name => ({
+    uri: rootUri + "knowledge/" + name + ".md", content: name, contentHash: sha256(name),
+  }));
+  const [a, b] = documents.map(item => item.uri) as [string, string];
+
+  it("limits to exact authorized leaves at the provider and rejects an empty or foreign scope", async () => {
+    const send = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        filter: { op: "must", field: "uri", conds: [b] }, limit: 1,
+      });
+      return okResponse({ resources: [] });
+    });
+    const client = new OpenVikingClient({ baseUrl: "http://provider.test", fetchImpl: send });
+    const input = { query: "test", targetUri: rootUri, limit: 1 };
+    await client.search({ ...input, allowedResourceUris: [b] });
+    for (const allowedResourceUris of [[], [a.replace("/v1/", "/v2/")]]) {
+      await expect(client.search({ ...input, allowedResourceUris })).rejects.toThrow();
+    }
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("accepts one exact batch with mixed outcomes in manifest order", async () => {
+    const client = new OpenVikingClient({ baseUrl: "http://provider.test", fetchImpl: async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      expect(body.wait).toBe(true);
+      expect(body.operations).toEqual(documents.map(({ uri, content }) => ({ uri, content, precondition: { kind: "create_if_absent" } })));
+      return okResponse({ root_uri: rootUri.slice(0, -1), created: [b], updated: [], unchanged: [a] });
+    } });
+    expect((await client.createExactResources({ rootUri, documents })).map(row => row.outcome)).toEqual(["unchanged", "created"]);
+  });
+
+  it.each([
+    { created: [a] }, { created: [a, b, b] }, { unchanged: [a] }, { updated: [b] },
+    { root_uri: rootUri + "other" }, { created: [a, b.replace("/v1/", "/v2/")] },
+    { queue_status: { Embedding: { error_count: 1 } } },
+  ])("rejects untrusted batch evidence %o", async invalid => {
+    const client = new OpenVikingClient({ baseUrl: "http://provider.test", fetchImpl: async () =>
+      okResponse({ root_uri: rootUri.slice(0, -1), created: [a, b], updated: [], unchanged: [], ...invalid }) });
+    await expect(client.createExactResources({ rootUri, documents })).rejects.toThrow();
+  });
+});

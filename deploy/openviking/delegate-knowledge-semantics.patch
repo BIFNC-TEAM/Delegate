@@ -1,0 +1,49 @@
+--- a/openviking/storage/queuefs/semantic_processor.py
++++ b/openviking/storage/queuefs/semantic_processor.py
+@@ -270,6 +270,10 @@
+ 
+     async def _enqueue_parent_refresh(self, msg: SemanticMsg, uri: str) -> None:
+         if msg.context_type not in {"resource", "skill"}:
++            return
++        from openviking.delegate_knowledge_semantics import scoped_directory
++        if scoped_directory(msg.account_id, msg.user_id, uri):
++            # Ancestors span independent releases, grants or owners.
+             return
+         parent = VikingURI(uri).parent
+         if parent is None:
+@@ -1084,6 +1088,14 @@
+ 
+         config = get_openviking_config()
+ 
++        from openviking.delegate_knowledge_semantics import compact_summary, scoped_directory
++        if file_name.endswith(".md") and scoped_directory(
++            active_ctx.account_id, active_ctx.user.user_id, file_path.rsplit("/", 1)[0]
++        ):
++            summary = compact_summary(full_content)
++            if summary:
++                return result(summary)
++
+         # Limit content length
+         max_chars = config.semantic.max_file_content_chars
+         if len(content) > max_chars:
+--- a/openviking/storage/queuefs/semantic_dag.py
++++ b/openviking/storage/queuefs/semantic_dag.py
+@@ -838,10 +838,14 @@
+                 async with node.lock:
+                     file_summaries = self._finalize_file_summaries(node)
+                     children_abstracts = await self._finalize_children_abstracts(node)
+-                async with self._llm_sem:
+-                    overview = await self._processor._generate_overview(
+-                        dir_uri, file_summaries, children_abstracts
+-                    )
++                from openviking.delegate_knowledge_semantics import directory_overview, scoped_directory
++                if scoped_directory(self._ctx.account_id, self._ctx.user.user_id, dir_uri):
++                    overview = directory_overview(file_summaries, children_abstracts)
++                if overview is None:
++                    async with self._llm_sem:
++                        overview = await self._processor._generate_overview(
++                            dir_uri, file_summaries, children_abstracts
++                        )
+                 overview, abstract = self._processor._normalize_overview_generation(overview)
+ 
+             if self._closed:

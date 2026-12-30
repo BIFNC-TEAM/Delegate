@@ -180,6 +180,28 @@ describe("governed memory recall fence", () => {
     expect(JSON.stringify(result)).not.toContain("4 分钟导入");
   });
 
+  it.each(["before", "during"])("limits only after excluding a higher-ranked withdrawn leaf (%s search)", async when => {
+    const ordered = installPublicKnowledgeAssets([
+      { assetId: "a", safeText: "星河科技年假 99 天。" },
+      { assetId: "b", safeText: "星河科技年假 12 天。" },
+      { assetId: "c", safeText: "星河科技年假 10 天。" },
+    ]);
+    mockPrisma.conversation.findFirst.mockResolvedValue(buildConversation({ openvikingRecallLimit: 1 }));
+    const withdraw = () => mockPrisma.knowledgeAssetRepresentative.findMany.mockResolvedValue([{ assetId: "b" }, { assetId: "c" }]);
+    if (when === "before") withdraw();
+    clientMocks.search.mockImplementation(async ({ allowedResourceUris, limit }) => {
+      const hits = ordered.filter(row => !allowedResourceUris || allowedResourceUris.includes(row.remoteUri)).slice(0, limit);
+      withdraw();
+      return { resources: hits.map(hit => remoteMatch(hit.remoteUri, "resource", "untrusted")), memories: [] };
+    });
+    const result = await discover("星河科技年假天数");
+    expect(result.publicKnowledgeCandidates?.map(c => c.title)).toEqual(["b"]);
+    expect(clientMocks.search).toHaveBeenCalledTimes(when === "before" ? 1 : 2);
+    expect(clientMocks.search).toHaveBeenLastCalledWith(expect.objectContaining({
+      allowedResourceUris: [ordered[1]!.remoteUri, ordered[2]!.remoteUri], limit: 1,
+    }));
+  });
+
   it("does not displace a focused match with a different constraint from the visitor", async () => {
     const [film] = installPublicKnowledgeAssets([
       { assetId: "film", safeText: "## 《潮声留白》\n以自然声为主，片长 46 分钟。" },

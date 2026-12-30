@@ -1623,18 +1623,19 @@ export async function recallRepresentativeContext(params: {
     return { items: [], citations: [], memoryUseRunId };
   }
 
-  const publicKnowledgeQuery = recallQuery.kind === "safe"
+  const queryFor = (grants: ReadonlyMap<string, PublicKnowledgeRecallGrant>) => recallQuery.kind === "safe"
     ? authorizePublicKnowledgeQueryAgainstPublishedCorpus({
         baseQuery: recallQuery.publicKnowledgeBaseQuery,
         ...(recallQuery.publicKnowledgeTopicQuery
           ? { topicQuery: recallQuery.publicKnowledgeTopicQuery }
           : {}),
-        grants: publicAuthorization.publicKnowledgeGrantsByUri,
+        grants,
       })
     : {
         query: SAFE_RECALL_QUERIES.general,
         authorizedTopicTerms: [],
       };
+  const publicKnowledgeQuery = queryFor(publicAuthorization.publicKnowledgeGrantsByUri);
   const governedMemoryRecall = await loadAndSearchGovernedMemoryRecall({
     authorization: governedAuthorizationInput,
     representative,
@@ -1718,7 +1719,7 @@ export async function recallRepresentativeContext(params: {
     return { items: [], citations: [], ...readiness, ...(memoryUseRunId ? { memoryUseRunId } : {}) };
   }
   const searchResults = await Promise.allSettled(
-    searchTargets.map((target) => {
+    searchTargets.map(async (target) => {
       if (target.precomputedResult) {
         return target.precomputedResult.status === "fulfilled"
           ? Promise.resolve(target.precomputedResult.value)
@@ -1727,12 +1728,31 @@ export async function recallRepresentativeContext(params: {
       if (!target.client) {
         return Promise.reject(new Error("Recall client is unavailable."));
       }
-      return target.client.search({
+      const options = {
         query: target.query ?? SAFE_RECALL_QUERIES.general,
         targetUri: target.targetUri,
         limit: target.limit,
         scoreThreshold: target.scoreThreshold,
+      };
+      if (target.lane !== "PUBLIC_KNOWLEDGE") return target.client.search(options);
+      const original = publicAuthorization.publicKnowledgeGrantsByUri;
+      const hits = await target.client.search({ ...options, allowedResourceUris: [...original.keys()] });
+      // A withdrawal while the provider is ranking may consume the last
+      // slot. Refill once, using only the intersection and its safe terms.
+      // Admission and delivery still perform their own fresh checks.
+      if (hits.resources.length < target.limit || !hits.resources.length) return hits;
+      const fresh = await loadPublicKnowledgeRecallAuthorization({
+        representative, publishedVersionId: pinnedVersion.id, snapshot: pinnedSnapshot.data,
       });
+      const remaining = new Map([...original].filter(([uri, grant]) => {
+        const current = fresh.publicKnowledgeGrantsByUri.get(uri);
+        return current?.publicKnowledgeProjectionId === grant.publicKnowledgeProjectionId
+          && current.contentHash === grant.contentHash;
+      }));
+      if (!hits.resources.some(hit => original.has(hit.uri) && !remaining.has(hit.uri))) return hits;
+      const query = queryFor(remaining).query;
+      if (!remaining.size || !query) return { ...hits, resources: [], memories: [] };
+      return target.client.search({ ...options, query, allowedResourceUris: [...remaining.keys()] });
     }),
   );
   const rejectedSearchCount = searchResults.filter(

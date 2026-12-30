@@ -565,15 +565,30 @@ export class OpenVikingClient {
     contentHash: string;
     timeoutSeconds?: number;
   }): Promise<ExactResourceWriteResult> {
-    assertExactOpenVikingResourceLeaf(params);
-    if (typeof params.content !== "string") {
-      throw new Error("OpenViking exact resource content must be a string.");
+    const [receipt] = await this.createExactResources({
+      rootUri: params.rootUri,
+      documents: [params],
+      ...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
+    });
+    return receipt!;
+  }
+
+  async createExactResources(params: {
+    rootUri: string;
+    documents: readonly { uri: string; content: string; contentHash: string }[];
+    timeoutSeconds?: number;
+  }): Promise<ExactResourceWriteResult[]> {
+    const { rootUri } = params;
+    const documents = params.documents.map(({ uri, content, contentHash }) => ({ uri, content, contentHash }));
+    if (!documents.length || new Set(documents.map(doc => doc.uri)).size !== documents.length) {
+      throw new Error("OpenViking requires a nonempty batch of distinct resource leaves.");
     }
-    if (!SHA256_HEX_PATTERN.test(params.contentHash)) {
-      throw new Error("OpenViking exact resource contentHash must be a lowercase SHA-256 digest.");
-    }
-    if (sha256Text(params.content) !== params.contentHash) {
-      throw new Error("OpenViking exact resource content hash does not match content.");
+    for (const doc of documents) {
+      assertExactOpenVikingResourceLeaf({ rootUri, uri: doc.uri });
+      if (typeof doc.content !== "string" || !SHA256_HEX_PATTERN.test(doc.contentHash)
+        || sha256Text(doc.content) !== doc.contentHash) {
+        throw new Error("OpenViking exact resource content hash does not match content.");
+      }
     }
     if (
       typeof params.timeoutSeconds !== "undefined"
@@ -589,13 +604,9 @@ export class OpenVikingClient {
         method: "POST",
         body: JSON.stringify({
           root_uri: transportRootUri,
-          operations: [
-            {
-              uri: params.uri,
-              content: params.content,
-              precondition: { kind: "create_if_absent" },
-            },
-          ],
+          operations: documents.map(({ uri, content }) => ({
+            uri, content, precondition: { kind: "create_if_absent" },
+          })),
           wait: true,
           ...(typeof params.timeoutSeconds === "number"
             ? { timeout: params.timeoutSeconds }
@@ -615,16 +626,7 @@ export class OpenVikingClient {
       throw error;
     }
 
-    return {
-      uri: params.uri,
-      rootUri: params.rootUri,
-      contentHash: params.contentHash,
-      outcome: parseExactResourceBatchWriteResult({
-        result,
-        rootUri: params.rootUri,
-        uri: params.uri,
-      }),
-    };
+    return validateResourceReceipts(rootUri, documents, result);
   }
 
   /**
@@ -828,12 +830,19 @@ export class OpenVikingClient {
     limit: number;
     scoreThreshold?: number;
     sessionId?: string;
+    allowedResourceUris?: readonly string[];
   }): Promise<OpenVikingFindResult> {
+    const allowed = params.allowedResourceUris;
+    if (allowed !== undefined) {
+      if (!allowed.length) throw new Error("An empty public scope cannot be searched.");
+      for (const uri of allowed) assertExactOpenVikingResourceLeaf({ rootUri: params.targetUri, uri });
+    }
     const result = await this.request<OpenVikingFindResult>("/api/v1/search/search", {
       method: "POST",
       body: JSON.stringify({
         query: params.query,
         target_uri: params.targetUri,
+        ...(allowed ? { filter: { op: "must", field: "uri", conds: [...new Set(allowed)] } } : {}),
         limit: params.limit,
         ...(typeof params.scoreThreshold === "number"
           ? { score_threshold: params.scoreThreshold }
@@ -971,27 +980,31 @@ function parseGovernedMemoryBatchWriteResult(params: {
   return outcome;
 }
 
-function parseExactResourceBatchWriteResult(params: {
-  result: unknown;
-  rootUri: string;
-  uri: string;
-}): ExactResourceWriteResult["outcome"] {
-  const transportRootUri = params.rootUri.slice(0, -1);
-  if (!isRecord(params.result) || params.result.root_uri !== transportRootUri) {
-    throw new Error("OpenViking returned an invalid exact resource write result.");
+function validateResourceReceipts(
+  rootUri: string,
+  documents: readonly { uri: string; contentHash: string }[],
+  result: unknown,
+): ExactResourceWriteResult[] {
+  const invalid = new Error("OpenViking returned an invalid exact resource write result.");
+  if (!isRecord(result) || result.root_uri !== rootUri.slice(0, -1)) throw invalid;
+  if (result.queue_status != null) {
+    if (!isRecord(result.queue_status)) throw invalid;
+    for (const queue of Object.values(result.queue_status)) {
+      if (!isRecord(queue) || (queue.error_count !== undefined && queue.error_count !== 0)
+        || (queue.errors != null && (!Array.isArray(queue.errors) || queue.errors.length))) throw invalid;
+    }
   }
-  const created = requireStringArray(params.result.created);
-  const updated = requireStringArray(params.result.updated);
-  const unchanged = requireStringArray(params.result.unchanged);
-  if (updated.length !== 0 || created.length + unchanged.length !== 1) {
-    throw new Error("OpenViking returned an invalid exact resource write result.");
-  }
-  const returnedUri = (created[0] ?? unchanged[0])!;
-  assertExactOpenVikingResourceLeaf({ rootUri: params.rootUri, uri: returnedUri });
-  if (returnedUri !== params.uri) {
-    throw new Error("OpenViking returned an invalid exact resource write result.");
-  }
-  return created.length === 1 ? "created" : "unchanged";
+  const created = requireStringArray(result.created);
+  const unchanged = requireStringArray(result.unchanged);
+  const returned = [...created, ...unchanged];
+  if (requireStringArray(result.updated).length || returned.length !== documents.length
+    || new Set(returned).size !== documents.length) throw invalid;
+  const writes = new Set(created);
+  const existing = new Set(unchanged);
+  return documents.map(({ uri, contentHash }) => {
+    if (!writes.has(uri) && !existing.has(uri)) throw invalid;
+    return { uri, contentHash, rootUri, outcome: writes.has(uri) ? "created" : "unchanged" };
+  });
 }
 
 function isUnsupportedBatchWriteStatus(status: number): boolean {

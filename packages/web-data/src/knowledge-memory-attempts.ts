@@ -106,7 +106,7 @@ export async function runKnowledgeMemoryTick(): Promise<void> {
   // Share the worker between new dispatches and due verification work. Within
   // each queue the oldest due time wins, even under continuous arrivals.
   const next = (pending: boolean) => prisma.knowledgeMemoryAttempt.findFirst({
-    where: { ...available, status: pending ? "pending" : { in: ["checking", "needs_verification"] } },
+    where: { ...available, status: pending ? "pending" : { in: ["dispatching", "checking", "needs_verification"] } },
     orderBy: [{ availableAt: "asc" }, { id: "asc" }],
     include: { indexScope: { include: { asset: true } } },
   });
@@ -117,16 +117,16 @@ export async function runKnowledgeMemoryTick(): Promise<void> {
 
   // A pending row left leased by an older worker may already have issued a
   // POST. Only a pristine row can authorize its first submission.
-  const fresh = attempt.status === "pending" && !attempt.providerTaskId &&
-    !attempt.leaseToken && !attempt.leaseExpiresAt && !attempt.failure &&
-    attempt.availableAt <= attempt.createdAt;
+  // Only rows created after the migration can be pristine pending rows.
+  // Legacy pending rows are converted to needs_verification by migration.
+  const fresh = attempt.status === "pending" && !attempt.providerTaskId;
   const leaseToken = randomUUID();
   const claimed = await prisma.knowledgeMemoryAttempt.updateMany({
     where: {
       ...available, id: attempt.id, dispatchId: attempt.dispatchId, status: attempt.status,
       providerTaskId: attempt.providerTaskId, leaseToken: attempt.leaseToken, updatedAt: attempt.updatedAt,
     },
-    data: { leaseToken, leaseExpiresAt: new Date(now.getTime() + 60_000) },
+    data: { status: fresh ? "dispatching" : attempt.status, leaseToken, leaseExpiresAt: new Date(now.getTime() + 60_000) },
   });
   if (!claimed.count) return;
 

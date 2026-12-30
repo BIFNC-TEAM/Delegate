@@ -491,6 +491,117 @@ describe("web audience identity resolver", () => {
     expect(client.contacts[0]?.audienceIdentityId).toBe(registered.id);
   });
 
+  describe("authenticated link transaction recovery", () => {
+    const subjectKey = ["provider", "providerSubject"];
+    const conflict = (target = subjectKey, modelName = "IdentityLink") =>
+      new Prisma.PrismaClientKnownRequestError("Unique constraint failed", {
+        code: "P2002", clientVersion: "test", meta: { modelName, target },
+      });
+
+    async function setup() {
+      const client = new FakeWebAudienceClient();
+      const current = await resolveAnonymousAudienceIdentity({ audienceId: "current" }, client);
+      const input = {
+        audienceIdentityId: current.id,
+        provider: "LOGTO" as const,
+        providerSubject: "subject",
+        issuer: LOGTO_ISSUER,
+      };
+      let attempts = 0;
+      client.$transaction = async callback => {
+        attempts++;
+        return callback({ ...client, $transaction: undefined });
+      };
+      return { client, input, attempts: () => attempts, bind: () => resolveAuthenticatedAudienceIdentity(input, client) };
+    }
+
+    it.each([true, false])("shares three attempts across P2034 and subject conflicts (success: %s)", async success => {
+      const { client, bind, attempts } = await setup();
+      const create = client.identityLink.create;
+      const duplicate = conflict(["provider", "issuer", "providerSubject"]);
+      client.identityLink.create = async args => {
+        if (attempts() === 1) {
+          throw new Prisma.PrismaClientKnownRequestError("write conflict", { code: "P2034", clientVersion: "test" });
+        }
+        if (attempts() === 2 || !success) throw duplicate;
+        return create(args);
+      };
+      if (success) await expect(bind()).resolves.toMatchObject({ status: "REGISTERED" });
+      else await expect(bind()).rejects.toBe(duplicate);
+      expect(attempts()).toBe(3);
+    });
+
+    it.each([
+      conflict(["id"]),
+      conflict(subjectKey, "IdentityLinkConnectionProof"),
+      conflict(subjectKey, "OwnerIdentityLink"),
+      conflict([]),
+      new Prisma.PrismaClientKnownRequestError("missing metadata", { code: "P2002", clientVersion: "test" }),
+      Object.assign(new Error("Unique constraint failed"), { code: "P2002" }),
+      new Error("25P02"),
+    ])("propagates unrelated or ambiguous errors without re-reading", async error => {
+      const { client, bind, attempts } = await setup();
+      client.identityLink.create = async () => {
+        client.identityLink.findUnique = async () => { throw new Error("transaction already aborted"); };
+        throw error;
+      };
+      await expect(bind()).rejects.toBe(error);
+      expect(attempts()).toBe(1);
+    });
+
+    it("does not replay a different error at the transaction boundary", async () => {
+      const { client, bind, attempts } = await setup();
+      client.identityLink.create = async () => { throw conflict(); };
+      const run = client.$transaction;
+      const unknown = new Error("connection lost");
+      client.$transaction = async callback => run(callback).catch(() => { throw unknown; });
+      await expect(bind()).rejects.toBe(unknown);
+      expect(attempts()).toBe(1);
+    });
+
+    it("does not retry an identical constraint error from a later write", async () => {
+      const { client, bind, attempts } = await setup();
+      const duplicate = conflict();
+      client.audienceIdentity.update = async () => { throw duplicate; };
+      await expect(bind()).rejects.toBe(duplicate);
+      expect(attempts()).toBe(1);
+    });
+
+    it.each(["other issuer", "revoked", "switched", "entitlements"])(
+      "rechecks isolation after a conflicting insert (%s)", async scenario => {
+        const { client, input, bind, attempts } = await setup();
+        const target = await resolveAnonymousAudienceIdentity({ audienceId: "winner" }, client);
+        registerIdentity(client, target.id);
+        const duplicate = conflict();
+        client.identityLink.create = async () => {
+          if (attempts() === 1) {
+            client.identityLinks.push({
+              ...input, id: "winner", audienceIdentityId: target.id,
+              issuer: scenario === "other issuer" ? "https://elsewhere.example/oidc" : LOGTO_ISSUER,
+              connectionId: null, verifiedAt: new Date(), metadata: null,
+              revokedAt: scenario === "revoked" ? new Date() : null,
+            });
+            if (scenario === "switched") registerIdentity(client, input.audienceIdentityId);
+            if (scenario === "entitlements") client.serviceEntitlementAccounts.push({
+              id: "credit", audienceIdentityId: input.audienceIdentityId, representativeId: "rep", productCode: "pass",
+            });
+          }
+          throw duplicate;
+        };
+        if (scenario === "other issuer") await expect(bind()).rejects.toBe(duplicate);
+        if (scenario === "revoked") await expect(bind()).rejects.toThrow(/revoked/i);
+        if (scenario === "switched") await expect(bind()).rejects.toBeInstanceOf(AudienceAuthSessionRotationRequiredError);
+        if (scenario === "entitlements") {
+          await expect(bind()).rejects.toThrow(/financial conflict/i);
+          expect(client.serviceEntitlementAccounts[0]?.audienceIdentityId).toBe(input.audienceIdentityId);
+        }
+        expect(attempts()).toBe(scenario === "other issuer" ? 3 : 2);
+        expect(client.audienceIdentities.every(row => row.mergedIntoId === null)).toBe(true);
+        expect(client.identityLinks.find(row => row.id === "winner")?.audienceIdentityId).toBe(target.id);
+      },
+    );
+  });
+
   it("shadow-reads evidenced legacy Audience links without mutating their issuer", async () => {
     const client = new FakeWebAudienceClient();
     const anonymous = await resolveAnonymousAudienceIdentity(

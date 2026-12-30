@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { demoRepresentative } from "@delegate/domain";
 
 import {
@@ -782,6 +783,26 @@ export async function linkAudienceIdentity(
   },
   client: WebAudienceClient = prisma as unknown as WebAudienceClient,
 ) {
+  return linkAudienceIdentityInternal(input, client);
+}
+
+function isIdentityLinkSubjectConflict(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError) ||
+      error.code !== "P2002" || error.meta?.modelName !== "IdentityLink") {
+    return false;
+  }
+  const target = error.meta.target;
+  return Array.isArray(target) && target[0] === "provider" && (
+    (target.length === 2 && target[1] === "providerSubject") ||
+    (target.length === 3 && target[1] === "issuer" && target[2] === "providerSubject")
+  );
+}
+
+async function linkAudienceIdentityInternal(
+  input: Parameters<typeof linkAudienceIdentity>[0],
+  client: WebAudienceClient,
+  onTransactionConflict?: (error: unknown) => void,
+) {
   const providerSubject = normalizeIdentityProviderSubject(input.provider, input.providerSubject);
   const issuer = input.provider === "LOGTO"
     ? normalizeRequiredIdentityIssuer(input.provider, input.issuer)
@@ -855,6 +876,7 @@ export async function linkAudienceIdentity(
     return updated;
   }
 
+  let linkCreated = false;
   try {
     const created = await client.identityLink.create({
       data: {
@@ -873,6 +895,7 @@ export async function linkAudienceIdentity(
         ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
       },
     }) as { id?: string };
+    linkCreated = true;
     if (
       client.identityLinkConnectionProof
       && created.id
@@ -894,6 +917,12 @@ export async function linkAudienceIdentity(
     }
     return created;
   } catch (error) {
+    // Failed transactions cannot re-read the winner. Only the link INSERT,
+    // never the subsequent connection proof, can cause a binding retry.
+    if (onTransactionConflict) {
+      if (!linkCreated && isIdentityLinkSubjectConflict(error)) onTransactionConflict(error);
+      throw error;
+    }
     if (!isUniqueConstraintError(error)) {
       throw error;
     }
@@ -1031,6 +1060,7 @@ export async function resolveAuthenticatedAudienceIdentity(
     "audienceIdentityId",
   );
   const now = input.now ?? new Date();
+  let createConflict: unknown;
   const run = async (tx: WebAudienceClient) => {
     const currentIdentity = await resolveCanonicalAudienceIdentity(
       {
@@ -1090,7 +1120,7 @@ export async function resolveAuthenticatedAudienceIdentity(
       throw new AudienceAuthSessionRotationRequiredError();
     }
 
-    await linkAudienceIdentity(
+    await linkAudienceIdentityInternal(
       {
         audienceIdentityId: targetIdentity.id,
         provider: input.provider,
@@ -1108,6 +1138,7 @@ export async function resolveAuthenticatedAudienceIdentity(
           : {}),
       },
       tx,
+      client.$transaction ? error => { createConflict = error; } : undefined,
     );
 
     return tx.audienceIdentity.update({
@@ -1120,9 +1151,13 @@ export async function resolveAuthenticatedAudienceIdentity(
   };
 
   return client.$transaction
-    ? runWithPrismaWriteConflictRetry(() =>
-        client.$transaction!(run, { isolationLevel: "Serializable" }),
-      )
+    ? runWithPrismaWriteConflictRetry(() => {
+        createConflict = undefined;
+        return client.$transaction!(run, { isolationLevel: "Serializable" });
+      }, {
+        // A different error at the transaction boundary may mean an unknown outcome.
+        isAdditionalRetryableError: error => createConflict !== undefined && error === createConflict,
+      })
     : run(client);
 }
 

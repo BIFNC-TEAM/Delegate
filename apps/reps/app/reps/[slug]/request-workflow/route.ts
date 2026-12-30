@@ -26,7 +26,9 @@ async function handle(request: Request, params: Promise<{ slug: string }>) {
     // Compare only after session verification and before reading a selected
     // request or preparing a conversation. Legacy clients send neither marker.
     const account = publicCheckoutScope(slug, identity.audienceIdentityId);
-    const draft = publicDraftScope(slug, identity.audienceId);
+    // Match chat history exactly. The data principal normalizes case, but
+    // the signed browser id is opaque and distinguishes draft sessions.
+    const draft = publicDraftScope(slug, principal.sessionState.audienceId);
     const shownAccount = request.headers.get("X-Delegate-Checkout-Scope");
     const shownDraft = request.headers.get("X-Delegate-Draft-Scope");
     if ((shownAccount !== null || shownDraft !== null) && (shownAccount !== account || shownDraft !== draft)) {

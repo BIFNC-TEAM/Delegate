@@ -1,6 +1,7 @@
 // Keep one pair for the lifetime of a visitor view. Neither marker grants
 // access. The server checks both against the current cookies on each request.
-export function createVisitorRequestFetch({ account, onChange }: {
+export function createVisitorRequestFetch({ account, onChange, onHistoryVerified }: {
+  onHistoryVerified?: () => void;
   account?: string | null | undefined;
   onChange?: (status: 401 | 403) => void;
 } = {}) {
@@ -43,6 +44,7 @@ export function createVisitorRequestFetch({ account, onChange }: {
       if ((account && current !== account) || (scope && (current !== scope.account || draft !== scope.draft))) return invalidate();
       scope = { account: current, draft };
     }
+    if (scope && response.ok && init.method === "GET" && url.endsWith("/chat")) onHistoryVerified?.();
     return response;
   };
 }

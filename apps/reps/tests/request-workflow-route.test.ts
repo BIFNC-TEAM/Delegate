@@ -4,7 +4,11 @@ vi.mock("next/headers", () => ({ cookies: async () => ({}) }));
 vi.mock("../app/reps/[slug]/public-principal", () => ({ resolvePublicAudienceRequestPrincipal: m.principal, publicAudiencePrincipalErrorStatus: () => null, setPublicAudienceSessionCookie: () => undefined }));
 vi.mock("@delegate/model-runtime", () => ({ generateServiceRequestOptions: vi.fn(), summarizeServiceRequest: vi.fn(), ServiceRequestSummaryTimeoutError: class extends Error {} }));
 vi.mock("@delegate/web-data", async () => ({
-  getPublicRepresentativeRuntime: m.runtime, readWebServiceRequestContext: m.read, prepareWebServiceRequestContext: m.prepare,
+  getPublicRepresentativeRuntime: m.runtime,
+  getPublicRepresentativeAccess: async () => ({ status: "available", setup: { id: "rep", contract: { freeReplyLimit: 100 } }, accessMode: "FREE" }),
+  getPublicConversationHistory: async () => ({ messages: [], freeRepliesUsed: 0 }),
+  getUserAgentWalletBalance: async () => null,
+  resolvePublicAudienceWalletExternalUserId: async () => "test", readWebServiceRequestContext: m.read, prepareWebServiceRequestContext: m.prepare,
   listPreparations: m.list, queryWorkflowRequests: m.query, executeParsedConversationRequestOperation: m.execute,
   parseConversationRequestOperation: (await import("../../../packages/web-data/src/conversation-service-request-contract")).parseConversationRequestOperation,
   publishedRequestCatalog: m.catalog, prisma: { serviceRequest: { findFirst: m.prior }, representative: { findUniqueOrThrow: m.representative } },
@@ -15,13 +19,15 @@ vi.mock("@delegate/web-data", async () => ({
   PublicChatRateLimitError: (await import("../../../packages/web-data/src/public-chat-rate-limit")).PublicChatRateLimitError,
 }));
 import { summarizeServiceRequest, ServiceRequestSummaryTimeoutError } from "@delegate/model-runtime";
+import { GET as history } from "../app/reps/[slug]/chat/route";
+import { createVisitorRequestFetch } from "../app/reps/[slug]/visitor-request-fetch";
 import { GET, POST } from "../app/reps/[slug]/request-workflow/route";
 import { PublicChatRateLimitError } from "../../../packages/web-data/src/public-chat-rate-limit";
 const context = { actor: { role: "visitor", representativeId: "rep", audienceIdentityId: "visitor", contactId: "contact" }, conversationId: "conversation", representativeVersionId: "v1" };
 beforeEach(() => {
   vi.clearAllMocks(); vi.stubEnv("DATABASE_URL", "postgresql://invalid/test");
   m.runtime.mockResolvedValue({ status: "available", setup: { id: "rep" } });
-  m.principal.mockResolvedValue({ principal: { mode: "authenticated", audienceId: "web-id", audienceIdentityId: "visitor" }, revalidate: async () => undefined });
+  m.principal.mockResolvedValue({ sessionState: { audienceId: "web-id" }, principal: { mode: "authenticated", audienceId: "web-id", audienceIdentityId: "visitor" }, revalidate: async () => undefined });
   m.read.mockResolvedValue(context); m.prepare.mockResolvedValue(context); m.list.mockResolvedValue([]); m.query.mockResolvedValue({ items: [], nextCursor: null });
   m.representative.mockResolvedValue({ id: "rep", activeVersionId: "v1" }); m.execute.mockResolvedValue({ status: "accepted" });
   m.prior.mockResolvedValue(null);
@@ -197,11 +203,38 @@ it("C018 binds polls and writes to both the account and the browser that loaded 
   expect((await GET(new Request(url, { headers: { "X-Delegate-Draft-Scope": draft! } }), ctx)).status).toBe(403);
   m.read.mockClear();
   for (const [audienceId, audienceIdentityId] of [["web-id", "visitor-b"], ["browser-b", "visitor"]]) {
-    m.principal.mockResolvedValue({ principal: { mode: "authenticated", audienceId, audienceIdentityId }, revalidate: async () => undefined });
+    m.principal.mockResolvedValue({ sessionState: { audienceId }, principal: { mode: "authenticated", audienceId, audienceIdentityId }, revalidate: async () => undefined });
     expect((await GET(new Request(url + "?id=selected", { headers }), ctx)).status).toBe(403);
     expect((await submit()).status).toBe(403);
   }
   expect(m.read).not.toHaveBeenCalled();
   expect(m.prepare).not.toHaveBeenCalled();
   expect(m.execute).not.toHaveBeenCalled();
+});
+
+it.each(["aud_DbYj_Pq2", "aud_dbyj_pq2"])("keeps workflow and chat bound to the same signed session (%s)", async audienceId => {
+  const session = (raw: string) => ({
+    sessionState: { audienceId: raw },
+    principal: { mode: "authenticated", audienceId: raw.toLowerCase(), audienceIdentityId: "visitor" },
+    revalidate: async () => undefined,
+  });
+  m.principal.mockResolvedValue(session(audienceId));
+  const onChange = vi.fn();
+  const request = createVisitorRequestFetch({ onChange });
+  const url = "/reps/test/request-workflow";
+  vi.stubGlobal("fetch", (path: string, init: RequestInit) => {
+    const handler = path.endsWith("/chat") ? history : init.method === "GET" ? GET : POST;
+    return handler(new Request("http://local" + path, init), { params: Promise.resolve({ slug: "test" }) });
+  });
+  try {
+    for (let round = 0; round < 3; round++) {
+      expect((await request(url, { method: "GET" })).status).toBe(200);
+      expect((await request("/reps/test/chat", { method: "GET" })).status).toBe(200);
+    }
+    expect(onChange).not.toHaveBeenCalled();
+    m.principal.mockResolvedValue(session(audienceId.toUpperCase()));
+    await expect(request(url, { method: "POST", body: "{}" })).rejects.toMatchObject({ status: 403 });
+    expect(m.prepare).not.toHaveBeenCalled();
+    expect(m.execute).not.toHaveBeenCalled();
+  } finally { vi.unstubAllGlobals(); }
 });

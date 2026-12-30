@@ -136,7 +136,8 @@ describePostgres("OpenViking durable PostgreSQL operations", () => {
           jobId: jobOne.id,
           syncDocument,
         }),
-      ).resolves.toEqual({ processed: true, status: "succeeded" });
+      ).resolves.toEqual({ processed: true, status: "disabled" });
+      expect(await prisma.publicKnowledgeProjectionItem.count({ where: { publishedVersionId: versionOne.id } })).toBe(0);
       const afterOlder = await prisma.representative.findUniqueOrThrow({
         where: { id: fixture.representativeId },
         select: {
@@ -201,15 +202,14 @@ describePostgres("OpenViking durable PostgreSQL operations", () => {
 
   it("allows one live claimant per version while another root can still be picked up", async () => {
     const fixture = await createFixture();
+    const independent = await createFixture();
     try {
       const firstVersion = await publishRepresentativeVersion(await reviewSyntheticPublication(fixture.representativeSlug, fixture.ownerId));
       const first = await prisma.representativeContextSync.findFirstOrThrow({ where: { requestedVersionId: firstVersion.id } });
       const duplicate = await enqueueRepresentativeOpenVikingSync({
         representativeSlug: fixture.representativeSlug, requestedVersionId: firstVersion.id, trigger: "manual",
       });
-      await prisma.knowledgePack.update({ where: { representativeId: fixture.representativeId },
-        data: { identitySummary: "Independent version root." } });
-      const otherVersion = await publishRepresentativeVersion(await reviewSyntheticPublication(fixture.representativeSlug, fixture.ownerId));
+      const otherVersion = await publishRepresentativeVersion(await reviewSyntheticPublication(independent.representativeSlug, independent.ownerId));
       const other = await prisma.representativeContextSync.findFirstOrThrow({ where: { requestedVersionId: otherVersion.id } });
       // Both same-root jobs sort before the independent job, even in a shared test database.
       await prisma.representativeContextSync.updateMany({
@@ -218,24 +218,22 @@ describePostgres("OpenViking durable PostgreSQL operations", () => {
       await prisma.representativeContextSync.update({ where: { id: other.id }, data: { availableAt: new Date(1) } });
       let release!: () => void;
       const pending = new Promise<void>(resolve => { release = resolve; });
-      let firstWriter: string | undefined;
-      const attempts = [first, duplicate].map(async job => ({
-        id: job.id,
-        result: await processRepresentativeOpenVikingSyncJob({
-          jobId: job.id,
-          syncDocument: async ({ document }) => {
-            firstWriter ??= job.id;
-            if (job.id === firstWriter) await pending;
-            return verified(document);
-          },
-        }),
-      }));
+      let entered!: () => void;
+      const writing = new Promise<void>(resolve => { entered = resolve; });
+      const writer = processRepresentativeOpenVikingSyncJob({
+        jobId: duplicate.id,
+        syncDocument: async ({ document }) => {
+          entered();
+          await pending;
+          return verified(document);
+        },
+      });
       try {
-        // The winning job waits for the provider. The losing job must return
-        // without taking its lease, incrementing its attempts or blocking the tick.
-        const loser = await Promise.race(attempts);
-        expect(loser.result).toEqual({ processed: false });
-        expect(await prisma.representativeContextSync.findUniqueOrThrow({ where: { id: loser.id } }))
+        await Promise.race([writing, writer.then(() => { throw new Error("No provider call"); })]);
+        expect(await processRepresentativeOpenVikingSyncJob({ jobId: first.id, syncDocument: async () => {
+          throw new Error("Overlapping write");
+        } })).toEqual({ processed: false });
+        expect(await prisma.representativeContextSync.findUniqueOrThrow({ where: { id: first.id } }))
           .toMatchObject({ status: "queued", attemptCount: 0, leaseToken: null });
         const tick = await runRepresentativeOpenVikingSyncJobsTick({
           limit: 1,
@@ -247,17 +245,15 @@ describePostgres("OpenViking durable PostgreSQL operations", () => {
         expect(tick.succeeded).toBe(1);
       } finally {
         release();
-        await Promise.allSettled(attempts);
       }
-      const outcomes = await Promise.all(attempts);
-      expect(outcomes.filter(o => o.result.status === "succeeded")).toHaveLength(1);
-      const loser = outcomes.find(o => !o.result.processed)!;
+      expect(await writer).toMatchObject({ status: "succeeded" });
       await expect(processRepresentativeOpenVikingSyncJob({
-        jobId: loser.id, syncDocument: async ({ document }) => verified(document),
-      })).resolves.toEqual({ processed: true, status: "succeeded" });
+        jobId: first.id, syncDocument: async ({ document }) => verified(document),
+      })).resolves.toEqual({ processed: true, status: "disabled" });
       expect(await prisma.publicKnowledgeProjectionItem.count({ where: { publishedVersionId: firstVersion.id } })).toBe(3);
     } finally {
       await deleteFixture(fixture);
+      await deleteFixture(independent);
     }
   });
 

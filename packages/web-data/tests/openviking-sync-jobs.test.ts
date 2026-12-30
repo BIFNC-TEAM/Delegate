@@ -6,6 +6,9 @@ const { mockPrisma } = vi.hoisted(() => ({
   mockPrisma: {
     $transaction: vi.fn(),
     $queryRaw: vi.fn(),
+    publicKnowledgeRevocation: {
+      findMany: vi.fn().mockResolvedValue([]), findUnique: vi.fn().mockResolvedValue(null), updateMany: vi.fn(),
+    },
     eventAudit: {
       create: vi.fn(),
     },
@@ -57,6 +60,8 @@ const representativeVersionRoot =
 describe("durable OpenViking sync jobs", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockPrisma.$queryRaw.mockResolvedValue([{ id: "live" }]);
+    mockPrisma.publicKnowledgeRevocation.findUnique.mockResolvedValue(null);
     process.env.OPENVIKING_ENABLED = "true";
     process.env.OPENVIKING_RESOURCE_SYNC_ENABLED = "true";
     process.env.OPENVIKING_PROVIDER = "openai";
@@ -245,11 +250,12 @@ describe("durable OpenViking sync jobs", () => {
     });
   });
 
-  it("lets an old version job finish without overwriting the active version aggregate", async () => {
+  it("projects pinned bytes after a draft edit without overwriting a changed aggregate", async () => {
     const now = new Date();
     const assetText = "Authoritative extracted PostgreSQL knowledge asset body.";
     const assetChecksum = createHash("sha256").update(assetText).digest("hex");
     const job = {
+      verifiedResourceKeys: [], failedResourceKeys: [],
       id: "sync-v1",
       representativeId: "rep-1",
       requestedVersionId: "version-1",
@@ -267,8 +273,8 @@ describe("durable OpenViking sync jobs", () => {
       createdAt: now,
       updatedAt: now,
       representative: buildRepresentative({
-        activeVersionId: "version-2",
-        openvikingLastSyncJobId: "sync-v2",
+        activeVersionId: "version-1",
+        openvikingLastSyncJobId: "sync-v1",
       }),
     };
     mockPrisma.representativeContextSync.findUnique.mockImplementation(
@@ -433,6 +439,7 @@ describe("durable OpenViking sync jobs", () => {
       id: representativeId, lifecycleState: "PUBLISHED", openvikingLastSyncJobId: "job",
     });
     const job = {
+      verifiedResourceKeys: [], failedResourceKeys: [],
       id: "job", representativeId, requestedVersionId: "version-1", status: "running",
       representative, trigger: "owner_published_version", requestedByOwnerId: "owner-1",
       attemptCount: 1, availableAt: now,
@@ -500,42 +507,30 @@ describe("durable OpenViking sync jobs", () => {
     expect(await run()).toMatchObject({status:"succeeded"});
     expect(syncDocument.mock.calls.map(([input]) => input.document.category)).toEqual(["faq", "knowledge_asset", "identity"]);
     expect(syncDocument.mock.calls[1]?.[0].document.content).toBe(content);
-    expect(mockPrisma.representative.findFirst).toHaveBeenLastCalledWith(expect.objectContaining({
-      where: expect.objectContaining({activeVersionId:"version-1", ownerId:"owner-1", openvikingLastSyncJobId:"job"}),
-      select: expect.objectContaining({knowledgeAssetLinks:expect.objectContaining({where:expect.objectContaining({
-        assetId:{in:["doc"]}, enabled:true, reviewStatus:"APPROVED",
-        asset:{ownerId:"owner-1",archivedAt:null,status:{not:"ARCHIVED"},
-          visibility:{in:["SELECTED_REPRESENTATIVES","PUBLIC_MATERIAL"]}},
-      })})}),
-    }));
-    expect(mockPrisma.representative.updateMany).toHaveBeenLastCalledWith(expect.objectContaining({
-      data:expect.objectContaining({openvikingAutoRecall:true,openvikingLastSyncStatus:"succeeded"}),
-    }));
+    const checks = mockPrisma.$queryRaw.mock.calls.map(([sql]) => sql.text);
+    expect(checks.some(sql => sql.includes('rep."openvikingAutoRecall"'))).toBe(true);
+    expect(checks.some(sql => sql.includes("FOR SHARE OF a, b NOWAIT"))).toBe(true);
+    const data = mockPrisma.representative.updateMany.mock.calls.at(-1)![0].data;
+    expect(data.openvikingLastSyncStatus).toBe("succeeded");
+    expect(data).not.toHaveProperty("openvikingAutoRecall");
   });
-  it("stops before the revoked file even if authority changes while syncing", async () => {
-    const {run,syncDocument,binding,content} = workbenchJob();
-    mockPrisma.representative.findFirst.mockResolvedValueOnce(binding)
-      .mockResolvedValue({id:binding.id, knowledgeAssetLinks:[]});
-    expect(await run()).toMatchObject({status:"disabled"});
-    expect(syncDocument).toHaveBeenCalledTimes(1);
+  it("skips a withdrawn file while syncing the remaining items", async () => {
+    const {run,syncDocument,content} = workbenchJob();
+    mockPrisma.$queryRaw.mockImplementation(async sql => sql.text.includes("FOR SHARE OF a, b") ? [] : [{id:"live"}]);
+    expect(await run()).toMatchObject({status:"succeeded"});
+    expect(syncDocument).toHaveBeenCalledTimes(2);
     expect(syncDocument.mock.calls.some(([input]) => input.document.content === content)).toBe(false);
-    expect(mockPrisma.publicKnowledgeProjectionItem.createMany).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.publicKnowledgeProjectionItem.createMany).toHaveBeenCalledTimes(2);
   });
-  it("disables the whole authorized release when a document is withdrawn while in flight", async () => {
+  it("disables the release when consent is lost in flight", async () => {
     const { run, syncDocument } = workbenchJob();
     syncDocument.mockImplementation(async ({ document }) => {
-      if (document.category === "knowledge_asset") {
-        mockPrisma.knowledgeAssetRepresentative.findMany.mockResolvedValue([]);
-        mockPrisma.representative.findFirst.mockResolvedValue(null);
-      }
+      if (document.category === "knowledge_asset") mockPrisma.$queryRaw.mockResolvedValue([]);
       return { remoteUri: document.uri, contentHash: createHash("sha256").update(document.content).digest("hex") };
     });
     expect(await run()).toMatchObject({ status: "disabled" });
     expect(syncDocument.mock.calls.map(([input]) => input.document.category)).toEqual(["faq", "knowledge_asset"]);
     expect(mockPrisma.publicKnowledgeProjectionItem.createMany).toHaveBeenCalledTimes(1);
-    expect(mockPrisma.representative.updateMany).toHaveBeenLastCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ openvikingLastSyncStatus: "disabled" }),
-    }));
   });
   it("does not rehydrate old or partially uploaded citations", async () => {
     const {job} = workbenchJob();
@@ -543,7 +538,7 @@ describe("durable OpenViking sync jobs", () => {
     const tx = mockPrisma as unknown as Parameters<typeof readPublishedKnowledgeByProjectionInTransaction>[0];
     expect(await readPublishedKnowledgeByProjectionInTransaction(tx,job.representativeId,"version-1",["projection"])).toEqual([]);
     expect(mockPrisma.$queryRaw).toHaveBeenCalledWith(expect.objectContaining({
-      values:[job.representativeId,"version-1","local_owner_version","owner_published_version"],
+      values:expect.arrayContaining([job.representativeId,"version-1","owner_published_version"]),
     }));
     expect(mockPrisma.representativeVersionResource.findMany).not.toHaveBeenCalled();
   });
@@ -612,6 +607,7 @@ describe("durable OpenViking sync jobs", () => {
   it("releases a failed attempt into exponential retry backoff", async () => {
     const now = new Date();
     const job = {
+      verifiedResourceKeys: [], failedResourceKeys: [],
       id: "sync-retry",
       representativeId: "rep-1",
       requestedVersionId: "version-2",

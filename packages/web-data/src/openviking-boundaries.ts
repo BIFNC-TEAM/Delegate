@@ -23,6 +23,8 @@ export class LegacyOpenVikingMemoryUriError extends Error {
   }
 }
 
+export class IsolatedResourceError extends Error {}
+
 export type VerifiedRepresentativeResourceProjection = {
   remoteUri: string;
   contentHash: string;
@@ -33,6 +35,7 @@ export async function syncRepresentativeResourceDocumentToOpenViking(params: {
   document: OpenVikingDocumentSpec;
   expectedRootUri: string;
   timeoutSeconds: number;
+  beforeRead?: () => Promise<void>;
 }): Promise<VerifiedRepresentativeResourceProjection> {
   if (
     params.document.contextType !== "resource"
@@ -64,15 +67,14 @@ export async function syncRepresentativeResourceDocumentToOpenViking(params: {
     contentHash,
     timeoutSeconds: params.timeoutSeconds,
   });
+  await params.beforeRead?.();
   const verified = await params.client.readExactResource({
     rootUri: params.expectedRootUri,
     uri: params.document.uri,
   });
-  if (
-    verified.uri !== params.document.uri
-    || verified.contentHash !== contentHash
-  ) {
-    throw new Error(
+  if (verified.uri !== params.document.uri) throw new Error("Unexpected read-back URI.");
+  if (verified.contentHash !== contentHash) {
+    throw new IsolatedResourceError(
       "Published representative knowledge read-back did not match the authoritative content hash.",
     );
   }

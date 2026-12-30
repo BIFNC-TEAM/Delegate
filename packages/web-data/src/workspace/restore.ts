@@ -304,6 +304,7 @@ export async function activateRepresentativeVersion(request: unknown) {
         } });
         await tx.representative.update({ where: { id: rep.id, ownerId }, data: {
           activeVersionId: versionId, workspaceSequence: { increment: 1 }, openvikingLastSyncJobId: syncJob?.id ?? null,
+          ...(p.workbench ? { openvikingAutoRecall: false } : {}),
           ...(p.groupActivation ? { groupActivation: p.groupActivation, openvikingLastSyncItemCount: 0 } : {}),
           openvikingLastSyncStatus: syncJob ? "queued" : "disabled", openvikingLastSyncError: null,
         } });

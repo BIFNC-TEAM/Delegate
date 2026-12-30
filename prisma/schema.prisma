@@ -4535,6 +4535,9 @@ model LedgerEntry {
 }
 
 model RepresentativeContextSync {
+  verifiedResourceKeys String[]       @default([])
+  failedResourceKeys   String[]       @default([])
+  globalFailure      Boolean        @default(false)
   id                 String         @id @default(cuid())
   representativeId   String
   requestedVersionId String?
@@ -5085,7 +5088,23 @@ model MemoryProjectionItem {
   @@index([status, deleteRequestedAt], map: "MemoryProjectionItem_status_delete_idx")
 }
 
+model PublicKnowledgeRevocation {
+  publishedVersionId String
+  resourceKey        String
+  representativeId   String
+  revokedAt          DateTime                      @default(now()) @db.Timestamptz(6)
+  cleanedAt          DateTime?                     @db.Timestamptz(6)
+  availableAt        DateTime                      @default(now()) @db.Timestamptz(6)
+  attemptCount       Int                           @default(0)
+  leaseToken         String?
+  leaseExpiresAt     DateTime?                     @db.Timestamptz(6)
+  resource           RepresentativeVersionResource @relation(fields: [publishedVersionId, resourceKey], references: [publishedVersionId, resourceKey], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([publishedVersionId, resourceKey])
+}
+
 model RepresentativeVersionResource {
+  revocation         PublicKnowledgeRevocation?
   publishedVersionId String
   representativeId   String
   sourceKind         PublicKnowledgeProjectionSourceKind

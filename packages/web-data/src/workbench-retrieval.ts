@@ -1,4 +1,4 @@
-import { resolveOpenVikingEnv } from "@delegate/openviking";
+import { buildRepresentativeVersionResourceRootUri, resolveOpenVikingEnv } from "@delegate/openviking";
 import { Prisma } from "@prisma/client";
 import { prisma } from "./prisma";
 import { hasOwnerOrganizationPermission, ownerPermissionSelect } from "./owner-access";
@@ -11,29 +11,89 @@ export const localVersionTrigger = "local_owner_version";
 // A local exception must never authorize a job in a different environment.
 export const ownerVersionTrigger = "owner_published_version";
 
-// Used at recall, model admission and delivery. Check the exact latest job,
-// not just an earlier success for this version. A NOWAIT lock at admission
-// makes admission retry on conflict rather than mix two version states.
+// A release owns its own projection IDs. A newer consent may narrow an older
+// conversation's ceiling, never lend that conversation its sources or bytes.
+export async function workbenchRetrievalScope(
+  db: Pick<Prisma.TransactionClient, "$queryRaw">,
+  representativeId: string,
+  versionId: string,
+  lock = false,
+) {
+  const triggers = localVersionSyncAllowed() ? [ownerVersionTrigger, localVersionTrigger] : [ownerVersionTrigger];
+  const rows = await db.$queryRaw<Array<{
+    slug: string; activeVersionId: string; resourceKey: string | null;
+    originalUri: string | null; activeUri: string | null;
+  }>>(Prisma.sql`
+    SELECT rep.slug, rep."activeVersionId", item."resourceKey",
+           item."originalUri", item."activeUri"
+    FROM "Representative" rep
+    JOIN "RepresentativeVersion" original ON original.id = ${versionId}
+      AND original."representativeId" = rep.id AND original.status = 'PUBLISHED'
+    JOIN "RepresentativeVersion" active ON active.id = rep."activeVersionId"
+      AND active."representativeId" = rep.id AND active.status = 'PUBLISHED'
+    JOIN "RepresentativeContextSync" job ON job.id = rep."openvikingLastSyncJobId"
+      AND job."representativeId" = rep.id AND job."requestedVersionId" = active.id
+    JOIN "RepresentativeContextSync" prior ON prior.id = (
+      SELECT j.id FROM "RepresentativeContextSync" j
+      WHERE j."representativeId" = rep.id AND j."requestedVersionId" = original.id
+      ORDER BY j."createdAt" DESC, j.id DESC LIMIT 1
+    )
+    LEFT JOIN LATERAL (
+      SELECT pin."resourceKey", p."remoteUri" AS "originalUri", q."remoteUri" AS "activeUri"
+      FROM "RepresentativeVersionResource" pin
+      JOIN "RepresentativeVersionResource" live ON live."publishedVersionId" = active.id
+        AND live."representativeId" = rep.id AND live."resourceKey" = pin."resourceKey"
+        AND live."knowledgeAssetId" IS NOT DISTINCT FROM pin."knowledgeAssetId"
+        AND live."sourceKind" = pin."sourceKind" AND live."contentHash" = pin."contentHash"
+        AND (active.id = original.id OR live."safeText" = pin."safeText")
+      JOIN "PublicKnowledgeProjectionItem" p ON p."publishedVersionId" = original.id
+        AND p."representativeId" = rep.id AND p."resourceKey" = pin."resourceKey"
+        AND p."knowledgeAssetId" IS NOT DISTINCT FROM pin."knowledgeAssetId"
+        AND p."sourceKind" = pin."sourceKind" AND p."contentHash" = pin."contentHash" AND p.provider = 'openviking'
+      JOIN "PublicKnowledgeProjectionItem" q ON q."publishedVersionId" = active.id
+        AND q."representativeId" = rep.id AND q."resourceKey" = live."resourceKey"
+        AND q."knowledgeAssetId" IS NOT DISTINCT FROM live."knowledgeAssetId"
+        AND q."sourceKind" = live."sourceKind" AND q."contentHash" = live."contentHash" AND q.provider = 'openviking'
+      WHERE pin."publishedVersionId" = original.id AND pin."representativeId" = rep.id
+        AND pin."resourceKey" = ANY(prior."verifiedResourceKeys")
+        AND pin."resourceKey" = ANY(job."verifiedResourceKeys")
+        AND NOT (pin."resourceKey" = ANY(prior."failedResourceKeys" || job."failedResourceKeys"))
+        AND NOT EXISTS (SELECT 1 FROM "PublicKnowledgeRevocation" revoked
+          WHERE revoked."publishedVersionId" IN (original.id, active.id) AND revoked."resourceKey" = pin."resourceKey")
+    ) item ON true
+    WHERE rep.id = ${representativeId} AND rep."lifecycleState" = 'PUBLISHED'
+      AND rep."openvikingEnabled" AND rep."openvikingAutoRecall"
+      AND (rep."openvikingLastSyncStatus" = job.status
+        OR (rep."openvikingLastSyncStatus" = 'pending' AND job.status = 'retry_wait'))
+      AND job.id = (SELECT j.id FROM "RepresentativeContextSync" j
+        WHERE j."representativeId" = rep.id AND j."requestedVersionId" = active.id
+        ORDER BY j."createdAt" DESC, j.id DESC LIMIT 1)
+      AND ${Prisma.join(["job","prior"].map(alias => {
+        const j = Prisma.raw(alias);
+        return Prisma.sql`${j}."requestedByOwnerId" = rep."ownerId"
+          AND ${j}.trigger IN (${Prisma.join(triggers)})
+          AND NOT ${j}."globalFailure"
+          AND (${j}.status IN ('queued','running','succeeded')
+            OR (${j}.status IN ('failed','retry_wait') AND cardinality(${j}."failedResourceKeys") > 0))`;
+      }), " AND ")}
+      ${lock ? Prisma.sql`FOR SHARE OF rep, job, prior NOWAIT` : Prisma.empty}
+  `);
+  if (!rows.length) return null;
+  const { slug, activeVersionId } = rows[0]!;
+  const originalRoot = buildRepresentativeVersionResourceRootUri(slug, versionId);
+  const activeRoot = buildRepresentativeVersionResourceRootUri(slug, activeVersionId);
+  return new Set(rows.flatMap(({ resourceKey, originalUri, activeUri }) =>
+    resourceKey && originalUri === originalRoot + resourceKey && activeUri === activeRoot + resourceKey
+      ? [resourceKey] : []));
+}
+
 export async function currentWorkbenchRetrieval(
   db: Pick<Prisma.TransactionClient, "$queryRaw">,
   representativeId: string,
   versionId: string,
   lock = false,
 ) {
-  const rows = await db.$queryRaw<Array<{ id:string }>>(Prisma.sql`
-    SELECT rep."id"
-      FROM "Representative" rep
-      JOIN "RepresentativeContextSync" job ON job."id" = rep."openvikingLastSyncJobId"
-     WHERE rep."id" = ${representativeId} AND rep."activeVersionId" = ${versionId}
-       AND rep."lifecycleState" = 'PUBLISHED'
-       AND rep."openvikingEnabled" AND rep."openvikingAutoRecall"
-       AND rep."openvikingLastSyncStatus" = 'succeeded'
-       AND job."representativeId" = rep."id" AND job."requestedByOwnerId" = rep."ownerId"
-       AND job."requestedVersionId" = rep."activeVersionId" AND job."status" = 'succeeded'
-       AND job."trigger" IN (${localVersionTrigger}, ${ownerVersionTrigger})
-       ${lock ? Prisma.sql`FOR SHARE OF rep NOWAIT` : Prisma.empty}
-  `);
-  return rows.length === 1;
+  return !!await workbenchRetrievalScope(db, representativeId, versionId, lock);
 }
 
 export function publishedVersionSyncAllowed() {
@@ -95,7 +155,7 @@ export async function workbenchRetrieval(slug: string, ownerId: string, expected
       where: {id: rep.id, ownerId, lifecycleState: "PUBLISHED", activeVersionId: rep.activeVersion.id,
         openvikingEnabled: true, openvikingLastSyncJobId: rep.openvikingLastSyncJobId,
         openvikingLastSyncStatus: status},
-      data: {openvikingLastSyncStatus: "queued", openvikingLastSyncError: null}
+      data: {openvikingAutoRecall: true, openvikingLastSyncStatus: "queued", openvikingLastSyncError: null}
     });
     if (!lock.count) return null;
     const job = await tx.representativeContextSync.create({data: {
@@ -104,6 +164,6 @@ export async function workbenchRetrieval(slug: string, ownerId: string, expected
       itemCount: 0, attemptCount: 0, availableAt: new Date(), startedAt: new Date(),
     }});
     await tx.representative.update({where: {id: rep.id}, data: {openvikingLastSyncJobId: job.id}});
-    return {version, busy: true, canSync: false, indexed: false, recall: false, status: "queued"};
+    return {version, busy: true, canSync: false, indexed: false, recall: true, status: "queued"};
   });
 }

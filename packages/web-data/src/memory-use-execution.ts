@@ -22,7 +22,7 @@ import {
 } from "@prisma/client";
 
 import { prisma } from "./prisma";
-import { currentWorkbenchRetrieval } from "./workbench-retrieval";
+import { workbenchRetrievalScope } from "./workbench-retrieval";
 import { hasCurrentMemoryChannelDisclosureForMessage } from "./memory-disclosure";
 import { resolveContactMemorySharingEligibility } from "./memory-extraction";
 import {
@@ -479,9 +479,9 @@ export async function recordMemoryUseSearchHitsInTransaction(
   );
   const governedById = new Map(governedRows.map((row) => [row.id, row]));
   const publicById = new Map(publicRows.map((row) => [row.id, row]));
-  const releaseCurrent = !options.checkCurrentPublicAssets || !publicRows.length
-    || await currentPublicRelease(tx, run);
-  const currentAssets = options.checkCurrentPublicAssets && releaseCurrent
+  const release = publicRows.length
+    ? await currentPublicRelease(tx, run) : undefined;
+  const currentAssets = (options.checkCurrentPublicAssets || release !== undefined) && release !== null
     ? await loadPublicAssetPermissions(tx, run, publicRows)
     : undefined;
   let anonymousRejectedCount = 0;
@@ -490,7 +490,7 @@ export async function recordMemoryUseSearchHitsInTransaction(
   for (const hit of hits) {
     if (hit.sourceKind === MemoryUseSourceKind.PUBLIC_KNOWLEDGE) {
       const source = publicById.get(hit.publicKnowledgeProjectionId);
-      if (!releaseCurrent || !source || !publicSourceMatchesRun(source, run)
+      if (!source || !publicSourceMatchesRun(source, run) || !releaseAllows(release, source)
         || (currentAssets && source.sourceKind === "KNOWLEDGE_ASSET"
           && (!source.knowledgeAssetId || !currentAssets.get(source.knowledgeAssetId)))) {
         anonymousRejectedCount += 1;
@@ -1399,6 +1399,7 @@ async function loadPublicProjectionSources(
       },
       publishedResource: {
         select: {
+          revocation: { select: { revokedAt: true } },
           citationTitle: true,
           representativeId: true,
           sourceKind: true,
@@ -1725,8 +1726,13 @@ type FinalizationItem = Awaited<ReturnType<typeof loadItemsForFinalization>>[num
 /** Workbench consent is version-wide, including non-asset projections.
  * Check it once per batch before locking any individual assets. */
 async function currentPublicRelease(tx: MemoryUseTransaction, run: RunSnapshotRecord, lock = false) {
-  return !run.representativeId.startsWith("onboarding-")
-    || currentWorkbenchRetrieval(tx, run.representativeId, run.representativeVersionId, lock);
+  return run.representativeId.startsWith("onboarding-")
+    ? workbenchRetrievalScope(tx, run.representativeId, run.representativeVersionId, lock)
+    : undefined;
+}
+
+function releaseAllows(release: Set<string> | null | undefined, source: PublicProjectionSource) {
+  return !source.publishedResource.revocation && (release === undefined || !!release?.has(source.resourceKey));
 }
 
 /** Missing means no owner match. A withdrawn asset can only be used with
@@ -1774,14 +1780,21 @@ async function authorizedPublicSourcesByItem(
   const authorized = new Map<string, PublicProjectionSource>();
   if (!sources.length) return authorized;
   const grant = options.lockPublicKnowledge ? undefined : options.authorizedWebKnowledge;
-  const releaseCurrent = await currentPublicRelease(tx, run, options.lockPublicKnowledge);
-  if (!releaseCurrent && grant?.useRunId !== run.id) return authorized;
+  const release = await currentPublicRelease(tx, run, options.lockPublicKnowledge);
+  if (release === null && grant?.useRunId !== run.id) return authorized;
   const byProjection = new Map(sources.map(source => [source.id, source]));
   const permissions = await loadPublicAssetPermissions(tx, run, sources, options.lockPublicKnowledge);
+  // A withdrawal and rebind could both commit between loading the immutable
+  // projection and locking its live binding. Re-read after the locks.
+  const revoked = options.lockPublicKnowledge ? new Set((await tx.publicKnowledgeRevocation.findMany({
+    where: { publishedVersionId: run.representativeVersionId, resourceKey: { in: sources.map(row => row.resourceKey) } },
+    select: { resourceKey: true },
+  })).map(row => row.resourceKey)) : undefined;
   for (const item of items) {
     if (item.sourceKind !== MemoryUseSourceKind.PUBLIC_KNOWLEDGE || !item.publicKnowledgeProjectionId) continue;
     const source = byProjection.get(item.publicKnowledgeProjectionId);
     if (!source || !publicSourceMatchesRun(source, run) || source.contentHash !== item.contentHash) continue;
+    const releaseCurrent = !revoked?.has(source.resourceKey) && releaseAllows(release, source);
     if (source.sourceKind === "KNOWLEDGE_ASSET") {
       const assetId = source.knowledgeAssetId;
       if (!assetId || !permissions.has(assetId)) continue;

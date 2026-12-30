@@ -32,6 +32,7 @@ const { clientMocks, memoryUseMocks, mockPrisma } = vi.hoisted(() => ({
     knowledgeAssetRepresentative: { findMany: vi.fn() },
     representativeVersionResource: { findMany: vi.fn() },
     publicKnowledgeProjectionItem: { findMany: vi.fn() },
+    publicKnowledgeRevocation: { findMany: vi.fn().mockResolvedValue([]) },
     message: { findFirst: vi.fn() },
     memoryChannelDisclosureDelivery: { findFirst: vi.fn() },
   },

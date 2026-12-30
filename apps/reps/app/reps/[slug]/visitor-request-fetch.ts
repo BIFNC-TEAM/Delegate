@@ -36,7 +36,12 @@ export function createVisitorRequestFetch({ account, onChange, onHistoryVerified
       const denial = init.method === "POST" ? await response.clone().json().catch(() => null) : null;
       if (expired || denial?.error !== "request_not_permitted") invalidate();
     }
-    if (scope && response.status === 409 && url.endsWith("/chat")) invalidate();
+    if (scope && response.status === 409 && url.endsWith("/chat")) {
+      const detail = init.method === "GET"
+        ? await response.clone().json().catch(() => null)
+        : null;
+      if (init.method === "GET" && detail?.code === "chat_scope_changed") invalidate();
+    }
     if (response.ok && init.method === "GET" && !url.endsWith("/chat")) {
       const current = response.headers.get("X-Delegate-Checkout-Scope");
       const draft = response.headers.get("X-Delegate-Draft-Scope");

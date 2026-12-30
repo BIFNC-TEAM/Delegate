@@ -93,7 +93,8 @@ export async function currentWorkbenchRetrieval(
   versionId: string,
   lock = false,
 ) {
-  return !!await workbenchRetrievalScope(db, representativeId, versionId, lock);
+  const scope = await workbenchRetrievalScope(db, representativeId, versionId, lock);
+  return !!scope && scope.size > 0;
 }
 
 export function publishedVersionSyncAllowed() {

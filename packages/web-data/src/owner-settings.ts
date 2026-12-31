@@ -235,6 +235,8 @@ export async function getOwnerDashboardPreferences(
   input: { ownerId: string },
   options: Pick<OwnerSettingsClientOptions, "client"> = {},
 ): Promise<{
+  accountName: string;
+  version: number;
   displayName: string;
   preferredLocale: OwnerPreferredLocale | null;
 } | null> {
@@ -246,11 +248,14 @@ export async function getOwnerDashboardPreferences(
     select: {
       displayName: true,
       accountDisplayName: true,
+      settingsVersion: true,
       preferredLocale: true,
     },
   });
   return owner
     ? {
+        accountName: owner.displayName,
+        version: owner.settingsVersion,
         displayName: owner.accountDisplayName ?? owner.displayName,
         preferredLocale: normalizeStoredLocale(owner.preferredLocale),
       }

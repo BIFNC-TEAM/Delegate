@@ -5,7 +5,7 @@ import { WorkbenchDialog } from "./workbench-dialog";
 import type { OwnerSettingsSnapshot } from "@delegate/web-data/owner-settings";
 
 const profileUrl = "/api/dashboard/account-profile?workbench=1";
-type Profile = NonNullable<OwnerSettingsSnapshot["profile"]>;
+export type WorkbenchAccount = Pick<NonNullable<OwnerSettingsSnapshot["profile"]>, "displayName" | "accountName" | "version">;
 type Portrait = { avatar: string | null; local?: boolean; username?: string };
 const Context = createContext<{ open: () => void; nickname: string; avatar: string | null } | null>(null);
 export function useAccountNickname(){return useContext(Context)?.nickname}
@@ -50,16 +50,22 @@ export function AccountButton({ loginHref }: { loginHref?: string | undefined })
 }
 export function WorkbenchProfile({
   label,
+  initial,
   children,
   logoutHref,
 }: {
   label: string;
+  initial?: WorkbenchAccount | undefined;
   children: ReactNode;
   logoutHref?: string | undefined;
 }) {
-  const [nickname, setName] = useState(label),
+  const [account, setAccount] = useState<WorkbenchAccount | undefined>(initial),
     [open, show] = useState(false),
     [portrait, setPortrait] = useState<Portrait>();
+  useEffect(() => {
+    if (initial) setAccount(current => !current || initial.version > current.version ? initial : current);
+  }, [initial]);
+  const nickname = account?.displayName || label;
   useEffect(() => {
     const c = new AbortController();
     fetch(profileUrl, { signal: c.signal, cache: "no-store" })
@@ -78,7 +84,8 @@ export function WorkbenchProfile({
       {open && (
         <ProfileForm
           close={() => show(false)}
-          saved={setName}
+          initial={account}
+          saved={setAccount}
           portrait={portrait}
           setPortrait={setPortrait}
           logoutHref={logoutHref}
@@ -89,42 +96,48 @@ export function WorkbenchProfile({
 }
 function ProfileForm({
   close,
+  initial,
   saved,
   portrait,
   setPortrait,
   logoutHref,
 }: {
   close: () => void;
-  saved: (v: string) => void;
+  initial: WorkbenchAccount | undefined;
+  saved: (v: WorkbenchAccount | undefined) => void;
   portrait: Portrait | undefined;
   setPortrait: (p: Portrait) => void;
   logoutHref: string | undefined;
 }) {
-  const [profile, setProfile] = useState<Profile>(),
-    [name, rename] = useState(""),
+  const [profile, setProfile] = useState(initial),
+    [name, rename] = useState(initial?.displayName ?? ""),
     [busy, setBusy] = useState(false),
     [error, fail] = useState(""),
     [retry, setRetry] = useState(0);
   const [file, choose] = useState<File | null>(),
     [preview, setPreview] = useState("");
   useEffect(() => {
+    if (profile) return;
     const c = new AbortController();
     fail("");
-    fetch("/api/dashboard/settings", { signal: c.signal, cache: "no-store" })
-      .then(async (r) => {
-        if (!r.ok) throw Error();
-        const data = await r.json();
-        if (!data.profile) throw Error();
-        if (!c.signal.aborted) {
-          setProfile(data.profile);
-          rename(data.profile.displayName);
-        }
-      })
-      .catch(() => {
+    // A cancelled mount (including development Strict Mode) needs no request.
+    queueMicrotask(async () => {
+      if (c.signal.aborted) return;
+      try {
+        const response = await fetch("/api/dashboard/settings", { signal: c.signal, cache: "no-store" });
+        if (!response.ok) throw Error();
+        const { profile: latest } = await response.json();
+        if (!latest) throw Error();
+        if (c.signal.aborted) return;
+        setProfile(latest);
+        rename(latest.displayName);
+        saved(latest);
+      } catch {
         if (!c.signal.aborted) fail("无法读取账号资料，请重试。");
-      });
+      }
+    });
     return () => c.abort();
-  }, [retry]);
+  }, [profile, retry, saved]);
   useEffect(() => {
     if (!file) {
       setPreview("");
@@ -152,13 +165,14 @@ function ProfileForm({
             profile: { displayName: name.trim(), expectedVersion: profile.version },
           }),
         });
+        if (response.status === 409) saved(undefined);
         if (!response.ok)
           return fail(
             response.status === 409 ? "资料已在其他窗口更新，请关闭后重新打开。" : "昵称未保存，请重试。",
           );
         const data = await response.json();
         setProfile(data.profile);
-        saved(data.profile.displayName);
+        saved(data.profile);
         renamed = true;
       }
       if (file !== undefined) {
@@ -183,6 +197,7 @@ function ProfileForm({
       }
       close();
     } catch {
+      saved(undefined);
       fail((renamed ? "昵称已保存。" : "") + "未确认保存结果，请重新打开核对。");
     } finally {
       setBusy(false);

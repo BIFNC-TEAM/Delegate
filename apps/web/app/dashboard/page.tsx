@@ -165,6 +165,7 @@ export default async function DashboardPage({
       counts={ownerId && (activeView === "overview" || activeView === "analytics")
         ? await readWorkspaceCounts(ownerId).catch(()=>null) : null}
       accountLabel={accountLabel}
+      accountProfile={ownerPreferences ?? undefined}
       activeSlug={activeSlug}
       activeView={activeView}
       conversationDetail={conversationDetail}

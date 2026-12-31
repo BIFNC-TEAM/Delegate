@@ -44,6 +44,7 @@ type DashboardFrameworkProps = {
   counts?: {assets:number;conversations:Record<string,number>}|null;
   ownerId: string;
   accountLabel: string;
+  accountProfile?: import("./workbench-profile").WorkbenchAccount | undefined;
   activeSlug: string;
   activeView: DashboardView;
   conversationDetail: ConversationDetailSnapshot | null;
@@ -136,7 +137,7 @@ export function DashboardFramework(props: DashboardFrameworkProps) {
   }
   const workbenchInbox = props.activeView === "inbox" && newRepresentative && props.inboxSnapshot;
   if (props.activeView === "representatives" || workbenchInbox) {
-    return <RepresentativeWorkbench representativeBaseUrl={props.representativeBaseUrl} logoutHref={props.logoutHref} workbenchChannels={newRepresentative} accountLabel={props.accountLabel} representativeName={props.representatives.find(rep => rep.slug === props.activeSlug)?.name || "我的对外代理"} count={props.representatives.length} activeSlug={props.activeSlug} locale={props.locale} loginHref={props.loginHref}>
+    return <RepresentativeWorkbench key={props.ownerId} accountProfile={props.accountProfile} representativeBaseUrl={props.representativeBaseUrl} logoutHref={props.logoutHref} workbenchChannels={newRepresentative} accountLabel={props.accountLabel} representativeName={props.representatives.find(rep => rep.slug === props.activeSlug)?.name || "我的对外代理"} count={props.representatives.length} activeSlug={props.activeSlug} locale={props.locale} loginHref={props.loginHref}>
       {workbenchInbox ? <WorkbenchInbox key={props.activeSlug} initial={workbenchInbox} initialDetail={props.conversationDetail} ownerId={props.ownerId} locale={props.locale}/> :
       <DashboardRepresentativeOperations key={JSON.stringify([props.ownerId, props.activeSlug])} ownerId={props.ownerId}
         accountLabel={props.loginHref ? (props.locale === "zh" ? "以登录账号为准" : "Signed-in account") : props.accountLabel}

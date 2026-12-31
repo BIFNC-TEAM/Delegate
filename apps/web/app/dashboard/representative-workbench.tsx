@@ -2,7 +2,7 @@
 
 import { useSearchParams } from "next/navigation";
 import { Fragment, useEffect, useState, type ReactNode } from "react";
-import { AccountButton, WorkbenchProfile } from "./workbench-profile";
+import { AccountButton, WorkbenchProfile, type WorkbenchAccount } from "./workbench-profile";
 import Link from "next/link";
 import { dashboardNavigation, localize } from "./dashboard-ui-data";
 import type { Locale } from "@delegate/web-ui";
@@ -149,6 +149,7 @@ export function WorkbenchPanelHeading({
 export function RepresentativeWorkbench({
   children,
   accountLabel,
+  accountProfile,
   representativeName,
   workbenchChannels,
   representativeBaseUrl,
@@ -160,6 +161,7 @@ export function RepresentativeWorkbench({
 }: {
   children: ReactNode;
   accountLabel: string;
+  accountProfile?: WorkbenchAccount | undefined;
   representativeName: string;
   workbenchChannels: boolean;
   representativeBaseUrl: string;
@@ -186,7 +188,7 @@ export function RepresentativeWorkbench({
   const currentItem = inbox ? "inbox" : inPublication ? "channels" : "representatives";
   return (
     <main className="representative-workbench" lang={locale === "zh" ? "zh-CN" : "en"}>
-      <WorkbenchProfile label={accountLabel} logoutHref={logoutHref}>
+      <WorkbenchProfile initial={accountProfile} label={accountLabel} logoutHref={logoutHref}>
         {notice > 0 && !activeSlug && (
           <div key={notice} role="status" className="d-create-toast">
             {locale === "zh" ? "请先创建一个对外代理" : "Create a representative first."}

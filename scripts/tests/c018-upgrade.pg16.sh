@@ -209,7 +209,7 @@ verify_candidate() {
   diff -u "$scratch/first" "$scratch/repeated"
   schema > "$scratch/repeated.schema"
   diff -u "$scratch/first.schema" "$scratch/repeated.schema"
-  echo "$lane 212 active migration checksums, repeat deploy and schema by name matched"
+  echo "$lane 213 active migration checksums, repeat deploy and schema by name matched"
   DELEGATE_SEED_POSTGRES_E2E=1 DELEGATE_INBOX_E2E=1 node_modules/.bin/vitest run \
     --no-file-parallelism --testTimeout=120000 --hookTimeout=30000 \
     --reporter=json --outputFile="$scratch/tests.json" \
@@ -253,7 +253,7 @@ rehearse() {
   container=
 }
 
-manifest prisma 212 > "$scratch/target.manifest"
+manifest prisma 213 > "$scratch/target.manifest"
 history dev 21465730b68a94b89f7ad07b1cca576e5ef56df1 206
 history workbench 4794e1a94ab434308cb6ede7005ee9ce3b023f51 196
 for lane in empty dev workbench; do rehearse "$lane"; done

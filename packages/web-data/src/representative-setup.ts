@@ -1,7 +1,7 @@
 import { RepresentativeAccessError } from "./owner-access";
 import { lockManagedWorkspace, lockWorkspaceManager } from "./workspace/scope";
 import { publicKnowledgeAssetFilter, taskKnowledgeFilter } from "./workspace/public-knowledge";
-import { currentWorkbenchRetrieval } from "./workbench-retrieval";
+import { workbenchRetrievalScope } from "./workbench-retrieval";
 import { initializeWorkspaceDraft, stream } from "./workspace/editor";
 import { createHash, randomInt } from "node:crypto";
 import { defaultKnowledgeSettings, knowledgeSettingsSchema, featuredQuestions, normalizeFaqQuestion, type KnowledgeSettings, ownerChangeSchema, type OwnerChange } from "@delegate/domain/representative-knowledge-settings";
@@ -916,10 +916,10 @@ async function loadRuntimeSetup(slug: string, versionId: string | null) {
 }
 
 const runtimeKnowledgeLabels = {
-  where: taskKnowledgeFilter,
+  where: { ...taskKnowledgeFilter, revocation: null },
   orderBy: { createdAt: "asc" },
   take: 24,
-  select: { citationTitle: true, sourceKind: true, knowledgeAssetId: true },
+  select: { citationTitle: true, sourceKind: true, knowledgeAssetId: true, resourceKey: true },
 } as const;
 
 /**
@@ -1037,12 +1037,13 @@ export async function getRepresentativeRuntimeAuthoritySnapshot(
     : [];
   // The host checks whether any published material is still authorized.
   // Only the search tools disclose individual file names to the model.
-  const resources = version.publishedResources ?? [];
+  const scope = representative.id.startsWith("onboarding-")
+    ? await workbenchRetrievalScope(client, representative.id, version.id) : undefined;
+  const resources = (version.publishedResources ?? []).filter(row => scope === undefined || scope?.has(row.resourceKey));
   const assetIds = resources.flatMap(row => row.sourceKind === "KNOWLEDGE_ASSET" && row.knowledgeAssetId
     ? [row.knowledgeAssetId] : []);
   const allowed = new Set<string>();
-  if (assetIds.length && (!representative.id.startsWith("onboarding-") ||
-    await currentWorkbenchRetrieval(client, representative.id, version.id))) {
+  if (assetIds.length) {
     const links = await client.knowledgeAssetRepresentative.findMany({
       where: {
         representativeId: representative.id, assetId: { in: assetIds }, enabled: true, reviewStatus: "APPROVED",

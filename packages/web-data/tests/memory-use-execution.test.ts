@@ -794,17 +794,27 @@ describe("memory use execution", () => {
     const grant = { useRunId: input.useRunId, items: [{
       id: input.itemIds[0]!, projectionId: source.id, assetId: source.knowledgeAssetId, contentHash: source.contentHash,
     }] };
-    check.mockResolvedValueOnce([{ id: "onboarding-public" }]);
+    check.mockResolvedValueOnce(sources.map(({resourceKey}) => {
+      const uri = "viking://resources/delegate/reps/demo/versions/representative_version_1/" + resourceKey;
+      return { slug: "demo", activeVersionId: "representative_version_1", resourceKey, originalUri: uri, activeUri: uri };
+    }));
     await expect(revalidateMemoryUseContextSourcesInTransaction(tx, input, { lockPublicKnowledge: true }))
       .resolves.toEqual(input.itemIds);
     expect(check).toHaveBeenCalledTimes(2);
-    expect(check.mock.calls[0]![0].text).toContain("FOR SHARE OF rep NOWAIT");
+    expect(check.mock.calls[0]![0].text).toContain("FOR SHARE OF rep, job, prior NOWAIT");
     check.mockImplementation((statement) => statement.text?.includes("RepresentativeContextSync") ? [] : permissions);
     await expect(revalidateMemoryUseContextSourcesInTransaction(tx, input, { lockPublicKnowledge: true }))
       .rejects.toMatchObject({ code: "memory_use_source_rejected" });
     await expect(revalidateMemoryUseContextSourcesInTransaction(tx, input, {
       skipWithdrawnPublicKnowledge: true, authorizedWebKnowledge: grant,
     })).resolves.toEqual(["item_0"]);
+  });
+
+  it("rejects a rebind that committed between the initial projection lookup and admission locks", async () => {
+    const { tx, input, sources } = publicAssetBatch();
+    vi.mocked(tx.publicKnowledgeRevocation.findMany).mockResolvedValueOnce([{ resourceKey: sources[0]!.resourceKey }] as never);
+    await expect(revalidateMemoryUseContextSourcesInTransaction(tx, input, { lockPublicKnowledge: true }))
+      .rejects.toMatchObject({ code: "memory_use_source_rejected" });
   });
 
   it("limits withdrawal exceptions to the exact grant, even for two projections of one asset", async () => {
@@ -1213,6 +1223,7 @@ function publicAssetBatch(representativeId = "representative_1") {
     memoryUseRun: { findUnique: vi.fn().mockResolvedValue(run) },
     memoryUseItem: { findMany: vi.fn().mockResolvedValue(items) },
     publicKnowledgeProjectionItem: { findMany: load },
+    publicKnowledgeRevocation: { findMany: vi.fn().mockResolvedValue([]) },
   });
   const input = { generationRunId: run.generationRunId, conversationId: run.conversationId, useRunId: run.id, itemIds: items.map(item => item.id) };
   return { tx, input, sources, permissions, load, check };

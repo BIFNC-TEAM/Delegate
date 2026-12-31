@@ -13379,6 +13379,7 @@ export async function publishRepresentativeVersion(request: unknown) {
         workspaceSequence: { increment: 1 },
         lifecycleState: RepresentativeLifecycleState.PUBLISHED,
         ...(workbench ? { groupActivation, openvikingLastSyncItemCount: 0 } : {}),
+        ...(isWorkbench ? { openvikingAutoRecall: authorizedSync } : {}),
         openvikingLastSyncJobId: syncJob?.id ?? null,
         openvikingLastSyncStatus: syncJob ? "queued" : "disabled",
         openvikingLastSyncError: null,

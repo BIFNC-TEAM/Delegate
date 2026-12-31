@@ -50,6 +50,28 @@ it("preserves a workflow conflict but invalidates the view on a chat scope chang
   await request(workflow, read);
   expect((await request(workflow, write)).status).toBe(409);
   expect(onChange).not.toHaveBeenCalled();
+  await expect(request("/reps/demo/chat", read)).resolves.toMatchObject({ status: 409 });
+  expect(onChange).not.toHaveBeenCalled();
+});
+
+it("does not reset a form for an ordinary chat write conflict", async () => {
+  const onChange = vi.fn();
+  const request = createVisitorRequestFetch({ onChange });
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(snapshot())
+    .mockResolvedValueOnce(new Response(null, { status: 409 })));
+  await request(workflow, read);
+  await expect(request("/reps/demo/chat", write)).resolves.toMatchObject({ status: 409 });
+  expect(onChange).not.toHaveBeenCalled();
+});
+
+it("invalidates only an explicit chat scope conflict", async () => {
+  const onChange = vi.fn();
+  const request = createVisitorRequestFetch({ onChange });
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(snapshot())
+    .mockResolvedValueOnce(Response.json({ code: "chat_scope_changed" }, { status: 409 })));
+  await request(workflow, read);
   await expect(request("/reps/demo/chat", read)).rejects.toMatchObject({ status: 403 });
   expect(onChange).toHaveBeenCalledExactlyOnceWith(403);
 });

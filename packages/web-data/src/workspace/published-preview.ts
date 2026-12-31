@@ -7,7 +7,7 @@ import { markLocalTraceSensitive, withLocalTrace } from "@delegate/runtime/local
 import { Prisma } from "@prisma/client";
 import { completePublishedTrialSkills } from "../representative-skill-diagnostics";
 import { knowledgePassageTerms } from "../knowledge-passages";
-import { currentWorkbenchRetrieval } from "../workbench-retrieval";
+import { workbenchRetrievalScope } from "../workbench-retrieval";
 import { readDelegateAuthSessionSecret } from "../auth-session";
 import { createClawHubSkillAdapter, hasClawHubSkillContent, parseClawHubSkillSelection } from "../clawhub-skill-adapter";
 import { readPublishedKnowledgePassagesInTransaction } from "../openviking";
@@ -48,8 +48,9 @@ function verifiedHistory({ history, source }: Trial, basis: string) {
 async function resourcesForTrial(tx: Prisma.TransactionClient, input: Trial, rep: {
   id: string; openvikingEnabled: boolean; openvikingAutoRecall: boolean;
 }, versionId: string, recheck: boolean) {
-  if (!rep.openvikingEnabled || !rep.openvikingAutoRecall ||
-      (rep.id.startsWith("onboarding-") && !await currentWorkbenchRetrieval(tx, rep.id, versionId))) return [];
+  if (!rep.openvikingEnabled || !rep.openvikingAutoRecall) return [];
+  const scope = rep.id.startsWith("onboarding-") ? await workbenchRetrievalScope(tx, rep.id, versionId) : undefined;
+  if (scope === null || scope?.size === 0) return [];
   const terms = recheck ? [] : knowledgePassageTerms(input.question).slice(0, 10);
   const score = terms.length ? Prisma.join(terms.map(term =>
     Prisma.sql`(strpos(lower(r."safeText"), ${term}) > 0)::int`), " + ") : Prisma.sql`0`;
@@ -61,11 +62,15 @@ async function resourcesForTrial(tx: Prisma.TransactionClient, input: Trial, rep
       AND r."sourceKind" = p."sourceKind" AND r."contentHash" = p."contentHash"
       AND r."knowledgeAssetId" IS NOT DISTINCT FROM p."knowledgeAssetId"
     WHERE p."representativeId" = ${rep.id} AND p."publishedVersionId" = ${versionId}
+      ${scope ? Prisma.sql`AND p."resourceKey" IN (${Prisma.join([...scope])})` : Prisma.empty}
+      AND NOT EXISTS (SELECT 1 FROM "PublicKnowledgeRevocation" rev
+        WHERE rev."publishedVersionId" = p."publishedVersionId" AND rev."resourceKey" = p."resourceKey")
       AND p.provider = 'openviking' AND p."resourceKey" <> ${profileResourceKey}
       AND (p."sourceKind" = 'REPRESENTATIVE_VERSION_RESOURCE' OR EXISTS (
         SELECT 1 FROM "KnowledgeAssetRepresentative" link JOIN "KnowledgeAsset" a ON a.id = link."assetId"
         WHERE link."assetId" = p."knowledgeAssetId" AND link."representativeId" = p."representativeId"
           AND link.enabled AND link."reviewStatus" = 'APPROVED' AND a."ownerId" = ${input.ownerId}
+          AND a.visibility IN ('SELECTED_REPRESENTATIVES','PUBLIC_MATERIAL')
           AND a."archivedAt" IS NULL AND a.status <> 'ARCHIVED'
       ))
     ORDER BY p."resourceKey"`);

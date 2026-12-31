@@ -252,7 +252,8 @@ async function boot(): Promise<void> {
   void knowledgeMemoryLoop();
   void knowledgeCleanupLoop();
   void tickLoop();
-  void openVikingMaintenanceLoop();
+  void openVikingMaintenanceLoop("sync");
+  void openVikingMaintenanceLoop("memoryDeletion");
   if (workflowRunnerConfig.paymentReconciliation.enabled) {
     void paymentReconciliationLoop();
   }
@@ -261,11 +262,14 @@ async function boot(): Promise<void> {
   }
 }
 
-async function openVikingMaintenanceLoop(): Promise<void> {
+async function openVikingMaintenanceLoop(lane: "sync" | "memoryDeletion"): Promise<void> {
+  const config = workflowRunnerConfig.openVikingMaintenance;
+  let delay = config.pollMs;
   try {
     const result = await runOpenVikingOperationsTick(
-      workflowRunnerConfig.openVikingMaintenance,
+      { ...config, lane },
     );
+    if (result.sync) delay = config.syncPollMs;
     if (result.failedLaneCodes.length > 0) {
       console.error(
         "OpenViking maintenance lanes failed:",
@@ -283,8 +287,8 @@ async function openVikingMaintenanceLoop(): Promise<void> {
     );
   } finally {
     setTimeout(
-      () => void openVikingMaintenanceLoop(),
-      workflowRunnerConfig.openVikingMaintenance.pollMs,
+      () => void openVikingMaintenanceLoop(lane),
+      delay,
     );
   }
 }
@@ -444,10 +448,14 @@ async function logtoIdentityReconciliationLoop(): Promise<void> {
   }
 }
 
-async function knowledgeIngestionLoop(): Promise<void> {
-  try { await runKnowledgeIngestionTick(); }
+async function knowledgeIngestionLoop(activeUntil = 0): Promise<void> {
+  let delay = 2_000;
+  try {
+    if (await runKnowledgeIngestionTick()) activeUntil = Date.now() + 3_000;
+    delay = Date.now() < activeUntil ? 150 : 600;
+  }
   catch (error) { console.error("Knowledge ingestion worker failed:", error instanceof Error ? error.message : "unknown"); }
-  finally { setTimeout(() => void knowledgeIngestionLoop(), 2_000); }
+  finally { setTimeout(() => void knowledgeIngestionLoop(activeUntil), delay); }
 }
 
 async function knowledgeMemoryLoop(): Promise<void> {

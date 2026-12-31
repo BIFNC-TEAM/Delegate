@@ -18,6 +18,7 @@ describe("workflow-runner payment reconciliation config", () => {
     expect(config.readinessStaleMs).toBe(180_000);
     expect(config.openVikingMaintenance).toEqual({
       pollMs: 5_000,
+      syncPollMs: 500,
       syncBatchSize: 2,
       memoryDeletionBatchSize: 12,
     });
@@ -68,11 +69,13 @@ describe("workflow-runner payment reconciliation config", () => {
     expect(
       resolveWorkflowRunnerConfig({
         OPENVIKING_MAINTENANCE_POLL_MS: "1000",
+        OPENVIKING_SYNC_POLL_MS: "1200",
         OPENVIKING_SYNC_BATCH_SIZE: "20",
         OPENVIKING_MEMORY_DELETE_BATCH_SIZE: "100",
       }).openVikingMaintenance,
     ).toEqual({
       pollMs: 1_000,
+      syncPollMs: 1200,
       syncBatchSize: 20,
       memoryDeletionBatchSize: 100,
     });

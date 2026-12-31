@@ -1,6 +1,7 @@
 // Keep one pair for the lifetime of a visitor view. Neither marker grants
 // access. The server checks both against the current cookies on each request.
-export function createVisitorRequestFetch({ account, onChange }: {
+export function createVisitorRequestFetch({ account, onChange, onHistoryVerified }: {
+  onHistoryVerified?: () => void;
   account?: string | null | undefined;
   onChange?: (status: 401 | 403) => void;
 } = {}) {
@@ -35,7 +36,12 @@ export function createVisitorRequestFetch({ account, onChange }: {
       const denial = init.method === "POST" ? await response.clone().json().catch(() => null) : null;
       if (expired || denial?.error !== "request_not_permitted") invalidate();
     }
-    if (scope && response.status === 409 && url.endsWith("/chat")) invalidate();
+    if (scope && response.status === 409 && url.endsWith("/chat")) {
+      const detail = init.method === "GET"
+        ? await response.clone().json().catch(() => null)
+        : null;
+      if (init.method === "GET" && detail?.code === "chat_scope_changed") invalidate();
+    }
     if (response.ok && init.method === "GET" && !url.endsWith("/chat")) {
       const current = response.headers.get("X-Delegate-Checkout-Scope");
       const draft = response.headers.get("X-Delegate-Draft-Scope");
@@ -43,6 +49,7 @@ export function createVisitorRequestFetch({ account, onChange }: {
       if ((account && current !== account) || (scope && (current !== scope.account || draft !== scope.draft))) return invalidate();
       scope = { account: current, draft };
     }
+    if (scope && response.ok && init.method === "GET" && url.endsWith("/chat")) onHistoryVerified?.();
     return response;
   };
 }

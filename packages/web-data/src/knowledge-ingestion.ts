@@ -124,7 +124,17 @@ async function recoverKnowledgeFile(ownerId: string | null | undefined, assetId:
   return getKnowledgeIngestionProgress(ownerId, assetId);
 }
 
-export async function runKnowledgeIngestionTick(assetId?: string): Promise<void> {
+let nextRecoveryScan = 0;
+
+export async function runKnowledgeIngestionTick(assetId?: string): Promise<boolean> {
+  if (assetId || Date.now() >= nextRecoveryScan) {
+    await recoverMissingJobs(assetId);
+    if (!assetId) nextRecoveryScan = Date.now() + 30_000;
+  }
+  return advanceKnowledgeIngestion("running", assetId);
+}
+
+async function recoverMissingJobs(assetId?: string) {
   // Recover the narrow crash window between saving an upload and enqueuing it.
   await prisma.$executeRaw`
     INSERT INTO "KnowledgeIngestionJob" ("assetId", "ownerId", "status", "availableAt", "updatedAt")
@@ -132,28 +142,37 @@ export async function runKnowledgeIngestionTick(assetId?: string): Promise<void>
     WHERE (${assetId ?? null}::text IS NULL OR a.id = ${assetId ?? null}) AND a.status = 'PROCESSING' AND a."updatedAt" < NOW() - INTERVAL '1 minute'
       AND NOT EXISTS (SELECT 1 FROM "KnowledgeIngestionJob" j WHERE j."assetId" = a.id)
     ON CONFLICT ("assetId") DO NOTHING`;
-  await advanceKnowledgeIngestion("running", assetId);
 }
 
 export async function runKnowledgeIndexReconciliationTick(assetId?: string): Promise<void> {
   await advanceKnowledgeIngestion("reconciling", assetId);
 }
 
+function indexPollDelay(attempt: number, reconciling: boolean) {
+  if (reconciling) return 30_000;
+  const delay = attempt <= 4 ? 300 : attempt <= 8 ? 750 : attempt <= 12 ? 2_000 : 9_000;
+  return delay + Math.floor(Math.random() * delay / 10);
+}
+
 async function advanceKnowledgeIngestion(lane: "running" | "reconciling", assetId?: string) {
   const token = randomUUID();
   const now = new Date();
+  // An idle queue costs one indexed read without an advisory lock or a
+  // transaction. The claim below still arbitrates competing runner replicas.
+  const available = {
+    ...(assetId ? { assetId } : {}),
+    status: { in: lane === "running" ? ["pending", "running"] : ["reconciling"] },
+    availableAt: { lte: now },
+    OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: now } }],
+  };
+  if (!await prisma.knowledgeIngestionJob.findFirst({ where: available, select: { assetId: true } })) return false;
   const job = await prisma.$transaction(async (tx) => {
     // Index reconciliation owns a different slot across runner replicas.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${lane === "running" ? 72819411 : 72819412}::bigint)`;
     if (await tx.knowledgeIngestionJob.count({ where: { status: lane, leaseExpiresAt: { gt: now } } })) return null;
     const next = await tx.knowledgeIngestionJob.findFirst({
-      where: {
-        ...(assetId ? { assetId } : {}),
-        status: { in: lane === "running" ? ["pending", "running"] : ["reconciling"] },
-        availableAt: { lte: now },
-        OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: now } }],
-      },
-      orderBy: { availableAt: "asc" },
+      where: available,
+      orderBy: [{ availableAt: "asc" }, { assetId: "asc" }],
     });
     if (!next) return null;
     const claimed = await tx.knowledgeIngestionJob.updateMany({
@@ -166,7 +185,7 @@ async function advanceKnowledgeIngestion(lane: "running" | "reconciling", assetI
     if (!claimed.count) return null;
     return tx.knowledgeIngestionJob.findUniqueOrThrow({ where: { assetId: next.assetId } });
   });
-  if (!job) return;
+  if (!job) return false;
   const owned = { assetId: job.assetId, leaseToken: token, status: lane };
   const heartbeat = setInterval(() => {
     void prisma.knowledgeIngestionJob.updateMany({ where: owned, data: { leaseExpiresAt: new Date(Date.now() + 600_000) } }).catch(() => undefined);
@@ -204,7 +223,7 @@ async function advanceKnowledgeIngestion(lane: "running" | "reconciling", assetI
       if (!pending) await lockKnowledgeAssetRows(tx, job.ownerId, [job.assetId]);
       const updated = await tx.knowledgeIngestionJob.updateMany({ where: owned, data: {
         status: pending ? (reconciling ? "reconciling" : "pending") : "failed",
-        availableAt: new Date(Date.now() + (reconciling ? 30_000 : 10_000)),
+        availableAt: new Date(Date.now() + indexPollDelay(job.attempts, reconciling)),
         error: message, leaseToken: null, leaseExpiresAt: null,
       } });
       if (updated.count && !pending) await tx.knowledgeAsset.updateMany({
@@ -212,12 +231,13 @@ async function advanceKnowledgeIngestion(lane: "running" | "reconciling", assetI
       });
       return updated.count > 0;
     });
-    if (!settled) return;
+    if (!settled) return true;
     if (!pending && checkpoint.replacement && !checkpoint.replacementApplied) {
       const candidate = JSON.parse(checkpoint.replacement) as KnowledgeAssetSourceReplacementInput;
       await deleteKnowledgeSource({ bucket: candidate.sourceObjectBucket, objectKey: candidate.sourceObjectKey }).catch(() => undefined);
     }
   } finally { clearInterval(heartbeat); }
+  return true;
 }
 
 /** Upload progress may describe a rejected replacement while the original asset remains ready. */

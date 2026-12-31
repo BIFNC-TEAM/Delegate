@@ -61,6 +61,30 @@ class ModelStandIn(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+async def published_scope(client, headers):
+    root = 'viking://resources/delegate/reps/synthetic/versions/demo'
+    mkdir = await client.post('/api/v1/fs/mkdir', headers=headers, json={'uri': root})
+    assert mkdir.status_code == 200, mkdir.text
+    leaves = [f'{root}/knowledge/{name}.md' for name in 'abcdef']
+    operations = [{'uri': uri, 'content': f'Approved synthetic schedule {idx}.',
+                   'precondition': {'kind': 'create_if_absent'}} for idx, uri in enumerate(leaves)]
+    for key in ('created', 'unchanged'):
+        result = await client.post('/api/v1/content/batch-write', headers=headers, json={
+            'root_uri': root, 'operations': operations, 'wait': True, 'timeout': 10,
+        })
+        assert result.status_code == 200, result.text
+        assert sorted(result.json()['result'][key]) == leaves, result.text
+    for allowed in ([leaves[-1]], leaves[1:]):
+        response = await client.post('/api/v1/search/search', headers=headers, json={
+            'target_uri': root + '/', 'query': 'schedule', 'limit': 1, 'score_threshold': 0.01,
+            'filter': {'op': 'must', 'field': 'uri', 'conds': allowed},
+        })
+        assert response.status_code == 200, response.text
+        uris = [item['uri'] for item in response.json()['result']['resources']]
+        assert len(uris) == 1 and uris[0] in allowed, uris
+    print('published batch and exact scope verified', flush=True)
+
+
 async def probe(scratch, mode):
     with ThreadingHTTPServer(('127.0.0.1', 0), ModelStandIn) as stand_in:
         Thread(target=stand_in.serve_forever, daemon=True).start()
@@ -122,6 +146,9 @@ async def probe(scratch, mode):
                         'X-OpenViking-Account': 'delegate',
                         'X-OpenViking-User': 'owner-synthetic-c011',
                     }
+                    if mode == 'published':
+                        await published_scope(client, {**headers, 'X-OpenViking-User': 'rep-synthetic'})
+                        return
                     if mode in {'verify-before', 'verify-after'}:
                         payload = json.loads((scratch / 'interrupted-index-dispatch.json').read_text())
                         endpoint = '/api/v1/delegate/knowledge-index'

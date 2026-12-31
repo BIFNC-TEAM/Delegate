@@ -32,6 +32,7 @@ const { clientMocks, memoryUseMocks, mockPrisma } = vi.hoisted(() => ({
     knowledgeAssetRepresentative: { findMany: vi.fn() },
     representativeVersionResource: { findMany: vi.fn() },
     publicKnowledgeProjectionItem: { findMany: vi.fn() },
+    publicKnowledgeRevocation: { findMany: vi.fn().mockResolvedValue([]) },
     message: { findFirst: vi.fn() },
     memoryChannelDisclosureDelivery: { findFirst: vi.fn() },
   },
@@ -177,6 +178,28 @@ describe("governed memory recall fence", () => {
     expect(result.publicKnowledgeCandidates?.map(c => c.title)).toEqual(["guide"]);
     expect(JSON.stringify(clientMocks.search.mock.calls)).not.toMatch(/visitoronly|单片夜场/);
     expect(JSON.stringify(result)).not.toContain("4 分钟导入");
+  });
+
+  it.each(["before", "during"])("limits only after excluding a higher-ranked withdrawn leaf (%s search)", async when => {
+    const ordered = installPublicKnowledgeAssets([
+      { assetId: "a", safeText: "星河科技年假 99 天。" },
+      { assetId: "b", safeText: "星河科技年假 12 天。" },
+      { assetId: "c", safeText: "星河科技年假 10 天。" },
+    ]);
+    mockPrisma.conversation.findFirst.mockResolvedValue(buildConversation({ openvikingRecallLimit: 1 }));
+    const withdraw = () => mockPrisma.knowledgeAssetRepresentative.findMany.mockResolvedValue([{ assetId: "b" }, { assetId: "c" }]);
+    if (when === "before") withdraw();
+    clientMocks.search.mockImplementation(async ({ allowedResourceUris, limit }) => {
+      const hits = ordered.filter(row => !allowedResourceUris || allowedResourceUris.includes(row.remoteUri)).slice(0, limit);
+      withdraw();
+      return { resources: hits.map(hit => remoteMatch(hit.remoteUri, "resource", "untrusted")), memories: [] };
+    });
+    const result = await discover("星河科技年假天数");
+    expect(result.publicKnowledgeCandidates?.map(c => c.title)).toEqual(["b"]);
+    expect(clientMocks.search).toHaveBeenCalledTimes(when === "before" ? 1 : 2);
+    expect(clientMocks.search).toHaveBeenLastCalledWith(expect.objectContaining({
+      allowedResourceUris: [ordered[1]!.remoteUri, ordered[2]!.remoteUri], limit: 1,
+    }));
   });
 
   it("does not displace a focused match with a different constraint from the visitor", async () => {

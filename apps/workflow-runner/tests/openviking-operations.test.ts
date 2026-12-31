@@ -14,6 +14,7 @@ describe("workflow-runner OpenViking maintenance", () => {
       pending: 0,
     });
 
+    const runRevocationCleanupTick = vi.fn().mockResolvedValue({ processed: 0, cleaned: 0, failed: 0, pending: 0 });
     const result = await runOpenVikingOperationsTick(
       {
         syncBatchSize: 3,
@@ -22,16 +23,24 @@ describe("workflow-runner OpenViking maintenance", () => {
       {
         runSyncJobsTick,
         runMemoryDeletionTick,
+        runRevocationCleanupTick,
       },
     );
 
     expect(runSyncJobsTick).toHaveBeenCalledWith({ limit: 3 });
     expect(runMemoryDeletionTick).toHaveBeenCalledWith({ limit: 7 });
+    expect(runRevocationCleanupTick).toHaveBeenCalledWith({ limit: 7 });
     expect(result).toEqual({
       sync: null,
       memoryDeletion: {
         processed: 1,
         deleted: 1,
+        failed: 0,
+        pending: 0,
+      },
+      publicKnowledgeCleanup: {
+        processed: 0,
+        cleaned: 0,
         failed: 0,
         pending: 0,
       },
@@ -58,6 +67,7 @@ describe("workflow-runner OpenViking maintenance", () => {
           failed: 1,
           pending: 0,
         }),
+        runRevocationCleanupTick: vi.fn().mockResolvedValue({ processed: 0, cleaned: 0, failed: 0, pending: 0 }),
       },
     );
 

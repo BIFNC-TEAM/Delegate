@@ -24,6 +24,7 @@ import {
 import { listPublicCommerceProducts } from "../src/billing-products";
 import { prisma } from "../src/prisma";
 import { WorkbenchPublicationConflict } from "../src/workbench-publication";
+import { IsolatedResourceError } from "../src/openviking-boundaries";
 import { currentWorkbenchRetrieval, workbenchRetrieval } from "../src/workbench-retrieval";
 import { processRepresentativeOpenVikingSyncJob, readPublishedKnowledgeByProjectionInTransaction } from "../src/openviking";
 import { createRepresentative, getPublicRepresentativeRuntime, getRepresentativeRuntimeAuthoritySnapshot, getRepresentativeRuntimeSetupSnapshot, saveRepresentativeChannelDraft, updateRepresentativeSetup } from "../src/representative-setup";
@@ -738,7 +739,147 @@ describe.skipIf(!enabled)("workbench inbox with real PostgreSQL", () => {
     });
     expect(await read()).toEqual([]);
   });
-  it("keeps partial results private, retries the same job, and never inherits consent on republish", async () => {
+  describe("published knowledge grants", () => {
+    const receipt = (document: { uri: string; content: string }) => ({
+      remoteUri: document.uri, contentHash: createHash("sha256").update(document.content).digest("hex"),
+    });
+    const job = (requestedVersionId: string) => prisma.representativeContextSync.findFirstOrThrow({
+      where: { requestedVersionId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    });
+    const receipts = (publishedVersionId: string) => prisma.publicKnowledgeProjectionItem.findMany({
+      where: { publishedVersionId, sourceKind: "KNOWLEDGE_ASSET" }, orderBy: { resourceKey: "asc" },
+    });
+    const read = (rep: string, version: string, ids: string[]) => prisma.$transaction(tx =>
+      readPublishedKnowledgeByProjectionInTransaction(tx, rep, version, ids));
+    const sync = async (version: string) => processRepresentativeOpenVikingSyncJob({
+      jobId: (await job(version)).id, syncDocument: async ({ document }) => receipt(document),
+    });
+
+    it("serves five verified files during sync and after isolated failure but closes on an unknown outage", async () => {
+      const { rep, version } = await publish(true, true, Array.from({ length: 6 }, (_, i) => "file " + i));
+      enableTestIndex();
+      try {
+        const first = await job(version.id);
+        let count = 0;
+        let during: unknown;
+        const result = await processRepresentativeOpenVikingSyncJob({
+          jobId: first.id,
+          syncDocument: async ({ document }) => {
+            if (document.category === "knowledge_asset" && ++count === 6) {
+              const ids = (await receipts(version.id)).map(p => p.id);
+              during = await read(rep.id, version.id, ids);
+              throw new IsolatedResourceError("single leaf read-back mismatch");
+            }
+            return receipt(document);
+          },
+        });
+        expect(during).toHaveLength(5);
+        expect(result).toMatchObject({ status: "retry_wait" });
+        const retry = await job(version.id);
+        expect(retry.failedResourceKeys).toHaveLength(1);
+        expect(retry.globalFailure).toBe(false);
+        const ids = (await receipts(version.id)).map(p => p.id);
+        expect(await read(rep.id, version.id, ids)).toHaveLength(5);
+        const attempts: string[] = [];
+        await processRepresentativeOpenVikingSyncJob({
+          jobId: first.id, now: retry.availableAt, syncDocument: async ({document}) => {
+            attempts.push(document.uri);
+            throw new Error("global outage");
+          },
+        });
+        expect(attempts).toEqual([expect.stringContaining(retry.failedResourceKeys[0]!)]);
+        expect(retry.verifiedResourceKeys).toHaveLength(6); // five files plus the audit profile
+        expect((await job(version.id)).globalFailure).toBe(true);
+        expect(await read(rep.id, version.id, ids)).toEqual([]);
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it("does not revive a withdrawal even before a receipt exists or after cleanup and rebind", async () => {
+      const { rep, version, assets } = await publish(true, true, ["bound", "approval", "archive", "private", "disabled", "retained"]);
+      enableTestIndex();
+      try {
+        const [a,b,c,d,e,f] = assets.map(a => a.id) as [string,string,string,string,string,string];
+        const link = (assetId: string) => ({ assetId_representativeId: { assetId, representativeId: rep.id } });
+        const bindings = prisma.knowledgeAssetRepresentative;
+        const files = prisma.knowledgeAsset;
+        await bindings.delete({ where: link(a) });
+        await bindings.create({ data: { assetId: a, representativeId: rep.id } });
+        await bindings.update({ where: link(b), data: { reviewStatus: "REJECTED" } });
+        await bindings.update({ where: link(b), data: { reviewStatus: "APPROVED" } });
+        await files.update({ where: { id: c }, data: { status: "ARCHIVED", archivedAt: new Date() } });
+        await files.update({ where: { id: c }, data: { status: "READY", archivedAt: null } });
+        await files.update({ where: { id: d }, data: { visibility: "OWNER_ONLY" } });
+        await files.update({ where: { id: d }, data: { visibility: "SELECTED_REPRESENTATIVES" } });
+        await bindings.update({ where: link(e), data: { enabled: false } });
+        await bindings.update({ where: link(e), data: { enabled: true } });
+        const where = { publishedVersionId: version.id };
+        expect(await prisma.publicKnowledgeRevocation.count({ where })).toBe(5);
+        await prisma.publicKnowledgeRevocation.updateMany({ where, data: { cleanedAt: new Date() } });
+        expect(await sync(version.id)).toMatchObject({ status: "succeeded" });
+        expect((await receipts(version.id)).map(item => item.knowledgeAssetId)).toEqual([f]);
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it("requeues cleanup when a revoked upload returns after cleanup and never re-enables closed recall", async () => {
+      const { rep, version, asset } = await publish(true, true);
+      enableTestIndex();
+      try {
+        const where = { publishedVersionId: version.id };
+        const outcome = await processRepresentativeOpenVikingSyncJob({
+          jobId: (await job(version.id)).id,
+          syncDocument: async ({ document }) => {
+            if (document.category === "knowledge_asset") {
+              const binding = { assetId: asset!.id, representativeId: rep.id };
+              await prisma.knowledgeAssetRepresentative.updateMany({ where: binding, data: { enabled: false } });
+              await prisma.knowledgeAssetRepresentative.updateMany({ where: binding, data: { enabled: true } });
+              await prisma.publicKnowledgeRevocation.updateMany({ where, data: { cleanedAt: new Date() } });
+            } else await prisma.representative.update({ where: { id: rep.id }, data: { openvikingAutoRecall: false } });
+            return receipt(document);
+          },
+        });
+        expect(outcome).toMatchObject({ status: "disabled" });
+        expect(await receipts(version.id)).toEqual([]);
+        expect((await prisma.publicKnowledgeRevocation.findFirstOrThrow({ where })).cleanedAt).toBeNull();
+        expect((await prisma.representative.findUniqueOrThrow({ where: { id: rep.id } })).openvikingAutoRecall).toBe(false);
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it("intersects two verified releases by exact content, returns only original IDs and honors the latest prior decision", async () => {
+      const { rep, owner, version, assets } = await publish(true, true, ["unchanged", "previous bytes"]);
+      enableTestIndex();
+      vi.stubEnv("DELEGATE_WORKBENCH_PUBLICATION", "true");
+      try {
+        expect(await sync(version.id)).toMatchObject({ status: "succeeded" });
+        const first = await receipts(version.id);
+        const ids = first.map(p => p.id);
+        const old = () => read(rep.id, version.id, ids);
+        expect(await old()).toHaveLength(2);
+        const changed = "different bytes";
+        await prisma.knowledgeAsset.updateMany({ where: { ownerId: owner.id }, data: { status: "READY" } });
+        await prisma.knowledgeAsset.update({ where: { id: assets[1]!.id }, data: {
+          extractedText: changed, checksum: createHash("sha256").update(changed).digest("hex"), processingVersion: 4,
+        } });
+        const next = await publishWorkbenchRelease({
+          ownerId: owner.id, representativeSlug: rep.slug, publishedBy: owner.id, authorizeKnowledgeSync: true,
+        });
+        expect(await old()).toEqual([]);
+        expect(await sync(next.id)).toMatchObject({ status: "succeeded" });
+        expect(await old()).toMatchObject([{
+          projectionId: first.find(p => p.knowledgeAssetId === assets[0]!.id)!.id, text: "unchanged",
+        }]);
+        const latest = (await receipts(next.id)).map(p => p.id);
+        expect(await read(rep.id, next.id, latest)).toHaveLength(2);
+        await prisma.representativeContextSync.create({ data: {
+          requestedVersionId: version.id, requestedByOwnerId: owner.id, representativeId: rep.id,
+          trigger: "owner_published_version", status: "disabled", startedAt: new Date(),
+        } });
+        expect(await old()).toEqual([]);
+        expect(await read(rep.id, next.id, latest)).toHaveLength(2);
+      } finally { vi.unstubAllEnvs(); }
+    });
+  });
+
+  it("blocks unknown failures, retries the same job, and never inherits consent on republish", async () => {
     const {rep,owner,version,asset} = await publish(true,true);
     const job = await prisma.representativeContextSync.findFirstOrThrow({
       where:{representativeId:rep.id, requestedVersionId:version.id},

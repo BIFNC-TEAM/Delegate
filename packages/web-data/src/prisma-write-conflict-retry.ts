@@ -15,6 +15,7 @@ export async function runWithPrismaWriteConflictRetry<T>(
   options: {
     retryDelayMs?: number;
     sleep?: (delayMs: number) => Promise<void>;
+    isAdditionalRetryableError?: (error: unknown) => boolean;
     additionalRetryableCodes?: readonly string[];
     additionalRetryableDatabaseCodes?: readonly string[];
   } = {},
@@ -33,7 +34,11 @@ export async function runWithPrismaWriteConflictRetry<T>(
     try {
       return await operation();
     } catch (error) {
-      if (!isRetryablePrismaWriteError(error, retryableCodes, options.additionalRetryableDatabaseCodes ?? []) || attempt === MAX_WRITE_CONFLICT_ATTEMPTS) {
+      if (
+        attempt === MAX_WRITE_CONFLICT_ATTEMPTS ||
+        (!isRetryablePrismaWriteError(error, retryableCodes, options.additionalRetryableDatabaseCodes ?? [])
+          && !options.isAdditionalRetryableError?.(error))
+      ) {
         throw error;
       }
       await sleep(retryDelayMs * attempt);

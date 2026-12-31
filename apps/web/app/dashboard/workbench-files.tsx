@@ -1,5 +1,6 @@
 "use client";
 
+import { knowledgePollDelay } from "./knowledge-poll-delay";
 import { useEffect, useRef, useState } from "react";
 
 export type WorkbenchFile = {
@@ -46,6 +47,7 @@ export function useWorkbenchFiles(slug: string, selection?: string) {
   function refresh() { sequence.current++; update(n => n + 1); }
   useEffect(() => {
     let stopped = false, pending = false;
+    let reads = 0;
     let timer: ReturnType<typeof setTimeout>;
     const controller = new AbortController();
     const selected = selection === undefined ? null : new Set<string>(JSON.parse(selection));
@@ -66,7 +68,8 @@ export function useWorkbenchFiles(slug: string, selection?: string) {
         setAssets(data.assets);
         setReadError("");
         const busy = data.assets.some(a => (!selected || selected.has(a.id)) && a.status === "processing");
-        delay = busy ? 2500 : 30000;
+        if (!busy) reads = 0;
+        delay = busy ? knowledgePollDelay(reads++, 2500) : 30000;
       } catch {
         if (!stopped && key === sequence.current) setReadError("文件状态暂时无法读取，正在重试。");
       } finally {

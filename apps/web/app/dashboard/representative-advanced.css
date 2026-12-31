@@ -5,6 +5,17 @@
 .representative-workbench .d-execution-page .d-panel {
   margin-bottom: 0;
 }
+.representative-workbench .d-memory-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 18px;
+  text-align: center;
+  color: var(--d-muted);
+  font-size: 13px;
+}
 .representative-workbench .d-exec-card .d-panel-head {
   align-items: center;
   padding-bottom: 10px;

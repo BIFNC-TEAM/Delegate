@@ -106,8 +106,8 @@ export function WorkbenchMemory({
   }, [dirty, busy, resume, slug]);
   if (!active || !live || !draft)
     return (
-      <section className="d-panel d-panel-body" role="status">
-        {error || "正在读取记忆设置…"}
+      <section className="d-panel d-memory-status" role="status">
+        <span>{error || "正在读取记忆设置…"}</span>
         {error && (
           <button className="d-button" onClick={() => refresh((n) => n + 1)}>
             重试

@@ -1,0 +1,108 @@
+x-lan-app-build: &lan-app-build
+  args:
+    SKIP_APP_BUILD: "true"
+
+services:
+  migrate:
+    image: ${DELEGATE_APP_IMAGE:-delegate-app:local}
+    build: *lan-app-build
+    environment:
+      NODE_ENV: development
+      DELEGATE_TEST_ACCOUNTS_ENABLED: "true"
+      DELEGATE_AUTH_SESSION_SECRET: ${DELEGATE_AUTH_SESSION_SECRET:?DELEGATE_AUTH_SESSION_SECRET is required}
+    command: >
+      sh -lc "pnpm db:generate && pnpm db:deploy && pnpm db:seed && node --import tsx scripts/seed-dev-test-accounts.ts"
+    volumes:
+      - ./scripts/seed-dev-test-accounts.ts:/app/scripts/seed-dev-test-accounts.ts:ro
+      - ./packages/web-data/src:/app/packages/web-data/src:ro
+      - ./packages/web-data/package.json:/app/packages/web-data/package.json:ro
+
+  site:
+    image: ${DELEGATE_APP_IMAGE:-delegate-app:local}
+    build: *lan-app-build
+    environment:
+      NEXT_PUBLIC_SITE_URL: ${LAN_SITE_URL}
+      NEXT_PUBLIC_DASHBOARD_URL: ${LAN_DASHBOARD_URL}
+      NEXT_PUBLIC_REPRESENTATIVE_URL: ${LAN_REPRESENTATIVE_URL}
+    command: >
+      sh -lc "pnpm db:generate && exec pnpm --filter @delegate/site exec next dev --turbopack -H 0.0.0.0 -p 3000"
+    volumes:
+      - ./apps/site/app:/app/apps/site/app:ro
+      - ./apps/site/next.config.ts:/app/apps/site/next.config.ts:ro
+      - ./apps/site/proxy.ts:/app/apps/site/proxy.ts:ro
+      - ./apps/site/public:/app/apps/site/public:ro
+      - ./packages/domain/src:/app/packages/domain/src:ro
+      - ./packages/web-ui/src:/app/packages/web-ui/src:ro
+      - ./packages/web-ui/styles:/app/packages/web-ui/styles:ro
+    ports: !override
+      - "${LAN_BIND_IP}:3000:3000"
+
+  dashboard:
+    image: ${DELEGATE_APP_IMAGE:-delegate-app:local}
+    build: *lan-app-build
+    environment:
+      NEXT_PUBLIC_SITE_URL: ${LAN_SITE_URL}
+      NEXT_PUBLIC_DASHBOARD_URL: ${LAN_DASHBOARD_URL}
+      NEXT_PUBLIC_REPRESENTATIVE_URL: ${LAN_REPRESENTATIVE_URL}
+      DELEGATE_DASHBOARD_AUTH_MODE: required
+      DELEGATE_TEST_ACCOUNTS_ENABLED: "true"
+      DELEGATE_AUTH_SESSION_SECRET: ${DELEGATE_AUTH_SESSION_SECRET:?DELEGATE_AUTH_SESSION_SECRET is required}
+    ports: !override
+      - "${LAN_BIND_IP}:3001:3001"
+
+  reps:
+    image: ${DELEGATE_APP_IMAGE:-delegate-app:local}
+    build: *lan-app-build
+    environment:
+      NEXT_PUBLIC_SITE_URL: ${LAN_SITE_URL}
+      NEXT_PUBLIC_DASHBOARD_URL: ${LAN_DASHBOARD_URL}
+      NEXT_PUBLIC_REPRESENTATIVE_URL: ${LAN_REPRESENTATIVE_URL}
+      DELEGATE_TEST_ACCOUNTS_ENABLED: "true"
+      DELEGATE_ALLOW_INSECURE_PUBLIC_CHAT_COOKIE: "true"
+      DELEGATE_AUTH_SESSION_SECRET: ${DELEGATE_AUTH_SESSION_SECRET:?DELEGATE_AUTH_SESSION_SECRET is required}
+      REP_PUBLIC_CHAT_SESSION_SECRET: ${REP_PUBLIC_CHAT_SESSION_SECRET:?REP_PUBLIC_CHAT_SESSION_SECRET is required}
+    ports: !override
+      - "${LAN_BIND_IP}:3002:3002"
+
+  bot:
+    image: ${DELEGATE_APP_IMAGE:-delegate-app:local}
+    build: *lan-app-build
+
+  compute-broker:
+    image: ${DELEGATE_APP_IMAGE:-delegate-app:local}
+    build: *lan-app-build
+    ports: !reset []
+
+  workflow-runner:
+    image: ${DELEGATE_APP_IMAGE:-delegate-app:local}
+    build: *lan-app-build
+    ports: !reset []
+
+  matrix-bridge:
+    image: ${DELEGATE_APP_IMAGE:-delegate-app:local}
+    build: *lan-app-build
+    ports: !reset []
+
+  conversation-worker:
+    image: ${DELEGATE_WORKER_IMAGE:-delegate-conversation-worker:local}
+    build: *lan-app-build
+    ports: !reset []
+
+  postgres:
+    container_name: delegate-dev-test-postgres
+    ports: !reset []
+
+  artifact-store:
+    container_name: delegate-dev-test-artifact-store
+    ports: !reset []
+
+  openviking:
+    image: ${DELEGATE_OPENVIKING_IMAGE:-delegate-openviking:v0.4.12-compat}
+    container_name: delegate-dev-test-openviking
+    ports: !reset []
+
+  temporal:
+    ports: !reset []
+
+  temporal-ui:
+    ports: !reset []

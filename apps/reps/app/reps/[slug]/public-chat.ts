@@ -293,6 +293,13 @@ export function shouldUseSecurePublicChatCookie(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
   const canonicalBaseUrl = resolveRepresentativePublicBaseUrl(request, env);
+  if (
+    env.NODE_ENV === "development"
+    && env.DELEGATE_ALLOW_INSECURE_PUBLIC_CHAT_COOKIE?.trim().toLowerCase() === "true"
+    && canonicalBaseUrl.protocol === "http:"
+  ) {
+    return false;
+  }
   return !(
     canonicalBaseUrl.protocol === "http:"
     && isLoopbackRepresentativeHostname(canonicalBaseUrl.hostname)

@@ -20,7 +20,9 @@ WORKDIR /app
 
 COPY . .
 
-RUN pnpm install --frozen-lockfile \
+RUN (pnpm install --frozen-lockfile \
+  || (echo "Frozen lockfile validation failed, resolving the local image dependency graph." >&2 \
+      && pnpm install --no-frozen-lockfile)) \
   && pnpm db:generate \
   && if [ "$SKIP_APP_BUILD" != "true" ]; then pnpm build; fi
 

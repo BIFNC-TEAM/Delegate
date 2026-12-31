@@ -104,6 +104,7 @@ export * from "./payout-destination-credentials";
 export * from "./public-audience-principal";
 export * from "./public-agent-wallet-state";
 export * from "./prisma";
+export * from "./dev-test-accounts";
 export * from "./agent-v2-session";
 export * from "./representative-setup";
 export { WorkbenchPublicationConflict } from "./workbench-publication";

@@ -280,13 +280,14 @@ export function ServiceRequestWorkbench({ slug, role, endpoint, backHref, memory
         }
       }
       if (generation !== epoch.current) return;
-      setSnapshot(result); setLogin(false); setLoaded(true);
       if (role === "visitor") {
         const history = await read(`/reps/${encodeURIComponent(slug)}/chat`, undefined, signal, requestFetch);
         if (generation !== epoch.current) return;
         if (!Array.isArray(history?.messages)) throw new Error("invalid_response");
         setMessages(history.messages);
       }
+      // Expose the draft only after both reads agree on the visitor.
+      setSnapshot(result); setLogin(false); setLoaded(true);
       setErrors(previous => requestErrorsAfterRefresh(previous, source));
     } catch (cause) {
       if (signal?.aborted || generation !== epoch.current) return;

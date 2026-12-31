@@ -796,6 +796,44 @@ for (const scenario of ["initial read", "poll", "write", "401", "logout"]) {
   });
 }
 
+test("visitor request history conflicts wait for refresh and never reopen the previous visitor's form", async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5000);
+  let conflicts = true;
+  let reads = 0;
+  let visitor = "a";
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== "https://delegate.test") return route.abort();
+    if (url.pathname === path + "/requests") return route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' });
+    if (url.pathname === path + "/chat") {
+      reads++;
+      return conflicts ? route.fulfill({ status: 409, json: { code: "chat_scope_changed" } })
+        : route.fulfill({ json: { messages: [] } });
+    }
+    if (url.pathname !== path + "/request-workflow") return route.abort();
+    return route.fulfill({ headers: { "X-Delegate-Checkout-Scope": visitor, "X-Delegate-Draft-Scope": "browser-" + visitor },
+      json: { preparations: [], requests: { items: [] } } });
+  });
+  await page.goto("https://delegate.test" + path + "/requests");
+  await page.addScriptTag({ content: bundle });
+  await page.getByRole("alert").waitFor();
+  const input = page.locator("#sr-chat");
+  await page.waitForTimeout(450);
+  assert.equal(reads, 1, "a conflict must not restart the initial read in a loop");
+  assert.equal(await input.count(), 0);
+  conflicts = false;
+  const refresh = page.getByRole("button", { name: "刷新状态" });
+  await refresh.click();
+  await input.fill("private draft");
+  await refresh.click();
+  await page.waitForFunction(() => document.querySelector("#sr-chat")?.value === "private draft");
+  visitor = "b";
+  await refresh.click();
+  await page.waitForFunction(() => document.querySelector("#sr-chat")?.value === "");
+});
+
 test("visitor request form stays closed until the first verified workflow and keeps input on a transient failure", async t => {
   const page = await browser.newPage();
   t.after(() => page.close());

@@ -16,12 +16,13 @@ vi.mock("@delegate/web-data", async () => ({
 }));
 import { summarizeServiceRequest, ServiceRequestSummaryTimeoutError } from "@delegate/model-runtime";
 import { GET, POST } from "../app/reps/[slug]/request-workflow/route";
+import { publicDraftScope } from "../app/reps/[slug]/public-checkout-scope";
 import { PublicChatRateLimitError } from "../../../packages/web-data/src/public-chat-rate-limit";
 const context = { actor: { role: "visitor", representativeId: "rep", audienceIdentityId: "visitor", contactId: "contact" }, conversationId: "conversation", representativeVersionId: "v1" };
 beforeEach(() => {
   vi.clearAllMocks(); vi.stubEnv("DATABASE_URL", "postgresql://invalid/test");
   m.runtime.mockResolvedValue({ status: "available", setup: { id: "rep" } });
-  m.principal.mockResolvedValue({ principal: { mode: "authenticated", audienceId: "web-id", audienceIdentityId: "visitor" }, revalidate: async () => undefined });
+  m.principal.mockResolvedValue({ principal: { mode: "authenticated", audienceId: "web-id", audienceIdentityId: "visitor" }, sessionState: { audienceId: "Web-Id" }, revalidate: async () => undefined });
   m.read.mockResolvedValue(context); m.prepare.mockResolvedValue(context); m.list.mockResolvedValue([]); m.query.mockResolvedValue({ items: [], nextCursor: null });
   m.representative.mockResolvedValue({ id: "rep", activeVersionId: "v1" }); m.execute.mockResolvedValue({ status: "accepted" });
   m.prior.mockResolvedValue(null);
@@ -187,7 +188,9 @@ it("C018 binds polls and writes to both the account and the browser that loaded 
   const account = snapshot.headers.get("X-Delegate-Checkout-Scope");
   const draft = snapshot.headers.get("X-Delegate-Draft-Scope");
   expect(account).toMatch(/^[a-f0-9]{64}$/);
-  expect(draft).toMatch(/^[a-f0-9]{64}$/);
+  // Chat binds to the exact signed browser id, even when storage normalizes it.
+  expect(draft).toBe(publicDraftScope("test", "Web-Id"));
+  expect(m.read).toHaveBeenCalledWith(expect.objectContaining({ audienceId: "web-id" }));
   const headers = { "X-Delegate-Checkout-Scope": account!, "X-Delegate-Draft-Scope": draft! };
   const submit = () => POST(new Request(url, {
     method: "POST", headers: { ...headers, "Content-Type": "application/json" },
@@ -196,8 +199,8 @@ it("C018 binds polls and writes to both the account and the browser that loaded 
   expect((await GET(new Request(url, { headers }), ctx)).status).toBe(200);
   expect((await GET(new Request(url, { headers: { "X-Delegate-Draft-Scope": draft! } }), ctx)).status).toBe(403);
   m.read.mockClear();
-  for (const [audienceId, audienceIdentityId] of [["web-id", "visitor-b"], ["browser-b", "visitor"]]) {
-    m.principal.mockResolvedValue({ principal: { mode: "authenticated", audienceId, audienceIdentityId }, revalidate: async () => undefined });
+  for (const [browserId, audienceIdentityId] of [["Web-Id", "visitor-b"], ["browser-b", "visitor"], ["web-id", "visitor"]] as const) {
+    m.principal.mockResolvedValue({ principal: { mode: "authenticated", audienceId: browserId.toLowerCase(), audienceIdentityId }, sessionState: { audienceId: browserId }, revalidate: async () => undefined });
     expect((await GET(new Request(url + "?id=selected", { headers }), ctx)).status).toBe(403);
     expect((await submit()).status).toBe(403);
   }

@@ -72,7 +72,7 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       if (path.includes("/knowledge-memory/")) {
         const record = sentMemories.get(path.split("/").at(-1)!);
         return record
-          ? ok({ ...record, status: "pending", stage: null, archive_uri: null, association_verified: false })
+          ? ok({ ...record, status: "completed", stage: null, archive_uri: null, association_verified: false })
           : new Response(null, { status: 404 });
       }
       throw new Error(`Unexpected Provider fixture request: ${path}`);
@@ -122,6 +122,12 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       ]);
       await runKnowledgeMemoryTick();
       expect(sentMemories.size).toBe(1);
+      for (let i = 0; i < 4; i += 1) {
+        await prisma.knowledgeMemoryAttempt.updateMany({
+          where: { indexScope: { assetId: a.id } }, data: { availableAt: new Date(0) },
+        });
+        await runKnowledgeMemoryTick();
+      }
 
       verificationHeld = true;
       await prisma.knowledgeIngestionJob.update({ where: { assetId: a.id }, data: { availableAt: new Date(0) } });
@@ -140,6 +146,9 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       await blockedReconciliation;
       // The same applies to the 30 s recovery lane.
       expect((await getAsset(a.id)).status).toBe("READY");
+      expect((await getKnowledgeTaskDetails(owner.id, a.id)).memory).toEqual(expect.arrayContaining([
+        expect.objectContaining({ status: "needs_verification", failure: "记忆任务已结束，关联结果待核对。" }),
+      ]));
       expect(await prisma.knowledgeMemoryAttempt.count({
         where: { indexScope: { assetId: a.id } },
       })).toBe(2);
@@ -541,7 +550,7 @@ describe.skipIf(!enabled)("database-backed knowledge ingestion scopes", () => {
       } });
       const base = { indexScopeId: scope.id, reason: "Synthetic memory", detailedLogs: false };
       const old = await prisma.knowledgeMemoryAttempt.create({ data: {
-        ...base, attempt: 1, dispatchId: randomUUID(), leaseToken: "old-worker", leaseExpiresAt: new Date(0),
+        ...base, attempt: 1, dispatchId: randomUUID(), status: "needs_verification", leaseToken: "old-worker", leaseExpiresAt: new Date(0),
         createdAt: new Date(0), availableAt: new Date(0),
       } });
       const fresh = await prisma.knowledgeMemoryAttempt.create({ data: {
